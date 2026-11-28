@@ -20,9 +20,11 @@ belong at the proxy or gateway.
 `@{...}` interpolation escapes values in HTML text and attributes, braces
 included: `{` and `}` become `&#123;` and `&#125;`. Braces are not
 HTML-special, but the PulsePoint runtime looks up every `{…}` in a reactive
-block: a bare name reads the block's state, and the exact source of a compiled
-binding runs it. An unescaped stored value could therefore read state or run
-code the page already carries. Attribute spreads (`@{..attrs}`) follow the same rule. `Html`
+block: a bare name reads the block's state or, when the block has no such
+name, a window global; the exact source of a compiled binding runs it; and a
+call to one of the runtime's own `__pp_…` render helpers is evaluated. Nothing
+is compiled, so no new code runs, but an unescaped stored value could
+therefore read state and globals or run code the page already carries. Attribute spreads (`@{..attrs}`) follow the same rule. `Html`
 values bypass escaping because they are already trusted, and keep their braces
 live.
 
@@ -44,18 +46,28 @@ content.
 
 ## CSRF and RPC
 
-When an application has page or component RPCs, Rahti issues a random
-port-scoped CSRF cookie on page requests. `pp.rpc` reads it and returns it in
-the `X-CSRF-Token` header. The server requires a matching non-empty token.
-The cookie is named `pp_csrf_<port>` (`pp_csrf` when the `Host` header names
-no port), is written `Path=/; SameSite=Lax` without `HttpOnly`, and is issued
-on a page response when the request carried none. Outside development mode it
-is also `Secure`, under the same condition as the session cookie, so a
-production deployment serves pages over HTTPS (or a loopback origin, which
-browsers treat as secure); over plain HTTP the browser discards the cookie and
-every RPC is refused. A call whose header and
-cookie do not match is answered 403 with `{"error": …}` before the function
-runs, and before `#[rpc(auth)]` is consulted.
+When an application has page or component RPCs, Rahti issues a random CSRF
+cookie on page requests. `pp.rpc` reads it and returns it in the
+`X-CSRF-Token` header. The server requires a matching non-empty token. The
+cookie is written `Path=/; SameSite=Lax` without `HttpOnly`, and is issued on
+a page response when the request carried none.
+
+Outside development mode the cookie is `__Host-pp_csrf` and `Secure`. The
+`__Host-` prefix makes the browser accept it only over a secure origin, for
+this exact host, with no `Domain`: a sibling subdomain cannot plant or
+overwrite it, and its name does not depend on what a proxy forwards as
+`Host`. A production deployment therefore serves pages over HTTPS (or a
+loopback origin, which browsers treat as secure); over plain HTTP the browser
+discards the cookie and every RPC is refused. In development mode, where
+pages are plain HTTP, the cookie is `pp_csrf_<port>` (`pp_csrf` when the
+`Host` header names no port), so two applications on one machine keep
+separate tokens. A call whose header and
+cookie do not match is answered 403 with `{"error": …}` by the generated
+`csrf` layer: before the session guard, before application middleware, before
+`#[rpc(auth)]` is consulted, and before the function runs.
+
+The token is a double-submit cookie: it proves the caller can read this
+host's cookies, and is not bound to the session.
 
 - Call Rahti RPCs through `pp.rpc` so the wire headers and token are present.
 - Do not disable or bypass the generated `csrf` layer.

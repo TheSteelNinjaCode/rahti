@@ -381,6 +381,40 @@ fn declares_props(body: &str) -> bool {
     type_comments(body).iter().any(|(name, _)| name == "Props")
 }
 
+/// The type a script declares for its component's props, as written between
+/// the braces of `@typedef {…} Props`. `None` when it declares none, or more
+/// than one.
+pub(crate) fn props_type(body: &str) -> Option<String> {
+    let comments = type_comments(body);
+    let mut declared = comments.iter().filter(|(name, _)| name == "Props");
+    let (Some((_, comment)), None) = (declared.next(), declared.next()) else {
+        return None;
+    };
+    let after = comment[comment.find("@typedef")? + "@typedef".len()..].trim_start();
+    if !after.starts_with('{') {
+        return None;
+    }
+    let mut depth = 0;
+    let end = after.char_indices().find_map(|(index, c)| {
+        match c {
+            '{' => depth += 1,
+            '}' => depth -= 1,
+            _ => {}
+        }
+        (depth == 0).then_some(index)
+    })?;
+    // A JSDoc comment's continuation lines begin with ` * `.
+    let text: String = after[1..end]
+        .lines()
+        .map(|line| {
+            let line = line.trim_start();
+            line.strip_prefix('*').unwrap_or(line)
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    Some(text)
+}
+
 /// Rust sources, not the tests beside them: a test writes templates to break.
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = fs::read_dir(dir) else {

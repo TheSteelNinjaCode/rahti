@@ -48,7 +48,7 @@ pub mod template;
 pub use derive::{Binding, Derived, derive};
 pub use identifier::is_valid_js_identifier;
 pub use names::{free_names, is_global};
-pub use props::{PropReads, prop_reads};
+pub use props::{PropReads, prop_reads, required_props};
 pub use reads::{Read, Step, rpc_reads};
 pub use rpc::{Code, Key, Literal, Payload, RpcCall, RpcName, rpc_calls};
 pub use state::{NameUse, Origin, State, StateUses, Use, state_uses};

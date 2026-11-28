@@ -188,7 +188,7 @@ it reads off that variable checked against the rpc's response shape (see
 const result = await pp.rpc("save", { name });
 result.contactId;            // checked: a field of Saved
 result.owner?.name;          // checked through `| null`, into Contact
-result.tags[0].trim();       // checked up to `tags`; a string's members are not
+result.tags[0]?.trim();      // checked up to `tags`; a string's members are not
 result.contact_id;           // RAHTI_RPC_RESPONSE_FIELD: Saved has no field `contact_id`
 const { tags, total } = await pp.rpc("save", { name });   // `total` is refused
 ```
@@ -205,6 +205,10 @@ callback returns, or an empty value (`null`, `undefined`, `[]`, `{}`, `""`),
 and nothing else:
 
 ```javascript
+/**
+ * @template T
+ * @param {() => Promise<T>} request
+ */
 async function act(request) {
     setBusy(true);
     try {
@@ -546,9 +550,11 @@ every payload, and the handler validates business rules before side effects
    prove a dynamic payload, a state given anything else, or a result passed
    on to other code.
 6. Run `cargo rahti restart`. It type-checks every template's `<script>`
-   against these contracts and follows a result where compilation stops: a
-   helper, `map`, a spread, another state. Fix each error at the Rust file,
-   line and column it names.
+   against these contracts and follows a result where compilation stops:
+   `map`, a spread, a helper whose JSDoc carries the type (`@template T`), a
+   state that has a type. A state that starts empty has none, so cast its
+   start — `pp.state(/** @type {Row[]} */ ([]))` — to have what is stored in
+   it checked. Fix each error at the Rust file, line and column it names.
 
 ## Wire Shapes
 
@@ -622,9 +628,10 @@ otherwise.
 A shape is read from source, not from the compiler, so it describes what the
 derive writes: a macro-generated type, a `#[path]` the scan cannot follow, or
 a type shadowing a standard name is reported as `unknown` or under the
-standard name's shape. `html!` checks a script's direct reads of an awaited
-result against these shapes (see "Response Reads"); everything else about a
-result is described here and checked by nothing.
+standard name's shape. `html!` checks against these shapes a script's reads
+of an awaited result (see "Response Reads"), of a state holding one (see
+"State Reads") and of a server constant (see "Server Value Reads"), and the
+script check types every result with them (see "Typed Contracts").
 
 The shapes `html!` reads are in `.rahti/rpc-shapes.tsv`, written by the build
 before the crate compiles. It is generated beside the manifest: never edit
@@ -715,7 +722,11 @@ resource authorization.
 
 Compile-time diagnostic codes are `RAHTI_RPC_UNKNOWN_ARGUMENT`,
 `RAHTI_RPC_MISSING_ARGUMENT`, `RAHTI_RPC_ARGUMENT_TYPE`,
-`RAHTI_RPC_NAME_LITERAL`, and `RAHTI_RPC_NAME_MISSING`. Unknown literal function
+`RAHTI_RPC_NAME_LITERAL`, and `RAHTI_RPC_NAME_MISSING` for the call, and
+`RAHTI_RPC_RESPONSE_FIELD`, `RAHTI_STATE_FIELD`, and
+`RAHTI_SERVER_VALUE_FIELD` for a field read that the response, the state, or
+the server value does not have. `RAHTI_UNSHAPED` is a warning: a state's
+reads could not be checked because a shape did not resolve. Unknown literal function
 names use Rust's unresolved-signature diagnostic. Each diagnostic names the
 problem and the supported form to write.
 
@@ -781,7 +792,10 @@ Options:
 - `onUploadComplete`
 
 Passing `true` as the third argument is shorthand for
-`{ abortPrevious: true }`.
+`{ abortPrevious: true }`. A call made that way resolves to
+`{ cancelled: true }` when a later call replaces it, so its result is the
+response or that marker; return on `"cancelled" in result` before reading a
+field.
 
 By default the URL is the current route. A CSRF cookie is established by a
 page GET and returned as `X-CSRF-Token`. The client includes Rahti/PulsePoint
@@ -789,8 +803,9 @@ wire headers and honors same-origin server redirects. Do not replace
 `pp.rpc(...)` with raw `fetch` unless implementing a distinct external API.
 
 On the wire a call is a POST to the page URL with `X-PP-Function: <name>`
-and `X-CSRF-Token`. The token must equal the CSRF cookie: `pp_csrf_<port>`
-when the `Host` header carries a port, otherwise `pp_csrf`. A router test
+and `X-CSRF-Token`. The token must equal the CSRF cookie: `__Host-pp_csrf`
+outside development mode; in development mode `pp_csrf_<port>` when the
+`Host` header carries a port, otherwise `pp_csrf`. A router test
 loads a page, then sends the cookie and the header together. The server
 answers 400 when the function header is absent or the body is not a JSON
 object, 403 when the token is absent or differs from the cookie, and 404 for

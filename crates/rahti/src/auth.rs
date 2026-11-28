@@ -423,8 +423,9 @@ fn check_cookie_name(name: &str) -> Result<(), ()> {
 
 /// `SESSION_LIFETIME_HOURS`, or one hour.
 ///
-/// A value that is present but unreadable is refused rather than defaulted,
-/// in both modes. The two silent outcomes are both wrong: `SESSION_LIFETIME_HOURS=24h`
+/// A value that is present but unreadable is refused rather than defaulted
+/// when the application builds its settings from the environment; a process
+/// that never configured auth warns and defaults. The two silent outcomes are both wrong: `SESSION_LIFETIME_HOURS=24h`
 /// falling back to one hour signs people out all day for no visible reason,
 /// and there is no environment in which a typo here is what someone meant.
 fn validity_from_env(strict: bool) -> Duration {
@@ -1027,6 +1028,12 @@ fn safe_target(target: &str, fallback: &str) -> String {
     let target = target.trim();
 
     if target.is_empty() || target.starts_with("//") || target.starts_with('\\') {
+        return fallback;
+    }
+    // A browser drops tabs and newlines from a URL before reading it, so
+    // `/<tab>/evil.test` is `//evil.test` by the time it is followed. No path
+    // of ours carries a control character or a space unencoded.
+    if target.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return fallback;
     }
     // A scheme, or a host — anything before the path that is not the path.

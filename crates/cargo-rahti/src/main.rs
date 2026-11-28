@@ -197,8 +197,8 @@ NATIVE:
 
         cargo install cargo-rahti-native
 
-    Once it is installed, `cargo rahti native init`, `doctor`, `dev` and
-    `build` are forwarded to it. Run `cargo rahti native --help` for those.
+    Once it is installed, `cargo rahti native init`, `doctor`, `dev`,
+    `build` and `icon` are forwarded to it. Run `cargo rahti native --help` for those.
 
     -h, --help         Print this message.
     -V, --version      Print the version.

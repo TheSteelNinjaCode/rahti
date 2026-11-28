@@ -103,7 +103,8 @@ fn entries(files: &[(Kind, &str, &[&str])]) -> Vec<Entry> {
                 kind: *kind,
                 file: (*file).to_string(),
                 module: route::module_name(*kind, &dirs, &mut used),
-                component: (*kind != Kind::Route).then(|| route::component_id(*kind, &relative)),
+                component: (!matches!(kind, Kind::Route | Kind::Loading))
+                    .then(|| route::component_id(*kind, &relative)),
                 methods: methods.iter().map(|m| (*m).to_string()).collect(),
                 rpcs: Vec::new(),
                 auth_rpcs: Vec::new(),

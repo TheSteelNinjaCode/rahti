@@ -71,7 +71,8 @@ These are the rules Rahti enforces on applications. Framework changes must
 preserve them, and documentation or scaffold changes must teach them.
 
 1. `rahti-build` owns the generated files in an application —
-   `src/routes.rs`, `src/components/mod.rs`, `src/models/mod.rs` and
+   `src/routes.rs`, `src/components/mod.rs` and the `mod.rs` of every
+   directory under `src/components/`, `src/models/mod.rs` and
    `src/migrations/mod.rs` (when a database is configured), and
    `.rahti/manifest.json`. Applications never hand-edit them; the framework
    must keep regeneration deterministic and complete.
@@ -148,15 +149,21 @@ preserve them, and documentation or scaffold changes must teach them.
     markup, and inline handlers alike. Read a component's props in the file
     that declares it: `html!` refuses a `{…}` prop that file never reads
     (`RAHTI_PROP_NOT_READ`), and a `pp.props.name` the component's root can
-    never be given (`RAHTI_PROP_NEVER_GIVEN`). A client `{…}` a component writes on
+    never be given (`RAHTI_PROP_NEVER_GIVEN`), and a tag that leaves out a
+    prop the component's `Props` type requires (`RAHTI_PROP_MISSING`). A
+    client `{…}` a component writes on
     its own root is a compile error (root attributes are evaluated in the
     caller's scope; handlers excepted). A script-less component whose own
     markup binds a client value gets an empty `<script></script>` from
     `html!`, so that markup reads its own scope. A name client code reads
     comes from the block's own script, an enclosing `pp-for`, `pp`, a
     handler's event, or the window; `html!` refuses any other
-    (`RAHTI_UNKNOWN_NAME`) in a script and in the bindings and handlers of a
-    block with one script. Pass a value from the block around as a prop, and
+    (`RAHTI_UNKNOWN_NAME`) in a script and in the bindings and handlers of
+    every block whose scope the template writes: one with a script, scripted
+    children between component tags, and a script-less component, which
+    declares nothing. A window member named like state — `open`, `close`,
+    `focus`, `scroll`, `top`, `parent`, `self` — is not read bare: write
+    `window.open(…)`. Pass a value from the block around as a prop, and
     read a lower-case global another script published as `window.name`. See
     "Names a Block Can Read" in `docs/conventions/pulsepoint.md`.
 11. A page-owned `#[rpc]` sits beside its caller in that `page.rs`; a
@@ -166,7 +173,7 @@ preserve them, and documentation or scaffold changes must teach them.
 12. RPC parameters are owned, deserializable types (`String`, not `&str`).
     RPC return values must serialize. Failures go through `rahti::Result<T>`.
 13. PulsePoint's runtime-managed DOM attributes (`data-pp-*`, `pp-owner`,
-    `pp-ref-owner`, the root-layout markers) are never written by hand —
+    `pp-ref-owner`, `pp-event-owner`, the root-layout markers) are never written by hand —
     not in applications, not in scaffold templates, not in documentation
     examples.
 14. PulsePoint is a shipped binary asset. Its canonical copy in this
@@ -180,17 +187,22 @@ preserve them, and documentation or scaffold changes must teach them.
     line numbers inside the bundle, and no filesystem paths outside the
     repository. Everything a reader is pointed at must exist in their own
     checkout.
-15. A layout that owns a document below the app root declares
+15. A layout that owns a document below another layout declares
     `pub const ROOT_LAYOUT: bool = true;` on a line of its own and renders a
-    complete document. Rahti derives that layout's identity from its path and
+    complete document. `src/app/layout.rs` is a root without saying so, and
+    so is the outermost layout of each route group when no
+    `src/app/layout.rs` exists. Every root layout places the page with
+    `<slot />`; the build refuses one that has none. Rahti derives that layout's identity from its path and
     puts it in three places: the `<template>` injected around its `<slot />`,
     the `X-PP-Root-Layout` header, and a `pp-root-layout` meta tag.
 16. A `loading.rs` is not a layer and inherits nothing. It takes no
     arguments, is rendered once at startup, and ships in every document; the
-    browser picks one by walking the path it is *leaving* up to the nearest
-    region. That walk is over literal segments, so a `loading.rs` under a
-    dynamic segment is a build error. It does nothing until a layout marks
-    the region it replaces with `pp-loading-content="true"`.
+    browser picks one by walking the path it is *leaving* (on Back and
+    Forward, the path it returns to) up to the nearest region. That walk is
+    over literal segments, so a `loading.rs` under a dynamic segment is a
+    build error. It replaces the element a layout marks
+    `pp-loading-content="true"`, and the whole `<body>` when nothing is
+    marked.
 17. Development browser warnings/errors and Rahti-handled backend failures
     are written as JSON Lines to `.rahti/dev.log` in an application. That
     file is generated, gitignored, and never shipped.

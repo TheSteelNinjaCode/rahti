@@ -160,39 +160,69 @@ async fn an_upload_that_is_not_readable_is_refused() {
 
 // -------------------------------------------------------------------- csrf
 
+/// What the `csrf` layer answers a call it refuses. The handler under it
+/// panics: a forged call must never get that far.
+async fn forged(req: Request<Body>) -> (StatusCode, String) {
+    use axum::Router;
+    use axum::routing::post;
+    use tower::ServiceExt;
+
+    let res = Router::new()
+        .route("/greeter", post(|| async { panic!("a forged call ran") }))
+        .layer(axum::middleware::from_fn(csrf))
+        .oneshot(req)
+        .await
+        .expect("the router answered");
+    let status = res.status();
+    (status, body_of(res).await)
+}
+
 /// The whole mechanism: a page from another origin carries the cookie but
 /// cannot read it, so it cannot produce the header.
 #[tokio::test]
 async fn a_call_without_the_header_is_refused() {
-    let (status, body) = refused(signed("greet", "{}", TOKEN, "")).await;
+    let (status, body) = forged(signed("greet", "{}", TOKEN, "")).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert!(body.contains("CSRF"), "{body}");
 }
 
 #[tokio::test]
 async fn a_call_whose_token_does_not_match_is_refused() {
-    let (status, _) = refused(signed("greet", "{}", TOKEN, "something-else")).await;
+    let (status, _) = forged(signed("greet", "{}", TOKEN, "something-else")).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 }
 
 /// An empty cookie is not a token two empty strings can agree on.
 #[tokio::test]
 async fn an_empty_token_is_not_a_match() {
-    let (status, _) = refused(signed("greet", "{}", "", "")).await;
+    let (status, _) = forged(signed("greet", "{}", "", "")).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 }
 
-/// The client prefers `pp_csrf_<port>` when the page has one in its URL, so
-/// two apps on one host do not overwrite each other's token.
+/// In development the client prefers `pp_csrf_<port>` when the page has one
+/// in its URL, so two apps on one host do not overwrite each other's token.
 #[tokio::test]
-async fn the_cookie_is_named_after_the_port() {
+async fn the_development_cookie_is_named_after_the_port() {
     let mut headers = HeaderMap::new();
     headers.insert(header::HOST, "127.0.0.1:3000".parse().unwrap());
-    assert_eq!(cookie_name(&headers), "pp_csrf_3000");
+    assert_eq!(cookie_name(&headers, false), "pp_csrf_3000");
 
     let mut headers = HeaderMap::new();
     headers.insert(header::HOST, "example.com".parse().unwrap());
-    assert_eq!(cookie_name(&headers), "pp_csrf");
+    assert_eq!(cookie_name(&headers, false), "pp_csrf");
+}
+
+/// Outside development the name is fixed and host-bound, whatever a proxy
+/// forwards as `Host`: a rewritten header must not change which cookie the
+/// server reads.
+#[tokio::test]
+async fn the_production_cookie_does_not_depend_on_the_host_header() {
+    for host in ["example.com", "127.0.0.1:3000", "upstream.internal:8080"] {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, host.parse().unwrap());
+        assert_eq!(cookie_name(&headers, true), "__Host-pp_csrf", "{host}");
+    }
+    assert_eq!(cookie_name(&HeaderMap::new(), true), "__Host-pp_csrf");
 }
 
 #[test]
@@ -326,6 +356,51 @@ fn visit(cookie: Option<&str>) -> Request<Body> {
     req.body(Body::empty()).expect("a request")
 }
 
+/// The refusal is the layer's, so the session guard and application
+/// middleware beneath it never see a forged call.
+#[tokio::test]
+async fn a_forged_call_never_reaches_what_the_layer_wraps() {
+    use axum::Router;
+    use axum::routing::post;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tower::ServiceExt;
+
+    static REACHED: AtomicBool = AtomicBool::new(false);
+    let app = || {
+        Router::new()
+            .route(
+                "/",
+                post(|| async {
+                    REACHED.store(true, Ordering::SeqCst);
+                    "ran"
+                }),
+            )
+            .layer(axum::middleware::from_fn(csrf))
+    };
+    let call = |token: Option<&str>| {
+        let mut req = Request::builder()
+            .method("POST")
+            .uri("/")
+            .header("host", "127.0.0.1:3000")
+            .header("x-pp-function", "save")
+            .header("cookie", format!("pp_csrf_3000={TOKEN}"));
+        if let Some(token) = token {
+            req = req.header("x-csrf-token", token);
+        }
+        req.body(Body::empty()).expect("a request")
+    };
+
+    for forged in [None, Some("not-the-token")] {
+        let res = app().oneshot(call(forged)).await.unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        assert!(!REACHED.load(Ordering::SeqCst), "{forged:?} got through");
+    }
+
+    let res = app().oneshot(call(Some(TOKEN))).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert!(REACHED.load(Ordering::SeqCst));
+}
+
 /// A page is where a session starts, so that is where the token is set —
 /// readable, because the client has to send it back.
 #[tokio::test]
@@ -349,9 +424,14 @@ async fn a_page_is_handed_a_token() {
 /// cookie, and stays readable by the client either way.
 #[test]
 fn the_token_cookie_is_secure_outside_development() {
-    let production = csrf_cookie_line("pp_csrf", "abc", true);
-    assert_eq!(production, "pp_csrf=abc; Path=/; SameSite=Lax; Secure");
+    // What the `__Host-` prefix requires: `Secure`, `Path=/`, no `Domain`.
+    let production = csrf_cookie_line("__Host-pp_csrf", "abc", true);
+    assert_eq!(
+        production,
+        "__Host-pp_csrf=abc; Path=/; SameSite=Lax; Secure"
+    );
     assert!(!production.contains("HttpOnly"), "{production}");
+    assert!(!production.contains("Domain"), "{production}");
 
     let development = csrf_cookie_line("pp_csrf_3000", "abc", false);
     assert_eq!(development, "pp_csrf_3000=abc; Path=/; SameSite=Lax");
@@ -824,29 +904,6 @@ async fn a_streamed_file_can_still_be_collected() {
         file.text().await.expect("readable").as_deref(),
         Some("collected after all")
     );
-}
-
-/// CSRF is checked before a byte of the body is read, on this path as much as
-/// on the other one.
-#[tokio::test]
-async fn a_streaming_call_without_the_token_is_refused() {
-    let req = Request::builder()
-        .method("POST")
-        .uri("/uploader")
-        .header("host", "127.0.0.1:3000")
-        .header("x-pp-function", "store")
-        .header(
-            "content-type",
-            format!("multipart/form-data; boundary={BOUNDARY}"),
-        )
-        .header("cookie", format!("pp_csrf_3000={TOKEN}"))
-        .body(Body::from(form(&[("upload", Some("a.txt"), "x")])))
-        .expect("a request");
-
-    let res = RpcCall::from_request_streaming(req, "upload")
-        .await
-        .expect_err("no token");
-    assert_eq!(res.status(), StatusCode::FORBIDDEN);
 }
 
 // ------------------------------------------------------------------ stream

@@ -47,8 +47,8 @@ pub enum Presence {
 ///
 /// `name` carries its own leading space, so the caller does not decide
 /// spacing for an attribute that may not be written. `boolean` is true when
-/// the attribute is one HTML reads by presence — see the table in
-/// `rahti-macros`, which is where the decision is made, at compile time, from
+/// the attribute is one HTML reads by presence — see `BOOLEAN_ATTRS` in
+/// `rahti-js`, which is where the decision is made, at compile time, from
 /// the name the author wrote.
 pub fn attribute<T: Render + ?Sized>(name: &str, value: &T, boolean: bool, out: &mut String) {
     match value.attribute_presence(boolean) {

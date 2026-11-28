@@ -200,6 +200,41 @@ fn is_attribute(name: &str) -> bool {
         || ATTRIBUTES.contains(&name)
 }
 
+/// Refuses a tag that leaves out a prop its component's `Props` type
+/// requires.
+///
+/// A tag that hands the component a `bindings` value built elsewhere is left
+/// alone: what that value carries is not written on the tag.
+fn check_required(
+    call: &crate::parse::ComponentCall,
+    component: &str,
+    shapes: &Shapes,
+) -> Result<(), Error> {
+    let Some(required) = shapes.props_required(component) else {
+        return Ok(());
+    };
+    if call.props.iter().any(|(name, _)| name == "bindings") {
+        return Ok(());
+    }
+    let missing: Vec<&str> = required
+        .iter()
+        .filter(|name| {
+            !call
+                .bindings
+                .iter()
+                .any(|(given, _)| camel(given) == **name)
+        })
+        .map(String::as_str)
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    Err(Error {
+        span: call.name.span(),
+        msg: crate::authoring::prop_missing(component, &missing),
+    })
+}
+
 /// Refuses the first `{…}` prop, on a component tag of this block, that the
 /// component does not read and its root element would not use.
 pub fn check_passed(ops: &[Op], shapes: &Shapes) -> Result<(), Error> {
@@ -209,6 +244,7 @@ pub fn check_passed(ops: &[Op], shapes: &Shapes) -> Result<(), Error> {
             check_passed(&children.ops, shapes)?;
         }
         let component = call.name.to_string();
+        check_required(call, &component, shapes)?;
         let Some(read) = shapes.props_read(&component) else {
             continue;
         };

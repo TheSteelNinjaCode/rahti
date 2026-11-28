@@ -14,13 +14,14 @@ src/app + src/components + src/models + src/migrations
 rahti-build scans conventions
         |
         +--> src/routes.rs              (generated, checked in)
-        +--> src/components/mod.rs      (generated, checked in)
+        +--> src/components/**/mod.rs   (generated, checked in, one per directory)
         +--> src/models/mod.rs          (generated, when a db is configured)
         +--> src/migrations/mod.rs      (generated, carries the Migrator)
         +--> .rahti/manifest.json       (generated tooling metadata)
         +--> .rahti/rpc-shapes.tsv      (generated rpc response shapes for html!)
         +--> .rahti/contracts.d.ts      (generated rpc and socket contracts for a type checker)
         +--> .rahti/check/*.js          (template scripts as the type checker reads them, written by restart/status)
+        +--> .rahti/script-check.json   (the type check's last result, written by restart/status)
         +--> .rahti/build-output.json   (cargo's build directories as last swept, written by restart/clean)
         +--> public/css/styles.css      (built/copied according to config)
         |
@@ -263,7 +264,9 @@ It also exports `build_output`, which measures cargo's build directories
 removes the build variants and incremental caches nothing has written for
 three days, sparing every variant the build that just ran reported. It
 records each sweep in `.rahti/build-output.json`, which `dev_server` reports
-as `buildOutput`. Only a directory cargo marked with `CACHEDIR.TAG` is swept.
+as `buildOutput`. Only a directory cargo marked — `CACHEDIR.TAG`, or the
+`.rustc_info.json` it rewrites on every build — is swept; one with neither is
+reported as `unrecognized`, never measured as empty.
 
 It also exports `script_check`, which runs the TypeScript compiler
 (`tsc -p jsconfig.json`, the project's own or one on `PATH`, never downloaded)
@@ -302,8 +305,8 @@ against it from the file the tag is written in.
   through WMI so it outlives an agent's job object. `restart` and `stop` take
   `--timeout <seconds>` (60 by default); `status --json` prints the report as
   JSON. The server's output goes to `.rahti/dev-server.log`. `restart` and
-  `status` also report the type errors in `public/js/` scripts and exit
-  non-zero on one. `restart` ends by sweeping stale build output.
+  `status` also report the type errors `tsc -p jsconfig.json` finds in the
+  templates' scripts and in `public/js/` modules, and exit non-zero on one. `restart` ends by sweeping stale build output.
 - `cargo rahti clean [--dry-run] [--older-than <days>] [--all]` runs that
   sweep on request; `--all` is `cargo clean`.
 - `cargo rahti generate job <name> [--params name:Type,...]` adds a `#[job]`
@@ -408,6 +411,8 @@ workspace run:
   an edited file is left alone and reported, `--force` takes it back.
 - `doctor` checks only what the selected target needs, installs nothing, and
   says what is missing, why, and which command supplies it.
+- `icon` draws the application's icon set from one logo, inside each
+  platform's safe zone.
 - `dev` and `build` delegate to `cargo tauri`, having checked the
   prerequisites first, and print the absolute path of every artifact. `dev`
   adds the application outside `native/` to Tauri's watch set: Rust edits
@@ -591,6 +596,22 @@ The current implementation covers:
   `// @ts-check` is checked against the scaffolded `jsconfig.json` and
   `public/js/pp.d.ts` by the installed TypeScript compiler, and its errors are
   reported by `cargo rahti restart`, `status`, and MCP `server_status`;
+- template-script type-checking: every template's `<script>`, with its
+  block's bindings, handlers and `pp-for` rows, is written to `.rahti/check/`
+  and checked by the same compiler against the file's `#[rpc]`s and the
+  application's `#[socket]`s, with errors reported at the Rust file, line and
+  column; `@{…}` server values are typed from the function that binds them,
+  a component's `Props` typedef types `pp.props` and the props on its tags,
+  and the report counts typed and open values;
+- compile-time authoring refusals in `html!`: JSX forms, directives that do
+  not exist, a name nothing supplies, a prop a component never reads, a
+  second `<script>` in a block, and a field an rpc response, a state holding
+  one, or a server value does not have;
+- `<>…</>` fragment roots and single-component composition roots;
+- attribute presence from the value — `Option::None` and a `false` on an
+  HTML boolean attribute write nothing — and `@{..expr}` attribute spreads;
+- `cargo rahti fmt` for authored `html!` markup, and `cargo rahti generate
+  job` and `generate job-store`;
 - browser tests through `rahti::browser`, behind the `browser-test` cargo
   feature: the installed Chrome, Chromium or Edge driven headless over the
   DevTools protocol against the application's own router;

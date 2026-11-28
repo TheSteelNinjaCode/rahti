@@ -414,6 +414,13 @@ the server the way Ctrl+C does, starts a detached server with its output in
 The server is down only between that stop and that boot. `--timeout <seconds>`
 bounds each wait and defaults to 60.
 
+`restart` and `cargo rahti status` also type-check every template's
+`<script>` and every `// @ts-check` module under `public/js/` with
+`tsc -p jsconfig.json`, and exit non-zero on a type error. The scripts are
+written to `.rahti/check/` and the result to `.rahti/script-check.json`. See
+"Typed Scripts" in `pulsepoint.md` for what is checked and "Script Type
+Errors" in `diagnostics.md` for the report.
+
 The server runs a copy of the built binary under `.rahti/dev-server/`, never
 the file in `target/`. Windows refuses to replace a running executable, and
 the copy is what lets this build, a plain `cargo build`, or `cargo test` run
@@ -541,6 +548,12 @@ outside those two layouts: executables, `doc/` and any file you put there
 stay. Removing a variant is safe because cargo rebuilds one it does not find;
 a variant another command still used costs that command one recompile.
 
+A directory is taken for cargo's only when it carries `CACHEDIR.TAG`, which
+cargo writes when it creates the directory, or `.rustc_info.json`, which it
+rewrites on every build. One with neither is never swept, and the report
+names it instead of a size: `Build output: not measured. target carries
+neither CACHEDIR.TAG nor .rustc_info.json …`.
+
 ```text
 cargo rahti clean                   the same sweep, on request
 cargo rahti clean --dry-run         measure and report; remove nothing
@@ -557,7 +570,9 @@ a package you want to keep out of the build directory first.
 The last sweep is kept in `.rahti/build-output.json`. `cargo rahti status`
 prints it as a `Build output:` line, and `status --json` and MCP
 `server_status` return it as `buildOutput`: `bytes`, `files`, `removedBytes`,
-`staleBytes`, `large`, `measuredAtMs`, and one entry per build directory.
+`staleBytes`, `large`, `measuredAtMs`, one entry per build directory, and
+`unrecognized`, the build directories it would have swept but did not take
+for cargo's.
 Neither measures anything; they read what the last restart or clean recorded,
 and say `unmeasured` before the first. `large` is set from 50 GiB up, and the
 line then names `cargo rahti clean --all`.
@@ -865,6 +880,12 @@ What the lint does not report, and why:
 - `.rahti/contracts.d.ts` - generated beside the manifest: every `#[rpc]` and
   `#[socket]` as TypeScript declarations, for a type checker and an editor.
   See "Typed Contracts" in `rpc-and-uploads.md`.
+- `.rahti/check/` and `.rahti/script-check.json` - written by
+  `cargo rahti restart` and `status`: each template script as the type checker
+  reads it, and the check's last result.
+- `.rahti/dev-server.json` - written by the running development server.
+- `.rahti/build-output.json` - written by `cargo rahti restart` and `clean`:
+  the build directories as last measured.
 - `public/css/styles.css` - generated/copied but intentionally checked in.
 
 Run a Cargo build after changing route/component/configuration inputs and

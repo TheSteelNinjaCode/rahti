@@ -254,11 +254,10 @@ fn a_component_id_is_its_kind_and_the_hash_of_its_path() {
 }
 
 #[test]
-fn every_kind_has_a_prefix() {
+fn every_stamped_kind_has_a_prefix() {
     assert!(component_id(Kind::Page, "page.rs").starts_with("page_"));
     assert!(component_id(Kind::Layout, "layout.rs").starts_with("layout_"));
     assert!(component_id(Kind::Error, "error.rs").starts_with("error_"));
-    assert!(component_id(Kind::Route, "route.rs").starts_with("route_"));
     // `not-found` is not a legal JavaScript identifier.
     assert!(component_id(Kind::NotFound, "not-found.rs").starts_with("not_found_"));
 }

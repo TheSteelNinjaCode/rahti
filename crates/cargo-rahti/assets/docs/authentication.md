@@ -110,8 +110,8 @@ copies from development rather than invents.
 
 The only one of the three that is ordinary configuration. A whole number of
 hours, greater than zero and at most 87600 (ten years). An empty value means
-the default. A value that is present but unreadable —
-`SESSION_LIFETIME_HOURS=24h` — is refused rather than defaulted: falling back
+the default. `AuthSettings::from_env()` refuses a value that is present but
+unreadable — `SESSION_LIFETIME_HOURS=24h` — rather than defaulting it: falling back
 to one hour would sign people out all day for no visible reason, and there is
 no environment in which a typo here is what someone meant.
 
@@ -236,7 +236,7 @@ A trailing slash is not a different route.
 
 `rahti::auth_guard` is installed by generated code as the outermost layer of
 every page group, every `route.rs` group, the rpc router, and the WebSocket
-router. It is not
+router — inside only locale resolution, when the project configures `i18n`. It is not
 installed over `public/`: a stylesheet needs no session, and an all-private
 application whose stylesheet redirected to the sign-in page would render that
 page unstyled.
@@ -354,8 +354,9 @@ is never echoed back as it arrived:
 - The sign-in page checks it again before answering with it, because the
   value it echoes is the one that reaches the browser.
 
-A scheme, a host, a protocol-relative `//host`, or a backslash falls back to
-the configured default. The check reads the whole target, so a `next` whose
+A scheme, a host, a protocol-relative `//host`, a backslash, or any control
+character or whitespace (a browser drops a tab or newline from a URL, which
+turns `/<tab>/host` into `//host`) falls back to the configured default. The check reads the whole target, so a `next` whose
 query string contains `://`, a backslash, or `%2f%2f` falls back as well. Never build a redirect target from an unchecked request
 parameter.
 

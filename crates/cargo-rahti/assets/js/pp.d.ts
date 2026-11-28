@@ -110,7 +110,11 @@ declare namespace PulsePoint {
       context<T>(context: PPContext<T>): T;
       portal<T extends HTMLElement>(ref: RefObject<T>, target?: Element | null): PortalInfo;
       id(): string;
-      errorBoundary(): [unknown, () => void];
+      /**
+       * What was thrown, or `null`. Open like a caught value: `error?.message`
+       * reads without a guard.
+       */
+      errorBoundary(): [any, () => void];
       syncExternalStore<T>(subscribe: (onStoreChange: () => void) => (() => void) | void, getSnapshot: () => T): T;
       imperativeHandle<T>(ref: RefObject<T> | ((instance: T | null) => void) | null | undefined, createHandle: () => T, deps?: any[]): void;
       transition(): [boolean, (scope: () => void | Promise<unknown>) => void];

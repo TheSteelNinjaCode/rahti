@@ -88,8 +88,9 @@ inline `<script>`, an `onerror=` attribute, and a `<script src>` on another
 host all stay inert — the browser refuses them and reports a violation, which
 `rahti::browser` surfaces in `errors()`. An injected `{…}` cannot run new code
 either, because the runtime compiles nothing, but it is looked up: a bare name
-reads the block's state, and the exact source of a compiled binding runs that
-binding. Escaped `@{…}` values never carry live braces; `Html::from_raw`
+reads the block's state or a window global, the exact source of a compiled
+binding runs that binding, and a call to one of the runtime's own `__pp_…`
+render helpers is evaluated. Escaped `@{…}` values never carry live braces; `Html::from_raw`
 markup does, which is why request data never goes through it.
 
 `require-trusted-types-for 'script'` makes the browser refuse a plain string at

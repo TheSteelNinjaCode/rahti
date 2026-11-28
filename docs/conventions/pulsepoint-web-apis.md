@@ -98,8 +98,21 @@ pub async fn page() -> Html {
                 // names above resolve: navigator.gpu.requestAdapter(),
                 // adapter.requestDevice(), canvas.getContext("webgpu"), a render
                 // pipeline, device.queue.writeBuffer(...), a render pass.
-                async function initGpu(canvas) { /* returns { device, … } or null */ }
+                /** @typedef {{ device: { destroy(): void } }} Gpu */
+                /**
+                 * @param {HTMLCanvasElement} canvas
+                 * @returns {Promise<Gpu | null>}
+                 */
+                async function initGpu(canvas) { /* … */ return null; }
+                /**
+                 * @param {Gpu} g
+                 * @param {number[]} values
+                 */
                 function drawGpu(g, values) { /* … */ }
+                /**
+                 * @param {HTMLCanvasElement} canvas
+                 * @param {number[]} values
+                 */
                 function draw2d(canvas, values) { /* … */ }
             "##</script>
         </section>
@@ -152,6 +165,7 @@ from a ref, and destroy it in the cleanup:
 ```javascript
 pp.effect(() => {
     let cancelled = false;
+    /** @type {{ destroy(): void } | null} */
     let chart = null;
     import('/js/vendor/chart-lib.js').then(({ Chart }) => {
         if (cancelled) return;
@@ -219,6 +233,7 @@ html! {
             pp.effect(() => {
                 let cancelled = false;
                 let frame = 0;
+                /** @type {ResizeObserver | null} */
                 let observer = null;
                 let dispose = () => {};
                 (async () => {
@@ -235,7 +250,9 @@ html! {
                         scene.add(mesh);
                         dispose = () => { material.dispose(); geometry.dispose(); renderer.dispose(); };
                         engine.current = { renderer, scene, camera, mesh };
-                        observer = new ResizeObserver(([entry]) => {
+                        observer = new ResizeObserver((entries) => {
+                            const entry = entries[0];
+                            if (!entry) return;
                             const { width, height } = entry.contentRect;
                             if (!width || !height) return;
                             renderer.setSize(width, height, false); // the renderer owns width/height

@@ -80,11 +80,11 @@ impl RateLimit {
     ///
     /// Prefer this to assigning `exempt_paths`: assigning replaces the
     /// defaults, and the development tooling starts spending the budget.
-    /// `/health` and `/ready` stay exempt regardless.
+    /// `/health` and `/ready` are exempt regardless and are not on the list.
     ///
     /// ```
     /// let policy = rahti::rate_limit::RateLimit::default().exempt("/api/hooks");
-    /// assert!(policy.exempt_paths.iter().any(|p| p == "/health"));
+    /// assert!(policy.exempt_paths.iter().any(|p| p == "/api/hooks"));
     /// ```
     pub fn exempt(mut self, path: impl Into<String>) -> Self {
         let path = path.into();
@@ -117,11 +117,14 @@ impl Default for RateLimit {
             window: Duration::from_secs(60),
             max_clients: 10_000,
             trust_forwarded_headers: false,
-            exempt_paths: vec![
-                "/health".to_string(),
-                "/ready".to_string(),
-                "/__rahti".to_string(),
-            ],
+            // The development subtree exists only in development mode.
+            // Outside it `/__rahti/...` is an ordinary 404 and is limited
+            // like one.
+            exempt_paths: if crate::dev::enabled() {
+                vec!["/__rahti".to_string()]
+            } else {
+                Vec::new()
+            },
         }
     }
 }
@@ -325,9 +328,10 @@ fn exempt(policy: &RateLimit, state: &RateLimitState, request: &Request) -> bool
         return true;
     }
     let path = request.uri().path();
-    // Probes must remain reachable even when an application replaces the
-    // default exemption list with a custom policy.
-    if path_matches("/health", path) || path_matches("/ready", path) {
+    // Probes must remain reachable whatever list an application configures.
+    // Only the two routed paths: `/health/anything` is a 404 the application
+    // renders, and is limited like any other.
+    if path == "/health" || path == "/ready" {
         return true;
     }
     if policy

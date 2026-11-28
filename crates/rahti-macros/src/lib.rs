@@ -563,8 +563,8 @@ fn emit(ops: Vec<Op>) -> TokenStream {
             // `name=@{expr}` — the whole attribute, because the value is what
             // says whether there is one. `href=@{None}` writes nothing, and a
             // `false` on an attribute HTML reads by presence writes nothing
-            // either; see `rahti::attribute` and the boolean table in
-            // `parse.rs`.
+            // either; see `rahti::attribute` and `BOOLEAN_ATTRS` in
+            // `rahti-js`.
             Op::Attr {
                 name,
                 expr,

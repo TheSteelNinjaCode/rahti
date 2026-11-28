@@ -48,7 +48,10 @@ Rules:
   deserializable types, `Option<T>` for an optional argument. The frame is
   JSON end to end, so a value has to be JSON of the parameter's type — a
   number sent as a string is not converted. A missing or mistyped argument
-  is an error frame, then the close, and the handler does not run.
+  is an error frame, then the close, and the handler does not run. In a
+  template's script the name and arguments of `pp.socket("name", { … })` are
+  type-checked against the `#[socket]` by `cargo rahti restart` (see "Typed
+  Scripts" in `pulsepoint.md`).
 - Return nothing, or `rahti::Result<()>`. A socket answers through its
   frames, so a returned value would have nowhere to go — the macro refuses
   one. An `Err` reaches the browser as an error frame, then the close. It is

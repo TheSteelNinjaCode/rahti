@@ -6,7 +6,7 @@
 //! writes those declarations, so dropping `card.rs` into the tree is enough
 //! to write `use crate::components::card::Card;` in a page.
 //!
-//! Unlike the app directory, the location is fixed: `src/main.rs` says
+//! Unlike the app directory, the location is fixed: `src/lib.rs` says
 //! `mod components;`, and that name is the crate path components are imported
 //! through.
 
@@ -67,7 +67,7 @@ pub fn scan(dir: &Path) -> Scan {
     };
 
     // Created rather than reported missing: `mod components;` is unconditional
-    // in `main.rs`, so a project that has not written a component yet still
+    // in `lib.rs`, so a project that has not written a component yet still
     // has to compile.
     if !dir.is_dir() {
         fs::create_dir_all(dir)

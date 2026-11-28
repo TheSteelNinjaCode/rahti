@@ -109,6 +109,11 @@ fn framework_probes_cannot_be_removed_from_the_exemptions() {
         let request = Request::builder().uri(path).body(Body::empty()).unwrap();
         assert!(exempt(&policy, &state, &request));
     }
+    // Nothing is routed beneath a probe, so that is the application's 404.
+    for path in ["/health/live", "/ready/db", "/healthy"] {
+        let request = Request::builder().uri(path).body(Body::empty()).unwrap();
+        assert!(!exempt(&policy, &state, &request), "{path} is unlimited");
+    }
 }
 
 #[test]
@@ -219,12 +224,10 @@ fn exempt_adds_to_the_default_exemptions() {
     let policy = RateLimit::default()
         .exempt("/api/hooks")
         .exempt("/api/hooks");
-    for kept in ["/health", "/ready", "/__rahti"] {
-        assert!(
-            policy.exempt_paths.iter().any(|p| p == kept),
-            "{kept} dropped"
-        );
-    }
+    assert!(
+        policy.exempt_paths.iter().any(|p| p == "/__rahti"),
+        "the development subtree was dropped"
+    );
     assert_eq!(
         policy
             .exempt_paths

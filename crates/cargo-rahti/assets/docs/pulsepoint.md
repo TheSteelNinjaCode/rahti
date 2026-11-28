@@ -26,11 +26,12 @@ writes is compiled when the application is built and served as the client
 registry, `/_rahti/client.js`, which `main.js` imports before it mounts the
 page. The runtime runs only what that registry holds. A `{…}` it finds in
 markup no template compiled is not compiled either; it is looked up. A bare
-name resolves against the block's scope and renders that value, the exact
-source of a binding some template compiled runs that binding, and anything
-else stays text — a name the scope does not have logs `[PP-ERROR] Template
-Expression Failed`. So a `{…}` that reaches the page any other way cannot run
-new code, but it can read state and trigger compiled bindings. A value written
+name resolves against the block's scope, then the window, and renders that
+value; the exact source of a binding some template compiled runs that
+binding; and anything else stays text — a name neither the scope nor the
+window has logs `[PP-ERROR] Template Expression Failed`. So a `{…}` that
+reaches the page any other way cannot run new code, but it can read state and
+window globals and trigger compiled bindings. A value written
 with `@{…}` never arrives as one: its braces are escaped (see "Escaping and
 Trusted Markup" in `rendering-and-components.md`), and only `Html::from_raw`
 markup keeps them live.
@@ -201,6 +202,7 @@ fix:
 | --- | --- |
 | `onclick=@{handler}` on an element | a server value would run as a handler |
 | `title="Hi @{name}"` | `@{…}` in a quoted value is text, never interpolated |
+| `"Hi {name}"`, `class="row {state}"` | a `{…}` inside quotes is text, not a binding: write `"Hi "{name}` and `class={"row " + state}` |
 | `onclick="save()"` | a handler is client code, written as a binding: `onclick={save()}` |
 | `{greet(@{name})}`, `title={label + @{suffix}}` | a `{…}` binding is browser source, copied through as written |
 
@@ -270,8 +272,10 @@ changing CSS engines. This frontend behavior needs no Rust merger dependency.
 
 `pp-owner`, `pp-event-owner`, `pp-ref-owner`,
 `pp-ref-forward`, `pp-script`, `pp-data`, `pp-loop-scope`, `pp-on*`,
+`pp-inert-*`, `pp-literal-*`, `pp-portal`, `pp-loading-url`,
 `<pp-context-provider>`, `<pp-fragment>`, every `data-pp-*` attribute, and
-`pp-keep*`. `html!` and the runtime write them — including the
+`pp-keep*`. A `pp-*` name that is not in the template syntax table above is
+the runtime's. `html!` and the runtime write them — including the
 `<template pp-component="…">` around a root layout's `<slot />` and the
 `<!--pp:…-->`/`<!--/pp-->` pair around a `<>…</>` fragment. A `pp-on*`
 attribute (`pp-onclick`) is a compile error, and a spread that writes one is
@@ -341,11 +345,15 @@ before the root closes, so `<p>{pp.props.label}</p>` reads that component's
 props. A block with a spread below its root keeps the parent's scope, because
 the spread may carry the caller's `bindings`.
 
-A boundary re-renders when its own state changes and when anything above it
-re-renders, exactly as a React child does. Server-rendered markup is no
-exception: the HTML cannot have changed, but the scope runs again, and every
-`pp.effect` written without a dependency list runs again with it. An effect
-that drives the boundary imperatively — listeners, observers, an opening
+A boundary re-renders when its own state changes, and when a render above it
+gives it something new: a prop whose value changed by identity, or — for a
+component that holds children written between its tags — a change in the
+scope of the block that wrote them. A child whose props are the same values
+is skipped. A function or object the parent builds during its render is a new
+value every time, so a child given one re-renders with every parent render;
+see `pulsepoint-performance.md`. When a boundary does re-render, its scope
+runs again and every `pp.effect` written without a dependency list runs again
+with it. An effect that drives the boundary imperatively — listeners, observers, an opening
 scroll or focus position — therefore takes `[]`; see "Controller Effects" in
 `pulsepoint-hooks.md`.
 
@@ -397,21 +405,43 @@ library publishes, such as `Chart`. A lower-case name another script put on
 the window is read through it, `window.gtag(…)`, and `typeof name` asks
 whether a name exists without reading it.
 
+Some of the window's members are named like an application's own state:
+`open`, `close`, `closed`, `stop`, `focus`, `blur`, `print`, `scroll`, `top`,
+`parent`, `self`, `origin`, `frames` and `opener`. These are not read bare.
+`hidden={!open}` means the block's `open`, and with no `open` declared it is
+`RAHTI_UNKNOWN_NAME` rather than a silent read of `window.open`. Write the
+window's own as `window.open(url)`, `window.print()`, `window.close()`.
+
 A value from the block around this one is not a name here. Pass it as a prop
 and read `pp.props.name` (see "`pp.props`").
 
-Bindings and handlers are checked in a block that has one `<script>` of its
-own. These are not checked, because their names belong to another block:
+Bindings and handlers are checked against the scope of the block they are
+written in:
 
-- a block with no `<script>`, which renders in the scope of the block around
-  it;
+- a block with a `<script>` reads what that script declares;
+- children written between component tags that carry a `<script>` of their
+  own are a block of their own, checked against that script, while the block
+  around them is checked against its own;
+- a script-less `#[component]` that binds below its root has a scope that
+  declares nothing, and so does a block whose `<script></script>` is empty:
+  only `pp.props.…`, loop rows and window names can be read there, and any
+  other name is refused.
+
+These are not checked, because their names belong to a block that is not
+written in the template:
+
+- a page, layout or other block with no `<script>`, which renders in the
+  scope of the block around it;
+- a script-less component with a spread below its root, which keeps the
+  caller's scope because the spread may carry the caller's `bindings`;
 - fragment-rooted (`<>…</>`) children written between component tags, which
-  read the component they are passed to.
+  read the component they are passed to;
+- code inside a `pp-for` whose directive is not `item in items` or
+  `(item, index) in items` with plain identifiers. Keep those two loop forms.
 
-Nor are the bindings and handlers of a block with two or more `<script>`s,
-which has no one scope, or code inside a `pp-for` whose directive is not
-`item in items` or `(item, index) in items` with plain identifiers. Keep one
-script per block and those two loop forms.
+A second `<script>` in the same block is a compile error,
+`RAHTI_SECOND_SCRIPT`, and a `<script>` beside the element it belongs to
+between component tags is `RAHTI_LOOSE_CHILD_SCRIPT`.
 
 A script is always checked. What is read *off* a name — `pp.sate(…)`,
 `domain.nmae` — is not a name; see "State Reads" in `rpc-and-uploads.md` for
@@ -509,13 +539,24 @@ split by the kind of attribute:
 
 | Attribute kind | Value | Result |
 | --- | --- | --- |
-| HTML boolean (`disabled`, `hidden`, `checked`, `readonly`, …) | `true` | attribute present |
+| HTML boolean (the list below) | `true` | attribute present |
 | | `false`, `null`, `undefined` | attribute absent |
 | | falsy primitive (`""`, `0`, `NaN`) | attribute absent |
 | | truthy primitive | present, carrying that value |
 | anything else (`class`, `title`, `aria-*`, `data-*`) | `true` / `false` | the literal strings `"true"` / `"false"` |
 | | `null` / `undefined` | attribute present with an empty value |
 | | `0`, `NaN` | `"0"`, `"NaN"` |
+
+The HTML boolean attributes are `allowfullscreen`, `async`, `autofocus`,
+`autoplay`, `checked`, `controls`, `default`, `defer`, `disabled`,
+`download`, `formnovalidate`, `hidden`, `inert`, `ismap`, `itemscope`,
+`loop`, `multiple`, `muted`, `nomodule`, `novalidate`, `open`, `playsinline`,
+`readonly`, `required`, `reversed`, `selected`, `shadowrootclonable`,
+`shadowrootdelegatesfocus` and `shadowrootserializable` — the same list an
+`@{…}` server value is held to. `draggable`, `contenteditable`, `spellcheck`
+and `translate` are not on it: they read a word, so `draggable={canDrag}`
+renders `draggable="true"` or `draggable="false"`, which is what the browser
+expects.
 
 Two of those rows differ from React and are worth reading twice.
 
@@ -620,7 +661,8 @@ an inner element, or call it from the block's own handler.
 Handlers are the only client expressions a component writes on its own root.
 Every other root attribute is evaluated in the caller's scope, so a `{…}` the
 component writes there can never read the component's own state or
-`pp.props`. `html!` refuses it at compile time in a `#[component]`:
+`pp.props`. `html!` refuses it at compile time in a `#[component]`, whatever
+the binding starts with (`class={"badge " + kind}` included):
 
 ```rust
 <section hidden={!open}>              // compile error in a component
@@ -700,8 +742,9 @@ pub async fn save_profile(name: String, email: String) -> Result<()> {
 **A control is controlled or uncontrolled for its whole life.**
 `value={state}` / `checked={state}` with an `oninput` handler is controlled;
 `defaultvalue={…}` / `defaultchecked={…}` is uncontrolled, applied once and
-then left to the user. Switching between them — usually by binding `value` to
-state that starts `undefined` — logs
+then left to the user. A `value` bound to `undefined` or `null` is a
+controlled empty field. Giving one element both during its life — a `value`
+or `checked` binding and a `defaultvalue` or `defaultchecked` — logs
 `[PP-WARN] input#email changed from uncontrolled to controlled. Choose either
 a controlled value binding or an uncontrolled defaultValue for the lifetime
 of the element.` The element is named by its tag and id, or by its tag and
@@ -842,13 +885,17 @@ conditionally or after the component is disposed.
 that block's root attributes, with kebab-case names in camelCase:
 
 - a server value the component writes on its root —
-  `<form user-name=@{user_name}>` gives `pp.props.userName`, as a string;
+  `<form user-name=@{user_name}>` gives `pp.props.userName`, as a string,
+  the empty string included. An attribute with no value is `true` only when
+  it is one HTML reads by presence (`disabled`, `open`, `hidden`, …); any
+  other valueless attribute, `<div featured>`, is the empty string;
 - a client expression the caller passed as a `{…}` prop, which the component
   writes on its root through `bindings` — evaluated in the caller's scope,
   with its real type.
 
 A Rust argument is in `pp.props` only when the component writes it on its
-root.
+root. Every root attribute but a handler is a prop, whatever its name:
+`class` is `pp.props.class` and `for` is `pp.props.for`.
 
 `pp.props` reads the same in the script, in markup, and in inline handlers,
 like `props.x` in JSX:
@@ -896,7 +943,10 @@ other prop. These are never refused:
 - a name the root element uses for itself: an HTML attribute (`class`,
   `hidden`, `disabled`, `value`, …), a handler (`onclick`), and anything
   starting `data-`, `aria-` or `pp-`. To set an attribute of your own on a
-  component's root, name it `data-…`. Attribute names include `name`,
+  component's root, name it `data-…` and pass it as a `{…}` binding: a
+  hyphenated name with a quoted or `@{…}` value on a component tag is a
+  compile error, as is `@{..attrs}` there — a component takes server
+  attributes through its own `attrs: Attrs` parameter. Attribute names include `name`,
   `label`, `type`, `open`, `size` and `title`, so a prop of your own with
   such a name is never checked: give it another name;
 - a prop of a component that reads no prop itself: a wrapper, whose props
@@ -966,9 +1016,11 @@ a function's parameters, which nothing can infer, are declared.
 html! {
     <section>
         <script>r##"
-            const [domains, setDomains] = pp.state([]);
+            /** @typedef {{ id: number, name: string }} Domain */
+            const [domains, setDomains] = pp.state(/** @type {Domain[]} */ ([]));
             const [query, setQuery] = pp.state("");
 
+            /** @param {Domain} domain */
             async function rename(domain) {
                 const renamed = await pp.rpc("rename", { id: domain.id, name: query });
                 setDomains(domains.map((row) => (row.id === renamed.id ? renamed : row)));
@@ -983,30 +1035,38 @@ What is checked:
 
 - **`pp.rpc`** against the `#[rpc]`s of the file the template is in: the
   name, each key and value of an object payload, and the result — which has
-  the response's type wherever the script takes it, through a helper, `map`,
-  a spread or another state. See "Typed Contracts" in `rpc-and-uploads.md`.
+  the response's type wherever typed code takes it: through `map`, a spread,
+  a helper whose JSDoc carries the type through (`@template T`,
+  `@param {() => Promise<T>} request`), or a state that has a type. A state
+  that starts empty has none, so a result stored in `pp.state([])` or
+  `pp.state(null)` is open from there on; cast the start, as below. See
+  "Typed Contracts" in `rpc-and-uploads.md`.
 - **`pp.socket`** against the application's `#[socket]`s: the name and its
   arguments.
 - **State.** `pp.state("")` is text and `pp.state(0)` a number, and neither
   is given the other. An empty start — `pp.state(null)`, `pp.state([])`,
   `pp.state({})`, `pp.ref(null)` — says nothing about what will be held, so
-  it is open; `pp.ref({ timer: 0 })` is its value's type and is never null.
+  it is open: its fields, and the rows of a `pp-for` over it, are not
+  checked. `pp.ref({ timer: 0 })` is its value's type and is never null.
 - **`pp`'s own members**: `pp.sate(0)` is an error.
 - **The page's globals** and the DOM: `window.rahtiNative`, `twMerge` in a
   Tailwind project, and every name the project's own scripts publish. A
   template's script or a `public/js` module that writes
   `window.toast = …` or `globalThis.store ??= …` makes `toast` and `store`
-  known in every block, as `window.toast` and as the bare name; a name
-  nothing publishes is an error. A published name has no type — its members
-  are open — until a `.d.ts` file under `public/js/` declares one:
+  known in every block. Read a lower-case one as `window.toast`: `html!`
+  refuses the bare name (`RAHTI_UNKNOWN_NAME`, see "Names a Block Can
+  Read"), and only a capitalised name is read bare. A name nothing publishes
+  is an error. A published name has no type — its members are open — until a
+  `.d.ts` file under `public/js/` declares one:
 
   ```typescript
   // public/js/globals.d.ts
   declare var store: { get(): number; set(value: number): void };
   ```
 
-  A global the project does not publish itself — one a vendor script or a
-  native shell sets — is declared the same way.
+  `window.store.get()` is then checked. A global the project does not
+  publish itself — one a vendor script or a native shell sets — is declared
+  the same way.
 - **The block's markup**, in the script's scope: a `{binding}`, a handler
   and a `pp-for` collection, each inside the loops it is written in.
 
@@ -1020,7 +1080,7 @@ What is checked:
 
   A handler's `event` is the event its attribute names, and
   `event.currentTarget` and `this` are the element it is written on:
-  `oninput` on an `<input>` has a `value`, on a `<button>` it does not.
+  `oninput` on an `<input>` has a `value`, on a `<div>` it does not.
   `event.target` is that element too on an `<input>`, a `<select>` and a
   `<textarea>`; on any other element it is whichever descendant the event
   started on, so it is open. On a component tag the element is the
@@ -1063,6 +1123,14 @@ Limits, so that a clean check is not read as more than it is:
   the block around it, and fragment-rooted (`<>…</>`) children read the
   component they are passed to; `html!` alone checks those. A binding that
   contains `//` — a URL written out — is not read either;
+- only templates under `src/` are read, and not those in a directory named
+  `tests`;
+- a state that starts empty is open, and so is everything stored in it: the
+  check passes `domain.nmae` in a `pp-for` over `pp.state([])`;
+- `pp.rpc(name, payload, true)` and `{ abortPrevious: true }` may resolve to
+  `{ cancelled: true }` instead of the response, so the result is the
+  response or `PulsePoint.RpcCancelled`; test `"cancelled" in result` before
+  reading a field;
 - a `{binding}`'s value is not checked against its attribute: `hidden={name}`
   is accepted whatever `name` is;
 - `pp.props` is open — any name, any type — in a component that does not
@@ -1087,6 +1155,7 @@ pub fn Picker(bindings: Bindings) -> Html {
     html! {
         <div @{..bindings}>
             <button onclick={pp.props.update(pp.props.value)}>{pp.props.value}</button>
+            <span hidden={!pp.props.onlineNow}>"online"</span>
             <script>r##"
                 /** @typedef {{ value: string, update: (id: string) => void, onlineNow?: boolean }} Props */
                 const label = pp.props.valeu;          // error: `Props` has no `valeu`
@@ -1098,11 +1167,22 @@ pub fn Picker(bindings: Bindings) -> Html {
 
 ```rust
 <Picker value={chosen} update={setChosen} online-now={busy} />   // checked
-<Picker value={count} />      // error: a number is not `value`'s string
+<Picker value={count} update={setChosen} />   // error: a number is not `value`'s string
+<Picker value={chosen} />     // RAHTI_PROP_MISSING: `Props` requires `update`
 ```
 
 - A prop is read under the name `pp.props` gives it: `online-now` is
-  `onlineNow`. One declared with `?` may be left out.
+  `onlineNow`.
+- Declaring a prop in `Props` does not replace reading it: `html!` still
+  refuses a `{…}` prop the component's file never reads as `pp.props.name`
+  (`RAHTI_PROP_NOT_READ`).
+- A tag has to pass every prop `Props` declares without `?`. `html!` refuses
+  one that leaves a required prop out (`RAHTI_PROP_MISSING`), at
+  `cargo check`, in any file. Mark with `?` each prop a caller may omit, and
+  read it as possibly missing. A prop the component writes on its own root
+  (`<div kind=@{kind}>`) is not the caller's to pass. The refusal applies
+  where it is certain: a file with one `#[component]`, whose `Props` is one
+  object type written out, and whose root takes no spread but `bindings`.
 - A `{…}` prop whose name `Props` does not declare is not checked: it is an
   attribute the component passes on to its root, such as `key` or `hidden`.
 - A handler on the tag (`onclick={…}`) is the root element's, not a prop.
@@ -1112,7 +1192,7 @@ pub fn Picker(bindings: Bindings) -> Html {
 
 A component with no `Props` is open: `pp.props` takes any name, and its tags
 are not checked. `cargo rahti status --json` counts both under
-`componentProps`: `declared` components and `checked` props.
+`scripts.componentProps`: `declared` components and `checked` props.
 
 ### Typed server values
 
@@ -1132,7 +1212,7 @@ pub async fn page(owner: String, limit: u32) -> rahti::Result<Html> {   // a par
             <script>r##"
                 const rows = @{Json(&rows)};          // Project[]
                 const filter = @{Json(&filter)};      // Filter
-                const first = rows[0].nmae;           // error: `Project` has no `nmae`
+                const first = rows[0]?.nmae;          // error: `Project` has no `nmae`
             "##</script>
         </section>
     })
@@ -1156,12 +1236,14 @@ guessed.
 
 To have a value typed, give its `let` a type:
 `let rows: Vec<Project> = session.projects().await?;`. `cargo rahti status`
-says how many values were typed and how many were open, as `serverValues` in
-`--json`, so an open value is never mistaken for a checked one.
+says how many values were typed and how many were open, as
+`scripts.serverValues` in `--json` (`typed` and `open`), so an open value is
+never mistaken for a checked one.
 
 A line that is wrong on purpose takes `// @ts-expect-error` and a reason on
 the line above it; it becomes an error itself once the line is right. A
-script whose first line is `// @ts-nocheck` is not checked at all.
+script whose first line is `// @ts-nocheck` is not checked at all, and
+neither is its block's markup.
 
 Strictness is the project's own `jsconfig.json`, and a new project starts
 strict:
@@ -1175,8 +1257,10 @@ strict:
 A callback's parameter needs no `@param` when what it is called on has a
 type: in `rows.map((row) => row.id)` `row` is a row. It is an error when
 `rows` is open — a server value the function does not plainly type, a state
-that starts empty. Type the value and its callbacks follow: one
-`let rows: Vec<Row> = …` in Rust, or one cast on `pp.state(…)`.
+that starts `null` or `{}`. A state that starts `[]` is a list of open rows:
+its callbacks are accepted and nothing read off a row is checked. Type the
+value and its callbacks follow: one `let rows: Vec<Row> = …` in Rust, or one
+cast on `pp.state(…)`.
 
 ## Typed Modules
 

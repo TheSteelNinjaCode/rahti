@@ -38,6 +38,9 @@ pub struct Shapes {
     /// Each component the file can call, and the props it reads: `None`
     /// when it may read any.
     components: HashMap<String, Option<std::collections::BTreeSet<String>>>,
+    /// Each component the file can call whose `Props` type the build could
+    /// read, with the props a caller has to pass it.
+    required: HashMap<String, Vec<String>>,
 }
 
 /// The file the crate-wide shapes are written under.
@@ -66,9 +69,21 @@ impl Shapes {
                 }
                 "G" => shapes.named.push((name.to_string(), body.to_string())),
                 "C" => {
-                    let props =
-                        (body != "*").then(|| body.split_whitespace().map(String::from).collect());
+                    // `read;required`, the second part only when the build
+                    // could say what the component requires.
+                    let (read, required) = match body.split_once(';') {
+                        Some((read, required)) => (read, Some(required)),
+                        None => (body, None),
+                    };
+                    let props = (read.trim() != "*")
+                        .then(|| read.split_whitespace().map(String::from).collect());
                     shapes.components.insert(name.to_string(), props);
+                    if let Some(required) = required {
+                        shapes.required.insert(
+                            name.to_string(),
+                            required.split_whitespace().map(String::from).collect(),
+                        );
+                    }
                 }
                 "T" => {
                     let (name, params) = match name.split_once('<') {
@@ -139,6 +154,12 @@ impl Shapes {
     /// component and every way it reads a prop.
     pub fn props_read(&self, component: &str) -> Option<&std::collections::BTreeSet<String>> {
         self.components.get(component)?.as_ref()
+    }
+
+    /// The props a tag of this component has to pass as `{…}` bindings, when
+    /// the build could read its `Props` type and every way a prop reaches it.
+    pub fn props_required(&self, component: &str) -> Option<&[String]> {
+        self.required.get(component).map(Vec::as_slice)
     }
 
     /// Whether any struct has a shape here.

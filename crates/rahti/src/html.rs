@@ -226,8 +226,19 @@ macro_rules! render_via_display {
     };
 }
 
+/// A character is a one-character string, and is escaped as one.
+impl Render for char {
+    fn render_into(&self, out: &mut String) {
+        escape_text_into(self.encode_utf8(&mut [0; 4]), out);
+    }
+
+    fn render_attr_into(&self, out: &mut String) {
+        escape_attr_into(self.encode_utf8(&mut [0; 4]), out);
+    }
+}
+
 render_via_display!(
-    char, u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize, f32, f64
+    u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize, f32, f64
 );
 
 // ------------------------------------------------------------------- script

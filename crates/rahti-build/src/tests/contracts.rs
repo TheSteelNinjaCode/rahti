@@ -344,3 +344,82 @@ fn a_file_lists_each_component_it_can_call_with_its_props() {
         "{shapes}"
     );
 }
+
+// ----- the props a component requires ---------------------------------------
+
+/// A component file whose template is `root` around a script with `props`.
+fn component(root: &str, close: &str, props: &str) -> String {
+    format!(
+        "#[component]
+        pub fn Picker(bindings: Bindings) -> Html {{
+            html! {{
+                {root}
+                    <b>{{pp.props.value}}</b>
+                    <script>r##\"
+                        /** @typedef {{{props}}} Props */
+                        const label = pp.props.value;
+                    \"##</script>
+                {close}
+            }}
+        }}"
+    )
+}
+
+#[test]
+fn the_props_a_component_requires_are_its_props_type_without_a_question_mark() {
+    let source = component(
+        "<div @{..bindings}>",
+        "</div>",
+        "{ value: string, update: (id: string) => void, onlineNow?: boolean }",
+    );
+    assert_eq!(
+        props_required(&source),
+        Some(vec!["value".to_string(), "update".to_string()])
+    );
+}
+
+/// A prop the component writes on its own root arrives without the caller.
+#[test]
+fn a_prop_the_root_is_written_with_is_not_the_callers_to_pass() {
+    let source = component(
+        "<div user-name=@{name} kind=\"file\" @{..bindings}>",
+        "</div>",
+        "{ userName: string, kind: string, value: string }",
+    );
+    assert_eq!(props_required(&source), Some(vec!["value".to_string()]));
+}
+
+#[test]
+fn what_a_component_requires_is_said_only_when_it_is_certain() {
+    // No `Props` type.
+    let untyped = "
+        #[component]
+        pub fn Plain(bindings: Bindings) -> Html {
+            html! { <div @{..bindings}><b>{pp.props.value}</b></div> }
+        }";
+    assert_eq!(props_required(untyped), None);
+    // A type that is not one plain object.
+    assert_eq!(
+        props_required(&component(
+            "<div @{..bindings}>",
+            "</div>",
+            "Base & { id: number }"
+        )),
+        None
+    );
+    // A spread that may carry a prop of its own.
+    assert_eq!(
+        props_required(&component(
+            "<div @{..attrs} @{..bindings}>",
+            "</div>",
+            "{ value: string }"
+        )),
+        None
+    );
+    // Two components in one file: whose type it is is not written.
+    let two = format!(
+        "{}\n#[component]\npub fn Other() -> Html {{ html! {{ <i>\"x\"</i> }} }}",
+        component("<div @{..bindings}>", "</div>", "{ value: string }")
+    );
+    assert_eq!(props_required(&two), None);
+}

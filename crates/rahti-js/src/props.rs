@@ -102,3 +102,78 @@ impl<'a> Visit<'a> for Reader {
         walk::walk_static_member_expression(self, member);
     }
 }
+
+/// The members a `Props` type requires: the keys of an object type written
+/// without `?`, in the order they are written.
+///
+/// `type_text` is the type as a JSDoc `@typedef {…} Props` holds it. `None`
+/// for anything that is not one object type with plainly named keys — an
+/// alias, a union, an intersection, an index signature — because what such a
+/// type requires is not written here.
+///
+/// ```text
+/// { value: string, update: (id: string) => void, onlineNow?: boolean }
+///     -> value, update
+/// ```
+pub fn required_props(type_text: &str) -> Option<Vec<String>> {
+    use oxc_ast::ast::{Statement, TSSignature, TSType};
+
+    let allocator = Allocator::default();
+    let source = format!("type __Props = {type_text};");
+    let parsed = Parser::new(&allocator, &source, SourceType::ts()).parse();
+    if parsed.diagnostics.errors().next().is_some() {
+        return None;
+    }
+    let [Statement::TSTypeAliasDeclaration(alias)] = parsed.program.body.as_slice() else {
+        return None;
+    };
+    let TSType::TSTypeLiteral(literal) = &alias.type_annotation else {
+        return None;
+    };
+    let mut required = Vec::new();
+    for member in &literal.members {
+        let (key, optional) = match member {
+            TSSignature::TSPropertySignature(property) => (&property.key, property.optional),
+            TSSignature::TSMethodSignature(method) => (&method.key, method.optional),
+            _ => return None,
+        };
+        let name = key.static_name()?.display().to_string();
+        if !optional {
+            required.push(name);
+        }
+    }
+    Some(required)
+}
+
+#[cfg(test)]
+mod required_props_tests {
+    use super::required_props;
+
+    #[test]
+    fn the_keys_written_without_a_question_mark_are_required() {
+        assert_eq!(
+            required_props("{ value: string, update: (id: string) => void, onlineNow?: boolean }"),
+            Some(vec!["value".to_string(), "update".to_string()])
+        );
+        assert_eq!(
+            required_props("{ 'data-id': number; pick(id: string): void; label?: string }"),
+            Some(vec!["data-id".to_string(), "pick".to_string()])
+        );
+        assert_eq!(required_props("{}"), Some(Vec::new()));
+        assert_eq!(required_props("{ rows?: Row[] }"), Some(Vec::new()));
+    }
+
+    #[test]
+    fn a_type_that_is_not_one_plain_object_requires_nothing_certain() {
+        for open in [
+            "Base",
+            "Base & { id: number }",
+            "{ id: number } | null",
+            "{ [key: string]: number }",
+            "Record<string, number>",
+            "{ id: number",
+        ] {
+            assert_eq!(required_props(open), None, "{open}");
+        }
+    }
+}

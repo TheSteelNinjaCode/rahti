@@ -94,14 +94,14 @@ pub async fn post(Json(input): Json<CreateMessage>) -> (StatusCode, Json<Message
 }
 ```
 
-Placed at `src/app/api/messages/route.rs`, these functions answer
-`GET /api/messages` and `POST /api/messages`.
+Placed at `src/app/api/notes/route.rs`, these functions answer
+`GET /api/notes` and `POST /api/notes`.
 
 With the server running, call them with:
 
 ```text
-curl http://127.0.0.1:3000/api/messages
-curl -X POST http://127.0.0.1:3000/api/messages \
+curl http://127.0.0.1:3000/api/notes
+curl -X POST http://127.0.0.1:3000/api/notes \
   -H "content-type: application/json" \
   -d "{\"text\":\"Hello Rahti\"}"
 ```
@@ -121,10 +121,10 @@ Examples:
 
 ```text
 src/app/page.rs                         -> /
-src/app/customers/[id]/page.rs          -> /customers/{id}
-src/app/posts/[...id]/page.rs           -> /posts/{*id}
-src/app/docs/[[...slug]]/page.rs        -> /docs and /docs/{*slug}
-src/app/(marketing)/adds/page.rs        -> /adds
+src/app/orders/[id]/page.rs             -> /orders/{id}
+src/app/files/[...path]/page.rs         -> /files/{*path}
+src/app/guide/[[...slug]]/page.rs       -> /guide and /guide/{*slug}
+src/app/(marketing)/pricing/page.rs     -> /pricing
 ```
 
 Optional catch-all pages are registered for two shapes. A handler that must
@@ -244,7 +244,8 @@ The injection anchors on `<slot />` and on nothing else. Interpolating
 `@{children}` in a root layout would serve the same markup with no boundary in
 it — the page renders, and client navigation breaks with nothing looking
 wrong — so the build refuses a root layout whose `html!` contains no
-`<slot />`.
+`<slot />`: `app/layout.rs`, a layout declaring `ROOT_LAYOUT`, and the
+outermost layout of a route group when there is no `app/layout.rs`.
 
 A layout that needs the boundary somewhere else — around its own reactive
 chrome rather than only the page — writes a `pp-component` itself. That is the
@@ -405,8 +406,11 @@ address bar and walks it up one segment at a time, taking the first region it
 finds — so `/reports/monthly` tries `/reports/monthly`, then `/reports`, then
 `/`.
 
-The path in the address bar at that moment is the page being **left**, not the
-one being loaded: history is updated after the response arrives. A link from
+For a link or `pp.redirect`, the path in the address bar at that moment is the
+page being **left**, not the one being loaded: history is updated after the
+response arrives. Back and Forward are the exception — the browser moves the
+address before the navigation starts, so the region is chosen from the entry
+being returned to. A link from
 `/` to `/reports` therefore shows `src/app/loading.rs`, and a link from
 `/reports` to anywhere shows `src/app/reports/loading.rs`. In practice this
 means a region belongs to the section a reader is navigating *within*, and a
@@ -426,11 +430,14 @@ contribute no URL segment, so `(marketing)/loading.rs` covers `/`. Two
 
 ### Transition Timing
 
-The runtime fades the content region out, swaps the markup in, and fades it
-back. Both halves default to 250ms. To change them, put
-`pp-loading-transition` on an element inside the loading markup, holding JSON
-with `fadeIn` and `fadeOut` — a number of milliseconds, or a string with a
-`ms`, `s` or `m` suffix.
+The request for the next page starts when the navigation does. Beside it, the
+runtime fades the content region out over `fadeOut`, swaps the loading markup
+in, and fades it back over `fadeIn`. Both default to 250ms. When the response
+arrives the transition stops wherever it is and the page is swapped at full
+opacity, so a response faster than `fadeOut` never shows the loading markup.
+To change the times, put `pp-loading-transition` on an element inside the
+loading markup, holding JSON with `fadeIn` and `fadeOut` — a number of
+milliseconds, or a string with a `ms`, `s` or `m` suffix.
 
 JSON is braces, and braces in an authored attribute are a PulsePoint
 expression, so send it as a server value:
@@ -447,7 +454,8 @@ pub fn loading() -> Html {
 
 An app with no `loading.rs` writes no container. A navigation then leaves the
 current page on screen, unchanged, until the response arrives and replaces the
-body. The same holds when no loading region covers the path being left.
+body. The same holds when no loading region covers the path the region is
+chosen from.
 
 ## Not Found and Static Fallback
 

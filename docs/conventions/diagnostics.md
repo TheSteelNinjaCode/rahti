@@ -62,7 +62,10 @@ Scripts: 1 type error(s)
 ```
 
 The result is kept in `.rahti/script-check.json`, which MCP `server_status`
-and `validate_project` read without running anything. An error found in a
+and `validate_project` read without running anything. In
+`cargo rahti status --json` it is the `scripts` object, so the fields below
+are `scripts.status`, `scripts.serverValues.open` and so on; none of them is
+at the top level of the report. An error found in a
 template carries `checked`, the file under `.rahti/check/` the compiler read;
 `templateScripts` counts the scripts that were written, and `serverValues`
 counts their `@{…}` values as `typed` or `open`: an open one is `any` to the
@@ -75,8 +78,9 @@ and the props checked against one (see "Typed props" in `pulsepoint.md`). A `jsc
 whose `include` lacks `.rahti/check/*.js` leaves every template unchecked,
 and the check fails saying so rather than passing.
 The check's `status` is `passed`, `failed`, `skipped` (no `jsconfig.json`, so
-the project asked for no check), or `unchecked`; only `failed` fails a
-command. Every error is listed, so one run shows all there is to fix.
+the project asked for no check), or `unchecked` (no check has been recorded
+yet, so nothing is known); only `failed` fails a command, and only `passed`
+says the scripts are clean. Every error is listed, so one run shows all there is to fix.
 
 The compiler is the project's `node_modules/.bin/tsc`, otherwise a `tsc` on
 `PATH`; Rahti never downloads it. Without one the check **fails**, with one

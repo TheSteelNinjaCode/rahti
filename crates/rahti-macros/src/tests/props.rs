@@ -18,6 +18,9 @@ fn shapes() -> Shapes {
 C\tsrc/app/projects/page.rs\tMigrationDialog\tcurrent onPick onlineNow open
 C\tsrc/app/projects/page.rs\tDivider\t
 C\tsrc/app/projects/page.rs\tButton\t*
+C\tsrc/app/projects/page.rs\tPicker\tvalue update onlineNow;value update
+C\tsrc/app/projects/page.rs\tOpenPicker\t*;value
+C\tsrc/app/projects/page.rs\tBadge\tlabel;
 C\tsrc/app/other/page.rs\tElsewhere\topen
 ";
     Shapes::parse(text, FILE)
@@ -125,6 +128,52 @@ fn a_component_that_may_read_any_prop_is_passed_anything() {
         passed("<div><Divider thick=@{wide} label=\"x\" /></div>"),
         None
     );
+}
+
+/// A prop the component's `Props` type requires has to be on the tag.
+#[test]
+fn a_tag_that_leaves_out_a_required_prop_is_refused() {
+    let message = passed("<div><Picker value={chosen} /></div>").expect("a refusal");
+    assert!(message.contains("RAHTI_PROP_MISSING"), "{message}");
+    assert!(
+        message.contains("`<Picker>` is not passed `update`"),
+        "{message}"
+    );
+    assert!(message.contains("<Picker update={…} />"), "{message}");
+
+    // Every missing one is named, in kebab-case where it is written.
+    let message = passed("<div><Picker online-now={busy} /></div>").expect("a refusal");
+    assert!(message.contains("`value`, `update`"), "{message}");
+
+    // A component that may read any prop still has a declared type.
+    assert!(
+        passed("<div><OpenPicker anything={x} /></div>")
+            .is_some_and(|message| message.contains("RAHTI_PROP_MISSING"))
+    );
+    // In children handed to another component, too.
+    assert!(
+        passed("<div><Divider><Picker value={chosen} /></Divider></div>")
+            .is_some_and(|message| message.contains("RAHTI_PROP_MISSING"))
+    );
+}
+
+#[test]
+fn a_tag_that_passes_what_is_required_is_left_alone() {
+    assert_eq!(
+        passed("<div><Picker value={chosen} update={setChosen} /></div>"),
+        None
+    );
+    assert_eq!(
+        passed("<div><Picker value={chosen} update={setChosen} online-now={busy} /></div>"),
+        None
+    );
+    // Nothing required, nothing to pass.
+    assert_eq!(passed("<div><Badge /></div>"), None);
+    // A component whose `Props` the build could not read requires nothing
+    // certain.
+    assert_eq!(passed("<div><MigrationDialog /></div>"), None);
+    // Bindings built elsewhere and handed over whole may carry anything.
+    assert_eq!(passed("<div><Picker bindings=@{forwarded} /></div>"), None);
 }
 
 // ----- in the component ---------------------------------------------------------

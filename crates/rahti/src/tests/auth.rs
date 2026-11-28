@@ -343,6 +343,10 @@ fn next_cannot_leave_the_origin() {
         "//evil.test/steal",
         "\\\\evil.test",
         "javascript:alert(1)",
+        "/\t/evil.test",
+        "/\n/evil.test",
+        "/\r/evil.test",
+        "/ /evil.test",
         "",
     ] {
         assert_eq!(

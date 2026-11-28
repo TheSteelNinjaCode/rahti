@@ -18,13 +18,15 @@ client registry at `/_rahti/client.js`, which every full page load requests,
 and the `/mcp/` endpoint when MCP is enabled. These requests are exempt:
 
 - `OPTIONS` preflight requests;
-- `/health` and `/ready`, including their subtrees;
-- Rahti's `/__rahti` development subtree, the reload script included;
+- `/health` and `/ready`, those two exact paths;
+- Rahti's `/__rahti` development subtree, the reload script included, in
+  development mode only;
 - an existing `GET` or `HEAD` file beneath the configured `public/` root.
 
 Public-file exemption is based on the resolved file, not a URL extension or
 directory prefix. `/css/app.css` is exempt only when that file exists beneath
-`public/`; `/css/missing.css` is an ordinary limited 404. Decoded traversal and
+`public/`; `/css/missing.css` is an ordinary limited 404, and so are
+`/health/anything` and, outside development mode, `/__rahti/anything`. Decoded traversal and
 symlink escape cannot turn a file outside `public/` into an exemption.
 
 ## Responses and headers
@@ -57,23 +59,22 @@ rate_limit::configure(RateLimit {
     window: Duration::from_secs(60),
     max_clients: 25_000,
     trust_forwarded_headers: false,
-    exempt_paths: vec![
-        "/health".into(),
-        "/__rahti".into(),
-        "/metrics".into(),
-    ],
+    ..RateLimit::default()
 });
 ```
 
-To exempt one more path, add it with `exempt`, which keeps the defaults:
+`exempt_paths` is the list of exempt route subtrees. Its default holds the
+`/__rahti` development subtree in development mode and nothing otherwise;
+`/health` and `/ready` are exempt regardless and are not on it. To exempt one
+more subtree, add it with `exempt`, which keeps what is there:
 
 ```rust
 rate_limit::configure(RateLimit::default().exempt("/api/hooks"));
 ```
 
 Assigning `exempt_paths` *replaces* the list, so the development tooling
-starts spending the budget; `/health` and `/ready` stay exempt regardless.
-Use `exempt` unless replacing the list is the point.
+starts spending the budget. Use `exempt` unless replacing the list is the
+point.
 
 The default budget is 200 requests per minute in production and 2,000 in
 development mode (`RAHTI_DEV`, or a debug build when it is unset). Everything

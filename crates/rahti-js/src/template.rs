@@ -92,6 +92,17 @@ pub struct ClientSource {
     /// Written in fragment-rooted children between component tags, which
     /// read the component's scope rather than this block's.
     pub foreign: bool,
+    /// Which block of the template the code belongs to: `0` is the template's
+    /// own, and children between component tags that carry a `<script>` of
+    /// their own are a block each. Code in one block reads that block's scope.
+    pub block: usize,
+    /// The code's block has a scope of its own: it carries a `<script>`, an
+    /// empty one included, or is a script-less component `html!` gave one.
+    /// A block without one renders in the scope of the block around it.
+    pub own_scope: bool,
+    /// Written as an attribute of the template's root element, which the
+    /// runtime evaluates in the caller's scope (a handler excepted).
+    pub on_root: bool,
     /// The attribute a binding is the value of, as HTML writes it
     /// (`onclick`, `hidden`); `None` for text, a script and a `pp-for`.
     pub attribute: Option<String>,
@@ -149,9 +160,16 @@ pub fn is_native_event_name(name: &str) -> bool {
 /// A root attribute the client runtime would evaluate in some scope: a `{…}`
 /// that is not an event handler (owned separately), not a runtime-managed
 /// `pp-*` attribute, and not JSON data (`data-config="{\"a\":1}"`).
-fn is_scope_binding(name: &str, value: &str) -> bool {
+///
+/// `bound` says the author wrote a braced binding rather than a quoted value.
+/// A binding is client code whatever it starts with: `class={"badge " + kind}`
+/// begins like JSON and is not.
+fn is_scope_binding(name: &str, value: &str, bound: bool) -> bool {
     if !value.contains('{') || is_native_event_name(name) || name.starts_with("pp-") {
         return false;
+    }
+    if bound {
+        return true;
     }
     let trimmed = value.trim_start();
     let after_brace = trimmed.strip_prefix('{').map(str::trim_start);
@@ -475,6 +493,11 @@ pub struct Parsed {
     /// root is an element and no spread can add to them: every prop the
     /// block can ever be given.
     pub root_attributes: Option<Vec<String>>,
+    /// When the block's root is an element: the attribute names written on
+    /// it, and the expression of each `@{..spread}` it takes. What a spread
+    /// carries is not written here, so the names are all of them only when
+    /// the second list is empty.
+    pub root_element: Option<(Vec<String>, Vec<String>)>,
     /// The single parent element is `<html>`, so this block is a document —
     /// a root layout. Its slot is wrapped rather than its root element
     /// stamped; see `stamp` in `lib.rs`.
@@ -505,11 +528,14 @@ pub fn parse(input: TokenStream) -> Result<Parsed, Error> {
         component_scripts: Vec::new(),
         root_attr_bindings: 0,
         root_binding: None,
+        tag_bindings: Vec::new(),
         root_close_at: None,
         inner_spread: false,
         root_attributes: None,
+        root_element: None,
         client_code: Vec::new(),
         loops: Vec::new(),
+        next_block: 1,
     };
     let forced_component = parser.component_directive();
     parser.refuse_string_template()?;
@@ -525,9 +551,15 @@ pub fn parse(input: TokenStream) -> Result<Parsed, Error> {
 
     check_single_root(&parser.roots, call_site)?;
     check_one_component_script(&parser.component_scripts, None)?;
+    let mut own_scope = parser.scripts > 0;
     if forced_component.is_some() && !parser.declares_component {
         parser.reject_root_binding()?;
-        parser.claim_scriptless_markup(&mut ops);
+        own_scope |= parser.claim_scriptless_markup(&mut ops);
+    }
+    if own_scope {
+        for code in parser.client_code.iter_mut().filter(|code| code.block == 0) {
+            code.own_scope = true;
+        }
     }
     let renders_document = parser.roots.iter().any(
         |root| matches!(root, Root::Element(name, _) if name.eq_ignore_ascii_case(DOCUMENT_ROOT)),
@@ -539,6 +571,7 @@ pub fn parse(input: TokenStream) -> Result<Parsed, Error> {
         root_owns_events: parser.root_owns_events,
         forced_component,
         root_attributes: parser.root_attributes,
+        root_element: parser.root_element,
         renders_document,
         slot_at: parser.slot_at,
         client_code: parser.client_code,
@@ -734,6 +767,10 @@ struct Parser {
     /// A non-event attribute of the root element whose value is a client
     /// `{…}` binding, with the root's span: the first one written.
     root_binding: Option<(String, String, Span)>,
+    /// The attributes of the tag last read that were written as a braced
+    /// `{…}` binding. A quoted value that holds a brace is stored the same
+    /// way, and only this tells the two apart.
+    tag_bindings: Vec<String>,
     /// Index of the op closing the block's root — `</tag>` or a fragment's
     /// close marker — where a claimed script goes.
     root_close_at: Option<usize>,
@@ -742,10 +779,15 @@ struct Parser {
     inner_spread: bool,
     /// See [`Parsed::root_attributes`].
     root_attributes: Option<Vec<String>>,
+    /// See [`Parsed::root_element`].
+    root_element: Option<(Vec<String>, Vec<String>)>,
     /// See [`Parsed::client_code`].
     client_code: Vec<ClientSource>,
     /// The `pp-for` of each `<template>` being parsed, outermost first.
     loops: Vec<String>,
+    /// The number the next scripted child block takes; see
+    /// [`ClientSource::block`].
+    next_block: usize,
 }
 
 impl Parser {
@@ -1024,7 +1066,13 @@ impl Parser {
 
         let mut markup = format!("<{name}");
         let bindings_before = self.client_bindings;
+        let code_before = self.client_code.len();
         let mut attrs = self.tag_attributes(&name)?;
+        if is_root {
+            for code in &mut self.client_code[code_before..] {
+                code.on_root = true;
+            }
+        }
         // A bare `<script>` is a component script, compiled ahead of time. One
         // with attributes — a `type`d data block, a `src` — is written as it
         // stands.
@@ -1042,6 +1090,24 @@ impl Parser {
             })
             .flatten();
         if is_root {
+            self.root_element = Some((
+                attrs
+                    .iter()
+                    .filter_map(|attr| match attr {
+                        TagAttr::Literal { name, .. } | TagAttr::Value { name, .. } => {
+                            Some(name.clone())
+                        }
+                        _ => None,
+                    })
+                    .collect(),
+                attrs
+                    .iter()
+                    .filter_map(|attr| match attr {
+                        TagAttr::Spread(expr) => Some(expr.to_string()),
+                        _ => None,
+                    })
+                    .collect(),
+            ));
             // The names a root without a spread is written with are all the
             // props it can have.
             self.root_attributes = (!attrs.iter().any(|attr| matches!(attr, TagAttr::Spread(_))))
@@ -1061,7 +1127,12 @@ impl Parser {
                 TagAttr::Literal {
                     name: attr_name,
                     value: Some(value),
-                } if is_scope_binding(attr_name, value) => {
+                } if is_scope_binding(
+                    attr_name,
+                    value,
+                    self.tag_bindings.iter().any(|bound| bound == attr_name),
+                ) =>
+                {
                     Some((attr_name.clone(), value.clone(), open))
                 }
                 _ => None,
@@ -1170,9 +1241,9 @@ impl Parser {
     /// `<style>` is copied as written: `@media` and the brace of a
     /// `@keyframes` block are CSS, not Rust.
     fn raw_text(&mut self, name: &str, ops: &mut Vec<Op>) -> Result<(), Error> {
-        if name == "script" {
-            self.scripts += 1;
-        }
+        // A `<script>` that reaches here has attributes: a `type`d data block
+        // or a `src`. It is not a component script and gives a block no scope,
+        // so it is not counted as one.
         let Some((contents, span)) = self.raw_body(name)? else {
             return Ok(());
         };
@@ -1263,6 +1334,9 @@ impl Parser {
             tokens: None,
             loops: self.loops.clone(),
             foreign: false,
+            block: 0,
+            own_scope: false,
+            on_root: false,
             attribute: None,
             element: None,
             component: None,
@@ -1303,6 +1377,9 @@ impl Parser {
             tokens: Some(group.stream()),
             loops: self.loops.clone(),
             foreign: false,
+            block: 0,
+            own_scope: false,
+            on_root: false,
             attribute: attr.map(str::to_string),
             element: match on {
                 On::Element(tag) => Some(tag.to_string()),
@@ -1498,6 +1575,7 @@ impl Parser {
         let outer_root_close_at = self.root_close_at.take();
         let outer_inner_spread = std::mem::replace(&mut self.inner_spread, false);
         let outer_root_attributes = self.root_attributes.take();
+        let outer_root_element = self.root_element.take();
 
         let mut child_ops = Vec::new();
         let first_child_code = self.client_code.len();
@@ -1507,6 +1585,18 @@ impl Parser {
         if matches!(self.roots.as_slice(), [Root::Fragment(..)]) {
             for code in &mut self.client_code[first_child_code..] {
                 code.foreign = true;
+            }
+        } else if self.scripts > 0 {
+            // Children that carry a `<script>` are a block with a scope of
+            // their own. A deeper one was numbered when it closed, so what is
+            // still unnumbered here is this child block's own code.
+            let block = self.next_block;
+            self.next_block += 1;
+            for code in &mut self.client_code[first_child_code..] {
+                if code.block == 0 {
+                    code.block = block;
+                    code.own_scope = true;
+                }
             }
         }
 
@@ -1539,6 +1629,7 @@ impl Parser {
         self.root_close_at = outer_root_close_at;
         self.inner_spread = outer_inner_spread;
         self.root_attributes = outer_root_attributes;
+        self.root_element = outer_root_element;
         children?;
         if !child_declares {
             check_scripted_children(&name, &child_roots, &child_component_scripts)?;
@@ -1813,16 +1904,21 @@ impl Parser {
     /// block of their own), and anything a spread below the root brings at
     /// render — which may be the caller's `bindings`, so a block with such a
     /// spread keeps the runtime's rule.
-    fn claim_scriptless_markup(&self, ops: &mut Vec<Op>) {
+    ///
+    /// Returns whether the block was given that script, and with it a scope
+    /// of its own.
+    fn claim_scriptless_markup(&self, ops: &mut Vec<Op>) -> bool {
         if self.scripts > 0 || self.inner_spread {
-            return;
+            return false;
         }
         if self.client_bindings <= self.root_attr_bindings {
-            return;
+            return false;
         }
-        if let Some(at) = self.root_close_at {
-            ops.insert(at, Op::Static("<script></script>".into()));
-        }
+        let Some(at) = self.root_close_at else {
+            return false;
+        };
+        ops.insert(at, Op::Static("<script></script>".into()));
+        true
     }
 
     /// Everything between the tag name and the `>`, in written order.
@@ -1832,6 +1928,7 @@ impl Parser {
     /// the open tag is assembled at runtime. See [`emit_attributes`].
     fn tag_attributes(&mut self, tag: &str) -> Result<Vec<TagAttr>, Error> {
         let mut attrs = Vec::new();
+        self.tag_bindings.clear();
 
         loop {
             if self.peek().is_none() {
@@ -1899,6 +1996,9 @@ impl Parser {
                             tokens: None,
                             loops: self.loops.clone(),
                             foreign: false,
+                            block: 0,
+                            own_scope: false,
+                            on_root: false,
                             attribute: None,
                             element: None,
                             component: None,
@@ -1954,6 +2054,7 @@ impl Parser {
                     self.next();
                     self.client_bindings += 1;
                     self.record_binding(On::Element(tag), Some(&name), &source, &g);
+                    self.tag_bindings.push(name.clone());
                     attrs.push(TagAttr::Literal {
                         name,
                         value: Some(source),

@@ -60,6 +60,7 @@ html! {
             const timer = pp.ref(null);
             const generation = pp.ref(0);
 
+            /** @param {string} value */
             function scheduleSearch(value) {
                 query.current = value;
                 const mine = ++generation.current;
@@ -67,9 +68,11 @@ html! {
                 timer.current = setTimeout(() => search(mine), 300);
             }
 
+            /** @param {number} mine */
             async function search(mine) {
                 const found = await pp.rpc('search_products', { query: query.current }, { abortPrevious: true });
-                if (mine !== generation.current) return; // a newer search started
+                // Replaced by a newer search: the call resolves `{ cancelled: true }`.
+                if ("cancelled" in found || mine !== generation.current) return;
                 setRows(found);
             }
 
@@ -176,8 +179,9 @@ long list costs about what those rows cost. A row participates when:
 - the loop body renders **exactly one root element** per row;
 - that element has a non-empty, unique `key`;
 - the loop is not nested inside another `pp-for`;
-- outside the components in it, the row contains no context provider, ref
-  or managed form control.
+- the row contains no context provider and renders no slot content;
+- a row that holds a component has, outside that component, no ref and no
+  managed form control.
 
 A component in a row takes part: its props are on its tag, so an identical
 row means identical props, and children handed to it are part of the row.

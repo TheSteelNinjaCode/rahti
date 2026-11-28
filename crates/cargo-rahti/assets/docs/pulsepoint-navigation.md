@@ -69,7 +69,7 @@ rather than leave the page. Such a part owns one entry while it is open:
 - An entry left behind when the page unmounts is harmless; do not go back
   from an effect cleanup, which would undo the navigation that unmounted it.
 
-The rahti-ui `Drawer` does all of this. The listener is a long-lived one, so
+The listener is a long-lived one, so
 it is installed in a `pp.effect` and reads state through `pp.event`:
 
 ```javascript
@@ -100,8 +100,11 @@ pp.effect(() => {
 - A push navigation resets the window to the top.
 - A scrollable container that is not marked keeps its position across child
   navigations, so a shared sidebar or navigation rail stays put.
-- `pp-reset-scroll="true"` on a container resets it on every navigation —
-  put it on a section layout's main content pane.
+- `pp-reset-scroll="true"` on a container resets it on every navigation,
+  Back and Forward included — put it on a section layout's main content
+  pane. While a document holds such a container, Back and Forward do not
+  restore the window's own scroll position either: the window returns to the
+  top.
 - `pp-scroll-key="name"` gives a container a stable restoration identity when
   it has no stable `id` or its classes change between routes.
 - `<body pp-reset-scroll="true">` resets the window and every scrollable
@@ -121,14 +124,19 @@ nothing is authored by hand beyond `pp-loading-content` and the optional
 `pp-loading-transition` timing.
 
 The region is chosen from the path in the address bar when the navigation
-starts, which is the page being left. Ownership, the literal-path walk, the
+starts. For a link or `pp.redirect` that is the page being left; for Back and
+Forward the browser has already moved the address, so it is the entry being
+returned to. The request starts at once; the loading region fades in beside
+it and is dropped the moment the response arrives, so a fast response never
+shows it.
+Ownership, the literal-path walk, the
 build-time refusal of a region under a dynamic segment, and the transition
 JSON are all in "Loading Regions" in `routing.md`.
 
 An application with no `loading.rs` writes no container. A navigation then
 leaves the current page on screen, unchanged, until the response arrives and
 replaces the body. The same holds when no loading region covers the path
-being left.
+the region is chosen from.
 
 A wait inside a page — an rpc, a submit, a filter, an upload — is the owning
 component's state (`pp.state`, or `pp.transition()`), never a loading region.

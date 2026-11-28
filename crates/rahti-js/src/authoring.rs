@@ -304,6 +304,34 @@ pub fn prop_not_read(component: &str, prop: &str, read: &[String]) -> String {
     )
 }
 
+/// `<Picker value={chosen} />` when `Picker`'s `Props` also requires `update`.
+pub fn prop_missing(component: &str, missing: &[&str]) -> String {
+    // `onlineNow` is written `online-now` on a tag.
+    let attribute = |prop: &str| {
+        let mut out = String::new();
+        for c in prop.chars() {
+            if c.is_ascii_uppercase() {
+                out.push('-');
+            }
+            out.push(c.to_ascii_lowercase());
+        }
+        out
+    };
+    let names: Vec<String> = missing.iter().map(|name| format!("`{name}`")).collect();
+    let written: Vec<String> = missing
+        .iter()
+        .map(|name| format!("{}={{…}}", attribute(name)))
+        .collect();
+    format!(
+        "rahti[RAHTI_PROP_MISSING]: `<{component}>` is not passed {}, which `{component}`'s \
+         `Props` type requires.\n  Pass it on the tag: `<{component} {} />`.\n  A prop a \
+         caller may leave out is declared with `?` in the component's \
+         `@typedef {{…}} Props`, and read as possibly missing.",
+        names.join(", "),
+        written.join(" "),
+    )
+}
+
 /// `pp.props.userNmae` in a component whose root element takes no spread and
 /// is not written with that attribute.
 pub fn prop_never_given(prop: &str, props: &[String], line: &str) -> String {

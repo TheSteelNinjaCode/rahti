@@ -159,6 +159,106 @@ fn a_block_without_one_script_of_its_own_has_no_names_to_check() {
     );
 }
 
+/// The window has members named like an application's own state. A binding
+/// that reads one bare, with nothing declaring it, would read the window's —
+/// `hidden={!open}` never hides, because `window.open` is a function.
+#[test]
+fn a_window_member_named_like_state_is_not_read_bare() {
+    assert_eq!(
+        found(r#"<p hidden={!open}>"x"</p>"#, "const ready = true;"),
+        ["binding open"]
+    );
+    for name in [
+        "close", "closed", "stop", "focus", "blur", "print", "scroll", "top", "parent", "self",
+        "origin", "frames", "opener",
+    ] {
+        assert_eq!(
+            found(
+                &format!("<p hidden={{!{name}}}>\"x\"</p>"),
+                "const ready = true;"
+            ),
+            [format!("binding {name}")],
+        );
+    }
+    // Declared, it is the block's own; through the window, it is the window's.
+    assert!(found(r#"<p hidden={!open}>"x"</p>"#, LOAD).is_empty());
+    assert!(
+        found(
+            "",
+            r#"window.open("/help"); window.print(); window.scrollTo(0, 0);"#
+        )
+        .is_empty()
+    );
+    // The names nobody uses for state stay bare.
+    assert!(
+        found(
+            "",
+            r#"const here = location.pathname; history.back(); scrollTo(0, 0); alert(here);"#
+        )
+        .is_empty()
+    );
+}
+
+/// Children between component tags that carry a `<script>` are a block of
+/// their own. Each block's markup is checked against its own script.
+#[test]
+fn scripted_children_and_the_block_around_them_are_each_checked() {
+    let src = "<div>
+            <p>{mine}{theirs}</p>
+            <Card>
+                <section>
+                    <b>{inner}{mine}</b>
+                    <script>r##\"const inner = 1;\"##</script>
+                </section>
+            </Card>
+            <script>r##\"const mine = 1;\"##</script>
+        </div>";
+    assert_eq!(unknown_in(src), ["binding theirs", "binding mine"]);
+
+    // Two of them, and children without a script between: each reads its own.
+    let src = "<div>
+            <Card><section><b>{a}</b><script>r##\"const a = 1;\"##</script></section></Card>
+            <Card><p>{mine}</p></Card>
+            <Card><section><b>{b}{a}</b><script>r##\"const b = 1;\"##</script></section></Card>
+            <script>r##\"const mine = 1;\"##</script>
+        </div>";
+    assert_eq!(unknown_in(src), ["binding a"]);
+}
+
+/// A script-less component that binds below its root is given a scope of its
+/// own, which declares nothing: only `pp`, loop rows and the window are names
+/// there. Anything else would render nothing.
+#[test]
+fn a_script_less_component_declares_nothing() {
+    let component = |markup: &str| unknown_in(&format!("@component \"Badge\" {markup}"));
+    assert_eq!(component("<span><b>{title}</b></span>"), ["binding title"]);
+    assert_eq!(
+        component(
+            "<span><button onclick={pick(event)}>\"Go\"</button><b>{pp.props.label}</b></span>"
+        ),
+        ["handler pick"]
+    );
+    // What such a component can read.
+    assert!(component("<span><b>{pp.props.label}</b></span>").is_empty());
+    assert!(
+        component(
+            "<ul><template pp-for=\"item in pp.props.items\"><li key={item.id}>{item.name}</li></template></ul>"
+        )
+        .is_empty()
+    );
+    assert!(component("<span><b>{Math.round(pp.props.value)}</b></span>").is_empty());
+    // A spread below the root may carry the caller's bindings, so the block
+    // keeps the caller's scope and is not this template's to check.
+    assert!(component("<span><b @{..bindings}>{title}</b></span>").is_empty());
+    // An empty script written out is the same scope.
+    assert_eq!(
+        unknown_in("<span><b>{title}</b><script></script></span>"),
+        ["binding title"]
+    );
+    // A page with no script reads the layout around it.
+    assert!(unknown_in("<main><b>{title}</b></main>").is_empty());
+}
+
 #[test]
 fn the_refusal_names_the_nearest_known_name() {
     let known = [

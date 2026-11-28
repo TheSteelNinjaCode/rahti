@@ -80,7 +80,7 @@ pub fn by_script(tokens: TokenStream) -> HashMap<(usize, usize), Vec<Item>> {
 
 /// The tokens inside every `html! { … }`, at any depth: a template written
 /// in another's `@{…}` is a block of its own.
-fn find_templates(tokens: TokenStream, out: &mut Vec<TokenStream>) {
+pub(crate) fn find_templates(tokens: TokenStream, out: &mut Vec<TokenStream>) {
     let trees: Vec<TokenTree> = tokens.into_iter().collect();
     for (at, tree) in trees.iter().enumerate() {
         let TokenTree::Group(group) = tree else {

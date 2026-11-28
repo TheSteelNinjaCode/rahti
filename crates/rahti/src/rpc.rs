@@ -42,9 +42,9 @@
 //!
 //! The call is a cookie-authenticated POST from the page's own origin, so it
 //! needs the double-submit check the client is already written for: [`csrf`]
-//! puts a random token in a readable `pp_csrf` cookie on the way out of a
-//! page, the client copies it into `X-CSRF-Token`, and [`RpcCall`] refuses
-//! anything where the two do not agree. A form posted from another site
+//! puts a random token in a readable cookie on the way out of a page, the
+//! client copies it into `X-CSRF-Token`, and the same layer refuses any call
+//! where the two do not agree. A form posted from another site
 //! carries the cookie but cannot read it, so it cannot produce the header.
 //!
 //! The layer is only wired up when the app has an `#[rpc]` somewhere, so an
@@ -80,9 +80,15 @@ mod tests;
 const FUNCTION_HEADER: &str = "x-pp-function";
 /// The client's half of the double-submit pair.
 const CSRF_HEADER: &str = "x-csrf-token";
-/// The cookie's half. The client looks for `pp_csrf_<port>` first and falls
-/// back to this, so two apps on one host do not overwrite each other's token.
+/// The cookie's half in development, where pages are plain HTTP: suffixed
+/// with the port, so two apps on one host do not overwrite each other's
+/// token.
 const CSRF_COOKIE: &str = "pp_csrf";
+/// The cookie's half everywhere else. The `__Host-` prefix makes the browser
+/// accept it only as a `Secure`, `Path=/` cookie with no `Domain`, so it
+/// belongs to this exact host and a sibling subdomain cannot plant one. The
+/// name is fixed: it does not depend on what a proxy forwards as `Host`.
+const HOST_CSRF_COOKIE: &str = "__Host-pp_csrf";
 
 /// Arguments arrive as one JSON object built in the browser. Generous for
 /// that, and small enough that a misdirected upload is refused rather than
@@ -560,9 +566,10 @@ impl RpcCall {
     }
 }
 
-/// Who is calling, and whether they are allowed to.
+/// Which function is being called.
 ///
-/// The name is a header, so it is known before a byte of the body is read —
+/// Whether the call may be made at all was settled by [`csrf`] before the
+/// request got here. The name is a header, so it is known before a byte of the body is read —
 /// which is what lets the dispatcher pick a shim and leave reading the body
 /// to it.
 #[allow(clippy::result_large_err)]
@@ -579,7 +586,6 @@ pub fn rpc_name(headers: &HeaderMap) -> Result<String, Response> {
         }
     };
 
-    check_csrf(headers)?;
     Ok(name)
 }
 
@@ -907,8 +913,19 @@ fn json_error_with_details(
 /// client has to read it to send it back, and that is the whole mechanism —
 /// what an attacker's page cannot do is read a cookie for another origin.
 pub async fn csrf(req: Request, next: Next) -> Response {
-    let name = cookie_name(req.headers());
+    let secure = !super::dev::enabled();
+    let name = cookie_name(req.headers(), secure);
     let existing = cookie(req.headers(), &name).map(str::to_string);
+
+    // Refused here, outside the session guard and application middleware, so
+    // neither runs for a forged call. This is the one place the token is
+    // checked.
+    if req.method() == axum::http::Method::POST
+        && req.headers().contains_key(FUNCTION_HEADER)
+        && let Err(refusal) = check_csrf(req.headers())
+    {
+        return refusal;
+    }
 
     let mut res = next.run(req).await;
 
@@ -924,7 +941,7 @@ pub async fn csrf(req: Request, next: Next) -> Response {
 
     // `SameSite=Lax` still sends the cookie on the top-level navigation that
     // renders the page, which is when the client needs to read it.
-    let cookie = csrf_cookie_line(&name, &token, !super::dev::enabled());
+    let cookie = csrf_cookie_line(&name, &token, secure);
     if let Ok(value) = HeaderValue::from_str(&cookie) {
         res.headers_mut().append(header::SET_COOKIE, value);
     }
@@ -946,7 +963,7 @@ fn csrf_cookie_line(name: &str, token: &str, secure: bool) -> String {
 /// The refusal is the response to send, as in [`RpcCall::arg`].
 #[allow(clippy::result_large_err)]
 fn check_csrf(headers: &HeaderMap) -> Result<(), Response> {
-    let name = cookie_name(headers);
+    let name = cookie_name(headers, !super::dev::enabled());
     let sent = header_str(headers, CSRF_HEADER).unwrap_or("");
     let held = cookie(headers, &name).unwrap_or("");
 
@@ -960,15 +977,19 @@ fn check_csrf(headers: &HeaderMap) -> Result<(), Response> {
         StatusCode::FORBIDDEN,
         "rahti: this call carried no valid CSRF token.\n  \
          The token is set on the page it is called from — load the page first, \
-         and send the `pp_csrf` cookie back in `X-CSRF-Token`.",
+         and send its CSRF cookie back in `X-CSRF-Token`.",
     ))
 }
 
-/// The cookie name for this request's origin.
+/// The cookie name for this request.
 ///
-/// Mirrors the client, which prefers `pp_csrf_<port>` whenever the page has
-/// one in its URL — otherwise two apps on `localhost` would share a token.
-fn cookie_name(headers: &HeaderMap) -> String {
+/// Outside development it is the fixed [`HOST_CSRF_COOKIE`]. In development
+/// it follows the port the page was served on, which the client reads from
+/// its own address — otherwise two apps on `localhost` would share a token.
+fn cookie_name(headers: &HeaderMap, secure: bool) -> String {
+    if secure {
+        return HOST_CSRF_COOKIE.to_string();
+    }
     match header_str(headers, header::HOST.as_str())
         .and_then(|host| host.rsplit_once(':'))
         .map(|(_, port)| port)

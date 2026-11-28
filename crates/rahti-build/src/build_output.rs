@@ -32,9 +32,14 @@ pub const KEEP: Duration = Duration::from_secs(3 * 24 * 60 * 60);
 /// The size at which the report says the build output is large.
 pub const LARGE_BYTES: u64 = 50 * 1024 * 1024 * 1024;
 
-/// Cargo marks every directory it owns with this file; one without it is not
-/// swept, whatever it is called.
+/// Cargo writes this file when it creates a build directory, and never again:
+/// one removed by hand stays removed.
 const CARGO_TAG: &str = "CACHEDIR.TAG";
+/// Cargo rewrites this file in its build directory on every build.
+const RUSTC_INFO: &str = ".rustc_info.json";
+/// A build directory is taken for cargo's when it carries either file; one
+/// with neither is not swept, whatever it is called.
+const CARGO_MARKS: [&str; 2] = [CARGO_TAG, RUSTC_INFO];
 /// A profile directory holds this lock.
 const PROFILE_LOCK: &str = ".cargo-lock";
 /// Profile directories sit at most this deep: `<editor>/<target tuple>/<profile>`.
@@ -43,14 +48,27 @@ const PROFILE_DEPTH: usize = 3;
 /// The build directories of the project at `root`: its own, wherever
 /// `CARGO_TARGET_DIR` puts it, and a native shell's.
 pub fn target_dirs(root: &Path) -> Vec<PathBuf> {
+    candidates(root).filter(|dir| is_cargos(dir)).collect()
+}
+
+/// The places a build directory would be that hold a directory cargo did not
+/// mark: reported by name, so a report never reads as an empty project.
+pub fn unrecognized_dirs(root: &Path) -> Vec<PathBuf> {
+    candidates(root)
+        .filter(|dir| dir.is_dir() && !is_cargos(dir))
+        .collect()
+}
+
+fn candidates(root: &Path) -> impl Iterator<Item = PathBuf> {
     let own = match std::env::var_os("CARGO_TARGET_DIR") {
         Some(dir) if !dir.is_empty() => root.join(dir),
         _ => root.join("target"),
     };
-    [own, root.join("native").join("target")]
-        .into_iter()
-        .filter(|dir| dir.join(CARGO_TAG).is_file())
-        .collect()
+    [own, root.join("native").join("target")].into_iter()
+}
+
+fn is_cargos(dir: &Path) -> bool {
+    CARGO_MARKS.iter().any(|mark| dir.join(mark).is_file())
 }
 
 /// Record the variants one line of `cargo build --message-format=json` names:
@@ -139,6 +157,10 @@ pub fn sweep(root: &Path, keep: Duration, live: &HashSet<String>, remove: bool) 
         "removedBytes": removed.bytes,
         "removedDirectories": removed.directories,
         "directories": directories,
+        "unrecognized": unrecognized_dirs(root)
+            .iter()
+            .map(|dir| display(root, dir))
+            .collect::<Vec<_>>(),
     });
     if remove {
         let path = root.join(REPORT_PATH);

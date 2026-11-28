@@ -187,6 +187,31 @@ fn a_directory_cargo_did_not_mark_is_left_alone() {
     assert!(exists(&root, "debug/build/app/00000000000000aa"));
     assert_eq!(report["bytes"], 0, "{report}");
     assert_eq!(report["directories"], json!([]), "{report}");
+    assert_eq!(report["unrecognized"], json!(["target"]), "{report}");
+    let _ = fs::remove_dir_all(root);
+}
+
+/// Cargo writes `CACHEDIR.TAG` once, when it creates `target/`, and rewrites
+/// `.rustc_info.json` on every build: a directory whose tag was removed by
+/// hand is still cargo's.
+#[test]
+fn a_directory_cargo_still_builds_into_is_swept_without_its_tag() {
+    let root = project("untagged");
+    file(
+        &root,
+        "debug/build/app/00000000000000aa/out/libapp.rlib",
+        100,
+        OLD,
+    );
+    fs::remove_file(root.join("target").join(CARGO_TAG)).unwrap();
+    fs::write(root.join("target").join(RUSTC_INFO), "{}").unwrap();
+
+    let report = sweep(&root, KEEP, &HashSet::new(), true);
+
+    assert!(!exists(&root, "debug/build/app/00000000000000aa"));
+    assert_eq!(report["removedBytes"], 100, "{report}");
+    assert_eq!(report["directories"][0]["path"], "target", "{report}");
+    assert_eq!(report["unrecognized"], json!([]), "{report}");
     let _ = fs::remove_dir_all(root);
 }
 

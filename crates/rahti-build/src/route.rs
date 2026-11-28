@@ -95,10 +95,11 @@ pub fn component_id(kind: Kind, relative: &str) -> String {
         Kind::Page => "page",
         Kind::Layout => "layout",
         Kind::Error => "error",
-        Kind::Loading => "loading",
         // Underscored: `not-found` is not a legal JavaScript identifier.
         Kind::NotFound => "not_found",
-        Kind::Route => "route",
+        Kind::Route | Kind::Loading => {
+            unreachable!("`html!` stamps no block for a `route.rs` or a `loading.rs`")
+        }
     };
     format!("{prefix}_{:08x}", fnv1a32(relative))
 }

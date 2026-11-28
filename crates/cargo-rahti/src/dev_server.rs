@@ -426,6 +426,9 @@ pub(crate) fn describe_scripts(scripts: &Value) -> String {
 
 /// What a sweep did, in the one line `restart` and `clean` end with.
 pub(crate) fn describe_sweep(swept: &Value) -> String {
+    if let Some(none) = describe_no_build_dir(swept) {
+        return none;
+    }
     let size = |key: &str| build_output::human(swept[key].as_u64().unwrap_or(0));
     let mut out = format!("Build output: {}", size("bytes"));
     if swept["removedDirectories"].as_u64().unwrap_or(0) > 0 {
@@ -450,6 +453,30 @@ pub(crate) fn describe_sweep(swept: &Value) -> String {
     out
 }
 
+/// What a sweep that found no build directory of cargo's says instead of a
+/// size: an unmarked `target/` is named, never measured as `0 B`.
+pub(crate) fn describe_no_build_dir(swept: &Value) -> Option<String> {
+    if !swept["directories"].as_array().is_some_and(Vec::is_empty) {
+        return None;
+    }
+    let unrecognized: Vec<&str> = swept["unrecognized"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    Some(if unrecognized.is_empty() {
+        "Build output: no cargo build directory here yet.".to_string()
+    } else {
+        format!(
+            "Build output: not measured. {} carries neither CACHEDIR.TAG nor .rustc_info.json, \
+             so it is not taken for cargo's and nothing in it is swept. The next `cargo build` \
+             writes .rustc_info.json.",
+            unrecognized.join(" and ")
+        )
+    })
+}
+
 const LARGE_ADVICE: &str = " That is large: `cargo rahti clean --all` removes all of it, and \
                             the next build is a full one.";
 
@@ -457,6 +484,9 @@ const LARGE_ADVICE: &str = " That is large: `cargo rahti clean --all` removes al
 pub(crate) fn describe_build_output(output: &Value) -> String {
     match output["status"].as_str() {
         Some("measured") => {
+            if let Some(none) = describe_no_build_dir(output) {
+                return none + "\n";
+            }
             let size = |key: &str| build_output::human(output[key].as_u64().unwrap_or(0));
             let mut out = format!("Build output: {} at the last sweep", size("bytes"));
             if output["removedBytes"].as_u64().unwrap_or(0) > 0 {

@@ -315,6 +315,20 @@ fn a_value_cannot_open_a_pulsepoint_expression() {
     assert_eq!(Html::escape("{x}").as_str(), "&#123;x&#125;");
 }
 
+/// A `char` is a value like any other: one character of stored text can be
+/// the `<`, the quote or the brace.
+#[test]
+fn a_character_is_escaped_like_a_string() {
+    for special in ['<', '>', '&', '"', '\'', '{', '}'] {
+        assert_eq!(text(&special), text(&special.to_string()), "{special}");
+        assert_eq!(attr(&special), attr(&special.to_string()), "{special}");
+    }
+    assert_eq!(text(&'<'), "&lt;");
+    assert_eq!(attr(&'"'), "&quot;");
+    assert_eq!(text(&'{'), "&#123;");
+    assert_eq!(text(&'a'), "a");
+}
+
 /// `Html::from_raw` is the trust boundary: markup built through it keeps its
 /// braces live, the way an authored `{…}` binding does.
 #[test]

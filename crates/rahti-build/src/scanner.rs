@@ -172,9 +172,16 @@ pub fn scan(app_dir: &Path) -> Scan {
         }
         let module = route::module_name(kind, &dirs, &mut used_modules);
         let relative = file.strip_prefix(&app_prefix).unwrap_or(&file).to_string();
-        let component = (kind != Kind::Route).then(|| {
-            declared_component(&file).unwrap_or_else(|| route::component_id(kind, &relative))
-        });
+        // `html!` stamps a page, a layout, an error boundary and the 404. A
+        // `route.rs` renders no block, and a `loading.rs` is static markup
+        // shipped in every document: it has a name only when it writes one.
+        let component = match kind {
+            Kind::Route => None,
+            Kind::Loading => declared_component(&file),
+            _ => Some(
+                declared_component(&file).unwrap_or_else(|| route::component_id(kind, &relative)),
+            ),
+        };
         // `app/layout.rs` has nothing above it, so it is a document root
         // whether or not it says so.
         let root = kind == Kind::Layout && (dirs.is_empty() || declares_root(&file));
@@ -199,6 +206,16 @@ pub fn scan(app_dir: &Path) -> Scan {
             page_cache,
             root,
         });
+    }
+
+    // A group's outermost layout owns a document without saying so when
+    // there is no `app/layout.rs` above it, and needs its `<slot />` as much.
+    for page in entries.iter().filter(|entry| entry.kind == Kind::Page) {
+        if let Some(layout) = root_layout(page, &entries)
+            && !layout.root
+        {
+            check_root_slot(&layout.file);
+        }
     }
 
     validate(&entries);

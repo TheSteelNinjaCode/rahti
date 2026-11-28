@@ -445,7 +445,9 @@ The attribute stamps a stable component identifier derived from function name
 and source location. That boundary gives each rendered instance its own
 PulsePoint state.
 
-A convention file under `app/` is named the same way, from its path. The one
+A `page.rs`, `layout.rs`, `error.rs` or `not-found.rs` under `app/` is named
+the same way, from its path. A `loading.rs` is static markup shipped in every
+document and is not stamped. The one
 block shaped differently is a document — a root layout, whose single parent
 element is `<html>`. Stamping that element would make the whole document a
 component, so `html!` injects `<template pp-component="...">` around the

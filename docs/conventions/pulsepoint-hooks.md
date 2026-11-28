@@ -160,7 +160,9 @@ different in kind. A subscription that reruns costs a teardown and a setup. A
 controller that reruns undoes the work the user has done since it mounted:
 the cleanup detaches, and the setup reapplies the position the element had
 when it first appeared. A reader who had scrolled is put back where they
-started, and that happens on every render of every ancestor.
+started, and that happens on every render of the component — its own state
+changes, and every ancestor render that hands it a changed prop or changed
+children.
 
 ```rust
 html! {
@@ -327,7 +329,9 @@ function save() {
 ```
 
 `pp.deferredValue(value)` lags one commit, so a responsive input can feed an
-expensive consumer that catches up a frame later.
+expensive consumer that catches up one commit later. That commit follows in
+the same task, before the browser paints: the value lags, rendering does not
+become asynchronous.
 
 `pp.optimistic(confirmed, reducer?)` shows a guess on top of `confirmed`. A
 guess is dropped when `confirmed` changes — the server answered, so its value
@@ -444,8 +448,13 @@ html! {
 - Refs are for imperative access: focus, measurement, media, canvas,
   third-party widgets, resetting a file input. They are not the way to read
   form fields on submit — that is `FormData` (see "Forms" in `pulsepoint.md`).
-- `pp-ref={name}` binds an element to the ref or callback `name` in scope;
-  `pp-ref={(el) => setNode(el)}` binds a callback expression.
+- `pp-ref={name}` binds an element to the ref or callback `name` in scope.
+  A callback ref must keep its identity between renders: declare it once,
+  `const setRef = pp.callback((el) => { … }, []);`, and bind
+  `pp-ref={setRef}`. A ref whose function is new each render — an inline
+  `pp-ref={(el) => …}`, or a plain function the script declares — is called
+  with `null` and then the element on every render, so one that sets state
+  renders forever, with no warning.
 - Refs attach before layout effects and passive effects run, and detach with
   `null` (or the callback's returned cleanup) when the element unmounts.
 - Ref bindings survive re-renders, including re-renders that change nothing.

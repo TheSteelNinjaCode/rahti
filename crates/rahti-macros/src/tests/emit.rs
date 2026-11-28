@@ -786,6 +786,21 @@ fn a_component_binding_on_its_own_root_is_refused() {
     assert!(msg.contains("caller's scope"), "{msg}");
 }
 
+/// A binding that begins with a string is still a binding: only a quoted
+/// value may be JSON data.
+#[test]
+fn a_root_binding_that_starts_with_a_string_is_refused() {
+    for src in [
+        r###"<span class={"badge " + kind}><script>r##"const { kind } = pp.props;"##</script></span>"###,
+        r###"<span title={"Hello " + name}><script>r##"const { name } = pp.props;"##</script></span>"###,
+    ] {
+        let Err(msg) = component_block("badge_12345678", src) else {
+            panic!("a root binding in a component must not compile: {src}");
+        };
+        assert!(msg.contains("caller's scope"), "{msg}");
+    }
+}
+
 /// What is allowed on a component root: handlers, JSON data, runtime-managed
 /// attributes, server values — and any binding on an inner element.
 #[test]

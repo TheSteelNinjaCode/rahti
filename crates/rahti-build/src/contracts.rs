@@ -19,7 +19,8 @@ pub struct Inventory {
     /// `R\tfile\trpc\ttype` for a response and `T\tfile\thead\tbody` for a
     /// declaration it names; `C\tfile\tComponent\tprops` for each component a
     /// file can call, with the props that component reads (see
-    /// [`props_read`]); then, under the file `*`, `G\t*\tpath\ttype` for every
+    /// [`props_read`]) and, after a `;`, the ones a caller has to pass (see
+    /// [`props_required`]); then, under the file `*`, `G\t*\tpath\ttype` for every
     /// struct of the crate a generated module can name, and the `T\t*\t…`
     /// declarations those use.
     pub shapes: String,
@@ -113,12 +114,16 @@ pub fn inventory(
                 continue;
             };
             let props = read_by.entry(declared.clone()).or_insert_with(|| {
-                fs::read_to_string(&declared)
-                    .ok()
-                    .and_then(|source| props_read(&source))
+                let source = fs::read_to_string(&declared).ok()?;
+                // `*`: the component may read any prop.
+                let read = props_read(&source)
                     .map(|props| props.into_iter().collect::<Vec<_>>().join(" "))
+                    .unwrap_or_else(|| "*".to_string());
+                Some(match props_required(&source) {
+                    Some(required) => format!("{read};{}", required.join(" ")),
+                    None => read,
+                })
             });
-            // `*`: the component may read any prop.
             let props = props.as_deref().unwrap_or("*");
             lines.push_str(&format!("C\t{file}\t{name}\t{props}\n"));
         }
@@ -241,6 +246,87 @@ pub(crate) fn props_read(source: &str) -> Option<std::collections::BTreeSet<Stri
     Some(names)
 }
 
+/// The props a caller has to pass the component of one file as `{…}`
+/// bindings: what its `Props` type requires, less what the component writes
+/// on its own root. `None` when that cannot be said for certain.
+///
+/// It is certain for a file with one `#[component]`, one template whose
+/// script declares `Props` as a plain object type, and a root element whose
+/// only spread is the caller's `bindings`: every other way a prop can reach
+/// `pp.props` is then written in that template.
+pub(crate) fn props_required(source: &str) -> Option<Vec<String>> {
+    use rahti_js::template::ClientKind;
+    use std::str::FromStr;
+
+    let file = syn::parse_file(source).ok()?;
+    let components = file
+        .items
+        .iter()
+        .filter(|item| {
+            matches!(item, Item::Fn(function)
+                if function.attrs.iter().any(|attr| attr.path().is_ident("component")))
+        })
+        .count();
+    if components != 1 {
+        return None;
+    }
+
+    let tokens = proc_macro2::TokenStream::from_str(source.trim_start_matches('\u{feff}')).ok()?;
+    let mut templates = Vec::new();
+    crate::markup::find_templates(tokens, &mut templates);
+    let mut declaring = Vec::new();
+    for template in templates {
+        // A template `html!` refuses is the compiler's to report.
+        let Ok(Ok(parsed)) = std::panic::catch_unwind(|| rahti_js::template::parse(template))
+        else {
+            return None;
+        };
+        let props = parsed
+            .client_code
+            .iter()
+            .filter(|code| code.kind == ClientKind::Script && code.block == 0 && !code.foreign)
+            .find_map(|script| crate::template_scripts::props_type(&script.source));
+        if let Some(props) = props {
+            declaring.push((props, parsed.root_element));
+        }
+    }
+    let [(props, Some((written, spreads)))] = declaring.as_slice() else {
+        return None;
+    };
+    if spreads.iter().any(|spread| spread.trim() != "bindings") {
+        return None;
+    }
+    let written: Vec<String> = written.iter().map(|name| camel(name)).collect();
+    let mut required = rahti_js::required_props(props)?;
+    required.retain(|name| !written.contains(name));
+    // A name with a character a line of the shapes file splits on is not one
+    // a tag can be checked for.
+    if required
+        .iter()
+        .any(|name| name.contains(|c: char| c.is_whitespace() || c == ';'))
+    {
+        return None;
+    }
+    Some(required)
+}
+
+/// `user-name` as `pp.props` names it: `userName`.
+fn camel(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let mut upper = false;
+    for c in name.chars() {
+        match c {
+            '-' => upper = true,
+            c if upper => {
+                out.extend(c.to_uppercase());
+                upper = false;
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 fn functions_in<'a>(items: &'a [Item], out: &mut Vec<&'a syn::ItemFn>) {
     for item in items {
         match item {
@@ -361,7 +447,7 @@ fn describe(function: &syn::ItemFn, shapes: &mut Scope) -> Value {
             "schemaStatus": response_status, "typescript": response_type },
         "checks": { "name": "compile-time", "literalKeys": "compile-time",
             "literalValueShapes": "conservative", "dynamicValues": "server",
-            "responseUsage": "compile-time for fields read off `const x = await pp.rpc(…)`" },
+            "responseUsage": "compile-time for fields read off an awaited result, a state that holds one, and a `pp-for` row; typed everywhere by the script check" },
         "call": format!("pp.rpc(\"{}\", {{ … }})", signature.ident),
     })
 }

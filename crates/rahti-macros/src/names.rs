@@ -23,7 +23,7 @@
 //! children read the component they are passed to, so their names are not
 //! looked at.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use rahti_js::Code;
@@ -98,17 +98,26 @@ pub fn unknown_under(sources: &[ClientSource], engine: Option<&str>) -> Vec<Unkn
         return Vec::new();
     }
     let mut found = Vec::new();
-    let mut scripts = sources
-        .iter()
-        .filter(|source| source.kind == ClientKind::Script && !source.foreign);
-    // A binding reads one script's scope; with none it reads the scope of
-    // the block around this one, and with two there is no one scope.
-    let scope: Option<Vec<String>> = match (scripts.next(), scripts.next()) {
-        (Some(script), None) => rahti_js::component_script(&script.source)
-            .ok()
-            .map(|script| script.bindings),
-        _ => None,
-    };
+    // A binding reads the scope of the block it is written in: that block's
+    // one script. A block with a scope and no script source — an empty
+    // `<script>`, or a script-less component `html!` gave one — declares
+    // nothing. A block with no scope of its own reads the block around this
+    // template, which is not written here.
+    let mut scopes: HashMap<usize, Option<Vec<String>>> = HashMap::new();
+    for source in sources.iter().filter(|source| !source.foreign) {
+        scopes.entry(source.block).or_insert_with(|| {
+            let mut scripts = sources.iter().filter(|other| {
+                other.block == source.block && other.kind == ClientKind::Script && !other.foreign
+            });
+            match (scripts.next(), scripts.next()) {
+                (Some(script), None) => rahti_js::component_script(&script.source)
+                    .ok()
+                    .map(|script| script.bindings),
+                (None, _) if source.own_scope => Some(Vec::new()),
+                _ => None,
+            }
+        });
+    }
 
     for (index, source) in sources.iter().enumerate() {
         if source.foreign {
@@ -128,9 +137,16 @@ pub fn unknown_under(sources: &[ClientSource], engine: Option<&str>) -> Vec<Unkn
                 own.iter().map(String::as_str).collect(),
             ),
             ClientKind::Expression | ClientKind::Handler => {
-                let Some(scope) = &scope else {
+                let Some(Some(scope)) = scopes.get(&source.block) else {
                     continue;
                 };
+                // A root attribute is the caller's to evaluate. In a block
+                // with a script that is refused elsewhere or is the page's
+                // own; in one that declares nothing it is simply not this
+                // block's name.
+                if scope.is_empty() && source.on_root && source.kind == ClientKind::Expression {
+                    continue;
+                }
                 let mut known: HashSet<&str> = scope.iter().map(String::as_str).collect();
                 known.insert("pp");
                 // Rows of the loops the code is written in.

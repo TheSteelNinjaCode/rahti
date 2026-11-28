@@ -6,7 +6,7 @@
 //! that is built some other way, with a dry run to see what it would take and
 //! `--all` for the whole directory.
 
-use crate::dev_server::{describe_sweep, project_root, say};
+use crate::dev_server::{describe_no_build_dir, describe_sweep, project_root, say};
 use rahti_build::build_output;
 use std::collections::HashSet;
 use std::process::Command;
@@ -80,8 +80,8 @@ pub fn run(args: &[&str]) -> Result<(), String> {
     }
 
     let swept = build_output::sweep(&root, options.keep, &HashSet::new(), !options.dry_run);
-    if swept["directories"].as_array().is_none_or(Vec::is_empty) {
-        say("No cargo build directory here yet: nothing to clean.");
+    if let Some(none) = describe_no_build_dir(&swept) {
+        say(&format!("{none} Nothing to clean."));
         return Ok(());
     }
     say(&describe_sweep(&swept));

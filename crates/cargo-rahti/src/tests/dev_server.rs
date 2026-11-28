@@ -387,3 +387,28 @@ fn a_sweep_says_what_it_removed_and_what_it_could_not() {
     let quiet = describe_sweep(&json!({ "bytes": 700 * mib, "large": false }));
     assert_eq!(quiet, "Build output: 700.0 MiB.");
 }
+
+#[test]
+fn a_sweep_that_found_no_cargo_directory_says_so_rather_than_0_b() {
+    let unmarked = json!({
+        "status": "measured",
+        "bytes": 0,
+        "directories": [],
+        "unrecognized": ["target"],
+    });
+    let line = describe_sweep(&unmarked);
+    assert!(!line.contains("0 B"), "{line}");
+    assert!(
+        line.contains("target carries neither CACHEDIR.TAG nor .rustc_info.json"),
+        "{line}"
+    );
+    let status = describe_build_output(&unmarked);
+    assert!(
+        status.starts_with("Build output: not measured."),
+        "{status}"
+    );
+    assert!(status.ends_with('\n'), "{status}");
+
+    let none = describe_sweep(&json!({ "bytes": 0, "directories": [], "unrecognized": [] }));
+    assert_eq!(none, "Build output: no cargo build directory here yet.");
+}
