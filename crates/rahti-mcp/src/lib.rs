@@ -92,7 +92,7 @@ impl RahtiMcp {
     }
 
     #[tool(
-        description = "Is the dev server running the current source? Answers running, url, stale, changedFiles, the browser report, job health and recent job failures, and what to do next. Run `cargo rahti restart` when stale"
+        description = "Is the dev server running the current source? Answers running, url, stale, changedFiles, the browser report, job health and recent job failures, the size of cargo's build output as last measured, and what to do next. Run `cargo rahti restart` when stale"
     )]
     fn server_status(&self) -> Result<Json<Value>, ErrorData> {
         Ok(Json(self.project.server_status()))

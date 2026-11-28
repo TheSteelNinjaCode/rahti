@@ -515,6 +515,67 @@ Never force-kill a dev server or start a second one for fresh code. A forced
 kill skips job drain, and a second server answers on another port while the open
 tab still shows the first.
 
+### Build output
+
+Cargo keeps every configuration of every crate it has compiled, each in a
+directory of its own under `target/`, and removes none. A changed dependency,
+a new framework version, or a different command — `build`, `check`, `test`,
+the editor's own build in `target/rust-analyzer` — gives the same crate a new
+directory and leaves the last one behind, and nothing reads that one again. A
+project worked on every day grows by gigabytes a week with no upper bound:
+hundreds of gibibytes in one `target/` is the ordinary result of months of
+work, not a fault in the project.
+
+Restart therefore ends with a sweep and says what it did:
+
+```text
+[rahti] Build output: 6.4 GiB after removing 2.1 GiB in 212 build directories nothing had written for 3 days.
+```
+
+The sweep removes a build variant, `target/<profile>/build/<package>/<hash>/`,
+or an incremental cache, `target/<profile>/incremental/<crate>-<hash>/`, when
+no file in it was written for three days. It covers `target/`, the editor's
+`target/rust-analyzer`, and a native shell's `native/target/`. It never
+removes a variant the build that just ran used, however old, and nothing
+outside those two layouts: executables, `doc/` and any file you put there
+stay. Removing a variant is safe because cargo rebuilds one it does not find;
+a variant another command still used costs that command one recompile.
+
+```text
+cargo rahti clean                   the same sweep, on request
+cargo rahti clean --dry-run         measure and report; remove nothing
+cargo rahti clean --older-than 0    every variant, whatever its age
+cargo rahti clean --all             cargo's own `cargo clean`: all of target/
+```
+
+`--older-than <days>` sets how many days of builds to keep and defaults to 3.
+`--all` removes the project's `target/` whole and leaves `native/target/` to
+the sweep. The running server keeps running, because it runs its copy under
+`.rahti/dev-server/`, and the next build is a full one. Copy an installer or
+a package you want to keep out of the build directory first.
+
+The last sweep is kept in `.rahti/build-output.json`. `cargo rahti status`
+prints it as a `Build output:` line, and `status --json` and MCP
+`server_status` return it as `buildOutput`: `bytes`, `files`, `removedBytes`,
+`staleBytes`, `large`, `measuredAtMs`, and one entry per build directory.
+Neither measures anything; they read what the last restart or clean recorded,
+and say `unmeasured` before the first. `large` is set from 50 GiB up, and the
+line then names `cargo rahti clean --all`.
+
+For a coding agent:
+
+- A full disk in a Rust project is the build directories first. Run
+  `cargo rahti clean --dry-run` and report its number before proposing
+  anything else.
+- Reclaim space with `cargo rahti clean`. Never delete `target/` with a shell
+  command: a file an editor or a server holds fails the delete halfway.
+- `cargo rahti clean --all` and `cargo clean` cost a full rebuild and repair
+  no compile error. Run one when the report says `large` or when asked, and
+  say that the next build is a full one.
+- A build directory moved with `CARGO_TARGET_DIR` is swept. One moved with
+  `build.target-dir` in `.cargo/config.toml` is not seen; sweep that project
+  with `CARGO_TARGET_DIR` set to the same path.
+
 ## Scaffold CLI
 
 ### Formatting authored markup
@@ -571,6 +632,7 @@ cargo rahti fmt [--check] [path...]
 cargo rahti restart [--timeout <seconds>]
 cargo rahti stop [--timeout <seconds>]
 cargo rahti status [--json]
+cargo rahti clean [-n|--dry-run] [--older-than <days>] [--all]
 cargo rahti generate job <name> [--params name:Type,...]
 cargo rahti generate job-store
 cargo rahti native <command> [options]
@@ -800,6 +862,9 @@ What the lint does not report, and why:
   shapes name. See `rpc-and-uploads.md` for the agent workflow.
 - `.rahti/rpc-shapes.tsv` - generated beside the manifest: each rpc's response
   shape, as `html!` reads it to check what a script reads off a result.
+- `.rahti/contracts.d.ts` - generated beside the manifest: every `#[rpc]` and
+  `#[socket]` as TypeScript declarations, for a type checker and an editor.
+  See "Typed Contracts" in `rpc-and-uploads.md`.
 - `public/css/styles.css` - generated/copied but intentionally checked in.
 
 Run a Cargo build after changing route/component/configuration inputs and

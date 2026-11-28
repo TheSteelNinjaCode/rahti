@@ -16,6 +16,9 @@ rust-version.workspace = true
 serde_json = "1"
 fluent-syntax = "0.12"
 unic-langid = "0.9"
-syn = { version = "3", features = ["full"] }
+syn = { version = "3", features = ["full", "visit"] }
 quote = "1"
 proc-macro2 = { version = "1", features = ["span-locations"] }
+# The template grammar `html!` reads, so the script check reads a template's
+# markup exactly as the macro does.
+rahti-js.workspace = true

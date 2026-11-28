@@ -160,6 +160,64 @@ impl<'a> Scope<'a> {
         Shape { typescript, status }
     }
 
+    /// The shape of what a call to the function at `path` leaves in a
+    /// binding: `let rows = projects::list().await?;`.
+    ///
+    /// `None` unless the function is one of this crate's, found by its path
+    /// from this scope's file, takes no type parameters, and declares a
+    /// return type the written `.await` and `?`s account for: an `async fn`
+    /// that is awaited and no other, and one `Result` or `Option` per `?`.
+    pub fn call_shape(&mut self, path: &syn::Path, awaited: bool, tried: usize) -> Option<Shape> {
+        let segments: Vec<String> = path
+            .segments
+            .iter()
+            .map(|segment| segment.ident.to_string())
+            .collect();
+        let home = self.home.clone();
+        self.functions = true;
+        let located = self.locate(&home, &segments, 0);
+        self.functions = false;
+        let Located::Item(module, item) = located else {
+            return None;
+        };
+        let Item::Fn(function) = *item else {
+            return None;
+        };
+        let signature = &function.sig;
+        if !signature.generics.params.is_empty() || signature.asyncness.is_some() != awaited {
+            return None;
+        }
+        let syn::ReturnType::Type(_, returned) = &signature.output else {
+            return None;
+        };
+        let mut ty: &Type = returned;
+        for _ in 0..tried {
+            let Type::Path(wrapper) = ty else {
+                return None;
+            };
+            let last = wrapper.path.segments.last()?;
+            if last.ident != "Result" && last.ident != "Option" {
+                return None;
+            }
+            let PathArguments::AngleBracketed(arguments) = &last.arguments else {
+                return None;
+            };
+            ty = arguments.args.iter().find_map(|argument| match argument {
+                GenericArgument::Type(ty) => Some(ty),
+                _ => None,
+            })?;
+        }
+        // An `impl Trait` or a borrowed trait object says nothing of the JSON.
+        let (typescript, complete) = self.of(&module, ty, Direction::Send, &[], 0);
+        let status = match (typescript == "unknown", complete) {
+            (true, true) => Status::Dynamic,
+            (true, false) => Status::Unresolved,
+            (false, true) => Status::Resolved,
+            (false, false) => Status::Partial,
+        };
+        Some(Shape { typescript, status })
+    }
+
     fn of(
         &mut self,
         at: &Module,

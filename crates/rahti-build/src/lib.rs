@@ -9,6 +9,8 @@
 //! resolved against the working directory cargo hands a build script, which
 //! is the root of the crate being built.
 
+pub mod build_output;
+mod client_types;
 mod codegen;
 mod components;
 mod contracts;
@@ -17,11 +19,14 @@ mod db;
 pub mod dev_server;
 mod i18n;
 mod jobs;
+mod markup;
 mod route;
 mod scanner;
 pub mod script_check;
+mod server_values;
 pub mod sha256;
 mod shapes;
+pub mod template_scripts;
 
 // Tests live in `src/tests/`, one file per module — see `tests/README.md`
 // for why they are declared from here rather than compiled on their own.
@@ -194,6 +199,8 @@ const MANIFEST_PATH: &str = ".rahti/manifest.json";
 /// What `html!` checks a read of an rpc's result against. Written before the
 /// crate compiles, which is when its macros run.
 const RPC_SHAPES_PATH: &str = ".rahti/rpc-shapes.tsv";
+/// The same contracts as TypeScript declarations, for a type checker.
+const CLIENT_TYPES_PATH: &str = ".rahti/contracts.d.ts";
 /// The standalone CLI release used when `[css] version` says nothing.
 const DEFAULT_TAILWIND: &str = "4.3.3";
 
@@ -310,6 +317,15 @@ pub fn run() {
     });
     write_if_changed(MANIFEST_PATH, &manifest);
     write_if_changed(RPC_SHAPES_PATH, &contracts.shapes);
+    write_if_changed(
+        CLIENT_TYPES_PATH,
+        &client_types::render(
+            &contracts.contracts,
+            &contracts.types,
+            &sockets,
+            config.css.engine == Engine::Tailwind,
+        ),
+    );
 }
 
 fn check_reserved_routes(entries: &[scanner::Entry], mcp: bool) {

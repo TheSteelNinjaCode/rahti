@@ -6,12 +6,19 @@
 //! browser, so it never reaches `.rahti/dev.log` either. An agent that works
 //! from `cargo rahti restart` and `status` would never see one.
 //!
+//! A template's `<script>` is checked with them. Each is written to
+//! `.rahti/check/` as the function the runtime runs it as (see
+//! `template_scripts`), `jsconfig.json` includes that directory, and an error
+//! found there is reported on the Rust file, line and column it was written
+//! at.
+//!
 //! This runs the TypeScript compiler the way an editor does and keeps what it
 //! said in `.rahti/script-check.json`, so `cargo rahti restart`, `status` and
 //! the MCP `server_status` tool all report the same errors. TypeScript is the
 //! project's own `node_modules/.bin/tsc` when there is one, otherwise a `tsc`
-//! on `PATH`; it is never downloaded. Without it the check is skipped, and
-//! the report says how to install it.
+//! on `PATH`; it is never downloaded. Without it the check fails, saying how
+//! to install it: a project with a `jsconfig.json` asked for its scripts to
+//! be checked, and "skipped" would read as nothing being wrong.
 
 use serde_json::{Value, json};
 use std::fs;
@@ -23,13 +30,16 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub const RECORD_PATH: &str = ".rahti/script-check.json";
 /// The TypeScript project the scaffold writes.
 pub const CONFIG_PATH: &str = "jsconfig.json";
-/// More than this many errors are counted, not listed.
-const MAX_LISTED: usize = 50;
+/// The server contracts the build declares, which a script is checked against.
+pub const CONTRACTS_PATH: &str = ".rahti/contracts.d.ts";
 const SCRIPT_EXTENSIONS: &[&str] = &["js", "mjs", "cjs", "ts", "mts", "cts"];
 
-const INSTALL_HINT: &str = "TypeScript is not installed, so the scripts in public/js were not \
-     type-checked. Install it with `npm install --global typescript`, or `npm install \
-     --save-dev typescript` in the project.";
+const INSTALL_HINT: &str = "TypeScript is not installed, so the scripts in templates and in \
+     public/js cannot be type-checked. Install it with `npm install --global typescript`, or \
+     `npm install --save-dev typescript` in the project, then run `cargo rahti status`.";
+
+/// What `jsconfig.json` has to include for a template's script to be checked.
+const TEMPLATES_INCLUDE: &str = ".rahti/check/*.js";
 
 /// Check the scripts now, record the result, and return it.
 pub fn run(root: &Path) -> Value {
@@ -72,7 +82,9 @@ pub fn needs_run(root: &Path) -> bool {
         return false;
     }
     let report = report(root);
-    report["status"] == "skipped" || report["stale"] == true
+    // A check with no compiler is run again: one may have been installed
+    // since, and looking for it is cheap.
+    report["status"] == "skipped" || report["tool"].is_null() || report["stale"] == true
 }
 
 fn check(root: &Path) -> Value {
@@ -82,16 +94,21 @@ fn check(root: &Path) -> Value {
         ));
     }
     let Some(tsc) = find_tsc(root) else {
-        return skipped(INSTALL_HINT.to_string());
+        return unchecked(INSTALL_HINT.to_string());
     };
     let checked_at = now_ms();
+    let scripts = crate::template_scripts::write(root);
+    // A `jsconfig.json` that does not take the directory in leaves every
+    // template unchecked, and a clean result would say otherwise.
+    let included = fs::read_to_string(root.join(CONFIG_PATH))
+        .is_ok_and(|config| config.contains(TEMPLATES_INCLUDE));
     let output = Command::new(&tsc)
         .args(["-p", CONFIG_PATH, "--pretty", "false", "--noEmit"])
         .current_dir(root)
         .output();
     let output = match output {
         Ok(output) => output,
-        Err(error) => return skipped(format!("cannot run {}: {error}", tsc.display())),
+        Err(error) => return unchecked(format!("cannot run {}: {error}", tsc.display())),
     };
     let text = format!(
         "{}{}",
@@ -99,6 +116,9 @@ fn check(root: &Path) -> Value {
         String::from_utf8_lossy(&output.stderr)
     );
     let mut errors = parse(&text);
+    for error in &mut errors {
+        locate(error, &scripts);
+    }
     if !output.status.success() && errors.is_empty() {
         // Something tsc could not place in a file: a broken config, a crash.
         let message = text.lines().take(10).collect::<Vec<_>>().join("\n");
@@ -114,14 +134,80 @@ fn check(root: &Path) -> Value {
             },
         }));
     }
+    if !included && !scripts.is_empty() {
+        errors.push(json!({
+            "file": CONFIG_PATH,
+            "line": 0,
+            "column": 0,
+            "code": "",
+            "message": format!(
+                "the {} `<script>`s in this project's templates were not type-checked: add \
+                 \"{TEMPLATES_INCLUDE}\" to `include`",
+                scripts.len()
+            ),
+        }));
+    }
+    // Every error is listed: an agent that is shown the first fifty fixes
+    // fifty and is told about the next fifty.
     let count = errors.len();
-    errors.truncate(MAX_LISTED);
     json!({
         "status": if count == 0 { "passed" } else { "failed" },
         "checkedAtMs": checked_at,
         "tool": tsc.strip_prefix(root).unwrap_or(&tsc).to_string_lossy().replace('\\', "/"),
+        "templateScripts": scripts.len(),
+        "markupBindings": scripts.iter().map(|script| script.markup).sum::<usize>(),
+        // Components that declare a `Props` type, and the props handed to
+        // their tags that were checked against it.
+        "componentProps": {
+            "declared": scripts.iter().filter(|script| script.declares_props).count(),
+            "checked": scripts.iter().map(|script| script.checked_props).sum::<usize>(),
+        },
+        // A server value the source does not plainly type is `any`: the
+        // count says how much of the scripts' input the check could follow.
+        "serverValues": {
+            "typed": scripts.iter().map(|script| script.typed_values).sum::<usize>(),
+            "open": scripts.iter().map(|script| script.open_values).sum::<usize>(),
+        },
         "errorCount": count,
         "errors": errors,
+    })
+}
+
+/// An error in a file written for a template's script is an error in the
+/// template: its place becomes the Rust file, line and column.
+fn locate(error: &mut Value, scripts: &[crate::template_scripts::Script]) {
+    let Some(script) = scripts
+        .iter()
+        .find(|script| error["file"] == script.generated.as_str())
+    else {
+        return;
+    };
+    let (line, column) = script.source_position(
+        error["line"].as_u64().unwrap_or(0),
+        error["column"].as_u64().unwrap_or(0),
+    );
+    error["checked"] = json!(script.generated);
+    error["file"] = json!(script.file);
+    error["line"] = json!(line);
+    error["column"] = json!(column);
+}
+
+/// The scripts could not be checked at all, which is a failure: a project
+/// with a `jsconfig.json` asked for the check, and a result that only said
+/// "skipped" would read as nothing being wrong.
+fn unchecked(reason: String) -> Value {
+    json!({
+        "status": "failed",
+        "checkedAtMs": now_ms(),
+        "tool": Value::Null,
+        "errorCount": 1,
+        "errors": [{
+            "file": CONFIG_PATH,
+            "line": 0,
+            "column": 0,
+            "code": "",
+            "message": reason,
+        }],
     })
 }
 
@@ -143,8 +229,23 @@ fn with_staleness(root: &Path, mut result: Value) -> Value {
     let checked_at = result["checkedAtMs"].as_u64().unwrap_or(0);
     let stale = newest_script_ms(root).is_some_and(|newest| newest > checked_at);
     result["stale"] = json!(stale);
+    let in_template = result["errors"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|error| {
+            error["file"]
+                .as_str()
+                .is_some_and(|file| file.ends_with(".rs"))
+        });
     result["next"] = json!(match (result["status"].as_str(), stale) {
+        (Some("failed"), _) if result["tool"].is_null() =>
+            "The scripts were not type-checked. Install TypeScript, then run `cargo rahti status`.",
         (_, true) => "A script changed after this check. Run `cargo rahti status` to check again.",
+        (Some("failed"), false) if in_template =>
+            "Fix these type errors. One in a `.rs` file is in that template's `<script>`: run \
+             `cargo rahti restart` after fixing it. One in public/js needs no restart: \
+             `cargo rahti status` checks again.",
         (Some("failed"), false) =>
             "Fix these type errors. public/js is served live, so no restart is needed: \
              `cargo rahti status` checks again.",
@@ -217,15 +318,18 @@ pub fn find_tsc(root: &Path) -> Option<PathBuf> {
         .find(|candidate| candidate.is_file())
 }
 
-/// The newest modification among `jsconfig.json` and the scripts under the
-/// public directory.
+/// The newest modification among `jsconfig.json`, the generated contract
+/// declarations, the scripts under the public directory, and the Rust files
+/// a template's script is written in.
 fn newest_script_ms(root: &Path) -> Option<u64> {
-    let mut newest = modified_ms(&root.join(CONFIG_PATH));
-    walk(&root.join(public_dir(root)), &mut newest);
+    let mut newest =
+        modified_ms(&root.join(CONFIG_PATH)).max(modified_ms(&root.join(CONTRACTS_PATH)));
+    walk(&root.join(public_dir(root)), SCRIPT_EXTENSIONS, &mut newest);
+    walk(&root.join("src"), &["rs"], &mut newest);
     newest
 }
 
-fn public_dir(root: &Path) -> String {
+pub(crate) fn public_dir(root: &Path) -> String {
     fs::read_to_string(root.join("rahti.config.json"))
         .ok()
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
@@ -233,18 +337,18 @@ fn public_dir(root: &Path) -> String {
         .unwrap_or_else(|| "public".to_string())
 }
 
-fn walk(dir: &Path, newest: &mut Option<u64>) {
+fn walk(dir: &Path, extensions: &[&str], newest: &mut Option<u64>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
-            walk(&path, newest);
+            walk(&path, extensions, newest);
         } else if path
             .extension()
             .and_then(|extension| extension.to_str())
-            .is_some_and(|extension| SCRIPT_EXTENSIONS.contains(&extension))
+            .is_some_and(|extension| extensions.contains(&extension))
             && let Some(modified) = modified_ms(&path)
         {
             *newest = Some(newest.map_or(modified, |known| known.max(modified)));

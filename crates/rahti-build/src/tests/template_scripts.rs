@@ -1,0 +1,427 @@
+use super::*;
+
+fn project(name: &str) -> PathBuf {
+    let root = std::env::temp_dir().join(format!(
+        "rahti-template-scripts-{name}-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.join("src/app")).unwrap();
+    root
+}
+
+/// The text at a 1-based line and column of `source`, to the end of the line.
+fn at(source: &str, line: u64, column: u64) -> String {
+    source
+        .lines()
+        .nth(line as usize - 1)
+        .unwrap()
+        .chars()
+        .skip(column as usize - 1)
+        .collect()
+}
+
+/// The 1-based line and column of the first `needle` in `text`.
+fn find(text: &str, needle: &str) -> (u64, u64) {
+    let (row, line) = text
+        .lines()
+        .enumerate()
+        .find(|(_, line)| line.contains(needle))
+        .unwrap_or_else(|| panic!("`{needle}` is not in:\n{text}"));
+    let column = line[..line.find(needle).unwrap()].chars().count();
+    (row as u64 + 1, column as u64 + 1)
+}
+
+const PAGE: &str = r###"use rahti::prelude::*;
+
+pub async fn page() -> Html {
+    let rows = load().await;
+    html! {
+        <section>
+            <p>{rows.length}</p>
+            <script>r##"const [rows, setRows] = pp.state(@{Json(&rows)});
+                const label = @{title} + rows.lenght;
+                const config = @{Json(&Config {
+                    limit: 10,
+                    open: true,
+                })}; const after = config.limti;
+                const literal = "@@{not a slot}" + rows.nmae;
+                async function reload() {
+                    setRows(await pp.rpc("list", {}));
+                }
+            "##</script>
+        </section>
+    }
+}
+"###;
+
+#[test]
+fn a_script_is_written_as_the_function_the_runtime_runs() {
+    let root = project("written");
+    fs::write(root.join("src/app/page.rs"), PAGE).unwrap();
+    let scripts = write(&root);
+    assert_eq!(scripts.len(), 1);
+    let script = &scripts[0];
+    assert_eq!(script.file, "src/app/page.rs");
+    assert_eq!(script.generated, ".rahti/check/src_app_page_rs.0.js");
+    assert_eq!(
+        fs::read_to_string(root.join(&script.generated)).unwrap(),
+        script.text
+    );
+    assert!(script.text.starts_with(
+        "// @ts-check\n/** @param {PulsePoint.ComponentRuntime} pp @param {any[]} __s */ \
+         export function __script(pp, __s) {const [rows, setRows] = pp.state((__s[0]));\n"
+    ));
+    assert!(
+        script
+            .text
+            .contains("const label = (__s[1]) + rows.lenght;\n")
+    );
+    // A server value over several lines leaves its line breaks behind.
+    assert!(
+        script
+            .text
+            .contains("const config = (__s[2])\n\n\n; const after = config.limti;\n")
+    );
+    assert!(
+        script
+            .text
+            .contains("const literal = \"@{not a slot}\" + rows.nmae;\n")
+    );
+    assert!(script.text.ends_with("\n}\n"));
+}
+
+#[test]
+fn the_runtime_is_typed_with_the_files_contracts_once_they_exist() {
+    let root = project("contracts");
+    fs::write(root.join("src/app/page.rs"), PAGE).unwrap();
+    fs::create_dir_all(root.join(".rahti")).unwrap();
+    fs::write(
+        root.join(crate::script_check::CONTRACTS_PATH),
+        "declare namespace Rahti {}\n",
+    )
+    .unwrap();
+    let script = &collect(&root)[0];
+    assert!(script.text.contains(
+        "{PulsePoint.ComponentRuntime<Record<string, any>, Rahti.RpcsOf<\"src/app/page.rs\">, \
+         Rahti.Sockets>} pp"
+    ));
+}
+
+#[test]
+fn a_position_in_the_written_file_is_the_position_the_author_wrote() {
+    let root = project("positions");
+    fs::write(root.join("src/app/page.rs"), PAGE).unwrap();
+    let script = &collect(&root)[0];
+    for needle in [
+        // On the script's first line, after the function's own header.
+        "setRows] = pp.state(",
+        // After a server value on the same line.
+        "rows.lenght",
+        // After a server value that spans lines.
+        "config.limti",
+        // After an escaped `@@{`.
+        "rows.nmae",
+        // On a line no server value touches.
+        "pp.rpc(\"list\"",
+    ] {
+        let (line, column) = find(&script.text, needle);
+        let (source_line, source_column) = script.source_position(line, column);
+        assert!(
+            at(PAGE, source_line, source_column).starts_with(needle),
+            "`{needle}` at {line}:{column} was placed at {source_line}:{source_column}"
+        );
+    }
+}
+
+#[test]
+fn a_position_outside_the_script_is_where_the_script_starts() {
+    let root = project("outside");
+    fs::write(root.join("src/app/page.rs"), PAGE).unwrap();
+    let script = &collect(&root)[0];
+    let start = find(PAGE, "r##\"const [rows");
+    // The function's own header, and the brace that closes it.
+    assert_eq!(script.source_position(2, 5), start);
+    assert_eq!(script.source_position(1, 1), start);
+    let last = script.text.lines().count() as u64;
+    assert_eq!(script.source_position(last + 3, 1), start);
+}
+
+#[test]
+fn every_script_of_a_file_is_found_and_tests_are_left_alone() {
+    let root = project("several");
+    fs::write(
+        root.join("src/app/page.rs"),
+        r####"
+macro_rules! panel {
+    () => {
+        html! { <div><script>r##"const inMacro = 1;"##</script></div> }
+    };
+}
+pub fn a() -> Html {
+    html! { <div><script>r##"const first = 1;"##</script></div> }
+}
+pub fn b() -> Html {
+    let inner = html! { <p><script>r###"const nested = "##";"###</script></p> };
+    html! { <div>@{inner}<script>r##"
+        // @ts-nocheck
+        const skipped = 1;
+    "##</script></div> }
+}
+"####,
+    )
+    .unwrap();
+    fs::create_dir_all(root.join("src/tests")).unwrap();
+    fs::write(
+        root.join("src/tests/pages.rs"),
+        r###"fn broken() -> Html { html! { <div><script>r##"const inTest = 1;"##</script></div> } }"###,
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/lib.rs"),
+        "// <script> in a comment is not one\n",
+    )
+    .unwrap();
+
+    let scripts = write(&root);
+    let bodies: Vec<&str> = scripts
+        .iter()
+        .map(|script| script.text.lines().nth(1).unwrap())
+        .collect();
+    assert_eq!(scripts.len(), 3, "{bodies:?}");
+    assert!(bodies[0].ends_with("{const inMacro = 1;"));
+    assert!(bodies[1].ends_with("{const first = 1;"));
+    assert!(bodies[2].ends_with("{const nested = \"##\";"));
+    assert_eq!(scripts[2].generated, ".rahti/check/src_app_page_rs.2.js");
+}
+
+#[test]
+fn a_script_that_is_gone_takes_its_file_with_it() {
+    let root = project("removed");
+    fs::write(root.join("src/app/page.rs"), PAGE).unwrap();
+    let written = root.join(&write(&root)[0].generated);
+    assert!(written.is_file());
+    fs::write(root.join("src/app/page.rs"), "pub fn page() {}\n").unwrap();
+    assert!(write(&root).is_empty());
+    assert!(!written.exists());
+}
+
+const TYPED_PAGE: &str = "#[derive(Serialize)]\npub struct Row { pub id: i32, pub label: Option<String> }\n\npub fn page(rows: Vec<Row>, title: String) -> Html {\n    html! {\n        <section>\n            <script>r##\"\n                const rows = @{Json(&rows)};\n                const title = @{title} + rows[0].lable;\n                const size = @{rows.len()};\n            \"##</script>\n        </section>\n    }\n}\n";
+
+#[test]
+fn a_server_value_the_function_types_is_typed_in_the_written_file() {
+    let root = project("typed-values");
+    fs::write(root.join("src/lib.rs"), "pub mod app { pub mod page; }\n").unwrap();
+    fs::write(root.join("src/app/page.rs"), TYPED_PAGE).unwrap();
+    let script = &collect(&root)[0];
+    assert_eq!((script.typed_values, script.open_values), (2, 1));
+    assert!(script.text.starts_with(
+        "// @ts-check\n/** @typedef {{ id: number; label: string | null }} Row */\n/** @param {"
+    ));
+    assert!(script.text.contains("@param {[Row[], string, any]} __s */"));
+
+    // The lines above the function do not move what is below it.
+    let (line, column) = find(&script.text, "rows[0].lable");
+    let (source_line, source_column) = script.source_position(line, column);
+    assert!(
+        at(TYPED_PAGE, source_line, source_column).starts_with("rows[0].lable"),
+        "placed at {source_line}:{source_column}"
+    );
+}
+
+const MARKUP_PAGE: &str = "pub fn page() -> Html {\n    html! {\n        <section>\n            <p hidden={rows.lenght > 0}>\"Empty\"</p>\n            <template pp-for=\"row in rows\">\n                <button onclick={pick(row.idd)}>{row.name}</button>\n            </template>\n            <script>r##\"\n                const [rows, setRows] = pp.state([]);\n                function pick(id) {}\n            \"##</script>\n        </section>\n    }\n}\n";
+
+#[test]
+fn the_blocks_markup_follows_its_script_and_is_placed_where_it_was_written() {
+    let root = project("markup");
+    fs::write(root.join("src/app/page.rs"), MARKUP_PAGE).unwrap();
+    // Before the first build nothing declares what a handler is called with.
+    assert_eq!(collect(&root)[0].markup, 0);
+
+    fs::create_dir_all(root.join(".rahti")).unwrap();
+    fs::write(
+        root.join(crate::script_check::CONTRACTS_PATH),
+        "declare namespace Rahti {}\n",
+    )
+    .unwrap();
+    let script = &collect(&root)[0];
+    // `hidden`, the `pp-for` collection, the handler and the row's text.
+    assert_eq!(script.markup, 4);
+    assert!(script.text.contains("\nvoid (rows.lenght > 0);\n"));
+    assert!(
+        script
+            .text
+            .contains("\nfor (const row of (rows)) { void (row.name);}\n")
+    );
+    assert!(script.text.ends_with("\n}\n"));
+
+    for (written, source) in [
+        ("void (rows.lenght > 0);", "{rows.lenght > 0}"),
+        ("pick(row.idd)", "{pick(row.idd)}"),
+        ("void (row.name);", "{row.name}"),
+        ("void (rows);", "\"row in rows\""),
+    ] {
+        // An error anywhere on the line is at the binding.
+        let (line, column) = find(&script.text, written);
+        let (source_line, source_column) = script.source_position(line, column + 3);
+        assert!(
+            at(MARKUP_PAGE, source_line, source_column).starts_with(source),
+            "`{written}` was placed at {source_line}:{source_column}"
+        );
+    }
+    // The script's own lines are still its own.
+    let (line, column) = find(&script.text, "function pick");
+    let (source_line, source_column) = script.source_position(line, column);
+    assert!(at(MARKUP_PAGE, source_line, source_column).starts_with("function pick"));
+}
+
+fn props_project(name: &str, picker_script: &str) -> PathBuf {
+    let root = project(name);
+    fs::create_dir_all(root.join("src/components")).unwrap();
+    fs::create_dir_all(root.join(".rahti")).unwrap();
+    fs::write(
+        root.join(crate::script_check::CONTRACTS_PATH),
+        "declare namespace Rahti {}\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/lib.rs"),
+        "pub mod app { pub mod page; }\npub mod components { pub mod picker; }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/components/picker.rs"),
+        format!(
+            "#[component]\npub fn Picker(bindings: Bindings) -> Html {{\n    html! {{\n        <div @{{..bindings}}>\n            <p>{{pp.props.value}}</p>\n            <script>r##\"{picker_script}\"##</script>\n        </div>\n    }}\n}}\n"
+        ),
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/app/page.rs"),
+        "use crate::components::picker::Picker;\n\npub fn page() -> Html {\n    html! {\n        <section>\n            <template pp-for=\"row in rows\">\n                <Picker value={row.id} online-now={busy} onclick={pick(row)} />\n            </template>\n            <script>r##\"\n                const [rows, setRows] = pp.state([]);\n                const [busy, setBusy] = pp.state(false);\n                function pick(row) {}\n            \"##</script>\n        </section>\n    }\n}\n",
+    )
+    .unwrap();
+    root
+}
+
+#[test]
+fn a_component_that_declares_its_props_types_itself_and_its_callers() {
+    let root = props_project(
+        "props",
+        "\n                /**\n                 * @typedef {object} Option\n                 * @property {string} id\n                 */\n                /** @typedef {{ value: string, onlineNow?: boolean }} Props */\n                const shown = pp.props.value;\n            ",
+    );
+    let scripts = collect(&root);
+    let page = scripts
+        .iter()
+        .find(|s| s.file == "src/app/page.rs")
+        .unwrap();
+    let picker = scripts
+        .iter()
+        .find(|s| s.file == "src/components/picker.rs")
+        .unwrap();
+
+    // The component: its own types are the module's too, and `pp.props` is `Props`.
+    assert!(picker.declares_props);
+    assert!(picker.text.starts_with(
+        "// @ts-check\n/**\n                 * @typedef {object} Option\n                 * @property {string} id\n                 */\n/** @typedef {{ value: string, onlineNow?: boolean }} Props */\n/** @param {PulsePoint.ComponentRuntime<Props, "
+    ));
+    // The lines above the function do not move what is below it.
+    let (line, column) = find(&picker.text, "const shown");
+    let source = fs::read_to_string(root.join("src/components/picker.rs")).unwrap();
+    let (source_line, source_column) = picker.source_position(line, column);
+    assert!(at(&source, source_line, source_column).starts_with("const shown"));
+
+    // The caller: each `{…}` prop is checked against it, in the loop it is
+    // written in, under the name the component reads.
+    assert_eq!(page.checked_props, 2);
+    assert!(page.text.contains(
+        "\nfor (const row of (rows)) { ((/** @param {Rahti.Prop<import(\"./src_components_picker_rs.0.js\").Props, \"value\">} __prop */ (__prop) => {})(row.id));}\n"
+    ));
+    assert!(
+        page.text
+            .contains(", \"onlineNow\">} __prop */ (__prop) => {})(busy));}\n")
+    );
+    // A handler is not a prop the component reads.
+    assert!(!page.text.contains("\"onclick\">"));
+
+    // An error in the check is at the prop.
+    let page_source = fs::read_to_string(root.join("src/app/page.rs")).unwrap();
+    let (line, column) = find(&page.text, "\"onlineNow\">");
+    let (source_line, source_column) = page.source_position(line, column);
+    assert!(at(&page_source, source_line, source_column).starts_with("{busy}"));
+}
+
+#[test]
+fn a_component_that_declares_no_props_is_open() {
+    let root = props_project("props-open", "const shown = pp.props.value;");
+    let scripts = collect(&root);
+    let page = scripts
+        .iter()
+        .find(|s| s.file == "src/app/page.rs")
+        .unwrap();
+    let picker = scripts
+        .iter()
+        .find(|s| s.file == "src/components/picker.rs")
+        .unwrap();
+    assert!(!picker.declares_props);
+    assert!(
+        picker
+            .text
+            .contains("PulsePoint.ComponentRuntime<Record<string, any>, ")
+    );
+    assert_eq!(page.checked_props, 0);
+    assert!(!page.text.contains("__prop"));
+}
+
+#[test]
+fn a_scripts_type_comments_are_read_with_the_names_they_declare() {
+    let found = type_comments(
+        "/** @typedef {{ id: number, tags: { name: string }[] }} Row */\n\
+         /** A plain comment. */\n\
+         /**\n * @typedef {object} Draft\n * @property {string} name\n */\n\
+         /** @callback Pick @param {Row} row */\n\
+         /** @type {Row | null} */",
+    );
+    let names: Vec<&str> = found.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(names, ["Row", "Draft", "Pick"]);
+    assert!(declares_props("/** @typedef {{ value: string }} Props */"));
+    assert!(!declares_props(
+        "/** @typedef {{ value: string }} PropsOfAnother */"
+    ));
+}
+
+#[test]
+fn a_name_a_script_publishes_on_the_window_is_declared_for_the_checker() {
+    let root = project("globals");
+    fs::create_dir_all(root.join("public/js")).unwrap();
+    fs::write(
+        root.join("src/app/page.rs"),
+        "pub fn page() -> Html {\n    html! {\n        <section>\n            <script>r##\"\n                window.toast = { add() {} };\n                globalThis.SharedContext ??= pp.createContext(0);\n                if (window.ready === true) {}\n                const pick = (x) => window.scrollY;\n                mywindow.other = 1;\n            \"##</script>\n        </section>\n    }\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("public/js/store.js"),
+        "globalThis.driveStore = makeStore();\nwindow.typedStore = makeStore();\n",
+    )
+    .unwrap();
+    // A name the project declares itself keeps the type it was given there.
+    fs::write(
+        root.join("public/js/globals.d.ts"),
+        "declare var typedStore: { get(): number };\n",
+    )
+    .unwrap();
+
+    write(&root);
+    let globals = fs::read_to_string(root.join(GLOBALS)).unwrap();
+    let declared: Vec<&str> = globals
+        .lines()
+        .filter_map(|line| line.strip_prefix("/** @type {any} */ "))
+        .collect();
+    assert_eq!(
+        declared,
+        ["var SharedContext;", "var driveStore;", "var toast;"],
+        "{globals}"
+    );
+    // It declares and is never itself checked.
+    assert!(!globals.contains("@ts-check"));
+}

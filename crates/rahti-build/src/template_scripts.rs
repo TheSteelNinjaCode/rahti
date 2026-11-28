@@ -1,0 +1,694 @@
+//! A template's `<script>` as a file a type checker can read.
+//!
+//! A component script is JavaScript inside a Rust string literal, which no
+//! checker opens. This writes each one out as the function the browser
+//! runtime runs it as — `(pp, server) => …` — with the script's text exactly
+//! as written inside it, so a checker reads the same code the page runs:
+//!
+//! ```text
+//! // @ts-check
+//! /** @param {PulsePoint.ComponentRuntime<…>} pp @param {any[]} __s */ export function __script(pp, __s) {
+//!     const [rows, setRows] = pp.state((__s[0]));
+//!     …
+//! }
+//! ```
+//!
+//! `pp` is typed with the contracts of the file the script is written in
+//! (see `client_types`), so `pp.rpc("name", …)` is checked against that
+//! file's `#[rpc]`s and the result carries its response type wherever the
+//! script takes it. Each `@{…}` server value becomes `(__s[i])`, typed where
+//! the Rust around the template says plainly what it is (see
+//! `server_values`) and `any` where it does not.
+//!
+//! The block's markup follows the script inside the same function, one line
+//! for each `{binding}`, handler and `pp-for` collection (see `markup`), so
+//! it is checked against what the script declares.
+//!
+//! A component that declares its props — a JSDoc `@typedef` named `Props` in
+//! its script — has `pp.props` typed with it, and every `{…}` prop a tag of
+//! that component is given, anywhere in the project, is checked against it.
+//!
+//! The text keeps its lines: line *n* of a script is line *n* of the file
+//! written for it, and a `@{…}` that spans lines leaves the same number of
+//! line breaks behind. Only columns move, and [`Script::source_position`]
+//! moves them back, so an error is reported on the `.rs` line and column the
+//! author wrote.
+
+use crate::server_values::Context;
+use crate::shapes::{Scope, Sources};
+use proc_macro2::{TokenStream, TokenTree};
+use std::collections::{BTreeSet, HashMap};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+
+/// Where the files are written, one per script.
+pub const DIR: &str = ".rahti/check";
+
+/// One `<script>` of one template.
+#[derive(Debug)]
+pub struct Script {
+    /// The Rust file it is written in, from the project root.
+    pub file: String,
+    /// The file written for it, from the project root.
+    pub generated: String,
+    /// What that file holds.
+    pub text: String,
+    /// How many of its `@{…}` server values have a type, and how many are
+    /// `any` because the source does not say plainly what they are.
+    pub typed_values: usize,
+    pub open_values: usize,
+    /// How many bindings and handlers of the block's markup were written
+    /// after it.
+    pub markup: usize,
+    /// How many of those are props checked against the `Props` a component
+    /// declares, and whether this script declares its own.
+    pub checked_props: usize,
+    pub declares_props: bool,
+    /// The lines written above the script's own first line.
+    lines_above: usize,
+    /// For each line written for the markup: that line, from 1, and where
+    /// the binding is in `file` — its line from 1 and its column from 0.
+    markup_lines: Vec<(usize, usize, usize)>,
+    /// The line the script's text starts on in `file`, counted from 1.
+    line: usize,
+    /// The column of the string literal's own first character, from 0.
+    column: usize,
+    /// For each line of the script, where the columns of the written file
+    /// stop matching the source: `(written column, source column − written
+    /// column)`, both from 0, in order.
+    shifts: Vec<Vec<(usize, isize)>>,
+}
+
+impl Script {
+    /// Where a position in the written file is in the Rust file: line and
+    /// column, both from 1, as a checker reports them.
+    pub fn source_position(&self, line: u64, column: u64) -> (u64, u64) {
+        let start = (self.line as u64, self.column as u64 + 1);
+        // A binding is one line: an error anywhere in it is at the binding.
+        if let Some((_, source_line, source_column)) = self
+            .markup_lines
+            .iter()
+            .find(|(written, _, _)| *written as u64 == line)
+        {
+            return (*source_line as u64, *source_column as u64 + 1);
+        }
+        let Some(row) = (line as usize).checked_sub(1 + self.lines_above) else {
+            return start;
+        };
+        let Some(shifts) = self.shifts.get(row) else {
+            return start;
+        };
+        let written = column.saturating_sub(1) as usize;
+        let Some((_, shift)) = shifts.iter().rev().find(|(from, _)| *from <= written) else {
+            // Before the script's first character: the function's own header.
+            return start;
+        };
+        let source = (written as isize + shift).max(0) as u64;
+        ((self.line + row) as u64, source + 1)
+    }
+}
+
+/// Every template script under `src/`, written to [`DIR`]. Files a previous
+/// run wrote and this one did not are removed.
+pub fn write(root: &Path) -> Vec<Script> {
+    let scripts = collect(root);
+    let dir = root.join(DIR);
+    if let Ok(entries) = fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().is_some_and(|extension| extension == "js") {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+    if scripts.is_empty() {
+        return scripts;
+    }
+    let _ = fs::create_dir_all(&dir);
+    for script in &scripts {
+        let _ = fs::write(root.join(&script.generated), &script.text);
+    }
+    let _ = fs::write(root.join(GLOBALS), globals_file(root, &scripts));
+    scripts
+}
+
+/// The names the project's own scripts publish on the window, declared for
+/// the checker.
+pub const GLOBALS: &str = ".rahti/check/_globals.js";
+
+/// A script file — not a module — whose `var`s are the window's: one for
+/// each name a template's script or a `public/js` module publishes with
+/// `window.name = …` or `globalThis.name = …`.
+///
+/// A page reads such a name from any block (`window.toast.add(…)`), and a
+/// checker that has only the DOM's own declarations would call every one of
+/// those reads a mistake. Each is declared without a type: what a published
+/// value is cannot be read across scripts, so the name is known and its
+/// members are open. A name one of the project's `.d.ts` files mentions is
+/// left to that file, which says what it is.
+///
+/// The file carries no `// @ts-check`, so it declares and is never itself
+/// reported on: a name the browser already has keeps the browser's type.
+fn globals_file(root: &Path, scripts: &[Script]) -> String {
+    let public = root.join(crate::script_check::public_dir(root));
+    let mut modules = Vec::new();
+    let mut declarations = String::new();
+    public_files(&public, &mut modules);
+    let mut published = BTreeSet::new();
+    for script in scripts {
+        published_names(&script.text, &mut published);
+    }
+    for path in &modules {
+        let Ok(text) = fs::read_to_string(path) else {
+            continue;
+        };
+        match path.extension().and_then(|extension| extension.to_str()) {
+            Some("ts") => declarations.push_str(&text),
+            // A bundle is not the project's own code, and reading megabytes
+            // of it for an assignment is not worth the time.
+            _ if text.len() < 200_000 => published_names(&text, &mut published),
+            _ => {}
+        }
+    }
+    if let Ok(contracts) = fs::read_to_string(root.join(crate::script_check::CONTRACTS_PATH)) {
+        declarations.push_str(&contracts);
+    }
+    let mut out = String::from(
+        "// Generated by the script check: the names this project's scripts publish on\n\
+         // the window. Do not edit; declare a global's type in a .d.ts under public/js.\n",
+    );
+    for name in published {
+        if !mentions(&declarations, &name) {
+            out.push_str(&format!("/** @type {{any}} */ var {name};\n"));
+        }
+    }
+    out
+}
+
+/// The `.js`, `.mjs` and `.d.ts` files under the public directory.
+fn public_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            public_files(&path, out);
+        } else if path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| matches!(extension, "js" | "mjs" | "ts"))
+        {
+            out.push(path);
+        }
+    }
+}
+
+/// Whether `text` uses `name` as a whole word.
+fn mentions(text: &str, name: &str) -> bool {
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$';
+    text.match_indices(name).any(|(at, _)| {
+        !text[..at].chars().next_back().is_some_and(word)
+            && !text[at + name.len()..].starts_with(word)
+    })
+}
+
+/// Every `name` in `window.name = …`, `globalThis.name ??= …` and the like.
+fn published_names(text: &str, out: &mut BTreeSet<String>) {
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$';
+    for owner in ["window.", "globalThis."] {
+        for (at, _) in text.match_indices(owner) {
+            // `app.window.x` and `mywindow.x` are other things.
+            if text[..at]
+                .chars()
+                .next_back()
+                .is_some_and(|c| word(c) || c == '.')
+            {
+                continue;
+            }
+            let rest = &text[at + owner.len()..];
+            let name: String = rest.chars().take_while(|c| word(*c)).collect();
+            if name.is_empty() || name.starts_with(|c: char| c.is_ascii_digit()) {
+                continue;
+            }
+            let after = rest[name.len()..].trim_start();
+            let assigned = ["??=", "||=", "&&="]
+                .iter()
+                .any(|operator| after.starts_with(operator))
+                || (after.starts_with('=') && !after.starts_with("==") && !after.starts_with("=>"));
+            if assigned {
+                out.insert(name);
+            }
+        }
+    }
+}
+
+/// Every template script under `src/`, in file order.
+pub fn collect(root: &Path) -> Vec<Script> {
+    let contracts = fs::read_to_string(root.join(crate::script_check::CONTRACTS_PATH)).ok();
+    let mut files = Vec::new();
+    rust_files(&root.join("src"), &mut files);
+    files.sort();
+    // Every file's scripts first: a tag is checked against the `Props` of a
+    // component that may be declared in a file read later.
+    let mut read = Vec::new();
+    let mut declared: HashMap<(String, String), String> = HashMap::new();
+    for path in files {
+        let Ok(source) = fs::read_to_string(&path) else {
+            continue;
+        };
+        if !source.contains("<script>") {
+            continue;
+        }
+        let file = path
+            .strip_prefix(root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let Ok(tokens) = TokenStream::from_str(source.trim_start_matches('\u{feff}')) else {
+            continue;
+        };
+        let mut found = Vec::new();
+        literals(tokens.clone(), &mut found);
+        let markup = crate::markup::by_script(tokens);
+        let contexts = crate::server_values::contexts(source.trim_start_matches('\u{feff}'));
+        for (index, literal) in found.iter().enumerate() {
+            let function = contexts.get(&(literal.line, literal.column));
+            if let (Some(function), Some(body)) = (function, body_of(&literal.text))
+                && declares_props(&body)
+            {
+                declared.insert(
+                    (normal(&path), function.function.clone()),
+                    format!("./{}.{index}.js", file_stem(&file)),
+                );
+            }
+        }
+        read.push((path, file, found, markup, contexts));
+    }
+
+    let mut sources = Sources::default();
+    let mut scripts = Vec::new();
+    for (path, file, found, markup, contexts) in read {
+        let mut values = Values {
+            markup: &markup,
+            contexts: &contexts,
+            declared: &declared,
+            scope: Scope::new(&mut sources, &path.to_string_lossy()),
+        };
+        for (index, literal) in found.into_iter().enumerate() {
+            let generated = format!("{DIR}/{}.{index}.js", file_stem(&file));
+            if let Some(script) = project(
+                &file,
+                generated,
+                &literal,
+                contracts.as_deref(),
+                &mut values,
+            ) {
+                scripts.push(script);
+            }
+        }
+    }
+    scripts
+}
+
+/// A path as one spelling, so a file found two ways is the same file.
+fn normal(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+/// The text between a raw string literal's quotes; `None` for any other
+/// literal, which `html!` refuses as a script body.
+fn body_of(literal: &str) -> Option<String> {
+    let text = literal.replace("\r\n", "\n");
+    let hashes = text
+        .strip_prefix('r')?
+        .chars()
+        .take_while(|c| *c == '#')
+        .count();
+    let opening = 1 + hashes + 1;
+    if !text[1 + hashes..].starts_with('"') {
+        return None;
+    }
+    text.get(opening..text.len().checked_sub(1 + hashes)?)
+        .map(str::to_string)
+}
+
+/// Each JSDoc comment of a script that declares a type, with the name it
+/// declares: `/** @typedef {{ id: number }} Row */` is `Row`.
+fn type_comments(body: &str) -> Vec<(String, &str)> {
+    let mut found = Vec::new();
+    let mut rest = body;
+    while let Some(start) = rest.find("/**") {
+        let Some(length) = rest[start..].find("*/") else {
+            break;
+        };
+        let comment = &rest[start..start + length + 2];
+        rest = &rest[start + length + 2..];
+        for tag in ["@typedef", "@callback"] {
+            let Some(at) = comment.find(tag) else {
+                continue;
+            };
+            let mut after = comment[at + tag.len()..].trim_start();
+            // `@typedef {type} Name`: the type is in braces, which nest.
+            if after.starts_with('{') {
+                let mut depth = 0;
+                let end = after.char_indices().find_map(|(index, c)| {
+                    match c {
+                        '{' => depth += 1,
+                        '}' => depth -= 1,
+                        _ => {}
+                    }
+                    (depth == 0).then_some(index + 1)
+                });
+                after = after[end.unwrap_or(after.len())..].trim_start();
+            }
+            let name: String = after
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '$')
+                .collect();
+            if !name.is_empty() {
+                found.push((name, comment));
+                break;
+            }
+        }
+    }
+    found
+}
+
+/// Whether a script declares the type of its component's props.
+fn declares_props(body: &str) -> bool {
+    type_comments(body).iter().any(|(name, _)| name == "Props")
+}
+
+/// Rust sources, not the tests beside them: a test writes templates to break.
+fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if path.file_name().is_some_and(|name| name != "tests") {
+                rust_files(&path, out);
+            }
+        } else if path.extension().is_some_and(|extension| extension == "rs") {
+            out.push(path);
+        }
+    }
+}
+
+fn file_stem(file: &str) -> String {
+    file.chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect()
+}
+
+/// A script body as it stands in the source: the literal's text, and where
+/// the literal starts.
+struct Literal {
+    text: String,
+    line: usize,
+    column: usize,
+}
+
+/// Every string literal written directly after a bare `<script>`, at any
+/// depth — inside `html!`, and inside a macro that expands to one.
+fn literals(tokens: TokenStream, out: &mut Vec<Literal>) {
+    let trees: Vec<TokenTree> = tokens.into_iter().collect();
+    for (at, tree) in trees.iter().enumerate() {
+        match tree {
+            TokenTree::Group(group) => literals(group.stream(), out),
+            TokenTree::Literal(literal) if at >= 3 => {
+                let opens = matches!(&trees[at - 3], TokenTree::Punct(p) if p.as_char() == '<')
+                    && matches!(&trees[at - 2], TokenTree::Ident(i) if i == "script")
+                    && matches!(&trees[at - 1], TokenTree::Punct(p) if p.as_char() == '>');
+                if opens {
+                    let start = literal.span().start();
+                    out.push(Literal {
+                        text: literal.to_string(),
+                        line: start.line,
+                        column: start.column,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// What a file's server values are read with.
+struct Values<'a, 'b> {
+    /// The file written for each component that declares its `Props`, by
+    /// the file it is declared in and its name.
+    declared: &'a HashMap<(String, String), String>,
+    markup: &'a HashMap<(usize, usize), Vec<crate::markup::Item>>,
+    contexts: &'a HashMap<(usize, usize), Context>,
+    scope: Scope<'b>,
+}
+
+/// The text of each `@{…}` of a script body, in order.
+fn server_values(body: &str) -> Vec<String> {
+    let characters: Vec<char> = body.chars().collect();
+    let mut found = Vec::new();
+    let mut at = 0;
+    while at < characters.len() {
+        if characters[at..].starts_with(&['@', '@', '{']) {
+            at += 3;
+        } else if characters[at..].starts_with(&['@', '{']) {
+            let end = closing(&characters, at);
+            found.push(characters[at + 2..end.saturating_sub(1)].iter().collect());
+            at = end;
+        } else {
+            at += 1;
+        }
+    }
+    found
+}
+
+/// The index after the `}` that closes the `@{` at `at`.
+fn closing(characters: &[char], at: usize) -> usize {
+    let mut depth = 1;
+    let mut end = at + 2;
+    while end < characters.len() && depth > 0 {
+        match characters[end] {
+            '{' => depth += 1,
+            '}' => depth -= 1,
+            _ => {}
+        }
+        end += 1;
+    }
+    end
+}
+
+/// The file for one script, or `None` for a body that is not a raw string
+/// (which `html!` refuses) or that opts out with `// @ts-nocheck`.
+fn project(
+    file: &str,
+    generated: String,
+    literal: &Literal,
+    contracts: Option<&str>,
+    values: &mut Values,
+) -> Option<Script> {
+    let body = &body_of(&literal.text)?;
+    let opening = literal.text.find('"')? + 1;
+    if body.trim_start().starts_with("// @ts-nocheck") {
+        return None;
+    }
+
+    // A component that declares its props has `pp.props` typed with them.
+    let declared_types = type_comments(body);
+    let props = declared_types.iter().any(|(name, _)| name == "Props");
+    let runtime = match contracts {
+        // Before the first build there are no contracts to name.
+        None => "PulsePoint.ComponentRuntime".to_string(),
+        Some(_) => format!(
+            "PulsePoint.ComponentRuntime<{}, Rahti.RpcsOf<{}>, Rahti.Sockets>",
+            if props {
+                "Props"
+            } else {
+                "Record<string, any>"
+            },
+            serde_json::Value::String(file.to_string())
+        ),
+    };
+    // Each server value's type, where the function around the template says
+    // plainly what the value is.
+    let context = values.contexts.get(&(literal.line, literal.column));
+    let types: Vec<Option<String>> = server_values(body)
+        .iter()
+        .map(|expression| {
+            crate::server_values::slot_type(expression, literal.line, context?, &mut values.scope)
+        })
+        .collect();
+    let typed_values = types.iter().flatten().count();
+    let server = if typed_values == 0 {
+        "any[]".to_string()
+    } else {
+        let types: Vec<&str> = types
+            .iter()
+            .map(|ty| ty.as_deref().unwrap_or("any"))
+            .collect();
+        format!("[{}]", types.join(", "))
+    };
+    // The named types those refer to, one line each above the function.
+    let mut out = String::from("// @ts-check\n");
+    let mut lines_above = 1;
+    if typed_values > 0 {
+        for (head, body) in &values.scope.types {
+            let body = crate::server_values::open(body);
+            match head.split_once('<') {
+                Some((name, parameters)) => out.push_str(&format!(
+                    "/** @template {} @typedef {{{body}}} {name} */\n",
+                    parameters.trim_end_matches('>')
+                )),
+                None => out.push_str(&format!("/** @typedef {{{body}}} {head} */\n")),
+            }
+            lines_above += 1;
+        }
+    }
+    // The types the script declares itself, above the function as well, so
+    // that `Props` is the module's to export and the function's to be typed
+    // with. One a server value already declared by that name is not repeated.
+    if props && contracts.is_some() {
+        for (name, comment) in &declared_types {
+            let taken = typed_values > 0
+                && values
+                    .scope
+                    .types
+                    .keys()
+                    .any(|head| head.split('<').next() == Some(name.as_str()));
+            if !taken {
+                out.push_str(comment);
+                out.push('\n');
+                lines_above += comment.matches('\n').count() + 1;
+            }
+        }
+    }
+    let header = format!(
+        "/** @param {{{runtime}}} pp @param {{{server}}} __s */ export function __script(pp, __s) {{"
+    );
+    out.push_str(&header);
+
+    // The source column of the body's first character, and the column the
+    // written file puts it at.
+    let mut source_column = literal.column + opening;
+    let mut written_column = header.chars().count();
+    let mut shifts = vec![vec![(
+        written_column,
+        source_column as isize - written_column as isize,
+    )]];
+    let mut slot = 0;
+    let characters: Vec<char> = body.chars().collect();
+    let mut at = 0;
+    while at < characters.len() {
+        let c = characters[at];
+        let escaped = characters[at..].starts_with(&['@', '@', '{']);
+        if c == '\n' {
+            out.push('\n');
+            at += 1;
+            source_column = 0;
+            written_column = 0;
+            shifts.push(vec![(0, 0)]);
+        } else if escaped {
+            // `@@{` is a literal `@{`.
+            out.push_str("@{");
+            at += 3;
+            source_column += 3;
+            written_column += 2;
+            shifts.last_mut()?.push((
+                written_column,
+                source_column as isize - written_column as isize,
+            ));
+        } else if characters[at..].starts_with(&['@', '{']) {
+            let end = closing(&characters, at);
+            let value = format!("(__s[{slot}])");
+            slot += 1;
+            out.push_str(&value);
+            written_column += value.chars().count();
+            let inner = &characters[at..end];
+            let breaks = inner.iter().filter(|c| **c == '\n').count();
+            if breaks == 0 {
+                source_column += inner.len();
+            } else {
+                // Keep the script's lines where they are.
+                for _ in 0..breaks {
+                    out.push('\n');
+                    shifts.push(vec![(0, 0)]);
+                }
+                let last_break = inner.iter().rposition(|c| *c == '\n').unwrap_or(0);
+                source_column = inner.len() - last_break - 1;
+                written_column = 0;
+            }
+            shifts.last_mut()?.push((
+                written_column,
+                source_column as isize - written_column as isize,
+            ));
+            at = end;
+        } else {
+            out.push(c);
+            at += 1;
+            source_column += 1;
+            written_column += 1;
+        }
+    }
+    // The block's markup, which reads what the script declares. Its handlers
+    // are typed by declarations the contracts file carries.
+    let mut markup_lines = Vec::new();
+    let mut checked_props = 0;
+    if contracts.is_some()
+        && let Some(items) = values.markup.get(&(literal.line, literal.column))
+    {
+        for item in items {
+            out.push('\n');
+            out.push_str(&item.code);
+            markup_lines.push((out.matches('\n').count() + 1, item.line, item.column));
+            // A prop handed to a component that declares what it takes.
+            let Some(prop) = &item.prop else {
+                continue;
+            };
+            let Some(module) = values
+                .scope
+                .component_file(&prop.component)
+                .and_then(|file| {
+                    values
+                        .declared
+                        .get(&(normal(&file), prop.component.clone()))
+                })
+            else {
+                continue;
+            };
+            out.push('\n');
+            out.push_str(&format!(
+                "{}((/** @param {{Rahti.Prop<import({}).Props, {}>}} __prop */ (__prop) => {{}})({}));{}",
+                prop.open,
+                serde_json::Value::String(module.clone()),
+                serde_json::Value::String(prop.name.clone()),
+                prop.expression,
+                prop.close,
+            ));
+            markup_lines.push((out.matches('\n').count() + 1, item.line, item.column));
+            checked_props += 1;
+        }
+    }
+    out.push_str("\n}\n");
+    Some(Script {
+        file: file.to_string(),
+        generated,
+        text: out,
+        typed_values,
+        open_values: types.len() - typed_values,
+        markup: markup_lines.len() - checked_props,
+        checked_props,
+        declares_props: props,
+        lines_above,
+        markup_lines,
+        line: literal.line,
+        column: literal.column,
+        shifts,
+    })
+}
+
+#[cfg(test)]
+#[path = "tests/template_scripts.rs"]
+mod tests;

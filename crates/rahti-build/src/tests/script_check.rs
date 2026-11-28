@@ -84,6 +84,48 @@ fn without_a_jsconfig_there_is_nothing_to_check() {
 }
 
 #[test]
+fn a_project_with_no_compiler_fails_rather_than_skips() {
+    let root = project("no-compiler");
+    // Only when no `tsc` is on this machine's PATH either can the absence be
+    // observed; where one is installed the check simply runs.
+    if find_tsc(&root).is_some() {
+        return;
+    }
+    let result = run(&root);
+    assert_eq!(result["status"], "failed", "{result}");
+    assert_eq!(result["errorCount"], 1);
+    assert!(result["tool"].is_null());
+    assert!(
+        result["errors"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("npm install")
+    );
+    assert!(
+        result["next"]
+            .as_str()
+            .unwrap()
+            .contains("Install TypeScript")
+    );
+    // One may be installed at any moment: the check is run again.
+    assert!(needs_run(&root));
+}
+
+#[test]
+fn every_error_is_listed() {
+    let root = project("many");
+    let output: String = (1..=120)
+        .map(|line| {
+            format!("public/js/a.js({line},1): error TS2304: Cannot find name 'x{line}'.\n")
+        })
+        .collect();
+    fake_tsc(&root, &output, 2);
+    let result = run(&root);
+    assert_eq!(result["errorCount"], 120);
+    assert_eq!(result["errors"].as_array().unwrap().len(), 120);
+}
+
+#[test]
 fn a_project_never_checked_needs_a_check() {
     let root = project("unchecked");
     assert_eq!(report(&root)["status"], "unchecked");
@@ -121,6 +163,21 @@ fn errors_are_recorded_and_go_stale_when_a_script_changes() {
 }
 
 #[test]
+fn a_check_goes_stale_when_the_server_contracts_change() {
+    let root = project("contracts-changed");
+    fake_tsc(&root, "", 0);
+    assert_eq!(run(&root)["stale"], false);
+    assert!(!needs_run(&root));
+
+    // A Cargo build rewrote the declarations: an rpc changed its signature.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    fs::create_dir_all(root.join(".rahti")).unwrap();
+    fs::write(root.join(CONTRACTS_PATH), "declare namespace Rahti {}\n").unwrap();
+    assert_eq!(report(&root)["stale"], true);
+    assert!(needs_run(&root));
+}
+
+#[test]
 fn a_clean_check_passes() {
     let root = project("passed");
     fake_tsc(&root, "", 0);
@@ -142,4 +199,77 @@ fn a_failure_tsc_cannot_place_is_still_an_error() {
             .unwrap()
             .contains("something went badly wrong")
     );
+}
+
+const TEMPLATE: &str = "pub fn page() -> Html {\n    html! {\n        <div>\n            <script>r##\"\n                const total = rows.lenght;\n            \"##</script>\n        </div>\n    }\n}\n";
+
+fn template_project(name: &str, jsconfig: &str) -> PathBuf {
+    let root = project(name);
+    fs::write(root.join(CONFIG_PATH), jsconfig).unwrap();
+    fs::create_dir_all(root.join("src/app")).unwrap();
+    fs::write(root.join("src/app/page.rs"), TEMPLATE).unwrap();
+    root
+}
+
+#[test]
+fn an_error_in_a_templates_script_is_reported_on_the_rust_file() {
+    let root = template_project(
+        "template",
+        r#"{ "include": ["public/js/**/*.js", ".rahti/check/*.js"] }"#,
+    );
+    fake_tsc(
+        &root,
+        ".rahti/check/src_app_page_rs.0.js(3,36): error TS2339: Property 'lenght' does not exist on type 'any[]'.\n",
+        2,
+    );
+    let result = run(&root);
+    assert_eq!(result["status"], "failed", "{result}");
+    assert_eq!(result["templateScripts"], 1);
+    assert_eq!(result["errorCount"], 1);
+    let error = &result["errors"][0];
+    assert_eq!(error["file"], "src/app/page.rs");
+    assert_eq!(error["line"], 5);
+    assert_eq!(error["column"], 36);
+    assert_eq!(error["code"], "TS2339");
+    assert_eq!(error["checked"], ".rahti/check/src_app_page_rs.0.js");
+    assert!(
+        root.join(".rahti/check/src_app_page_rs.0.js").is_file(),
+        "the script is written for the compiler to read"
+    );
+    assert!(
+        result["next"]
+            .as_str()
+            .unwrap()
+            .contains("cargo rahti restart")
+    );
+
+    // Editing the Rust file is editing a script.
+    assert!(!needs_run(&root));
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    fs::write(root.join("src/app/page.rs"), "pub fn page() {}\n").unwrap();
+    assert!(needs_run(&root));
+}
+
+#[test]
+fn templates_a_jsconfig_leaves_out_are_reported_rather_than_passed() {
+    let root = template_project("left-out", r#"{ "include": ["public/js/**/*.js"] }"#);
+    fake_tsc(&root, "", 0);
+    let result = run(&root);
+    assert_eq!(result["status"], "failed", "{result}");
+    assert_eq!(result["errors"][0]["file"], CONFIG_PATH);
+    assert!(
+        result["errors"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("\".rahti/check/*.js\"")
+    );
+}
+
+#[test]
+fn a_project_with_no_template_scripts_needs_no_include() {
+    let root = project("no-templates");
+    fake_tsc(&root, "", 0);
+    let result = run(&root);
+    assert_eq!(result["status"], "passed", "{result}");
+    assert_eq!(result["templateScripts"], 0);
 }

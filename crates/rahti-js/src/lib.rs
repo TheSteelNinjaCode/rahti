@@ -34,15 +34,19 @@ use oxc_parser::Parser;
 use oxc_semantic::SemanticBuilder;
 use oxc_span::SourceType;
 
+pub mod authoring;
 mod derive;
 mod helpers;
+mod identifier;
 mod names;
 mod props;
 mod reads;
 mod rpc;
 mod state;
+pub mod template;
 
 pub use derive::{Binding, Derived, derive};
+pub use identifier::is_valid_js_identifier;
 pub use names::{free_names, is_global};
 pub use props::{PropReads, prop_reads};
 pub use reads::{Read, Step, rpc_reads};

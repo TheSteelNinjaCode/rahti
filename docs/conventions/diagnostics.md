@@ -27,31 +27,62 @@ cargo rahti status
 It reports whether the server is running, whether source files changed since it
 booted, which routes really loaded under this boot with their browser errors
 and warnings, how background jobs are doing, and whether the scripts in
-`public/js/` type-check, then says what to do next. It exits non-zero unless
+templates and in `public/js/` type-check, then says what to do next. It exits non-zero unless
 the server is up and current and the scripts have no type errors, and `--json`
 prints the same report as JSON. MCP `server_status` and `browser_status` return
 it too. An `MCP:` line names each command `.mcp.json` starts that is not on
-`PATH`; it does not change the exit code.
+`PATH`; it does not change the exit code. A `Build output:` line gives the
+size of cargo's build directories as the last restart or `cargo rahti clean`
+measured them; it does not change the exit code either. See "Build output" in
+`configuration-and-tooling.md`.
 
 ### Script Type Errors
 
-A script that starts with `// @ts-check` is checked against `jsconfig.json`
-by an editor as it is typed. Those errors never reach the browser, so they
-never reach `.rahti/dev.log`. `cargo rahti restart` therefore runs the
-TypeScript compiler (`tsc -p jsconfig.json`) once the server is up and exits
-non-zero when it reports an error; the server still runs the new Rust code,
-because scripts are static files. `cargo rahti status` checks again whenever
-a script or `jsconfig.json` changed after the last check, so a script fix
-needs no restart. Each error is listed as `file:line:column TScode message`
-under `Scripts:`, and the result is kept in `.rahti/script-check.json`, which
-MCP `server_status` and `validate_project` read without running anything.
-The check's `status` is `passed`, `failed`, `skipped` (no compiler, or no `jsconfig.json`), or
-`unchecked`; only `failed` fails a command. At most 50 errors are listed and
-the rest are counted.
+A type error in a script never reaches the browser as one, so it never
+reaches `.rahti/dev.log`. `cargo rahti restart` therefore runs the TypeScript
+compiler (`tsc -p jsconfig.json`) once the server is up and exits non-zero
+when it reports an error; the server still runs the new Rust code. Two kinds
+of script are checked:
+
+- every `<script>` of a template, written to `.rahti/check/` as the function
+  the runtime runs it as, and reported on the **Rust file, line and column**
+  it was written at (see "Typed Scripts" in `pulsepoint.md`).
+  `.rahti/check/_globals.js` beside them declares the names the project's
+  scripts publish on the window;
+- a module under `public/js/` that starts with `// @ts-check`.
+
+`cargo rahti status` checks again whenever a Rust file, a script,
+`jsconfig.json` or `.rahti/contracts.d.ts` changed after the last check. A
+fixed module needs no restart; a fixed template does, like any Rust edit.
+Each error is listed as `file:line:column TScode message` under `Scripts:`:
+
+```text
+Scripts: 1 type error(s)
+  src/app/domains/page.rs:212:34 TS2339 Property 'nmae' does not exist on type 'Domain'.
+```
+
+The result is kept in `.rahti/script-check.json`, which MCP `server_status`
+and `validate_project` read without running anything. An error found in a
+template carries `checked`, the file under `.rahti/check/` the compiler read;
+`templateScripts` counts the scripts that were written, and `serverValues`
+counts their `@{…}` values as `typed` or `open`: an open one is `any` to the
+check, so nothing made from it was checked (see "Typed server values" in
+`pulsepoint.md`). A clean result with open values prints both counts under
+`Scripts:`. `markupBindings` counts the bindings and handlers checked with
+their scripts; an error in one names the Rust line and column of the
+binding. `componentProps` counts the components that declare a `Props` type
+and the props checked against one (see "Typed props" in `pulsepoint.md`). A `jsconfig.json`
+whose `include` lacks `.rahti/check/*.js` leaves every template unchecked,
+and the check fails saying so rather than passing.
+The check's `status` is `passed`, `failed`, `skipped` (no `jsconfig.json`, so
+the project asked for no check), or `unchecked`; only `failed` fails a
+command. Every error is listed, so one run shows all there is to fix.
 
 The compiler is the project's `node_modules/.bin/tsc`, otherwise a `tsc` on
-`PATH`; Rahti never downloads it. Without one the check is skipped and the
-report says how to install it (`npm install --global typescript`).
+`PATH`; Rahti never downloads it. Without one the check **fails**, with one
+error on `jsconfig.json` saying how to install it
+(`npm install --global typescript`): scripts nothing looked at are not
+scripts that passed. It is tried again on the next `cargo rahti status`.
 
 Only entries from the current boot count, so an old error cannot fail a new
 server and an old page load cannot prove one. The injected client records each

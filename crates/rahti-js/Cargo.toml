@@ -1,6 +1,6 @@
 [package]
 name = "rahti-js"
-description = "Compiles the client code in Rahti templates ahead of time. Not used directly — `html!` calls it at compile time."
+description = "Reads Rahti templates and compiles their client code ahead of time. Not used directly — `html!` and the build call it."
 readme = "README.md"
 version.workspace = true
 edition.workspace = true
@@ -9,6 +9,9 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+# The template grammar reads tokens and reports where a mistake was written.
+proc-macro2 = { version = "1", features = ["span-locations"] }
+quote = "1"
 oxc_allocator = "0.160"
 oxc_ast = "0.160"
 oxc_ast_visit = "0.160"

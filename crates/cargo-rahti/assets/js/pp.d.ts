@@ -38,11 +38,41 @@ declare namespace PulsePoint {
   export function swapContextProvisionDispatcher(dispatcher: ContextProvisionDispatcher | null): ContextProvisionDispatcher | null;
   export function createContext<T>(defaultValue: T): PPContext<T>;
   type StateSetter<T> = (updater: T | ((prev: T) => T)) => void;
+  /**
+   * `pp.state`. A state's type is its initial value's, with one exception: an
+   * empty start — nothing, `null`, `undefined`, `[]` or `{}` — says nothing
+   * about what the state will hold, so it is not read as "holds null forever".
+   * JavaScript cannot write `pp.state<User | null>(null)`; there such a state is
+   * open, and a JSDoc `@type {User | null}` cast on the initial value closes
+   * it. TypeScript passes the type argument, which skips the empty-start
+   * overloads.
+   *
+   * The same holds one level down: in `pp.state({ rows: [], picked: null })`
+   * the fields `rows` and `picked` are open, and `total: 0` beside them is
+   * still a number (see {@link OpenState}).
+   */
   export type StateHook = {
-      (): [undefined, StateSetter<undefined>];
-      <T>(initial: () => T): [T, StateSetter<T>];
-      <T>(initial: T): [T, StateSetter<T>];
+      <T = any>(): [T | undefined, StateSetter<T | undefined>];
+      (initial: null | undefined): [any, StateSetter<any>];
+      (initial: never[]): [any[], StateSetter<any[]>];
+      (initial: Record<string, never>): [Record<string, any>, StateSetter<Record<string, any>>];
+      <T>(initial: () => T): [OpenState<T>, StateSetter<OpenState<T>>];
+      <T>(initial: T): [OpenState<T>, StateSetter<OpenState<T>>];
   };
+  type IsAny<T> = 0 extends 1 & T ? true : false;
+  /** A field that starts empty, `[]` or `null`, opened; any other, itself. */
+  type OpenField<T> = IsAny<T> extends true ? T : [T] extends [never[]] ? any[] : [T] extends [null | undefined] ? any : T;
+  type HasEmptyField<T> = true extends {
+      [K in keyof T]: IsAny<T[K]> extends true ? false : [T[K]] extends [never[]] ? true : [T[K]] extends [null | undefined] ? true : false;
+  }[keyof T] ? true : false;
+  /**
+   * An object whose fields start empty, with those fields open. A value with
+   * no such field — every declared type, a list, a function, a class instance
+   * — is itself, under its own name.
+   */
+  export type OpenState<T> = T extends object ? T extends ((...args: any[]) => any) | readonly unknown[] ? T : HasEmptyField<T> extends true ? {
+      [K in keyof T]: OpenField<T[K]>;
+  } : T : T;
   export type ReducerHook = {
       <S, A>(reducer: (state: S, action: A) => S, initial: S): [S, (action: A) => void];
       <S, A, I>(reducer: (state: S, action: A) => S, initialArg: I, init: (arg: I) => S): [S, (action: A) => void];
@@ -51,11 +81,27 @@ declare namespace PulsePoint {
       <S>(passthrough: S): [S, (action: S) => void];
       <S, A>(passthrough: S, reducer: (state: S, action: A) => S): [S, (action: A) => void];
   };
+  /** A ref that starts from a value holds one: nothing sets it to `null`. */
+  export interface ValueRef<T> {
+      current: T;
+  }
+  /**
+   * `pp.ref`. `pp.ref(null)` is the element or handle a later render attaches,
+   * so an empty start is open rather than "null forever". A ref that starts
+   * from a value — `pp.ref(0)`, `pp.ref({ timer: 0 })` — is that value's type
+   * and is never `null`. A type argument or a JSDoc cast names what an empty
+   * ref will hold, and such a ref may be `null`.
+   */
+  export type RefHook = {
+      (initialValue?: null): RefObject<any>;
+      <T>(initialValue?: null): RefObject<T>;
+      <T>(initialValue: T): ValueRef<OpenState<T>>;
+  };
   export type ComponentHooksAPI<Props extends Record<string, any> = Record<string, any>> = {
       state: StateHook;
       effect(cb: () => void | (() => void), deps?: any[]): void;
       layoutEffect(cb: () => void | (() => void), deps?: any[]): void;
-      ref<T>(initialValue?: T | null): RefObject<T>;
+      ref: RefHook;
       memo<T>(factory: () => T, deps?: any[]): T;
       callback<T extends (...args: any[]) => any>(cb: T, deps?: any[]): T;
       /** A stable function that always runs the latest render's version. */
@@ -87,12 +133,12 @@ declare namespace PulsePoint {
       }) => void;
       onUploadComplete?: () => void;
   };
-  export type RuntimeSocketOptions = {
+  export type RuntimeSocketOptions<Receive = any> = {
       url?: string;
       onOpen?: (info: {
           reconnected: boolean;
       }) => void;
-      onMessage?: (message: any) => void;
+      onMessage?: (message: Receive) => void;
       onError?: (error: Error) => void;
       onClose?: (info: {
           code: number;
@@ -111,8 +157,8 @@ declare namespace PulsePoint {
       heartbeatInterval?: number;
       heartbeatTimeout?: number;
   };
-  export type RuntimeSocketHandle = {
-      send: (value: any) => boolean;
+  export type RuntimeSocketHandle<Send = any> = {
+      send: (value: Send) => boolean;
       close: (code?: number, reason?: string) => void;
       readonly readyState: number;
   };
@@ -125,18 +171,98 @@ declare namespace PulsePoint {
       renderCount: number;
       phases: Record<string, RuntimePerfPhaseSample>;
   };
-  export type RuntimeUtilityAPI = {
+  /**
+   * What one server function takes and answers: the object `pp.rpc` posts, and
+   * the JSON it resolves to. A server framework generates one map of these per
+   * page from its own function signatures, as a type alias —
+   * `{ rename: { payload: { id: number; name: string }; response: User } }` —
+   * and hands it to {@link ComponentRuntime}. With no map, a call is unchecked.
+   */
+  export type RpcContract = {
+      payload: Record<string, any>;
+      response: unknown;
+  };
+  export type RpcContracts = Record<string, RpcContract>;
+  /**
+   * One server socket: the arguments frame `pp.socket` opens with, what
+   * `handle.send` may send, and what `onMessage` receives.
+   */
+  export type SocketContract = {
+      args: Record<string, any>;
+      send: unknown;
+      receive: unknown;
+  };
+  export type SocketContracts = Record<string, SocketContract>;
+  /** What a call resolves to when a later `abortPrevious` call replaced it. */
+  export type RpcCancelled = {
+      cancelled: true;
+  };
+  /**
+   * The error a failed `pp.rpc` rejects with. `message` is the server's error
+   * text; `errors` holds a validation failure's field messages,
+   * `{ email: ["..."] }`.
+   */
+  export interface RuntimeRpcError extends Error {
+      readonly status: number;
+      readonly errors: Record<string, string[]>;
+      readonly requestId: string | null;
+      readonly body: any;
+  }
+  /** The registry a server compiles ahead of time; see `pp.registerClient`. */
+  export type RuntimeClientRegistry = {
+      expressions?: Record<string, (scope: Record<string, any>) => any>;
+      handlers?: Record<string, (this: unknown, scope: Record<string, any>, event: unknown) => any>;
+      scripts?: Record<string, (pp: any, server: readonly any[]) => Record<string, any>>;
+  };
+  /**
+   * A payload is checked against the function's contract unless it is a map
+   * with no known keys — `Object.fromEntries(new FormData(form))`, a value the
+   * script cannot describe — which only the server can check.
+   */
+  type RpcPayload<Data, Payload> = string extends keyof Data ? Data : Payload;
+  type AbortingRpcOptions = true | (RuntimeRpcOptions & {
+      abortPrevious: true;
+  });
+  type UntypedRpc = <T = any>(functionName: string, data?: Record<string, any>, optionsOrAbort?: boolean | RuntimeRpcOptions) => Promise<T | void>;
+  type TypedRpc<Rpcs extends RpcContracts> = {
+      <Name extends keyof Rpcs & string, Data>(functionName: Name, data: RpcPayload<Data, Rpcs[Name]["payload"]>, optionsOrAbort: AbortingRpcOptions): Promise<Rpcs[Name]["response"] | RpcCancelled>;
+      <Name extends keyof Rpcs & string, Data>(functionName: Name, ...rest: {} extends Rpcs[Name]["payload"] ? [
+          data?: RpcPayload<Data, Rpcs[Name]["payload"]>,
+          optionsOrAbort?: false | RuntimeRpcOptions
+      ] : [
+          data: RpcPayload<Data, Rpcs[Name]["payload"]>,
+          optionsOrAbort?: false | RuntimeRpcOptions
+      ]): Promise<Rpcs[Name]["response"]>;
+  };
+  /** `pp.rpc`: checked against `Rpcs` when the page has a map of contracts. */
+  export type RpcFunction<Rpcs extends RpcContracts = RpcContracts> = string extends keyof Rpcs ? UntypedRpc : TypedRpc<Rpcs>;
+  type UntypedSocket = (functionName: string, args?: Record<string, any>, options?: RuntimeSocketOptions) => RuntimeSocketHandle;
+  type TypedSocket<Sockets extends SocketContracts> = <Name extends keyof Sockets & string>(functionName: Name, ...rest: {} extends Sockets[Name]["args"] ? [
+      args?: Sockets[Name]["args"],
+      options?: RuntimeSocketOptions<Sockets[Name]["receive"]>
+  ] : [
+      args: Sockets[Name]["args"],
+      options?: RuntimeSocketOptions<Sockets[Name]["receive"]>
+  ]) => RuntimeSocketHandle<Sockets[Name]["send"]>;
+  /** `pp.socket`: checked against `Sockets` when the page has a map of contracts. */
+  export type SocketFunction<Sockets extends SocketContracts = SocketContracts> = string extends keyof Sockets ? UntypedSocket : TypedSocket<Sockets>;
+  export type RuntimeUtilityAPI<Rpcs extends RpcContracts = RpcContracts, Sockets extends SocketContracts = SocketContracts> = {
       createContext<T>(defaultValue: T): PPContext<T>;
       mount(): void;
       redirect(url: string): Promise<void>;
-      rpc<T = any>(functionName: string, data?: Record<string, any>, optionsOrAbort?: boolean | RuntimeRpcOptions): Promise<T | void>;
-      socket(functionName: string, args?: Record<string, any>, options?: RuntimeSocketOptions): RuntimeSocketHandle;
+      registerClient(registry: RuntimeClientRegistry): void;
+      rpc: RpcFunction<Rpcs>;
+      socket: SocketFunction<Sockets>;
       enablePerf(): void;
       disablePerf(): void;
       getPerfStats(): Record<string, RuntimePerfEntry>;
       resetPerfStats(): void;
   };
-  export type ComponentRuntime<Props extends Record<string, any> = Record<string, any>> = ComponentHooksAPI<Props> & RuntimeUtilityAPI & Record<string, any>;
+  /**
+   * The `pp` a component's own script receives: the hooks and the page-level
+   * runtime, and nothing else — a member this type does not name does not exist.
+   */
+  export type ComponentRuntime<Props extends Record<string, any> = Record<string, any>, Rpcs extends RpcContracts = RpcContracts, Sockets extends SocketContracts = SocketContracts> = ComponentHooksAPI<Props> & RuntimeUtilityAPI<Rpcs, Sockets>;
 
 }
 

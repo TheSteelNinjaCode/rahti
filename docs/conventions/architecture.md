@@ -19,6 +19,9 @@ rahti-build scans conventions
         +--> src/migrations/mod.rs      (generated, carries the Migrator)
         +--> .rahti/manifest.json       (generated tooling metadata)
         +--> .rahti/rpc-shapes.tsv      (generated rpc response shapes for html!)
+        +--> .rahti/contracts.d.ts      (generated rpc and socket contracts for a type checker)
+        +--> .rahti/check/*.js          (template scripts as the type checker reads them, written by restart/status)
+        +--> .rahti/build-output.json   (cargo's build directories as last swept, written by restart/clean)
         +--> public/css/styles.css      (built/copied according to config)
         |
         v
@@ -148,8 +151,9 @@ The server runtime exports:
 
 - `html!` reads a template written as tokens — markup, quoted text, `{…}`
   bindings and `@{…}` values — with each `<script>`/`<style>` body one raw
-  string, so JavaScript and CSS never meet the Rust lexer. `parse.rs` refuses
-  authoring mistakes (`authoring.rs`) on the token that caused them. It separates
+  string, so JavaScript and CSS never meet the Rust lexer. The grammar is
+  `rahti-js`' `template.rs`, which refuses authoring mistakes
+  (`authoring.rs`) on the token that caused them. It separates
   Rust and client expressions, escapes interpolated data, and stamps component
   boundaries. An
   uppercase-named tag is a component call: props map to the function's
@@ -160,7 +164,7 @@ The server runtime exports:
 - In an open tag it also decides attribute *presence*: an `@{…}` value writes
   its own name, so `None` writes no attribute, and a `bool` on one of the
   names HTML reads by presence writes `name=""` or nothing. The list of those
-  names is in `parse.rs`, consulted at compile time — the same `false` means
+  names is in `template.rs`, consulted at compile time — the same `false` means
   opposite things on `disabled` and on `aria-hidden`. `@{..expr}` spreads an
   attribute set onto the element, and a tag carrying one builds its whole open
   tag through `rahti::AttrList` so that a later attribute replaces an earlier
@@ -203,6 +207,13 @@ The server runtime exports:
 
 ### `rahti-js`
 
+Owns the template grammar: `template::parse` reads the tokens inside
+`html! { … }` into the writes a page is made of and the list of its client
+code — each binding, handler, `pp-for` collection and script, with the loops
+it is written in and where it was written. `html!` calls it to render;
+`rahti-build`'s script check calls it to hand the same code to a type
+checker, so the two never read a template differently.
+
 Compiles client code ahead of time for `html!`: parses a binding, handler or
 component script with a JavaScript parser, finds the names it reads, and
 returns the registry function — `(scope) => value`, `function (scope,
@@ -229,8 +240,10 @@ On every relevant Cargo build it:
   TypeScript shape, with the named declarations in `rpcTypes` per file;
 - reads `src/jobs.rs` and `src/jobs/` into the manifest's `jobs` inventory and
   refuses two jobs sharing a stored name;
-- generates routes, modules, `.rahti/manifest.json`, and
-  `.rahti/rpc-shapes.tsv`;
+- generates routes, modules, `.rahti/manifest.json`,
+  `.rahti/rpc-shapes.tsv`, and `.rahti/contracts.d.ts` — every `#[rpc]` and
+  `#[socket]` as TypeScript declarations, one namespace per file under
+  `Rahti`, in the form the runtime's `PulsePoint.ComponentRuntime` takes;
 - when `db` is configured, generates `src/models/mod.rs` and
   `src/migrations/mod.rs` — including the `Migrator` — without depending on
   SeaORM or reading any of its code. The files they declare are read from
@@ -245,10 +258,35 @@ It also exports `dev_server`, the one reading of a running development server:
 liveness, source files changed since boot, the per-boot browser report, and job
 health. `cargo rahti status` and the MCP tools both go through it.
 
+It also exports `build_output`, which measures cargo's build directories
+(`target/`, wherever `CARGO_TARGET_DIR` puts it, and `native/target/`) and
+removes the build variants and incremental caches nothing has written for
+three days, sparing every variant the build that just ran reported. It
+records each sweep in `.rahti/build-output.json`, which `dev_server` reports
+as `buildOutput`. Only a directory cargo marked with `CACHEDIR.TAG` is swept.
+
 It also exports `script_check`, which runs the TypeScript compiler
 (`tsc -p jsconfig.json`, the project's own or one on `PATH`, never downloaded)
 over the scripts in `public/js/` and records the result in
-`.rahti/script-check.json`. Without TypeScript the check is skipped.
+`.rahti/script-check.json`. Every error is listed. Without TypeScript the
+check fails and says how to install it. A change
+to `.rahti/contracts.d.ts` makes a recorded result stale, as a script edit
+does.
+
+It also exports `template_scripts`, which the check runs first: every
+`<script>` of every template under `src/` (test directories aside) is written
+to `.rahti/check/` as the function the runtime runs it as, typed with its
+file's contracts, and a compiler error in one is mapped back to the Rust
+file, line and column. `server_values` gives each `@{…}` of a script a type
+when the enclosing function binds the name once and plainly — a parameter, a
+declared type, a call to a function of the crate with a declared return type,
+a struct literal — and leaves every other value `any`. `markup` writes each
+`{binding}`, handler and `pp-for` collection of a block as one line after
+its script, inside the loops it is written in, for the blocks whose scope
+`html!` itself treats as certain: those with exactly one script of their
+own. A component whose script declares a `Props` typedef has `pp.props`
+typed with it, and each `{…}` prop on a tag of that component is checked
+against it from the file the tag is written in.
 
 ### `cargo-rahti`
 
@@ -265,7 +303,9 @@ over the scripts in `public/js/` and records the result in
   `--timeout <seconds>` (60 by default); `status --json` prints the report as
   JSON. The server's output goes to `.rahti/dev-server.log`. `restart` and
   `status` also report the type errors in `public/js/` scripts and exit
-  non-zero on one.
+  non-zero on one. `restart` ends by sweeping stale build output.
+- `cargo rahti clean [--dry-run] [--older-than <days>] [--all]` runs that
+  sweep on request; `--all` is `cargo clean`.
 - `cargo rahti generate job <name> [--params name:Type,...]` adds a `#[job]`
   to `src/jobs.rs`, declares the module, and installs the queue. `cargo rahti generate job-store` adds the
   application-owned SeaORM adapter, entity, and migration from
@@ -276,7 +316,9 @@ over the scripts in `public/js/` and records the result in
   questions from the command line; each flag only ever says yes. `--local
   <path>` depends on a Rahti checkout by path. The scaffold includes
   `jsconfig.json` and `public/js/pp.d.ts`, which type the runtime for
-  `// @ts-check` scripts.
+  `// @ts-check` scripts; `jsconfig.json` also brings in the application's
+  own `public/js/**/*.d.ts`, the generated `.rahti/contracts.d.ts`, and the
+  template scripts under `.rahti/check/`.
 - `cargo rahti build --static` runs the application binary in export mode,
   writing fixed pages and declared dynamic paths to `dist/` (or `--out`) and
   copying public assets without binding a listener.
@@ -541,6 +583,10 @@ The current implementation covers:
   nearest declared name when there is one;
 - an agent apply loop: `cargo rahti restart`, `status` and `stop`, with stale
   source detection, per-boot browser and job reports, and matching MCP tools;
+- bounded build output: `cargo rahti restart` removes the cargo build
+  variants and incremental caches nothing has written for three days,
+  `cargo rahti clean` does so on request, and `status` and MCP
+  `server_status` report the measured size;
 - browser-script type-checking: a `public/js/` script that starts with
   `// @ts-check` is checked against the scaffolded `jsconfig.json` and
   `public/js/pp.d.ts` by the installed TypeScript compiler, and its errors are

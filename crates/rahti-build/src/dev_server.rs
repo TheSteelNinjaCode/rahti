@@ -243,12 +243,14 @@ pub fn status(root: &Path) -> Value {
     let info = read_info(root);
     let live = info.as_ref().and_then(live_status);
     let scripts = crate::script_check::report(root);
+    let build_output = crate::build_output::report(root);
     let Some((info, live)) = info.zip(live) else {
         return json!({
             "running": false,
             "stale": false,
             "changedFiles": [],
             "scripts": scripts,
+            "buildOutput": build_output,
             "next": "Start the server with `cargo rahti restart`.",
         });
     };
@@ -274,6 +276,7 @@ pub fn status(root: &Path) -> Value {
         "browser": browser_report(root, Some(&info.boot)),
         "jobs": live.get("jobs"),
         "scripts": scripts,
+        "buildOutput": build_output,
         "next": next,
     })
 }

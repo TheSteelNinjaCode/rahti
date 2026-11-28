@@ -29,9 +29,11 @@
 //! everything in it when the tool's process tree ends, so the server is
 //! created through WMI, which puts it in no job.
 
+use rahti_build::build_output;
 use rahti_build::dev_server::{self, SERVER_LOG_PATH, ServerInfo};
 use rahti_build::script_check;
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::fs;
 use std::io::{BufRead, BufReader, IsTerminal};
 use std::path::{Path, PathBuf};
@@ -47,11 +49,11 @@ const STAGED_DIR: &str = ".rahti/dev-server";
 const STAGED_PID: &str = ".rahti/dev-server/pid";
 const POLL: Duration = Duration::from_millis(100);
 
-fn say(message: &str) {
+pub(crate) fn say(message: &str) {
     println!("[rahti] {message}");
 }
 
-fn project_root() -> Result<PathBuf, String> {
+pub(crate) fn project_root() -> Result<PathBuf, String> {
     let root = std::env::current_dir().map_err(|error| error.to_string())?;
     if root.join("rahti.config.json").is_file() {
         return Ok(root);
@@ -86,6 +88,8 @@ pub fn run_restart(args: &[&str]) -> Result<(), String> {
     let running = running_server(&root);
     let began = Instant::now();
     let mut phases = Phases::default();
+    // The build variants cargo reports using, which the sweep below keeps.
+    let mut live = HashSet::new();
     let old_code = |info: &ServerInfo| {
         format!(
             "the source does not compile. {} is still running the old code.",
@@ -97,7 +101,7 @@ pub fn run_restart(args: &[&str]) -> Result<(), String> {
         // Nothing holds cargo's file, so the build can run beside the server.
         Some(info) if !holds_cargo_binary(&root, info.pid) => {
             say("Building while the running server stays up.");
-            match build(&root, &mut phases)? {
+            match build(&root, &mut phases, &mut live)? {
                 Built::Executable(executable) => Some(executable),
                 // Held by something other than the server: stopping the
                 // server would release nothing and leave nothing running.
@@ -137,7 +141,7 @@ pub fn run_restart(args: &[&str]) -> Result<(), String> {
         Some(executable) => executable,
         None => {
             say("Building.");
-            match build(&root, &mut phases)? {
+            match build(&root, &mut phases, &mut live)? {
                 Built::Executable(executable) => executable,
                 Built::Locked(file) => {
                     return Err(format!(
@@ -164,17 +168,24 @@ pub fn run_restart(args: &[&str]) -> Result<(), String> {
         info.url, info.pid, info.boot
     ));
     say(&format!("Took {}", phases.describe(began.elapsed())));
+    say(&describe_sweep(&build_output::sweep(
+        &root,
+        build_output::KEEP,
+        &live,
+        true,
+    )));
 
-    // The Rust side is applied whatever this finds: the scripts are static
-    // files, and a type error in one does not stop the server serving it.
+    // The Rust side is applied whatever this finds: a type error in a script
+    // does not stop the server serving it, in `public/js` or in a template.
     // It still fails the command, because an agent reads the exit code.
     let scripts = script_check::run(&root);
     print!("{}", describe_scripts(&scripts));
     if scripts["status"] == "failed" {
         return Err(format!(
-            "{} is running the current source, but public/js has {} type error(s), \
-             listed above. Fix them; scripts are served live, so `cargo rahti status` \
-             checks again without a restart.",
+            "{} is running the current source, but its scripts have {} type error(s), \
+             listed above. Fix them: one in a `.rs` file is in that template's `<script>` \
+             and needs `cargo rahti restart`; one in public/js is served live, so \
+             `cargo rahti status` checks again without a restart.",
             info.url, scripts["errorCount"]
         ));
     }
@@ -208,8 +219,9 @@ pub fn run_status(args: &[&str]) -> Result<(), String> {
         [other, ..] => return Err(format!("unknown option `{other}`")),
     };
 
-    // Scripts are served live, so a changed one is checked here rather than
-    // waiting for a restart it does not need.
+    // A script in `public/js` is served live, so a changed one is checked here
+    // rather than waiting for a restart it does not need; a template's script
+    // is checked as it now stands in the source.
     if script_check::needs_run(&root) {
         script_check::run(&root);
     }
@@ -241,6 +253,7 @@ pub(crate) fn describe(report: &Value) -> String {
     if report["running"] != true {
         line(&mut out, "Server: not running".to_string());
         out.push_str(&describe_scripts(&report["scripts"]));
+        out.push_str(&describe_build_output(&report["buildOutput"]));
         mcp_line(&mut out, report);
         line(&mut out, format!("Next: {}", text(report, "next")));
         return out;
@@ -351,6 +364,7 @@ pub(crate) fn describe(report: &Value) -> String {
     }
 
     out.push_str(&describe_scripts(&report["scripts"]));
+    out.push_str(&describe_build_output(&report["buildOutput"]));
     mcp_line(&mut out, report);
     line(&mut out, format!("Next: {}", text(report, "next")));
     out
@@ -361,10 +375,21 @@ pub(crate) fn describe(report: &Value) -> String {
 pub(crate) fn describe_scripts(scripts: &Value) -> String {
     let mut out = String::new();
     match scripts["status"].as_str() {
-        Some("passed") => out.push_str("Scripts: type-check clean\n"),
+        Some("passed") => {
+            out.push_str("Scripts: type-check clean\n");
+            // How much of the scripts' input the check could follow: an open
+            // server value is `any`, and nothing made from it was checked.
+            let open = scripts["serverValues"]["open"].as_u64().unwrap_or(0);
+            if open > 0 {
+                out.push_str(&format!(
+                    "  {} template script(s); server values: {} typed, {open} open (unchecked)\n",
+                    scripts["templateScripts"], scripts["serverValues"]["typed"]
+                ));
+            }
+        }
         Some("failed") => {
             out.push_str(&format!(
-                "Scripts: {} type error(s) in public/js\n",
+                "Scripts: {} type error(s)\n",
                 scripts["errorCount"]
             ));
             for error in scripts["errors"].as_array().into_iter().flatten() {
@@ -397,6 +422,58 @@ pub(crate) fn describe_scripts(scripts: &Value) -> String {
         out.push_str("  (a script changed after this check)\n");
     }
     out
+}
+
+/// What a sweep did, in the one line `restart` and `clean` end with.
+pub(crate) fn describe_sweep(swept: &Value) -> String {
+    let size = |key: &str| build_output::human(swept[key].as_u64().unwrap_or(0));
+    let mut out = format!("Build output: {}", size("bytes"));
+    if swept["removedDirectories"].as_u64().unwrap_or(0) > 0 {
+        out.push_str(&format!(
+            " after removing {} in {} build directories nothing had written for {} days",
+            size("removedBytes"),
+            swept["removedDirectories"],
+            swept["keepDays"]
+        ));
+    }
+    if swept["staleBytes"].as_u64().unwrap_or(0) > 0 {
+        out.push_str(&format!(
+            ", {} of it in {} stale build directories",
+            size("staleBytes"),
+            swept["staleDirectories"]
+        ));
+    }
+    out.push('.');
+    if swept["large"] == true {
+        out.push_str(LARGE_ADVICE);
+    }
+    out
+}
+
+const LARGE_ADVICE: &str = " That is large: `cargo rahti clean --all` removes all of it, and \
+                            the next build is a full one.";
+
+/// The `Build output:` line of a status report: what the last sweep measured.
+pub(crate) fn describe_build_output(output: &Value) -> String {
+    match output["status"].as_str() {
+        Some("measured") => {
+            let size = |key: &str| build_output::human(output[key].as_u64().unwrap_or(0));
+            let mut out = format!("Build output: {} at the last sweep", size("bytes"));
+            if output["removedBytes"].as_u64().unwrap_or(0) > 0 {
+                out.push_str(&format!(", which removed {}", size("removedBytes")));
+            }
+            out.push('.');
+            if output["large"] == true {
+                out.push_str(LARGE_ADVICE);
+            }
+            out.push('\n');
+            out
+        }
+        Some("unmeasured") => "Build output: not measured yet. `cargo rahti restart` measures it \
+                               and removes stale build directories.\n"
+            .to_string(),
+        _ => String::new(),
+    }
 }
 
 /// An MCP server `.mcp.json` starts but this machine cannot: the client runs
@@ -626,7 +703,7 @@ enum Built {
 /// as `cargo build` while the path is never guessed. Standard error passes
 /// through this process on the way, which is where a file the linker could
 /// not replace is noticed.
-fn build(root: &Path, phases: &mut Phases) -> Result<Built, String> {
+fn build(root: &Path, phases: &mut Phases, live: &mut HashSet<String>) -> Result<Built, String> {
     let began = Instant::now();
     let color = if std::io::stderr().is_terminal() {
         "--color=always"
@@ -667,6 +744,7 @@ fn build(root: &Path, phases: &mut Phases) -> Result<Built, String> {
     let mut compiled = began.elapsed();
     let mut linked = compiled;
     for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+        build_output::note_live(&line, live);
         if let Some(path) = artifact_executable(&line) {
             executable = Some(path);
             linked = began.elapsed();

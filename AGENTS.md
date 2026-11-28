@@ -36,6 +36,7 @@ application, which is the perspective every rule below serves.
 | Locales, Fluent catalogs, fallback, localized routes, language direction | `docs/conventions/localization.md` |
 | Typed input rules, field errors, HTTP 422 validation failures | `docs/conventions/validation.md` |
 | PulsePoint markup: not JSX, the closed directive and API list, bindings, events, forms, conditionals, lists, props | `docs/conventions/pulsepoint.md` |
+| Type errors in a `<script>`: what is checked, JSDoc casts, `// @ts-expect-error` ("Typed Scripts") | `docs/conventions/pulsepoint.md` |
 | Every `pp.*` hook with an example: `pp.event`, effects, context, refs, portals, error boundaries, external stores | `docs/conventions/pulsepoint-hooks.md` |
 | Slow inputs or lists, re-renders, keyed rows, identity, splitting a large page | `docs/conventions/pulsepoint-performance.md` |
 | WebGPU, Canvas/WebGL, workers, WebAssembly, media, third-party libraries, games and widgets (DOM ownership) | `docs/conventions/pulsepoint-web-apis.md` |
@@ -108,8 +109,8 @@ preserve them, and documentation or scaffold changes must teach them.
    `Attrs::merge` and `Attrs::only` compose attribute sets.
 7. An `@{…}` attribute value decides whether its attribute is written at all.
    `Option::None` writes none, and a `bool` on one of the names HTML reads by
-   presence writes `name=""` or nothing. That list lives in `rahti-macros`'
-   `parse.rs` and is consulted by name at compile time: `aria-*`,
+   presence writes `name=""` or nothing. That list lives in `rahti-js`'
+   `template.rs` and is consulted by name at compile time: `aria-*`,
    `contenteditable`, `draggable`, `spellcheck`, `translate` and
    `autocomplete` are enumerated rather than boolean and stay off it, because
    `aria-hidden="false"` says what no absent attribute says. `@{..expr}`
@@ -132,7 +133,7 @@ preserve them, and documentation or scaffold changes must teach them.
    `children` at all. `Html::concat(...)` joins a list built in Rust.
 10. A reactive block and its `<script>` must be self-contained, and a block
     carries one `<script>`; `html!` refuses a second (`RAHTI_SECOND_SCRIPT`,
-    `crates/rahti-macros/src/parse.rs`). Children
+    `crates/rahti-js/src/template.rs`). Children
     written between component tags are the exception: a `{…}` binding there
     reads the writing block's state — `html!` ships such children as an
     owner-scoped `<template pp-owner="…">`, the React children semantics —
@@ -333,8 +334,8 @@ preserve them, and documentation or scaffold changes must teach them.
     directives that do not exist, a quoted handler, a template written as a
     string, a script body written as tokens, and a server value inside
     client code (`onclick=@{…}`, `@{…}` within a `{…}` binding or a quoted
-    value) (`crates/rahti-macros/src/authoring.rs`,
-    `crates/rahti-macros/src/parse.rs`); a refusal names the form to
+    value) (`crates/rahti-js/src/authoring.rs`,
+    `crates/rahti-js/src/template.rs`); a refusal names the form to
     write, and a new one lands with tests for the refusal and for the
     ordinary code it must not catch.
 
@@ -379,11 +380,15 @@ preserve them, and documentation or scaffold changes must teach them.
   scheduling, application time, localization, sockets, statics, live reload,
   and shutdown.
 - `crates/rahti-macros/` - `html!`, `#[component]`, `#[rpc]`, `#[job]`, `#[socket]`, and `shapes!`.
-- `crates/rahti-js/` - compile-time JavaScript compiler for `html!`; the
-  browser compiles nothing.
+- `crates/rahti-js/` - the template grammar (`template.rs`, with the
+  refusals it words in `authoring.rs`) and the compile-time JavaScript
+  compiler, shared by `html!` and by the build's script check; the browser
+  compiles nothing.
 - `crates/rahti-build/` - configuration, filesystem scan, router/component
-  generation, manifest, and CSS.
-- `crates/cargo-rahti/` - `cargo rahti new` and `cargo rahti upgrade`, plus
+  generation, manifest, CSS, the template-script type-check, and the sweep
+  of stale cargo build output.
+- `crates/cargo-rahti/` - `cargo rahti new`, `upgrade`, `restart`, `status`,
+  `clean` and the rest of the CLI, plus
   the scaffold assets under `assets/` (documents, templates, the PulsePoint
   bundle). `cargo rahti native` is forwarded from here to a separately
   installed `cargo-rahti-native`; the forwarding is a `Command` spawn and adds

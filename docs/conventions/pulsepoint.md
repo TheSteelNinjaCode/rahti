@@ -953,6 +953,231 @@ independent state, as `useState(props.x)` does.
 - `pp.getPerfStats()` returns per-component render-phase aggregates.
 - `pp.resetPerfStats()` clears the aggregates.
 
+## Typed Scripts
+
+Every `<script>` in a template is type-checked by `cargo rahti restart` and
+`cargo rahti status` (see `diagnostics.md`). The script is checked as the
+function the runtime runs it as, with nothing added to it, and an error is
+reported on the Rust file, line and column. Every error is listed in one
+run. The check is strict: a value's type is inferred wherever it can be, and
+a function's parameters, which nothing can infer, are declared.
+
+```rust
+html! {
+    <section>
+        <script>r##"
+            const [domains, setDomains] = pp.state([]);
+            const [query, setQuery] = pp.state("");
+
+            async function rename(domain) {
+                const renamed = await pp.rpc("rename", { id: domain.id, name: query });
+                setDomains(domains.map((row) => (row.id === renamed.id ? renamed : row)));
+                return renamed.nmae;         // error: `Domain` has no `nmae`
+            }
+        "##</script>
+    </section>
+}
+```
+
+What is checked:
+
+- **`pp.rpc`** against the `#[rpc]`s of the file the template is in: the
+  name, each key and value of an object payload, and the result — which has
+  the response's type wherever the script takes it, through a helper, `map`,
+  a spread or another state. See "Typed Contracts" in `rpc-and-uploads.md`.
+- **`pp.socket`** against the application's `#[socket]`s: the name and its
+  arguments.
+- **State.** `pp.state("")` is text and `pp.state(0)` a number, and neither
+  is given the other. An empty start — `pp.state(null)`, `pp.state([])`,
+  `pp.state({})`, `pp.ref(null)` — says nothing about what will be held, so
+  it is open; `pp.ref({ timer: 0 })` is its value's type and is never null.
+- **`pp`'s own members**: `pp.sate(0)` is an error.
+- **The page's globals** and the DOM: `window.rahtiNative`, `twMerge` in a
+  Tailwind project, and every name the project's own scripts publish. A
+  template's script or a `public/js` module that writes
+  `window.toast = …` or `globalThis.store ??= …` makes `toast` and `store`
+  known in every block, as `window.toast` and as the bare name; a name
+  nothing publishes is an error. A published name has no type — its members
+  are open — until a `.d.ts` file under `public/js/` declares one:
+
+  ```typescript
+  // public/js/globals.d.ts
+  declare var store: { get(): number; set(value: number): void };
+  ```
+
+  A global the project does not publish itself — one a vendor script or a
+  native shell sets — is declared the same way.
+- **The block's markup**, in the script's scope: a `{binding}`, a handler
+  and a `pp-for` collection, each inside the loops it is written in.
+
+  ```rust
+  <p hidden={domains.lenght > 0}>"No domains yet."</p>     // `lenght`
+  <input oninput={setQuery(event.currentTarget.valeu)} />   // `valeu`
+  <template pp-for="domain in domains">
+      <li key={domain.id}>{domain.nmae}</li>                // `nmae`
+  </template>
+  ```
+
+  A handler's `event` is the event its attribute names, and
+  `event.currentTarget` and `this` are the element it is written on:
+  `oninput` on an `<input>` has a `value`, on a `<button>` it does not.
+  `event.target` is that element too on an `<input>`, a `<select>` and a
+  `<textarea>`; on any other element it is whichever descendant the event
+  started on, so it is open. On a component tag the element is the
+  component's to write, so it is open.
+
+  `target`, `currentTarget`, `el`, `e` and `$event` are the event's in a
+  handler **unless the block's script declares that name**, which then wins
+  — in the browser and in this check alike. A script with
+  `const [target, setTarget] = pp.state("a")` makes `oninput={save(target.value)}`
+  read the state, not the field; write `event.target.value`. An error in a binding is reported at the binding's opening
+  brace, and one in a `pp-for` at its opening quote.
+
+A JSDoc comment names a type where inference has nothing to go on. **Every
+parameter of a function the script declares takes a `@param`**: one without
+is an error, because everything passed through it would be unchecked. Close
+an empty start with a cast on its initial value:
+
+```javascript
+/** @typedef {{ id: number, name: string }} Domain */
+const [picked, setPicked] = pp.state(/** @type {Domain | null} */ (null));
+
+/** @param {Domain} domain */
+function label(domain) {
+    return domain.name.toUpperCase();
+}
+```
+
+`@typedef`, `@type`, `@param`, `@returns`, `@template`, `@callback`,
+`@satisfies` and `@overload` are read. `@enum` is not: write a union,
+`@typedef {"open" | "closed"} Status`.
+
+Limits, so that a clean check is not read as more than it is:
+
+- a server value, `@{…}`, is typed only when the function says plainly what
+  it is (see "Typed server values" below); any other is `any`, and its
+  fields are checked by `html!` alone (see "Server Value Reads" in
+  `rpc-and-uploads.md`);
+- markup is read only where its scope is certain: in a block with exactly
+  one `<script>` of its own. A block with no script renders in the scope of
+  the block around it, and fragment-rooted (`<>…</>`) children read the
+  component they are passed to; `html!` alone checks those. A binding that
+  contains `//` — a URL written out — is not read either;
+- a `{binding}`'s value is not checked against its attribute: `hidden={name}`
+  is accepted whatever `name` is;
+- `pp.props` is open — any name, any type — in a component that does not
+  declare its props (see "Typed props" below);
+- a value caught by `catch (error)` is open: nothing a script can test tells
+  an rpc's failure from any other, so `error.message` and `error.errors` are
+  not checked. Cast it to `PulsePoint.RuntimeRpcError` to have its `status`
+  and `errors` checked;
+- a payload with no known keys, `Object.fromEntries(new FormData(form))`, is
+  the server's to check.
+
+### Typed props
+
+A component declares what it takes with a JSDoc `@typedef` named `Props` in
+its script. `pp.props` is then that type inside the component, and every
+`{…}` prop a tag of the component is given, in any file, is checked against
+it:
+
+```rust
+#[component]
+pub fn Picker(bindings: Bindings) -> Html {
+    html! {
+        <div @{..bindings}>
+            <button onclick={pp.props.update(pp.props.value)}>{pp.props.value}</button>
+            <script>r##"
+                /** @typedef {{ value: string, update: (id: string) => void, onlineNow?: boolean }} Props */
+                const label = pp.props.valeu;          // error: `Props` has no `valeu`
+            "##</script>
+        </div>
+    }
+}
+```
+
+```rust
+<Picker value={chosen} update={setChosen} online-now={busy} />   // checked
+<Picker value={count} />      // error: a number is not `value`'s string
+```
+
+- A prop is read under the name `pp.props` gives it: `online-now` is
+  `onlineNow`. One declared with `?` may be left out.
+- A `{…}` prop whose name `Props` does not declare is not checked: it is an
+  attribute the component passes on to its root, such as `key` or `hidden`.
+- A handler on the tag (`onclick={…}`) is the root element's, not a prop.
+- A prop written as text or as a server value (`kind="file"`, `kind=@{kind}`)
+  is a Rust argument, typed by the component's signature.
+- The script's other `@typedef`s may be used in `Props`.
+
+A component with no `Props` is open: `pp.props` takes any name, and its tags
+are not checked. `cargo rahti status --json` counts both under
+`componentProps`: `declared` components and `checked` props.
+
+### Typed server values
+
+`@{name}`, `@{&name}`, `@{Json(name)}` and `@{Json(&name)}` have a type when
+the function the template is written in binds `name` exactly once, above the
+template, in one of these ways:
+
+```rust
+pub async fn page(owner: String, limit: u32) -> rahti::Result<Html> {   // a parameter
+    let label: &str = "Projects";                                        // a declared type
+    let rows = projects::list(&owner).await?;                            // a function of this crate
+    let filter = Filter { open: true, owner: None };                     // a struct written out
+    let page_size = 20;                                                  // a literal
+    let (cards, total): (Vec<Card>, u64) = tokio::try_join!(a(), b())?;  // a declared tuple
+    Ok(html! {
+        <section>
+            <script>r##"
+                const rows = @{Json(&rows)};          // Project[]
+                const filter = @{Json(&filter)};      // Filter
+                const first = rows[0].nmae;           // error: `Project` has no `nmae`
+            "##</script>
+        </section>
+    })
+}
+```
+
+A function's return type is read through the `.await` and the `?`s written
+after the call: `Result<Vec<Project>>` awaited and tried is `Project[]`, and
+an `Option<Project>` is `Project | null`, so reading a field off it without a
+check is an error. The struct types a value names are declared in the checked
+file under their own names, so a JSDoc comment in the script may use them:
+`/** @param {Project} project */`.
+
+Every other value is `any`: one from a method call (`session.projects()`), an
+iterator chain, a generic function, a field (`@{account.email}`), an
+expression (`@{rows.len()}`), a pattern that declares no type, or a name the
+function binds twice — a closure parameter or an `if let` of the same name
+makes it uncertain which one a template reads. A script inside a closure the
+template calls, or in a `macro_rules!`, has no values typed. Nothing is
+guessed.
+
+To have a value typed, give its `let` a type:
+`let rows: Vec<Project> = session.projects().await?;`. `cargo rahti status`
+says how many values were typed and how many were open, as `serverValues` in
+`--json`, so an open value is never mistaken for a checked one.
+
+A line that is wrong on purpose takes `// @ts-expect-error` and a reason on
+the line above it; it becomes an error itself once the line is right. A
+script whose first line is `// @ts-nocheck` is not checked at all.
+
+Strictness is the project's own `jsconfig.json`, and a new project starts
+strict:
+
+- `"strict": true` — a parameter with no type is an error, and a value that
+  may be `null` or `undefined` is checked before it is used;
+- `"noUncheckedIndexedAccess": true` — `rows[0]` may be missing, so
+  `rows[0].name` is an error and `rows[0]?.name` is not;
+- `"useUnknownInCatchVariables": false` — a caught value is open, as above.
+
+A callback's parameter needs no `@param` when what it is called on has a
+type: in `rows.map((row) => row.id)` `row` is a row. It is an error when
+`rows` is open — a server value the function does not plainly type, a state
+that starts empty. Type the value and its callbacks follow: one
+`let rows: Vec<Row> = …` in Rust, or one cast on `pp.state(…)`.
+
 ## Typed Modules
 
 `public/js/pp.d.ts` declares the runtime for the application's own modules,
@@ -979,6 +1204,13 @@ for JSDoc. Hooks (`pp.state`, `pp.effect`, …) belong to a component's own
 `<script>`, so the declarations do not offer them to a module. A module that
 imports a library without type information (a vendored three.js build) needs
 that library's own declarations before it can be checked.
+
+`jsconfig.json` also includes every `.d.ts` file under `public/js/`, where an
+application declares the globals its own modules publish, and the generated
+`.rahti/contracts.d.ts`, which declares each `#[rpc]` and `#[socket]` for
+`PulsePoint.ComponentRuntime<Props, Rpcs, Sockets>` — the `pp` a component's
+script receives, hooks included. See "Typed Contracts" in
+`rpc-and-uploads.md`.
 
 ## Development Diagnostics
 

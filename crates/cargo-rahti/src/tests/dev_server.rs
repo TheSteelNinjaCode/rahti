@@ -338,3 +338,52 @@ fn an_enormous_diagnostic_line_is_cut_short() {
     assert!(out.starts_with("  = note: \"link.exe\""), "{out}");
     assert!(out.contains("more characters omitted"), "{out}");
 }
+
+#[test]
+fn the_build_output_line_reports_the_last_sweep() {
+    let gib = 1024_u64 * 1024 * 1024;
+    let out = describe_build_output(&json!({
+        "status": "measured",
+        "bytes": 9 * gib,
+        "removedBytes": 2 * gib,
+        "large": false,
+    }));
+    assert_eq!(
+        out,
+        "Build output: 9.0 GiB at the last sweep, which removed 2.0 GiB.\n"
+    );
+
+    let large = describe_build_output(&json!({
+        "status": "measured",
+        "bytes": 333 * gib,
+        "removedBytes": 0,
+        "large": true,
+    }));
+    assert!(large.contains("333.0 GiB"), "{large}");
+    assert!(large.contains("cargo rahti clean --all"), "{large}");
+
+    let unmeasured = describe_build_output(&json!({ "status": "unmeasured" }));
+    assert!(unmeasured.contains("cargo rahti restart"), "{unmeasured}");
+    assert_eq!(describe_build_output(&Value::Null), "");
+}
+
+#[test]
+fn a_sweep_says_what_it_removed_and_what_it_could_not() {
+    let mib = 1024_u64 * 1024;
+    let out = describe_sweep(&json!({
+        "bytes": 700 * mib,
+        "removedBytes": 300 * mib,
+        "removedDirectories": 12,
+        "keepDays": 3,
+        "staleBytes": 5 * mib,
+        "staleDirectories": 1,
+        "large": false,
+    }));
+    assert_eq!(
+        out,
+        "Build output: 700.0 MiB after removing 300.0 MiB in 12 build directories nothing \
+         had written for 3 days, 5.0 MiB of it in 1 stale build directories."
+    );
+    let quiet = describe_sweep(&json!({ "bytes": 700 * mib, "large": false }));
+    assert_eq!(quiet, "Build output: 700.0 MiB.");
+}

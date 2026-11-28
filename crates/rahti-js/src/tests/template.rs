@@ -1573,9 +1573,9 @@ fn suggest_identifier_offers_something_usable() {
     assert_eq!(suggest_identifier("a b c"), "a_b_c");
     // Sanitising a reserved word leaves it reserved, so it gains a tail.
     assert_eq!(suggest_identifier("class"), "class_");
-    assert!(crate::component::is_valid_js_identifier(
-        &suggest_identifier("[[...slug]]")
-    ));
+    assert!(crate::is_valid_js_identifier(&suggest_identifier(
+        "[[...slug]]"
+    )));
 }
 
 // ---------------------------------------------- server values in client code

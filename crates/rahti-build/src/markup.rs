@@ -1,0 +1,255 @@
+//! A template's bindings and handlers, as lines a type checker can read
+//! after the script whose scope they run in.
+//!
+//! A `{binding}`, an `on…={handler}` and a `pp-for` collection are JavaScript
+//! too, evaluated against what the block's `<script>` declares and the rows
+//! of the loops they are written in. Each becomes one line inside the
+//! function written for that script (see `template_scripts`), so the checker
+//! sees it with the script's own types:
+//!
+//! ```text
+//! void (domains.length > 0);                                   // hidden={domains.length > 0}
+//! for (const domain of (shown())) { void (domain.name); }      // {domain.name} in a pp-for
+//! (/** @this {…} @param {…} event */ function (event) { setQuery(event.currentTarget.value) });
+//! ```
+//!
+//! Which code belongs to which script is decided by `html!`'s own parser
+//! (`rahti_js::template`), and by the rule `html!` checks names with: a
+//! binding has a certain scope only in a block with exactly one script of its
+//! own. A block with none renders in the scope of the block around it, and
+//! fragment-rooted children read the component they are passed to; neither
+//! is written here.
+
+use proc_macro2::{TokenStream, TokenTree};
+use rahti_js::template::{ClientKind, ClientSource};
+use std::collections::HashMap;
+
+/// One binding or handler, as the line written for it.
+pub struct Item {
+    /// Where it is written in the Rust file: the line from 1, the column
+    /// from 0, of its opening brace or quote.
+    pub line: usize,
+    pub column: usize,
+    pub code: String,
+    /// Set when the binding is a prop handed to a component.
+    pub prop: Option<Prop>,
+}
+
+/// A `{…}` prop on a component's tag.
+pub struct Prop {
+    /// The component, as the tag names it.
+    pub component: String,
+    /// The prop as the component reads it off `pp.props`: `online-now` is
+    /// `onlineNow`.
+    pub name: String,
+    /// What is handed over.
+    pub expression: String,
+    /// The loops the tag is written in, opened and closed.
+    pub open: String,
+    pub close: String,
+}
+
+/// What a handler may call its event and the element it fired on, beside
+/// `event` itself, with what each is.
+const EVENT_ALIASES: [(&str, &str); 5] = [
+    ("e", "event"),
+    ("$event", "event"),
+    ("target", "event.target"),
+    ("currentTarget", "event.currentTarget"),
+    ("el", "event.currentTarget"),
+];
+
+/// The markup of every template in a file, by where the string literal of
+/// the script it belongs to starts: `(line, column)`.
+pub fn by_script(tokens: TokenStream) -> HashMap<(usize, usize), Vec<Item>> {
+    let mut templates = Vec::new();
+    find_templates(tokens, &mut templates);
+    let mut found = HashMap::new();
+    for template in templates {
+        // A template `html!` refuses is the compiler's to report.
+        let parsed = std::panic::catch_unwind(|| rahti_js::template::parse(template));
+        let Ok(Ok(parsed)) = parsed else {
+            continue;
+        };
+        if let Some((script, items)) = block(&parsed.client_code) {
+            found.insert(script, items);
+        }
+    }
+    found
+}
+
+/// The tokens inside every `html! { … }`, at any depth: a template written
+/// in another's `@{…}` is a block of its own.
+fn find_templates(tokens: TokenStream, out: &mut Vec<TokenStream>) {
+    let trees: Vec<TokenTree> = tokens.into_iter().collect();
+    for (at, tree) in trees.iter().enumerate() {
+        let TokenTree::Group(group) = tree else {
+            continue;
+        };
+        let invoked = at >= 2
+            && matches!(&trees[at - 1], TokenTree::Punct(p) if p.as_char() == '!')
+            && matches!(&trees[at - 2], TokenTree::Ident(i) if i == "html");
+        if invoked {
+            out.push(group.stream());
+        }
+        find_templates(group.stream(), out);
+    }
+}
+
+/// The lines for one block's markup, with where its script starts; `None`
+/// unless the block has exactly one script of its own.
+fn block(sources: &[ClientSource]) -> Option<((usize, usize), Vec<Item>)> {
+    let mut scripts = sources
+        .iter()
+        .filter(|source| source.kind == ClientKind::Script && !source.foreign);
+    let (Some(script), None) = (scripts.next(), scripts.next()) else {
+        return None;
+    };
+    let declared = rahti_js::component_script(&script.source).ok()?.bindings;
+    let start = script.span.start();
+
+    let mut items = Vec::new();
+    for source in sources {
+        if source.foreign || source.kind == ClientKind::Script {
+            continue;
+        }
+        // A `//` would comment out the rest of the one line this is written
+        // on, and so would a line break inside a string.
+        let code = source.source.replace('\n', " ");
+        if code.contains("//") || code.trim().is_empty() {
+            continue;
+        }
+        let Some(loops) = source
+            .loops
+            .iter()
+            .map(|directive| loop_header(directive))
+            .collect::<Option<Vec<String>>>()
+        else {
+            continue;
+        };
+        let body = match source.kind {
+            ClientKind::Handler => handler(source, &code, &declared),
+            _ => format!("void ({code});"),
+        };
+        let at = source.span.start();
+        let (open, close) = (loops.concat(), "}".repeat(loops.len()));
+        let prop = match (&source.component, &source.attribute, source.kind) {
+            (Some(component), Some(attribute), ClientKind::Expression)
+                if attribute != "pp-spread" =>
+            {
+                Some(Prop {
+                    component: component.clone(),
+                    name: camel(attribute),
+                    expression: code.clone(),
+                    open: open.clone(),
+                    close: close.clone(),
+                })
+            }
+            _ => None,
+        };
+        items.push(Item {
+            line: at.line,
+            column: at.column,
+            code: format!("{open}{body}{close}"),
+            prop,
+        });
+    }
+    Some(((start.line, start.column), items))
+}
+
+/// A prop as `pp.props` names it: `online-now` is `onlineNow`.
+fn camel(attribute: &str) -> String {
+    let mut out = String::new();
+    let mut upper = false;
+    for c in attribute.chars() {
+        if c == '-' {
+            upper = true;
+        } else if upper {
+            out.extend(c.to_uppercase());
+            upper = false;
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// `item in items` and `(item, index) in items`, as the loop a row runs in.
+fn loop_header(directive: &str) -> Option<String> {
+    let (variables, collection) = directive.split_once(" in ")?;
+    let variables = variables.trim();
+    let names: Vec<&str> = match variables
+        .strip_prefix('(')
+        .and_then(|rest| rest.strip_suffix(')'))
+    {
+        Some(pair) => pair.split(',').map(str::trim).collect(),
+        None => vec![variables],
+    };
+    if !names
+        .iter()
+        .all(|name| rahti_js::is_valid_js_identifier(name))
+    {
+        return None;
+    }
+    let collection = collection.trim().replace('\n', " ");
+    match names.as_slice() {
+        [item] => Some(format!("for (const {item} of ({collection})) {{ ")),
+        [item, index] => Some(format!(
+            "for (const [{index}, {item}] of Array.from({collection}).entries()) {{ "
+        )),
+        _ => None,
+    }
+}
+
+/// A handler as the function the runtime calls: the element as `this`, the
+/// event as `event`, and the other names a handler may use for them — except
+/// one the script declares itself, which is the script's.
+fn handler(source: &ClientSource, code: &str, declared: &[String]) -> String {
+    let element = serde_json::Value::String(source.element.clone().unwrap_or_default());
+    let event = source
+        .attribute
+        .as_deref()
+        .and_then(|name| name.strip_prefix("on"))
+        .unwrap_or_default();
+    let event = serde_json::Value::String(event.to_string());
+    // Only the names the handler uses, so that none is left declared and
+    // unread for a checker to report.
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$';
+    let uses = |name: &str| {
+        code.match_indices(name).any(|(at, _)| {
+            !code[..at]
+                .chars()
+                .next_back()
+                .is_some_and(|c| word(c) || c == '.')
+                && !code[at + name.len()..].starts_with(word)
+        })
+    };
+    let aliases: Vec<String> = EVENT_ALIASES
+        .iter()
+        .filter(|(name, _)| !declared.iter().any(|declared| declared == name) && uses(name))
+        .map(|(name, value)| format!("{name} = {value}"))
+        .collect();
+    let aliases = if aliases.is_empty() {
+        String::new()
+    } else {
+        format!("const {}; ", aliases.join(", "))
+    };
+    // An expression may be a function — `onclick={save}`, `oninput={(e) =>
+    // setName(e.target.value)}` — which the runtime calls with the event:
+    // written as an argument, its parameter takes the event's type.
+    let body = if rahti_js::expression(code).is_ok() {
+        format!(
+            "((/** @param {{Rahti.Handled<{element}, {event}>}} __handled */ (__handled) => {{}})({code}));"
+        )
+    } else {
+        code.to_string()
+    };
+    format!(
+        "(/** @this {{Rahti.ElementOf<{element}>}} @param {{Rahti.On<{element}, {event}>}} event */ \
+         function (event) {{ {aliases}{body} }});"
+    )
+}
+
+#[cfg(test)]
+#[path = "tests/markup.rs"]
+mod tests;

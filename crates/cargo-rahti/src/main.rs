@@ -6,6 +6,7 @@
 //!
 //! Each command reads its own arguments and reports unsupported options.
 
+mod clean;
 mod dev_server;
 mod fmt;
 mod generate;
@@ -42,6 +43,7 @@ fn main() -> ExitCode {
         Some("restart") => dev_server::run_restart(&args[1..]),
         Some("stop") => dev_server::run_stop(&args[1..]),
         Some("status") => dev_server::run_status(&args[1..]),
+        Some("clean") => clean::run(&args[1..]),
         Some("__launch") => dev_server::run_launch(),
         // Handed to `cargo-rahti-native`, which is a separate install. Returns
         // rather than falling through to the `Result` below, because what the
@@ -92,6 +94,7 @@ USAGE:
     cargo rahti restart [--timeout <seconds>]
     cargo rahti stop [--timeout <seconds>]
     cargo rahti status [--json]
+    cargo rahti clean [--dry-run] [--older-than <days>] [--all]
     cargo rahti generate job <name> [--params name:Type,...]
     cargo rahti generate job-store
 
@@ -132,13 +135,27 @@ RESTART, STOP, STATUS:
 
     Status says whether the server is running the current source, which routes
     loaded under this boot with their browser errors, how jobs are doing, and
-    the type errors `tsc -p jsconfig.json` finds in public/js. It exits
+    the type errors `tsc -p jsconfig.json` finds in the templates' scripts and
+    in public/js, each on the file, line and column it was written at. It exits
     non-zero unless the server is up and current and the scripts type-check.
     Restart runs the same script check once the server is up, and fails on a
-    type error. Without TypeScript installed the check is skipped.
+    type error, listing every one. Without TypeScript installed the check
+    fails and says how to install it.
 
     --timeout <seconds>  How long to wait at each step. Defaults to 60.
     --json               Print the status report as JSON.
+
+CLEAN:
+    Cargo keeps every configuration of every crate it has compiled and removes
+    none, so target/ only grows. Restart ends by removing the build
+    directories nothing has written for three days, never one its own build
+    used; clean does that on request, in target/ and native/target/. Cargo
+    rebuilds whatever a later build misses.
+
+    --dry-run            Measure and report; remove nothing.
+    --older-than <days>  Keep what was written in this many days. Defaults to 3.
+    --all                Run `cargo clean`: remove target/ whole. The running
+                         server keeps running, and the next build is a full one.
 
 GENERATE:
     job <name>         Add a #[job] to src/jobs.rs, declare the module, and
