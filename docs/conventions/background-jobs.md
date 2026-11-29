@@ -168,7 +168,9 @@ effects. An `enqueue` with no installed queue returns
 `EnqueueError::NotStarted`, whose message names this line. `install` returns
 `Option<JobQueue>`, `None` when it starts nothing, and
 `rahti::jobs::queue()` returns the installed queue or
-`Err(EnqueueError::NotStarted)`.
+`Err(EnqueueError::NotStarted)`. A queue with a store starts with
+`install_checked().await` instead, which asks the store first; see "Before
+the Tables Exist".
 
 Configure the queue in code, because this is application policy:
 
@@ -238,9 +240,55 @@ async fn the_job_store_keeps_the_contract() {
 `conformance` needs an empty `job` table and panics on the first broken rule.
 It leaves one `job_schedule` row named `rahti.conformance` behind and starts
 from it on a later run.
-With the store generated, the queue starts with `Jobs::new().store(job_store::SeaJobStore).install()`.
+
+With the store generated, `initialize_application` starts the queue checked:
+
+```rust
+rahti::jobs::Jobs::new()
+    .store(job_store::SeaJobStore)
+    .install_checked()
+    .await
+    .map_err(|error| StartupError::new("jobs", error.to_string()))?;
+```
+
 Workers wake at once for work this process accepts, and poll for the rest; set
 the interval with `.poll_interval(…)`, one second by default.
+
+### Before the Tables Exist
+
+`install_checked` asks the store's `ready()` first, and waits five seconds for
+an answer. `SeaJobStore` answers ready when the database is connected and both
+the `job` and `job_schedule` tables exist; it reads the schema and touches no
+row. A store that is not ready does not get durable workers that would fail on
+every poll:
+
+| The store at startup | `install_checked` | `queue.is_durable()` | `/ready` |
+| --- | --- | --- | --- |
+| ready | starts durable workers | `true` | `job-store` passes while `ready()` does |
+| not ready | runs the queue in memory and logs one `warn` event, `job store not ready: <reason>; background jobs run in memory …` | `false` | `job-store` fails until the process restarts on a ready store |
+| not ready, after `.require_store()` | starts nothing and returns `Err(JobStoreError)` | — | — |
+
+The memory fallback keeps the site and its jobs working, with the memory
+queue's limits: a crash loses accepted work, and a schedule's timers are
+process-local. `queue.status().await` reports the startup reason as
+`store_error`. Applying the migrations does not move a running process back
+to its store; restart it. `/ready` keeps failing until then, so an
+orchestrator does not route to a process that silently lost durability.
+
+`.require_store()` is for a deployment where a job that must survive a crash
+may not run in memory: startup then fails with a `StartupError` naming the
+store. Only `install_checked` can ask the store, so `install()` panics when
+`.require_store()` is set. `install()` with a store starts durable workers
+without asking; `/ready` still runs the `job-store` check.
+
+Code that writes jobs through the store directly, such as `enqueue_in` in a
+transaction, branches on `rahti::jobs::queue()?.is_durable()`, and enqueues
+with `crate::jobs::name::enqueue(…)` after the commit when it is `false`.
+
+**Deploy the migrations first.** A release that adds the store applies the job
+migrations with `db::migrate()` before the code that uses the store starts, or
+starts on the memory fallback until the next restart. A project that migrates
+on boot calls `db::migrate()` before `install_checked`.
 
 What a store changes:
 
@@ -292,8 +340,11 @@ their next poll.
 ### Another Store
 
 `rahti::jobs::JobStore` is a small trait, and `Jobs::store` takes any
-implementation. `MemoryJobStore` is the reference implementation and a test
-double. `conformance` states the contract in executable form: claiming is
+implementation. `ready()` has a default that answers ready; override it to
+check what the store needs, cheaply and without side effects, because `/ready`
+calls it on every probe. `MemoryJobStore` is the reference implementation and a test
+double. `conformance` states the contract in executable form: the store is
+ready, claiming is
 atomic, a lease belongs to its owner, an expired lease moves on, unique keys
 are held until a job ends, and a schedule's mark moves for exactly one of
 several callers holding the same reading. `Arc<S>` is a store when `S` is, so
@@ -360,7 +411,15 @@ stored counts and recent failures, and never carries a payload.
 
 Production JSONL events and development diagnostics use the `jobs` target. They
 include job id, registered name, attempt, duration, and originating request id.
-Rahti never logs a payload. Export counters through an approved internal metrics
+Rahti never logs a payload. A store operation that fails (`claim`, `renew`,
+`complete`, `reschedule`, `finish`, `release`, `purge`) is logged as an
+`error` the first time, then at most once a minute while it keeps failing,
+with `unloggedFailures` counting the ones in between, and once as `info` when
+it succeeds again.
+
+When the installed queue was given a store, `/ready` runs a check named
+`job-store`; see `production-observability.md`. The name is Rahti's own, and
+`with_readiness("job-store", …)` panics. Export counters through an approved internal metrics
 collector; Rahti does not publish a metrics route.
 
 ## Programmatic Handlers
@@ -377,6 +436,8 @@ nothing checks a call at compile time, and it appears in no manifest. Prefer
 - Without a store, a process crash, forced deployment, or machine failure loses
   queued and active jobs. Use a store when an accepted job must survive.
 - With a store, delivery is at least once, never exactly once.
+- A store that is not ready at startup runs the queue in memory, with the
+  memory queue's limits, unless `.require_store()` refuses to start.
 - A job's own time is `enqueue_at` or `enqueue_after`, and a store keeps it.
   Recurring work is `rahti::schedule`: interval, local/UTC daily, and one-shot
   dispatch. Its timers are process-local over a memory queue and marked in

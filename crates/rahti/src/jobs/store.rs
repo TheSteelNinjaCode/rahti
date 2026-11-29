@@ -178,6 +178,16 @@ pub struct FailedJob {
 /// Durable job storage. Every method is safe to call from several processes
 /// at once, and [`conformance`] states the behavior in executable form.
 pub trait JobStore: Send + Sync + 'static {
+    /// Whether this store can hold work now: its tables exist and it can be
+    /// reached. [`Jobs::install_checked`](super::Jobs::install_checked) asks
+    /// before it starts durable workers, and `/ready` asks on every probe, so
+    /// it must be cheap and side-effect-free. The error says what to do, such
+    /// as which migrations to apply. A store with nothing to check keeps the
+    /// default, which answers ready.
+    fn ready(&self) -> JobStoreFuture<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
     /// Store a job, or answer [`Inserted::Duplicate`] when its unique key is
     /// held by a pending or running job.
     fn insert(&self, job: NewJob) -> JobStoreFuture<'_, Inserted>;
@@ -252,6 +262,9 @@ pub trait JobStore: Send + Sync + 'static {
 /// A shared store is a store, so one value can back a queue and still be
 /// read by the code that started it.
 impl<S: JobStore> JobStore for std::sync::Arc<S> {
+    fn ready(&self) -> JobStoreFuture<'_, ()> {
+        (**self).ready()
+    }
     fn insert(&self, job: NewJob) -> JobStoreFuture<'_, Inserted> {
         (**self).insert(job)
     }
@@ -612,6 +625,12 @@ pub async fn conformance<S: JobStore>(store: &S) {
             .await
             .expect("claim")
     }
+
+    // A store that can hold work says so: the queue asks before it starts.
+    store
+        .ready()
+        .await
+        .expect("a store under test answers ready");
 
     let names = vec![NAME.to_string()];
     let now = now_ms();

@@ -60,6 +60,10 @@ const DEFAULT_BACKOFF: Duration = Duration::from_millis(250);
 const DEFAULT_MAX_BACKOFF: Duration = Duration::from_secs(30);
 const DEFAULT_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
+/// How long [`Jobs::install_checked`] waits for [`JobStore::ready`].
+const READY_TIMEOUT: Duration = Duration::from_secs(5);
+/// A store operation that keeps failing is logged again at most this often.
+const REPEAT_FAILURE_LOG: Duration = Duration::from_secs(60);
 
 /// A background-job definition and its execution policy.
 pub struct Jobs {
@@ -75,6 +79,7 @@ pub struct Jobs {
     poll_interval: Duration,
     lease: Duration,
     keep_failures: Duration,
+    require_store: bool,
 }
 
 impl Default for Jobs {
@@ -98,12 +103,22 @@ impl Jobs {
             poll_interval: DEFAULT_POLL_INTERVAL,
             lease: DEFAULT_LEASE,
             keep_failures: DEFAULT_KEEP_FAILURES,
+            require_store: false,
         }
     }
 
     /// Keep accepted work in `store` instead of in this process's memory.
     pub fn store(mut self, store: impl JobStore) -> Self {
         self.store = Some(Arc::new(store));
+        self
+    }
+
+    /// Refuse to start, rather than run jobs in memory, when the store is not
+    /// ready: [`Jobs::install_checked`] then answers the store's error, which
+    /// `initialize_application` returns as a `StartupError`. Only the checked
+    /// install can ask, so [`Jobs::install`] refuses this setting.
+    pub fn require_store(mut self) -> Self {
+        self.require_store = true;
         self
     }
 
@@ -239,9 +254,66 @@ impl Jobs {
     /// starts nothing, and a static export starts nothing: rendering a page
     /// must not run side effects. Installing again replaces the queue, which
     /// is what a test binary with one runtime per test needs.
+    ///
+    /// This never asks a store whether it is ready; with a store, prefer
+    /// [`Jobs::install_checked`].
     pub fn install(mut self) -> Option<JobQueue> {
-        if crate::static_output().is_some() {
+        assert!(
+            !self.require_store,
+            "rahti: `require_store` is checked by `install_checked().await`, not `install()`"
+        );
+        if !self.register_linked() {
             return None;
+        }
+        Some(publish(self.start()))
+    }
+
+    /// [`Jobs::install`], after asking the store whether it can hold work.
+    ///
+    /// A store that is not ready within five seconds (its tables were never
+    /// migrated, or its database cannot be reached) does not get durable
+    /// workers that would fail every poll. The queue runs in memory instead,
+    /// one warning says why, `/ready` reports the store until this process
+    /// restarts on a ready one, and [`JobQueue::is_durable`] answers `false`.
+    /// After [`Jobs::require_store`] it answers the store's error instead,
+    /// and starts nothing. Without a store it is [`Jobs::install`].
+    pub async fn install_checked(mut self) -> Result<Option<JobQueue>, JobStoreError> {
+        if !self.register_linked() {
+            return Ok(None);
+        }
+        let Some(store) = self.store.clone() else {
+            return Ok(Some(publish(self.start())));
+        };
+        let error = match timeout(READY_TIMEOUT, store.ready()).await {
+            Ok(Ok(())) => return Ok(Some(publish(self.start()))),
+            Ok(Err(error)) => error,
+            Err(_) => JobStoreError::new(format!(
+                "it did not answer within {} s",
+                READY_TIMEOUT.as_secs()
+            )),
+        };
+        if self.require_store {
+            return Err(JobStoreError::new(format!("job store not ready: {error}")));
+        }
+        record(
+            "warn",
+            &format!(
+                "job store not ready: {error}; background jobs run in memory until the job \
+                 migrations are applied and the process restarts"
+            ),
+            json!({}),
+        );
+        self.store = None;
+        let mut queue = self.start();
+        queue.configured_store = Some(store);
+        queue.fallback = Some(Arc::from(error.to_string()));
+        Ok(Some(publish(queue)))
+    }
+
+    /// Add every linked `#[job]`; `false` means there is nothing to start.
+    fn register_linked(&mut self) -> bool {
+        if crate::static_output().is_some() {
+            return false;
         }
         for entry in inventory::iter::<JobEntry> {
             self.register(
@@ -255,18 +327,7 @@ impl Jobs {
                 },
             );
         }
-        if self.handlers.is_empty() {
-            return None;
-        }
-        let queue = self.start();
-        let previous = installed()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .replace(queue.clone());
-        if let Some(previous) = previous {
-            previous.state.request_stop();
-        }
-        Some(queue)
+        !self.handlers.is_empty()
     }
 
     /// Start workers on the current Tokio runtime.
@@ -315,6 +376,7 @@ impl Jobs {
             Some(store) => {
                 let durable = Arc::new(Durable {
                     store,
+                    streaks: StdMutex::new(HashMap::new()),
                     wake: Notify::new(),
                     capacity: self.capacity.unwrap_or(DEFAULT_STORED_CAPACITY),
                     poll_interval: self.poll_interval,
@@ -353,18 +415,37 @@ impl Jobs {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .push(Arc::downgrade(&state));
 
+        let configured_store = backend.durable().map(|durable| durable.store.clone());
         JobQueue {
             backend,
+            configured_store,
+            fallback: None,
             handlers,
             state,
         }
     }
 }
 
+/// Make `queue` the one `enqueue` reaches, stopping the one it replaces.
+fn publish(queue: JobQueue) -> JobQueue {
+    let previous = installed()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .replace(queue.clone());
+    if let Some(previous) = previous {
+        previous.state.request_stop();
+    }
+    queue
+}
+
 /// A clonable handle used to submit work and inspect this process's counters.
 #[derive(Clone)]
 pub struct JobQueue {
     backend: Backend,
+    /// The store this queue was given, also when it fell back to memory.
+    configured_store: Option<Arc<dyn JobStore>>,
+    /// Why a checked install ran this queue in memory instead of its store.
+    fallback: Option<Arc<str>>,
     handlers: Arc<BTreeMap<String, Registered>>,
     state: Arc<State>,
 }
@@ -386,6 +467,8 @@ impl Backend {
 
 struct Durable {
     store: Arc<dyn JobStore>,
+    /// Failing operations, so a store that stays down is not logged per poll.
+    streaks: StdMutex<HashMap<&'static str, FailureStreak>>,
     wake: Notify,
     capacity: usize,
     poll_interval: Duration,
@@ -408,6 +491,14 @@ impl fmt::Debug for JobQueue {
 impl JobQueue {
     pub(crate) fn knows(&self, name: &str) -> bool {
         self.handlers.contains_key(name)
+    }
+
+    /// Whether accepted work lives in a store. `false` for a memory queue,
+    /// and for one a checked install started in memory because its store
+    /// was not ready, so code that writes jobs through the store directly,
+    /// such as `enqueue_in`, can tell before it does.
+    pub fn is_durable(&self) -> bool {
+        matches!(self.backend, Backend::Durable(_))
     }
 
     /// The store behind this queue, where a schedule keeps its marks.
@@ -598,7 +689,13 @@ impl JobQueue {
     /// What this queue is doing, for diagnostics. Payloads never appear here.
     pub async fn status(&self) -> JobStatus {
         let (stored, recent_failures, store_error) = match self.backend.durable() {
-            None => (None, self.state.failures(), None),
+            None => (
+                None,
+                self.state.failures(),
+                self.fallback.as_deref().map(|reason| {
+                    format!("job store not ready at startup: {reason}; jobs run in memory")
+                }),
+            ),
             Some(durable) => {
                 let limit = RECENT_FAILURES as u32;
                 match (
@@ -677,6 +774,30 @@ pub async fn status() -> Option<JobStatus> {
         Ok(queue) => Some(queue.status().await),
         Err(_) => None,
     }
+}
+
+/// The installed queue's store as a `/ready` check, when it was given one.
+/// A queue that fell back to memory stays not ready after its store
+/// recovers: this process still runs jobs in memory until it restarts.
+pub(crate) fn store_readiness() -> Option<impl Future<Output = Result<(), String>> + Send + 'static>
+{
+    let queue = queue().ok()?;
+    let store = queue.configured_store.clone()?;
+    let fallback = queue.fallback.is_some();
+    Some(async move {
+        store
+            .ready()
+            .await
+            .map_err(|error| format!("job store not ready: {error}"))?;
+        if fallback {
+            return Err(
+                "the job store is ready now, but this process started before it was \
+                        and runs jobs in memory; restart it"
+                    .to_string(),
+            );
+        }
+        Ok(())
+    })
 }
 
 /// What a `#[job]` function may return. Anything that is not success is a
@@ -1039,18 +1160,101 @@ async fn release_leased(durable: &Durable) {
             .unwrap_or_else(|poisoned| poisoned.into_inner()),
     );
     for (id, owner) in leased {
-        if let Err(error) = durable.store.release(&id, &owner).await {
-            store_failed("release", &error);
+        settle(durable, durable.store.release(&id, &owner), "release").await;
+    }
+}
+
+impl Durable {
+    /// Log a failed operation the first time, then at most once a minute
+    /// while it keeps failing, with how many failures went unlogged.
+    fn store_failed(&self, operation: &'static str, error: &JobStoreError) {
+        let report = self
+            .streaks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entry(operation)
+            .or_default()
+            .failed(Instant::now());
+        match report {
+            Some(Report::First) => record(
+                "error",
+                &format!(
+                    "background-job store {operation} failed: {error}; repeats are logged at \
+                     most once a minute until it succeeds"
+                ),
+                json!({ "operation": operation }),
+            ),
+            Some(Report::Repeat { unlogged }) => record(
+                "error",
+                &format!("background-job store {operation} still failing: {error}"),
+                json!({ "operation": operation, "unloggedFailures": unlogged }),
+            ),
+            None => {}
+        }
+    }
+
+    /// Log once that a failing operation works again.
+    fn store_succeeded(&self, operation: &'static str) {
+        let recovered = self
+            .streaks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get_mut(operation)
+            .is_some_and(FailureStreak::recovered);
+        if recovered {
+            record(
+                "info",
+                &format!("background-job store {operation} recovered"),
+                json!({ "operation": operation }),
+            );
         }
     }
 }
 
-fn store_failed(operation: &str, error: &JobStoreError) {
-    record(
-        "error",
-        &format!("background-job store {operation} failed: {error}"),
-        json!({}),
-    );
+/// What to log for one more failure of an operation.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Report {
+    First,
+    /// Still failing, after `unlogged` failures nobody was told about.
+    Repeat {
+        unlogged: u64,
+    },
+}
+
+/// One operation's run of failures, logged first and then rarely.
+#[derive(Debug, Default)]
+pub(crate) struct FailureStreak {
+    logged_at: Option<Instant>,
+    unlogged: u64,
+}
+
+impl FailureStreak {
+    /// What to log for a failure at `now`; `None` means stay quiet.
+    pub(crate) fn failed(&mut self, now: Instant) -> Option<Report> {
+        match self.logged_at {
+            None => {
+                self.logged_at = Some(now);
+                Some(Report::First)
+            }
+            Some(at) if now.saturating_duration_since(at) >= REPEAT_FAILURE_LOG => {
+                self.logged_at = Some(now);
+                Some(Report::Repeat {
+                    unlogged: std::mem::take(&mut self.unlogged),
+                })
+            }
+            Some(_) => {
+                self.unlogged += 1;
+                None
+            }
+        }
+    }
+
+    /// End the streak; `true` when there was one to end.
+    pub(crate) fn recovered(&mut self) -> bool {
+        let failing = self.logged_at.is_some();
+        *self = Self::default();
+        failing
+    }
 }
 
 async fn worker(
@@ -1099,8 +1303,12 @@ async fn durable_worker(
             lease_until_ms: now.saturating_add(lease),
         };
         match durable.store.claim(claim).await {
-            Ok(Some(job)) => run_stored(job, &owner, &durable, &handlers, &state).await,
+            Ok(Some(job)) => {
+                durable.store_succeeded("claim");
+                run_stored(job, &owner, &durable, &handlers, &state).await;
+            }
             Ok(None) => {
+                durable.store_succeeded("claim");
                 tokio::select! {
                     _ = durable.wake.notified() => {}
                     _ = sleep(durable.poll_interval) => {}
@@ -1108,7 +1316,7 @@ async fn durable_worker(
                 }
             }
             Err(error) => {
-                store_failed("claim", &error);
+                durable.store_failed("claim", &error);
                 tokio::select! {
                     _ = sleep(durable.poll_interval) => {}
                     _ = stop.changed() => {}
@@ -1130,13 +1338,17 @@ async fn sweep_failures(durable: Arc<Durable>, keep: Duration, state: Arc<State>
             return;
         }
         match durable.store.purge(now_ms().saturating_sub(keep_ms)).await {
-            Ok(0) => {}
-            Ok(removed) => record(
-                "info",
-                "old failed background jobs removed",
-                json!({ "removed": removed }),
-            ),
-            Err(error) => store_failed("purge", &error),
+            Ok(removed) => {
+                durable.store_succeeded("purge");
+                if removed > 0 {
+                    record(
+                        "info",
+                        "old failed background jobs removed",
+                        json!({ "removed": removed }),
+                    );
+                }
+            }
+            Err(error) => durable.store_failed("purge", &error),
         }
         tokio::select! {
             _ = sleep(every) => {}
@@ -1312,6 +1524,7 @@ async fn run_stored(
             Duration::ZERO,
         );
         settle(
+            durable,
             durable
                 .store
                 .finish(id, owner, failed.outcome, &failed.error, failed.at_ms),
@@ -1340,10 +1553,10 @@ async fn run_stored(
                 _ = renewal.tick() => {
                     let until = now_ms().saturating_add(lease);
                     match durable.store.renew(id, owner, until).await {
-                        Ok(true) => {}
+                        Ok(true) => durable.store_succeeded("renew"),
                         // Another worker owns it now, so its outcome is theirs.
                         Ok(false) => break None,
-                        Err(error) => store_failed("renew", &error),
+                        Err(error) => durable.store_failed("renew", &error),
                     }
                 }
             }
@@ -1368,7 +1581,7 @@ async fn run_stored(
     match result {
         Ok(()) => {
             job_succeeded(state, &envelope, attempt, started.elapsed());
-            settle(durable.store.complete(id, owner), "complete").await;
+            settle(durable, durable.store.complete(id, owner), "complete").await;
         }
         Err(failure) if failure.retryable() && attempt < policy.attempts => {
             job_retrying(state, &envelope, attempt, &failure, started.elapsed());
@@ -1376,6 +1589,7 @@ async fn run_stored(
             let due = now_ms().saturating_add(delay);
             let error = failure.to_string();
             settle(
+                durable,
                 durable.store.reschedule(id, owner, due, &error),
                 "reschedule",
             )
@@ -1384,6 +1598,7 @@ async fn run_stored(
         Err(failure) => {
             let failed = job_failed(state, &envelope, attempt, &failure, started.elapsed());
             settle(
+                durable,
                 durable
                     .store
                     .finish(id, owner, failed.outcome, &failed.error, failed.at_ms),
@@ -1394,9 +1609,10 @@ async fn run_stored(
     }
 }
 
-async fn settle(future: JobStoreFuture<'_, ()>, operation: &str) {
-    if let Err(error) = future.await {
-        store_failed(operation, &error);
+async fn settle(durable: &Durable, future: JobStoreFuture<'_, ()>, operation: &'static str) {
+    match future.await {
+        Ok(()) => durable.store_succeeded(operation),
+        Err(error) => durable.store_failed(operation, &error),
     }
 }
 
@@ -1425,6 +1641,10 @@ fn record_job(level: &str, message: &str, envelope: &Envelope, attempt: u32, ela
 }
 
 fn record(level: &str, message: &str, fields: Value) {
+    #[cfg(test)]
+    tests::RECORDED.with_borrow_mut(|recorded| {
+        recorded.push((level.to_string(), message.to_string()));
+    });
     crate::observability::record_with(level, "jobs", message, fields);
     if crate::dev::enabled() {
         crate::dev::record_server(level, "jobs", message);
@@ -2088,5 +2308,315 @@ mod tests {
         let refused = argument::<String>(&object, "send", "id").unwrap_err();
         assert!(!refused.is_retryable());
         assert!(refused.to_string().contains("`id`"));
+    }
+
+    std::thread_local! {
+        /// What `record` wrote on this thread, so a test on a current-thread
+        /// runtime can count its own diagnostics.
+        pub(super) static RECORDED: std::cell::RefCell<Vec<(String, String)>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    fn recorded(containing: &str) -> Vec<(String, String)> {
+        RECORDED.with_borrow(|recorded| {
+            recorded
+                .iter()
+                .filter(|(_, message)| message.contains(containing))
+                .cloned()
+                .collect()
+        })
+    }
+
+    /// Installs share one process-wide queue, so they take turns.
+    static INSTALLS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    fn uninstall() {
+        if let Some(queue) = installed()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            queue.state.request_stop();
+        }
+    }
+
+    /// A memory store whose readiness and claims can be made to fail.
+    #[derive(Default)]
+    struct Flaky {
+        inner: MemoryJobStore,
+        unready: AtomicBool,
+        claims_fail: AtomicBool,
+    }
+
+    impl JobStore for Flaky {
+        fn ready(&self) -> JobStoreFuture<'_, ()> {
+            let unready = self.unready.load(Ordering::Relaxed);
+            Box::pin(async move {
+                if unready {
+                    Err(JobStoreError::new("the `job` table does not exist"))
+                } else {
+                    Ok(())
+                }
+            })
+        }
+        fn insert(&self, job: NewJob) -> JobStoreFuture<'_, Inserted> {
+            self.inner.insert(job)
+        }
+        fn claim<'a>(&'a self, claim: Claim<'a>) -> JobStoreFuture<'a, Option<ClaimedJob>> {
+            if self.claims_fail.load(Ordering::Relaxed) {
+                return Box::pin(async { Err(JobStoreError::new("no such table: job")) });
+            }
+            self.inner.claim(claim)
+        }
+        fn renew<'a>(
+            &'a self,
+            id: &'a str,
+            owner: &'a str,
+            until: i64,
+        ) -> JobStoreFuture<'a, bool> {
+            self.inner.renew(id, owner, until)
+        }
+        fn complete<'a>(&'a self, id: &'a str, owner: &'a str) -> JobStoreFuture<'a, ()> {
+            self.inner.complete(id, owner)
+        }
+        fn reschedule<'a>(
+            &'a self,
+            id: &'a str,
+            owner: &'a str,
+            run_at_ms: i64,
+            error: &'a str,
+        ) -> JobStoreFuture<'a, ()> {
+            self.inner.reschedule(id, owner, run_at_ms, error)
+        }
+        fn finish<'a>(
+            &'a self,
+            id: &'a str,
+            owner: &'a str,
+            outcome: Terminal,
+            error: &'a str,
+            now_ms: i64,
+        ) -> JobStoreFuture<'a, ()> {
+            self.inner.finish(id, owner, outcome, error, now_ms)
+        }
+        fn release<'a>(&'a self, id: &'a str, owner: &'a str) -> JobStoreFuture<'a, ()> {
+            self.inner.release(id, owner)
+        }
+        fn counts(&self) -> JobStoreFuture<'_, JobCounts> {
+            self.inner.counts()
+        }
+        fn failures(&self, limit: u32) -> JobStoreFuture<'_, Vec<FailedJob>> {
+            self.inner.failures(limit)
+        }
+        fn purge(&self, before_ms: i64) -> JobStoreFuture<'_, u64> {
+            self.inner.purge(before_ms)
+        }
+        fn schedule_mark<'a>(&'a self, schedule: &'a str) -> JobStoreFuture<'a, Option<i64>> {
+            self.inner.schedule_mark(schedule)
+        }
+        fn advance_schedule<'a>(
+            &'a self,
+            schedule: &'a str,
+            from: Option<i64>,
+            to_ms: i64,
+        ) -> JobStoreFuture<'a, bool> {
+            self.inner.advance_schedule(schedule, from, to_ms)
+        }
+    }
+
+    fn unready() -> Arc<Flaky> {
+        let store = Arc::new(Flaky::default());
+        store.unready.store(true, Ordering::Relaxed);
+        store
+    }
+
+    async fn probe() -> (axum::http::StatusCode, String) {
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+        let routes = crate::observability::routes(crate::observability::state(
+            "jobs-test",
+            std::path::PathBuf::from("a-public-directory-that-does-not-exist"),
+        ));
+        let response = routes
+            .oneshot(
+                axum::http::Request::get("/ready")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        (status, String::from_utf8_lossy(&body).into_owned())
+    }
+
+    #[tokio::test]
+    async fn the_memory_store_conforms() {
+        conformance(&MemoryJobStore::new()).await;
+    }
+
+    #[tokio::test]
+    async fn an_unready_store_falls_back_to_memory_and_warns_once() {
+        let _turn = INSTALLS.lock().await;
+        let store = unready();
+        let seen = Arc::new(AtomicUsize::new(0));
+        let output = seen.clone();
+        let queue = Jobs::new()
+            .store(store.clone())
+            .poll_interval(Duration::from_millis(1))
+            .handler("count", move |payload: Payload| {
+                let output = output.clone();
+                async move {
+                    output.fetch_add(payload.value, Ordering::Relaxed);
+                    Ok(())
+                }
+            })
+            .install_checked()
+            .await
+            .expect("the fallback is not an error")
+            .expect("a queue");
+
+        assert!(!queue.is_durable());
+        queue.enqueue("count", Payload { value: 4 }).await.unwrap();
+        sleep(Duration::from_millis(20)).await;
+        assert_eq!(seen.load(Ordering::Relaxed), 4, "the job ran in memory");
+        assert_eq!(
+            store.inner.counts().await.unwrap(),
+            JobCounts::default(),
+            "nothing reached the store"
+        );
+
+        let warnings = recorded("job store not ready");
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert_eq!(warnings[0].0, "warn");
+        assert!(warnings[0].1.contains("the `job` table does not exist"));
+        assert!(warnings[0].1.contains("run in memory"));
+        assert!(recorded("store claim").is_empty(), "no durable worker ran");
+
+        let status = queue.status().await;
+        assert!(!status.durable);
+        assert!(
+            status
+                .store_error
+                .as_deref()
+                .is_some_and(|error| error.contains("does not exist")),
+            "{status:?}"
+        );
+
+        let (code, body) = probe().await;
+        assert_eq!(code, axum::http::StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert!(body.contains(r#""job-store","status":"failed""#), "{body}");
+
+        // Migrated later: the store is ready, but this process still runs in
+        // memory, so it stays not ready until it restarts.
+        store.unready.store(false, Ordering::Relaxed);
+        let (code, body) = probe().await;
+        assert_eq!(code, axum::http::StatusCode::SERVICE_UNAVAILABLE, "{body}");
+
+        queue.shutdown().await;
+        uninstall();
+    }
+
+    #[tokio::test]
+    async fn a_required_store_that_is_not_ready_refuses_to_start() {
+        let _turn = INSTALLS.lock().await;
+        uninstall();
+        let error = Jobs::new()
+            .store(unready())
+            .require_store()
+            .handler("count", |_: Payload| async { Ok(()) })
+            .install_checked()
+            .await
+            .expect_err("a required store refuses");
+        assert!(
+            error.to_string().starts_with("job store not ready: "),
+            "{error}"
+        );
+        assert!(error.to_string().contains("does not exist"), "{error}");
+        assert!(
+            matches!(queue(), Err(EnqueueError::NotStarted)),
+            "nothing was installed"
+        );
+        assert!(
+            recorded("job store not ready").is_empty(),
+            "the caller reports it"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "install_checked")]
+    fn a_required_store_needs_the_checked_install() {
+        let _ = Jobs::new()
+            .store(MemoryJobStore::new())
+            .require_store()
+            .install();
+    }
+
+    #[tokio::test]
+    async fn a_ready_store_installs_durably_and_passes_the_probe() {
+        let _turn = INSTALLS.lock().await;
+        let store = Arc::new(Flaky::default());
+        let queue = Jobs::new()
+            .store(store.clone())
+            .require_store()
+            .poll_interval(Duration::from_millis(1))
+            .handler("count", |_: Payload| async { Ok(()) })
+            .install_checked()
+            .await
+            .expect("a ready store")
+            .expect("a queue");
+        assert!(queue.is_durable());
+        assert!(queue.status().await.store_error.is_none());
+
+        let (code, body) = probe().await;
+        assert_eq!(code, axum::http::StatusCode::OK, "{body}");
+        assert!(body.contains(r#""job-store","status":"ok""#), "{body}");
+
+        // A store that breaks while running is reported too.
+        store.unready.store(true, Ordering::Relaxed);
+        let (code, body) = probe().await;
+        assert_eq!(code, axum::http::StatusCode::SERVICE_UNAVAILABLE, "{body}");
+
+        queue.shutdown().await;
+        uninstall();
+    }
+
+    #[tokio::test]
+    async fn a_failing_claim_is_logged_once_and_its_recovery_once() {
+        let store = Arc::new(Flaky::default());
+        store.claims_fail.store(true, Ordering::Relaxed);
+        let queue = Jobs::new()
+            .store(store.clone())
+            .poll_interval(Duration::from_millis(1))
+            .handler("count", |_: Payload| async { Ok(()) })
+            .start_with_shutdown(false);
+        sleep(Duration::from_millis(30)).await;
+        let failures = recorded("background-job store claim");
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert_eq!(failures[0].0, "error");
+        assert!(failures[0].1.contains("no such table: job"));
+
+        store.claims_fail.store(false, Ordering::Relaxed);
+        sleep(Duration::from_millis(30)).await;
+        let recovered = recorded("background-job store claim recovered");
+        assert_eq!(recovered.len(), 1, "{recovered:?}");
+        queue.shutdown().await;
+    }
+
+    #[test]
+    fn a_failure_streak_logs_first_then_once_a_minute_then_its_recovery() {
+        let start = Instant::now();
+        let mut streak = FailureStreak::default();
+        assert!(!streak.recovered(), "nothing to recover from");
+        assert_eq!(streak.failed(start), Some(Report::First));
+        assert_eq!(streak.failed(start + Duration::from_secs(5)), None);
+        assert_eq!(streak.failed(start + Duration::from_secs(30)), None);
+        assert_eq!(
+            streak.failed(start + REPEAT_FAILURE_LOG),
+            Some(Report::Repeat { unlogged: 2 })
+        );
+        assert_eq!(streak.failed(start + REPEAT_FAILURE_LOG), None);
+        assert!(streak.recovered());
+        assert!(!streak.recovered(), "recovery is logged once");
+        assert_eq!(streak.failed(start), Some(Report::First));
     }
 }

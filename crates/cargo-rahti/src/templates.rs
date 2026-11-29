@@ -2071,7 +2071,11 @@ pub fn agents_md(name: &str, db: bool, ws: bool) -> String {
          secrets, and are not encrypted. The memory queue loses work on a\n\
          crash; `cargo rahti generate job-store` keeps jobs and schedule\n\
          marks in the application's database, where a failed job stays\n\
-         seven days (`keep_failures`). Pin `name = \"…\"` before renaming a durable\n\
+         seven days (`keep_failures`). A queue with a store is installed with\n\
+         `install_checked().await`: until the job migrations are applied it\n\
+         runs in memory with one warning and `/ready` reports `job-store`\n\
+         failed (`.require_store()` refuses to start instead), so apply them\n\
+         before deploying code that uses the store. Pin `name = \"…\"` before renaming a durable\n\
          job. Every host calls\n\
          `rahti::jobs::finish_shutdown()` after HTTP graceful shutdown."
             .to_string(),

@@ -21,7 +21,7 @@ use std::{
         Arc, Mutex, OnceLock, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use serde::Serialize;
@@ -32,7 +32,7 @@ use tokio::{
     time::sleep,
 };
 
-use crate::jobs::{EnqueueError, JobQueue, JobStore, JobStoreError};
+use crate::jobs::{EnqueueError, FailureStreak, JobQueue, JobStore, JobStoreError, Report};
 
 /// How long a durable schedule waits before asking a failed store again.
 const STORE_RETRY: Duration = Duration::from_secs(5);
@@ -386,11 +386,17 @@ async fn run_stored_entry(
     state: Arc<State>,
     mut stopped: Stopped,
 ) {
+    // A store that stays down is logged first and then once a minute, not on
+    // every retry: one run of failures for reading the mark, one for moving it.
+    let (mut reading, mut moving) = (FailureStreak::default(), FailureStreak::default());
     loop {
         let mark = match store.schedule_mark(&entry.schedule).await {
-            Ok(mark) => mark,
+            Ok(mark) => {
+                mark_succeeded(&entry, &mut reading, "read");
+                mark
+            }
             Err(error) => {
-                store_failed(&entry, &state, "read", &error);
+                store_failed(&entry, &state, &mut reading, "read", &error);
                 if !pause(STORE_RETRY, &mut stopped).await {
                     return;
                 }
@@ -407,10 +413,13 @@ async fn run_stored_entry(
             // lets an interval longer than any one process's life come due.
             (_, None) => {
                 let now = unix_ms(SystemTime::now());
-                if let Err(error) = store.advance_schedule(&entry.schedule, None, now).await {
-                    store_failed(&entry, &state, "advance", &error);
-                    if !pause(STORE_RETRY, &mut stopped).await {
-                        return;
+                match store.advance_schedule(&entry.schedule, None, now).await {
+                    Ok(_) => mark_succeeded(&entry, &mut moving, "advance"),
+                    Err(error) => {
+                        store_failed(&entry, &state, &mut moving, "advance", &error);
+                        if !pause(STORE_RETRY, &mut stopped).await {
+                            return;
+                        }
                     }
                 }
                 continue;
@@ -429,7 +438,11 @@ async fn run_stored_entry(
             Cadence::Once(at) => unix_ms(at),
             _ => unix_ms(SystemTime::now().max(due)),
         };
-        match store.advance_schedule(&entry.schedule, mark, fired).await {
+        let advanced = store.advance_schedule(&entry.schedule, mark, fired).await;
+        if advanced.is_ok() {
+            mark_succeeded(&entry, &mut moving, "advance");
+        }
+        match advanced {
             Ok(true) => dispatch(&queue, &entry, &state).await,
             Ok(false) => {
                 state.claimed_elsewhere.fetch_add(1, Ordering::Relaxed);
@@ -440,7 +453,7 @@ async fn run_stored_entry(
                 );
             }
             Err(error) => {
-                store_failed(&entry, &state, "advance", &error);
+                store_failed(&entry, &state, &mut moving, "advance", &error);
                 if !pause(STORE_RETRY, &mut stopped).await {
                     return;
                 }
@@ -449,13 +462,44 @@ async fn run_stored_entry(
     }
 }
 
-fn store_failed(entry: &Entry, state: &State, operation: &str, error: &JobStoreError) {
+fn store_failed(
+    entry: &Entry,
+    state: &State,
+    streak: &mut FailureStreak,
+    operation: &str,
+    error: &JobStoreError,
+) {
     state.failed.fetch_add(1, Ordering::Relaxed);
-    record(
-        "error",
-        &format!("schedule mark {operation} failed: {error}"),
-        json!({ "schedule": entry.schedule, "job": entry.job }),
-    );
+    match streak.failed(Instant::now()) {
+        Some(Report::First) => record(
+            "error",
+            &format!(
+                "schedule mark {operation} failed: {error}; nothing on this schedule runs until \
+                 it succeeds, and repeats are logged at most once a minute"
+            ),
+            json!({ "schedule": entry.schedule, "job": entry.job }),
+        ),
+        Some(Report::Repeat { unlogged }) => record(
+            "error",
+            &format!("schedule mark {operation} still failing: {error}"),
+            json!({
+                "schedule": entry.schedule,
+                "job": entry.job,
+                "unloggedFailures": unlogged,
+            }),
+        ),
+        None => {}
+    }
+}
+
+fn mark_succeeded(entry: &Entry, streak: &mut FailureStreak, operation: &str) {
+    if streak.recovered() {
+        record(
+            "info",
+            &format!("schedule mark {operation} recovered"),
+            json!({ "schedule": entry.schedule, "job": entry.job }),
+        );
+    }
 }
 
 fn unix_ms(at: SystemTime) -> i64 {

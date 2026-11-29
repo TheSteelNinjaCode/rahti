@@ -30,6 +30,8 @@ const HEALTH_PATH: &str = "/health";
 const READY_PATH: &str = "/ready";
 const MAX_REQUEST_ID_LEN: usize = 128;
 const MAX_EVENT_TEXT: usize = 16 * 1024;
+/// The check `/ready` runs for the installed job queue's store.
+const JOB_STORE_CHECK: &str = "job-store";
 
 type CheckFuture = Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'static>>;
 type CheckFn = dyn Fn() -> CheckFuture + Send + Sync + 'static;
@@ -169,6 +171,11 @@ fn validate_check_name(name: &str, existing: &[ReadinessCheck]) {
         !existing.iter().any(|check| check.name == name),
         "rahti: duplicate readiness check `{name}`"
     );
+    assert!(
+        name != JOB_STORE_CHECK,
+        "rahti: the readiness check `{JOB_STORE_CHECK}` is Rahti's own: it runs whenever \
+         the installed job queue was given a store"
+    );
 }
 
 fn installed() -> &'static RwLock<Observability> {
@@ -261,8 +268,17 @@ async fn health(State(state): State<ObservabilityState>) -> Response {
 
 async fn ready(State(state): State<ObservabilityState>) -> Response {
     let timeout = state.policy.readiness_timeout;
-    let results = join_all(state.policy.checks.iter().cloned().map(|check| async move {
-        let result = tokio::time::timeout(timeout, (check.run)()).await;
+    let mut checks = state
+        .policy
+        .checks
+        .iter()
+        .map(|check| (check.name.clone(), (check.run)()))
+        .collect::<Vec<_>>();
+    if let Some(check) = crate::jobs::store_readiness() {
+        checks.push((JOB_STORE_CHECK.to_string(), Box::pin(check)));
+    }
+    let results = join_all(checks.into_iter().map(|(name, check)| async move {
+        let result = tokio::time::timeout(timeout, check).await;
         let (status, detail) = match result {
             Ok(Ok(())) => ("ok", None),
             Ok(Err(error)) => ("failed", Some(error)),
@@ -271,7 +287,7 @@ async fn ready(State(state): State<ObservabilityState>) -> Response {
                 Some(format!("exceeded {} ms", timeout.as_millis())),
             ),
         };
-        (check.name, status, detail)
+        (name, status, detail)
     }))
     .await;
 

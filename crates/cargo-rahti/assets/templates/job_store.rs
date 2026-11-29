@@ -22,6 +22,7 @@ use sea_orm::{
     PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, SqlErr,
     sea_query::{Expr, ExprTrait},
 };
+use sea_orm_migration::SchemaManager;
 
 use crate::db::{db, is_connected};
 use crate::models::job::{self, Column, Entity};
@@ -103,6 +104,23 @@ fn held(id: &str, owner: &str) -> Condition {
 pub struct SeaJobStore;
 
 impl JobStore for SeaJobStore {
+    /// Both tables exist. Asked once at startup and on every `/ready` probe,
+    /// so it reads the schema and touches no row.
+    fn ready(&self) -> JobStoreFuture<'_, ()> {
+        Box::pin(async move {
+            let schema = SchemaManager::new(connection()?);
+            for table in ["job", "job_schedule"] {
+                if !schema.has_table(table).await.map_err(failed)? {
+                    return Err(JobStoreError::new(format!(
+                        "the `{table}` table does not exist; apply the job migrations \
+                         (`db::migrate()`) before running code that uses the job store"
+                    )));
+                }
+            }
+            Ok(())
+        })
+    }
+
     fn insert(&self, job: NewJob) -> JobStoreFuture<'_, Inserted> {
         Box::pin(async move { enqueue_in(connection()?, job).await })
     }

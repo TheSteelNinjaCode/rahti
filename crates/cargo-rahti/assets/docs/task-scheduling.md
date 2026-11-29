@@ -158,7 +158,16 @@ between the two loses that one occurrence; nothing ever submits it twice. An
 occurrence skipped for overlap or a full queue is still marked, exactly as a
 memory schedule skips it. A store that cannot be read or written is recorded
 as a failure and asked again after five seconds, and no occurrence is
-submitted on a guess.
+submitted on a guess. The first failure is logged as an `error` that names the
+schedule, repeats at most once a minute while it keeps failing, and the
+recovery once as `info`; the failure counter counts every one.
+
+A queue whose store was not ready at startup runs in memory (see "Before the
+Tables Exist" in `background-jobs.md`), and a scheduler over it keeps
+process-local timers like any memory schedule: occurrences fire, but missed
+ones are not made up after a restart and each process submits its own copy.
+Apply the job migrations before deploying a schedule that relies on its marks,
+or start the queue with `.require_store()`.
 
 ## Shutdown
 

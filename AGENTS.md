@@ -313,7 +313,10 @@ preserve them, and documentation or scaffold changes must teach them.
     `JobStore` jobs survive a restart, and each schedule keeps a stored mark
     so a missed occurrence fires once on the next start and processes sharing
     the database submit each occurrence once. `rahti` itself never depends on
-    an ORM.
+    an ORM. A queue with a store is installed with `install_checked().await`:
+    a store that is not `ready()` runs the queue in memory with one warning and
+    a failing `job-store` check on `/ready`, or, after `.require_store()`,
+    refuses to start.
 39. Application calendar interpretation is installed once from the validated
     IANA `APP_TIMEZONE`. Local schedules and calendar queries use it; session
     expiry, cache TTLs, retries, and stored instants remain absolute/UTC.

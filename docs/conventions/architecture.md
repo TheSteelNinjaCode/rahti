@@ -107,7 +107,9 @@ The server runtime exports:
   in memory or over a `JobStore`, explicit backpressure, retry/backoff and
   attempt timeouts, leased claiming, a store conformance test, request-origin
   correlation, fixed-cardinality counters, timed removal of kept failures,
-  and grace-bounded shutdown;
+  a checked install that asks the store whether it is ready and falls back to
+  memory (or refuses, after `require_store`), a `job-store` readiness check,
+  rate-limited store-failure logging, and grace-bounded shutdown;
 - `schedule`: interval, application-timezone/UTC daily, and one-shot timers
   that submit registered jobs, prevent overlap by default, coalesce missed
   ticks, and stop before job queues drain; process-local over a memory queue,
@@ -587,7 +589,9 @@ The current implementation covers:
   enqueue, a job's own run time (`enqueue_at`, `enqueue_after`), leased
   claiming with crash recovery, retries and backoff, attempt
   timeouts, unique keys, request-origin correlation, fixed-cardinality metrics,
-  failures retained for a set time, and grace-bounded shutdown;
+  failures retained for a set time, a memory fallback with a failing
+  `/ready` check when the store's tables are missing at startup, and
+  grace-bounded shutdown;
 - task scheduling for intervals, one-shot instants, and daily
   application-timezone or UTC wall times, submitting registered jobs with
   overlap prevention by default, missed-tick coalescing, bounded-queue

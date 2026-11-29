@@ -207,7 +207,14 @@ observability::configure(policy);
 ```
 
 Check names use 1–64 ASCII letters, numbers, `-`, or `_` and must be unique;
-`with_readiness` panics on any other name.
+`with_readiness` panics on any other name, and on `job-store`.
+
+`job-store` is Rahti's own check. It runs, with the same timeout, whenever the
+installed background-job queue was given a store, and fails when the store's
+`ready()` fails — for the generated store, when the database is not connected
+or the `job` or `job_schedule` table does not exist — and when the queue
+started in memory because its store was not ready, until the process
+restarts. See "Before the Tables Exist" in `background-jobs.md`.
 Checks have a two-second default timeout and run concurrently, so one stalled
 dependency cannot stall the probe indefinitely or multiply the total timeout.
 The public response includes each check name and `ok`, `failed`, or `timeout`,

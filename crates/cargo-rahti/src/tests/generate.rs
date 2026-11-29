@@ -77,6 +77,7 @@ fn a_store_writes_its_table_and_points_the_queue_at_it() {
     let lib = fs::read_to_string(root.join(LIB_FILE)).unwrap();
     assert!(lib.contains("pub mod job_store;"), "{lib}");
     assert!(lib.contains(".store(job_store::SeaJobStore)"), "{lib}");
+    assert!(lib.contains(".install_checked()\n        .await"), "{lib}");
 
     let message = job_store(&root).unwrap_err();
     assert!(message.contains("already exists"), "{message}");
@@ -136,6 +137,35 @@ fn a_store_writes_nothing_when_one_of_its_files_exists() {
     assert_eq!(
         fs::read_dir(root.join("src/migrations")).unwrap().count(),
         0
+    );
+}
+
+/// A fresh database scaffold, once it has a store, asks the store whether
+/// it is ready before starting durable workers.
+#[test]
+fn a_store_on_a_fresh_scaffold_is_installed_checked() {
+    let scaffold = templates::lib_rs(true);
+    assert_eq!(with_install(&scaffold), None, "the scaffold installs jobs");
+    let lib = with_store(&scaffold).expect("a store is added");
+    let install = "    rahti::jobs::Jobs::new()\n        \
+                   .store(job_store::SeaJobStore)\n        \
+                   .install_checked()\n        \
+                   .await\n        \
+                   .map_err(|error| StartupError::new(\"jobs\", error.to_string()))?;\n";
+    assert!(lib.contains(install), "{lib}");
+    assert!(!lib.contains(".install();"), "{lib}");
+    assert!(
+        lib.find("install_checked").unwrap() < lib.find("Ok(ApplicationRuntime").unwrap(),
+        "{lib}"
+    );
+    // Inside the async function that returns the error it maps to.
+    assert!(
+        lib.find(
+            "pub async fn initialize_application() -> Result<ApplicationRuntime, StartupError>"
+        )
+        .unwrap()
+            < lib.find("install_checked").unwrap(),
+        "{lib}"
     );
 }
 

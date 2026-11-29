@@ -241,7 +241,13 @@ fn job_store(root: &Path) -> Result<(), String> {
 
     println!("Accepted jobs and schedule marks now live in the application's database.");
     println!(
-        "Apply the new migrations with `db::migrate()`, and add a test that calls \
+        "Apply the new migrations with `db::migrate()` before you deploy code that uses the \
+         store. Until they are applied the queue runs in memory, logs one warning, and \
+         `/ready` reports `job-store` as failed; add `.require_store()` to refuse to start \
+         instead."
+    );
+    println!(
+        "Add a test that calls \
          `rahti::jobs::conformance(&crate::job_store::SeaJobStore).await`."
     );
     println!(
@@ -298,19 +304,27 @@ pub(crate) fn with_install(lib: &str) -> Option<String> {
         .then(|| lib.replacen(anchor, &format!("{}\n{anchor}", templates::INSTALL_JOBS), 1))
 }
 
-/// Point the queue at the database, unless it has a store already.
+/// Point the queue at the database, unless it has a store already, and
+/// install it checked: a store whose tables are not migrated yet runs the
+/// queue in memory with one warning instead of failing every poll.
 pub(crate) fn with_store(lib: &str) -> Option<String> {
     if lib.contains(".store(") {
         return None;
     }
-    lib.contains("Jobs::new()").then(|| {
-        lib.replacen(
-            "Jobs::new()",
-            "Jobs::new().store(job_store::SeaJobStore)",
-            1,
-        )
-    })
+    let (before, after) = lib.split_at(lib.find("Jobs::new()")?);
+    let after = after.replacen(
+        "Jobs::new()",
+        "Jobs::new()\n        .store(job_store::SeaJobStore)",
+        1,
+    );
+    let after = after.replacen(".install()", CHECKED_INSTALL, 1);
+    Some(format!("{before}{after}"))
 }
+
+/// `initialize_application` is async and returns a `StartupError`, so the
+/// checked install fits there; it errs only after `.require_store()`.
+const CHECKED_INSTALL: &str = "\n        .install_checked()\n        .await\n        \
+     .map_err(|error| StartupError::new(\"jobs\", error.to_string()))?";
 
 pub(crate) fn defines(source: &str, name: &str) -> bool {
     source.lines().any(|line| {
