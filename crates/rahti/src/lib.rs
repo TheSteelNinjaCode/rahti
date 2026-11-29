@@ -8,6 +8,7 @@
 //! crate itself rather than a path inside whoever is compiling — so the
 //! expansion compiles the same wherever it is written.
 
+mod assets;
 mod attrs;
 pub mod auth;
 pub mod authorization;
@@ -15,7 +16,9 @@ pub mod authorization;
 pub mod browser;
 pub mod cache;
 pub mod client;
+mod compression;
 mod dev;
+mod document;
 mod env;
 mod error;
 mod html;
@@ -26,6 +29,7 @@ mod listen;
 mod loading;
 mod metadata;
 pub mod observability;
+mod preload;
 pub mod rate_limit;
 mod registry;
 pub mod request_pipeline;
@@ -48,6 +52,10 @@ pub mod ws;
 #[cfg(feature = "mcp")]
 pub use rahti_mcp as mcp;
 
+/// Versioned asset URLs: `asset("/css/styles.css")` is a URL the browser
+/// keeps without revalidating until a deploy changes a public file. The
+/// generated router installs the version and the route that answers it.
+pub use assets::{asset, install as install_assets, routes as asset_routes};
 /// The auth layer, under the name generated code calls it by — beside `csrf`
 /// and `revalidate`, which is where it sits in the router.
 /// Attributes decided at runtime: whether one is written, and what a
@@ -55,6 +63,8 @@ pub use rahti_mcp as mcp;
 /// into; `Attrs` and `Attributes` are what an application writes.
 pub use attrs::{AttrList, Attributes, Attrs, Bindings, Presence, attribute};
 pub use auth::guard as auth_guard;
+/// Brotli or gzip over every response the generated router sends.
+pub use compression::layer as compression;
 pub use dev::{DEV_ENV, revalidate, routes as dev_routes};
 /// `.env` into the process environment, once. Called by `AuthSettings::from_env`
 /// and by the application's `db::connect`, so a project reaches its variables

@@ -14,14 +14,18 @@ than 10,000 client buckets. Defaults require no startup call.
 
 Pages, API routes, RPCs, redirects, missing routes, and WebSocket handshakes
 share the client's budget. So do the framework's own dynamic routes: the
-client registry at `/_rahti/client.js`, which every full page load requests,
-and the `/mcp/` endpoint when MCP is enabled. These requests are exempt:
+client registry at its plain path `/_rahti/client.js`, which a full page load
+requests in development mode, and the `/mcp/` endpoint when MCP is enabled.
+These requests are exempt:
 
 - `OPTIONS` preflight requests;
 - `/health` and `/ready`, those two exact paths;
 - Rahti's `/__rahti` development subtree, the reload script included, in
   development mode only;
-- an existing `GET` or `HEAD` file beneath the configured `public/` root.
+- an existing `GET` or `HEAD` file beneath the configured `public/` root;
+- a `GET` or `HEAD` under the versioned prefix `/_rahti/v/<version>/…` that
+  names an existing public file or the client registry, which is how a
+  production page loads both.
 
 Public-file exemption is based on the resolved file, not a URL extension or
 directory prefix. `/css/app.css` is exempt only when that file exists beneath
@@ -119,7 +123,9 @@ Rahti accepts only a valid first IP address and falls back to the transport
 peer when the header is absent or malformed. A custom server host must also
 serve the router with connect information; without a transport peer (and
 without a trusted valid forwarded address), the middleware deliberately does
-not invent a shared `unknown` bucket.
+not invent a shared `unknown` bucket. Such a request is admitted without being
+counted and carries no `RateLimit-*` headers, so a custom host that omits
+connect information has no rate limit at all.
 
 ## Process and deployment boundary
 

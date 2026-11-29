@@ -18,7 +18,7 @@ use std::{
     future::Future,
     pin::Pin,
     sync::{Mutex, PoisonError},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use serde::Serialize;
@@ -59,19 +59,40 @@ pub struct NewJob {
     pub unique_key: Option<String>,
     /// Unix milliseconds before which no worker may claim it.
     pub run_at_ms: i64,
+    /// Unix milliseconds at which it was accepted, whenever it is due.
+    pub created_at_ms: i64,
 }
 
 impl NewJob {
     /// A job due now, carrying the current request id when there is one.
     pub fn new<T: Serialize>(name: &str, payload: T) -> Result<Self, serde_json::Error> {
+        let now = now_ms();
         Ok(Self {
             id: JobId::new().0,
             name: name.to_string(),
             payload: serde_json::to_value(payload)?,
             origin_request_id: crate::observability::request_id().map(|id| id.to_string()),
             unique_key: None,
-            run_at_ms: now_ms(),
+            run_at_ms: now,
+            created_at_ms: now,
         })
+    }
+
+    /// Hold this job until `when`. A time already past leaves it due now.
+    pub fn at(mut self, when: SystemTime) -> Self {
+        let when_ms = when
+            .duration_since(UNIX_EPOCH)
+            .map(|elapsed| i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX))
+            .unwrap_or(0);
+        self.run_at_ms = when_ms.max(self.created_at_ms);
+        self
+    }
+
+    /// Hold this job for `delay`, counted from when it was built.
+    pub fn after(mut self, delay: Duration) -> Self {
+        let delay_ms = i64::try_from(delay.as_millis()).unwrap_or(i64::MAX);
+        self.run_at_ms = self.created_at_ms.saturating_add(delay_ms);
+        self
     }
 
     /// Refuse this job while another job holding `key` is pending or running.
@@ -210,9 +231,89 @@ pub trait JobStore: Send + Sync + 'static {
     /// Delete failed and discarded jobs that finished before `before_ms`,
     /// returning how many went.
     fn purge(&self, before_ms: i64) -> JobStoreFuture<'_, u64>;
+
+    /// When the schedule named `schedule` last fired, in Unix milliseconds.
+    /// `None` until its first mark is written.
+    fn schedule_mark<'a>(&'a self, schedule: &'a str) -> JobStoreFuture<'a, Option<i64>>;
+
+    /// Atomically move a schedule's mark from `from` to `to_ms`, and answer
+    /// whether this caller moved it. `from` is the mark the caller read:
+    /// `None` writes the first mark and loses to one that already exists, and
+    /// `Some` loses to any other value. Of several processes holding the same
+    /// reading, exactly one wins, which is what makes one occurrence one job.
+    fn advance_schedule<'a>(
+        &'a self,
+        schedule: &'a str,
+        from: Option<i64>,
+        to_ms: i64,
+    ) -> JobStoreFuture<'a, bool>;
 }
 
-pub(super) fn now_ms() -> i64 {
+/// A shared store is a store, so one value can back a queue and still be
+/// read by the code that started it.
+impl<S: JobStore> JobStore for std::sync::Arc<S> {
+    fn insert(&self, job: NewJob) -> JobStoreFuture<'_, Inserted> {
+        (**self).insert(job)
+    }
+    fn claim<'a>(&'a self, claim: Claim<'a>) -> JobStoreFuture<'a, Option<ClaimedJob>> {
+        (**self).claim(claim)
+    }
+    fn renew<'a>(
+        &'a self,
+        id: &'a str,
+        owner: &'a str,
+        lease_until_ms: i64,
+    ) -> JobStoreFuture<'a, bool> {
+        (**self).renew(id, owner, lease_until_ms)
+    }
+    fn complete<'a>(&'a self, id: &'a str, owner: &'a str) -> JobStoreFuture<'a, ()> {
+        (**self).complete(id, owner)
+    }
+    fn reschedule<'a>(
+        &'a self,
+        id: &'a str,
+        owner: &'a str,
+        run_at_ms: i64,
+        error: &'a str,
+    ) -> JobStoreFuture<'a, ()> {
+        (**self).reschedule(id, owner, run_at_ms, error)
+    }
+    fn finish<'a>(
+        &'a self,
+        id: &'a str,
+        owner: &'a str,
+        outcome: Terminal,
+        error: &'a str,
+        now_ms: i64,
+    ) -> JobStoreFuture<'a, ()> {
+        (**self).finish(id, owner, outcome, error, now_ms)
+    }
+    fn release<'a>(&'a self, id: &'a str, owner: &'a str) -> JobStoreFuture<'a, ()> {
+        (**self).release(id, owner)
+    }
+    fn counts(&self) -> JobStoreFuture<'_, JobCounts> {
+        (**self).counts()
+    }
+    fn failures(&self, limit: u32) -> JobStoreFuture<'_, Vec<FailedJob>> {
+        (**self).failures(limit)
+    }
+    fn purge(&self, before_ms: i64) -> JobStoreFuture<'_, u64> {
+        (**self).purge(before_ms)
+    }
+    fn schedule_mark<'a>(&'a self, schedule: &'a str) -> JobStoreFuture<'a, Option<i64>> {
+        (**self).schedule_mark(schedule)
+    }
+    fn advance_schedule<'a>(
+        &'a self,
+        schedule: &'a str,
+        from: Option<i64>,
+        to_ms: i64,
+    ) -> JobStoreFuture<'a, bool> {
+        (**self).advance_schedule(schedule, from, to_ms)
+    }
+}
+
+pub(crate) fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX))
@@ -239,6 +340,7 @@ struct Row {
 #[derive(Debug, Default)]
 pub struct MemoryJobStore {
     rows: Mutex<HashMap<String, Row>>,
+    marks: Mutex<HashMap<String, i64>>,
 }
 
 impl MemoryJobStore {
@@ -454,11 +556,36 @@ impl JobStore for MemoryJobStore {
             }))
         })
     }
+
+    fn schedule_mark<'a>(&'a self, schedule: &'a str) -> JobStoreFuture<'a, Option<i64>> {
+        Box::pin(async move {
+            let marks = self.marks.lock().unwrap_or_else(PoisonError::into_inner);
+            Ok(marks.get(schedule).copied())
+        })
+    }
+
+    fn advance_schedule<'a>(
+        &'a self,
+        schedule: &'a str,
+        from: Option<i64>,
+        to_ms: i64,
+    ) -> JobStoreFuture<'a, bool> {
+        Box::pin(async move {
+            let mut marks = self.marks.lock().unwrap_or_else(PoisonError::into_inner);
+            if marks.get(schedule).copied() != from {
+                return Ok(false);
+            }
+            marks.insert(schedule.to_string(), to_ms);
+            Ok(true)
+        })
+    }
 }
 
 /// Prove that `store` keeps the [`JobStore`] contract, panicking on the first
 /// broken rule. Run it from a test against an empty store: it uses the job
-/// name `rahti.conformance`, and its last step purges finished jobs.
+/// name `rahti.conformance`, and its last step purges finished jobs. The
+/// schedule mark of the same name is left behind, and a later run starts from
+/// it.
 pub async fn conformance<S: JobStore>(store: &S) {
     const NAME: &str = "rahti.conformance";
     const LEASE: i64 = 60_000;
@@ -631,6 +758,45 @@ pub async fn conformance<S: JobStore>(store: &S) {
         .complete(&winners[0].id, winner)
         .await
         .expect("complete");
+
+    // Schedule marks: moved only from the reading the caller holds, and by
+    // exactly one of several callers holding the same reading.
+    let read = store.schedule_mark(NAME).await.expect("mark");
+    let first_mark = read.map_or(now, |mark| mark + 1);
+    assert!(
+        store
+            .advance_schedule(NAME, read, first_mark)
+            .await
+            .expect("advance"),
+        "the reading a caller holds moves the mark"
+    );
+    assert_eq!(
+        store.schedule_mark(NAME).await.expect("mark"),
+        Some(first_mark)
+    );
+    assert!(
+        !store
+            .advance_schedule(NAME, read, first_mark + 1)
+            .await
+            .expect("advance"),
+        "a stale reading moves nothing"
+    );
+    assert!(
+        !store
+            .advance_schedule(NAME, None, first_mark + 1)
+            .await
+            .expect("advance"),
+        "a first mark loses to one that exists"
+    );
+    let moves = futures_util::future::join_all(
+        (1..=8).map(|step| store.advance_schedule(NAME, Some(first_mark), first_mark + step)),
+    )
+    .await;
+    let moved = moves
+        .into_iter()
+        .filter(|moved| *moved.as_ref().expect("advance"))
+        .count();
+    assert_eq!(moved, 1, "exactly one caller moves a mark");
 }
 
 #[cfg(test)]

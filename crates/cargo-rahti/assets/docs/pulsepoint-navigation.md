@@ -40,9 +40,9 @@ second client router.
 ## `pp.redirect(url)`
 
 After mount, `pp.redirect(url)` navigates through the SPA path for a
-same-origin URL and with a normal browser navigation for any other. A
-same-origin redirect an rpc answers with is followed the same way; a
-cross-origin or invalid redirect target is ignored.
+same-origin URL and with a normal browser navigation for any other. An rpc
+does not redirect: it returns data, and the script calls `pp.redirect(url)`
+with what it returned.
 
 ## History Entries a Page Owns
 
@@ -109,6 +109,18 @@ pp.effect(() => {
   it has no stable `id` or its classes change between routes.
 - `<body pp-reset-scroll="true">` resets the window and every scrollable
   element on navigation.
+- Saved scroll positions live in the history entry's state object. Always
+  spread `history.state` when writing state with `pushState` or
+  `replaceState`; a fresh object drops them.
+- Back or Forward to an entry the page pushed itself also resets every
+  `pp-reset-scroll="true"` container, so keep a panel that owns a history
+  entry out of such a pane.
+
+A navigation replaces `<body>`, `<title>` and the managed metadata. Nothing
+else in `<head>` changes and no `<script>` tag in the incoming body runs, so
+a stylesheet or module that only some pages need goes in the root layout or
+is loaded with `import()` from an effect. `<body>`'s attributes are replaced
+with the new document's, `style` excepted.
 
 ## Loading Regions
 
@@ -126,9 +138,10 @@ nothing is authored by hand beyond `pp-loading-content` and the optional
 The region is chosen from the path in the address bar when the navigation
 starts. For a link or `pp.redirect` that is the page being left; for Back and
 Forward the browser has already moved the address, so it is the entry being
-returned to. The request starts at once; the loading region fades in beside
-it and is dropped the moment the response arrives, so a fast response never
-shows it.
+returned to. The request starts at once, and the marked element starts
+fading out with it, over `fadeOut` (250 ms by default). The loading markup
+replaces it only if the response has not arrived by then, so a fast response
+never shows the region.
 Ownership, the literal-path walk, the
 build-time refusal of a region under a dynamic segment, and the transition
 JSON are all in "Loading Regions" in `routing.md`.

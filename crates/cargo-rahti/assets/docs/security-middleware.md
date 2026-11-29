@@ -151,9 +151,9 @@ it leaves out is governed by its fallback (`script-src` or `default-src`),
 which is `'self'`, so start from the complete default and change only what
 differs.
 
-Every field is an `Option<String>`; `None` omits that header. A malformed
-header value is rejected during `configure` instead of failing silently while
-serving requests. A later `configure` replaces the complete installed policy,
+Every field is an `Option<String>`; `None` omits that header. `configure`
+panics on a malformed header value, so a bad policy stops startup instead of
+failing silently while serving requests. A later `configure` replaces the complete installed policy,
 which allows router integration tests to install the same settings as
 application startup.
 

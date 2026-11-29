@@ -19,6 +19,7 @@ fn settings() -> AuthSettings {
         signin: "/signin".to_string(),
         after_signin: "/dashboard".to_string(),
         after_signout: "/".to_string(),
+        sessions: None,
     }
 }
 
@@ -26,6 +27,8 @@ fn session(user: Value, in_secs: i64) -> Session {
     Session {
         user,
         expires: (now() as i64 + in_secs) as u64,
+        id: None,
+        subject: None,
     }
 }
 
@@ -42,6 +45,25 @@ fn round_trips_a_payload() {
     let read = decode(&cookie, "test-secret").expect("a session");
     assert_eq!(read, original);
     assert_eq!(read.user()["email"], "ada@example.test");
+}
+
+/// The id travels in the cookie, where the guard needs it; the subject stays
+/// in the store, so a cookie never says whose session it is beyond what the
+/// application put in the payload.
+#[test]
+fn a_recorded_session_carries_its_id_and_not_its_subject() {
+    let original = Session {
+        id: Some("abc123".to_string()),
+        subject: Some("user-7".to_string()),
+        ..session(serde_json::json!({ "id": 7 }), 3600)
+    };
+    let cookie = encode(&original, "test-secret").expect("a cookie");
+    let body = B64.decode(cookie.split_once('.').unwrap().0).unwrap();
+    assert!(!String::from_utf8(body).unwrap().contains("user-7"));
+
+    let read = decode(&cookie, "test-secret").expect("a session");
+    assert_eq!(read.id(), Some("abc123"));
+    assert_eq!(read.subject, None);
 }
 
 #[test]

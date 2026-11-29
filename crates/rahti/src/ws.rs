@@ -73,7 +73,7 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::extract::Query;
-use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade, close_code};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::Response;
 use axum::routing::get;
@@ -442,9 +442,17 @@ impl Socket {
                             }
                         }
                         // `None` is every sender dropped — the handler
-                        // returned. Either way the close is said out loud.
+                        // returned. Either way the close is said out loud,
+                        // with the normal code: a close that carries none
+                        // reads as a dropped connection in the browser, which
+                        // would reconnect and run the handler again.
                         Some(Outgoing::Close) | None => {
-                            let _ = ws.send(Message::Close(None)).await;
+                            let _ = ws
+                                .send(Message::Close(Some(CloseFrame {
+                                    code: close_code::NORMAL,
+                                    reason: "".into(),
+                                })))
+                                .await;
                             break;
                         }
                     },

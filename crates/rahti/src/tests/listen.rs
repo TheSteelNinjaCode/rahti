@@ -52,12 +52,42 @@ fn a_conflict_names_the_source_of_the_port() {
 #[test]
 fn a_wildcard_bind_is_printed_as_localhost() {
     assert_eq!(
-        url_of("0.0.0.0:3000".parse().unwrap()),
+        url_of("0.0.0.0:3000".parse().unwrap(), false),
         "http://localhost:3000"
     );
     assert_eq!(
-        url_of("[::]:8080".parse().unwrap()),
+        url_of("[::]:8080".parse().unwrap(), false),
         "http://localhost:8080"
+    );
+}
+
+/// A development server is for this machine: a configured wildcard binds the
+/// loopback, which no firewall asks about and no other machine reaches. A
+/// release build, and an address that names an interface, bind as written.
+#[test]
+fn development_binds_the_loopback_in_place_of_a_wildcard() {
+    assert_eq!(development_host("0.0.0.0", true), Some("127.0.0.1"));
+    assert_eq!(development_host("[::]", true), Some("[::1]"));
+    assert_eq!(development_host("0.0.0.0", false), None);
+    assert_eq!(development_host("127.0.0.1", true), None);
+    assert_eq!(development_host("192.168.1.10", true), None);
+}
+
+/// The loopback bound in a wildcard's place keeps the wildcard's name, so the
+/// address a developer opens does not depend on the build profile.
+#[test]
+fn a_narrowed_bind_is_still_printed_as_localhost() {
+    assert_eq!(
+        url_of("127.0.0.1:3000".parse().unwrap(), true),
+        "http://localhost:3000"
+    );
+    assert_eq!(
+        url_of("[::1]:3000".parse().unwrap(), true),
+        "http://localhost:3000"
+    );
+    assert_eq!(
+        url_of("192.168.1.10:80".parse().unwrap(), true),
+        "http://192.168.1.10:80"
     );
 }
 
@@ -66,14 +96,17 @@ fn a_wildcard_bind_is_printed_as_localhost() {
 #[test]
 fn a_real_address_is_printed_as_it_is() {
     assert_eq!(
-        url_of("127.0.0.1:3000".parse().unwrap()),
+        url_of("127.0.0.1:3000".parse().unwrap(), false),
         "http://127.0.0.1:3000"
     );
     assert_eq!(
-        url_of("192.168.1.10:80".parse().unwrap()),
+        url_of("192.168.1.10:80".parse().unwrap(), false),
         "http://192.168.1.10:80"
     );
-    assert_eq!(url_of("[::1]:3000".parse().unwrap()), "http://[::1]:3000");
+    assert_eq!(
+        url_of("[::1]:3000".parse().unwrap(), false),
+        "http://[::1]:3000"
+    );
 }
 
 /// The port is the one that actually bound, which after a dev-mode fallback
@@ -155,6 +188,24 @@ async fn a_port_held_on_ipv6_is_skipped_by_a_wildcard_bind() {
     let fallback = next_free("0.0.0.0", port - 1).await.expect("a free port");
     assert_ne!(fallback.local_addr().unwrap().port(), port);
     assert!(!shadowed(&fallback).await);
+}
+
+/// A port another server holds on every interface is that server's on the
+/// loopback too. Windows would let the loopback be bound over it and take its
+/// traffic, so the port counts as busy and the scan passes it.
+#[tokio::test]
+async fn a_loopback_bind_does_not_take_a_port_a_wildcard_server_holds() {
+    let other = TcpListener::bind("0.0.0.0:0").await.unwrap();
+    let port = other.local_addr().unwrap().port();
+
+    let refused = bind_unclaimed(&format!("127.0.0.1:{port}")).await;
+    assert_eq!(
+        refused.expect_err("a held port").kind(),
+        ErrorKind::AddrInUse
+    );
+
+    let fallback = next_free("127.0.0.1", port - 1).await.expect("a free port");
+    assert_ne!(fallback.local_addr().unwrap().port(), port);
 }
 
 /// Only the IPv4 wildcard is printed as `localhost`, so only it can be

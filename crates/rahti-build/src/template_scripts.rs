@@ -111,26 +111,50 @@ impl Script {
 
 /// Every template script under `src/`, written to [`DIR`]. Files a previous
 /// run wrote and this one did not are removed.
+///
+/// A file whose text has not changed is left alone, modification time
+/// included: an editor's language service watching the directory, and a
+/// compiler keeping incremental state, both read a rewrite as a change.
 pub fn write(root: &Path) -> Vec<Script> {
     let scripts = collect(root);
     let dir = root.join(DIR);
+    let globals = (!scripts.is_empty()).then(|| globals_file(root, &scripts));
+
+    let mut wanted: Vec<(PathBuf, &str)> = scripts
+        .iter()
+        .map(|script| (root.join(&script.generated), script.text.as_str()))
+        .collect();
+    if let Some(globals) = &globals {
+        wanted.push((root.join(GLOBALS), globals.as_str()));
+    }
+
     if let Ok(entries) = fs::read_dir(&dir) {
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.extension().is_some_and(|extension| extension == "js") {
+            if path.extension().is_some_and(|extension| extension == "js")
+                && !wanted.iter().any(|(kept, _)| same_file(kept, &path))
+            {
                 let _ = fs::remove_file(path);
             }
         }
     }
-    if scripts.is_empty() {
+    if wanted.is_empty() {
         return scripts;
     }
     let _ = fs::create_dir_all(&dir);
-    for script in &scripts {
-        let _ = fs::write(root.join(&script.generated), &script.text);
+    for (path, text) in &wanted {
+        if fs::read_to_string(path).is_ok_and(|existing| existing == *text) {
+            continue;
+        }
+        let _ = fs::write(path, text);
     }
-    let _ = fs::write(root.join(GLOBALS), globals_file(root, &scripts));
     scripts
+}
+
+/// Whether two paths in the check directory name one file: the directory
+/// listing and the generated name may spell the separators differently.
+fn same_file(a: &Path, b: &Path) -> bool {
+    a.file_name() == b.file_name()
 }
 
 /// The names the project's own scripts publish on the window, declared for

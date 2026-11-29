@@ -1,17 +1,27 @@
-//! Process-local scheduling for named background jobs.
+//! Scheduling for named background jobs.
 //!
 //! Scheduling decides when a job is submitted. [`crate::jobs`] remains the
 //! only execution path and therefore keeps ownership of queue bounds,
 //! retries, timeouts, job context, and shutdown drain.
+//!
+//! A schedule follows its queue. Over a memory queue its timers are
+//! process-local: a restart starts them again from nothing. Over a queue with
+//! a [`crate::jobs::JobStore`], each schedule keeps a mark in that store, the
+//! instant it last fired. A process reads the mark to find the next
+//! occurrence, so one missed while nothing was running fires on the next
+//! start, and it moves the mark before it submits, so of several processes
+//! sharing the store exactly one submits each occurrence.
 
 use std::{
     collections::HashSet,
     fmt,
+    future::Future,
+    pin::Pin,
     sync::{
         Arc, Mutex, OnceLock, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::{Duration, SystemTime},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use serde::Serialize;
@@ -22,7 +32,10 @@ use tokio::{
     time::sleep,
 };
 
-use crate::jobs::{EnqueueError, JobQueue};
+use crate::jobs::{EnqueueError, JobQueue, JobStore, JobStoreError};
+
+/// How long a durable schedule waits before asking a failed store again.
+const STORE_RETRY: Duration = Duration::from_secs(5);
 
 /// A set of schedules that submit work to one background-job queue.
 pub struct Scheduler {
@@ -177,15 +190,23 @@ impl Scheduler {
 
         let (stop, _) = watch::channel(false);
         let state = Arc::new(State::new(stop));
+        let store = self.queue.store();
         let mut tasks = JoinSet::new();
         for entry in self.entries {
-            tasks.spawn(run_entry(
-                self.queue.clone(),
-                entry,
-                state.clone(),
+            let stopped = stopped(
                 state.stop.subscribe(),
                 listen_for_shutdown.then(crate::watch_shutdown),
-            ));
+            );
+            match &store {
+                None => tasks.spawn(run_entry(self.queue.clone(), entry, state.clone(), stopped)),
+                Some(store) => tasks.spawn(run_stored_entry(
+                    self.queue.clone(),
+                    store.clone(),
+                    entry,
+                    state.clone(),
+                    stopped,
+                )),
+            };
         }
         let completed = state.clone();
         tokio::spawn(async move {
@@ -283,6 +304,16 @@ impl Cadence {
         }
     }
 
+    /// The occurrence that follows a stored mark, which may already be past:
+    /// that is the one a stopped process missed.
+    fn after(&self, mark: SystemTime) -> SystemTime {
+        match self {
+            Self::Every(interval) => mark.checked_add(*interval).unwrap_or(mark),
+            Self::Once(at) => *at,
+            Self::Daily { zone, hour, minute } => next_daily(mark, zone, *hour, *minute),
+        }
+    }
+
     fn next(&self, previous: SystemTime, now: SystemTime) -> Option<SystemTime> {
         match self {
             Self::Once(_) => None,
@@ -300,28 +331,39 @@ impl Cadence {
     }
 }
 
-async fn run_entry(
-    queue: JobQueue,
-    entry: Entry,
-    state: Arc<State>,
-    mut stop: watch::Receiver<bool>,
-    shutdown: Option<crate::Shutdown>,
-) {
-    let shutdown = async move {
-        match shutdown {
-            Some(shutdown) => shutdown.fired().await,
-            None => std::future::pending::<()>().await,
+type Stopped = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+/// Resolves when this scheduler is stopped or the process begins shutdown.
+fn stopped(mut stop: watch::Receiver<bool>, shutdown: Option<crate::Shutdown>) -> Stopped {
+    Box::pin(async move {
+        let shutdown = async move {
+            match shutdown {
+                Some(shutdown) => shutdown.fired().await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+        tokio::select! {
+            _ = stop.wait_for(|stopping| *stopping) => {}
+            _ = shutdown => {}
         }
-    };
-    tokio::pin!(shutdown);
+    })
+}
+
+/// Wait for `wait`. `false` means the scheduler stopped first.
+async fn pause(wait: Duration, stopped: &mut Stopped) -> bool {
+    tokio::select! {
+        biased;
+        _ = stopped => false,
+        _ = sleep(wait) => true,
+    }
+}
+
+async fn run_entry(queue: JobQueue, entry: Entry, state: Arc<State>, mut stopped: Stopped) {
     let mut due = entry.cadence.first(SystemTime::now());
     loop {
         let wait = due.duration_since(SystemTime::now()).unwrap_or_default();
-        tokio::select! {
-            biased;
-            _ = stop.changed() => return,
-            _ = &mut shutdown => return,
-            _ = sleep(wait) => {}
+        if !pause(wait, &mut stopped).await {
+            return;
         }
 
         dispatch(&queue, &entry, &state).await;
@@ -331,6 +373,101 @@ async fn run_entry(
         };
         due = next;
     }
+}
+
+/// One schedule over a store. Each turn reads the mark, waits for the
+/// occurrence that follows it, and moves the mark to claim that occurrence;
+/// only the process that moved it submits the job. Losing means another
+/// process fired it, so the next turn reads their mark and waits again.
+async fn run_stored_entry(
+    queue: JobQueue,
+    store: Arc<dyn JobStore>,
+    entry: Entry,
+    state: Arc<State>,
+    mut stopped: Stopped,
+) {
+    loop {
+        let mark = match store.schedule_mark(&entry.schedule).await {
+            Ok(mark) => mark,
+            Err(error) => {
+                store_failed(&entry, &state, "read", &error);
+                if !pause(STORE_RETRY, &mut stopped).await {
+                    return;
+                }
+                continue;
+            }
+        };
+        let due = match (&entry.cadence, mark) {
+            // A one-shot is marked with its own instant: the same instant
+            // never fires twice, on any start or in any process.
+            (Cadence::Once(at), Some(mark)) if mark == unix_ms(*at) => return,
+            (Cadence::Once(at), _) => *at,
+            // A schedule seen for the first time owes nothing from before it
+            // existed, so it starts counting now. Writing that down is what
+            // lets an interval longer than any one process's life come due.
+            (_, None) => {
+                let now = unix_ms(SystemTime::now());
+                if let Err(error) = store.advance_schedule(&entry.schedule, None, now).await {
+                    store_failed(&entry, &state, "advance", &error);
+                    if !pause(STORE_RETRY, &mut stopped).await {
+                        return;
+                    }
+                }
+                continue;
+            }
+            (cadence, Some(mark)) => cadence.after(from_unix_ms(mark)),
+        };
+        let wait = due.duration_since(SystemTime::now()).unwrap_or_default();
+        if !pause(wait, &mut stopped).await {
+            return;
+        }
+
+        // The mark is the observation time, so occurrences missed while every
+        // process was stopped are coalesced into this one. `due` bounds it
+        // from below, so a clock reading just early cannot repeat it.
+        let fired = match entry.cadence {
+            Cadence::Once(at) => unix_ms(at),
+            _ => unix_ms(SystemTime::now().max(due)),
+        };
+        match store.advance_schedule(&entry.schedule, mark, fired).await {
+            Ok(true) => dispatch(&queue, &entry, &state).await,
+            Ok(false) => {
+                state.claimed_elsewhere.fetch_add(1, Ordering::Relaxed);
+                record(
+                    "info",
+                    "scheduled occurrence was submitted by another process",
+                    json!({ "schedule": entry.schedule, "job": entry.job }),
+                );
+            }
+            Err(error) => {
+                store_failed(&entry, &state, "advance", &error);
+                if !pause(STORE_RETRY, &mut stopped).await {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+fn store_failed(entry: &Entry, state: &State, operation: &str, error: &JobStoreError) {
+    state.failed.fetch_add(1, Ordering::Relaxed);
+    record(
+        "error",
+        &format!("schedule mark {operation} failed: {error}"),
+        json!({ "schedule": entry.schedule, "job": entry.job }),
+    );
+}
+
+fn unix_ms(at: SystemTime) -> i64 {
+    at.duration_since(UNIX_EPOCH)
+        .map(|elapsed| i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+fn from_unix_ms(ms: i64) -> SystemTime {
+    UNIX_EPOCH
+        .checked_add(Duration::from_millis(u64::try_from(ms).unwrap_or(0)))
+        .unwrap_or(UNIX_EPOCH)
 }
 
 async fn dispatch(queue: &JobQueue, entry: &Entry, state: &State) {
@@ -426,6 +563,7 @@ struct State {
     due: AtomicU64,
     enqueued: AtomicU64,
     skipped_overlap: AtomicU64,
+    claimed_elsewhere: AtomicU64,
     queue_full: AtomicU64,
     failed: AtomicU64,
 }
@@ -440,6 +578,7 @@ impl State {
             due: AtomicU64::new(0),
             enqueued: AtomicU64::new(0),
             skipped_overlap: AtomicU64::new(0),
+            claimed_elsewhere: AtomicU64::new(0),
             queue_full: AtomicU64::new(0),
             failed: AtomicU64::new(0),
         }
@@ -466,6 +605,7 @@ impl State {
             due: self.due.load(Ordering::Relaxed),
             enqueued: self.enqueued.load(Ordering::Relaxed),
             skipped_overlap: self.skipped_overlap.load(Ordering::Relaxed),
+            claimed_elsewhere: self.claimed_elsewhere.load(Ordering::Relaxed),
             queue_full: self.queue_full.load(Ordering::Relaxed),
             failed: self.failed.load(Ordering::Relaxed),
         }
@@ -479,6 +619,8 @@ pub struct ScheduleMetrics {
     pub due: u64,
     pub enqueued: u64,
     pub skipped_overlap: u64,
+    /// Occurrences another process on the same store submitted first.
+    pub claimed_elsewhere: u64,
     pub queue_full: u64,
     pub failed: u64,
 }
@@ -532,7 +674,7 @@ impl std::error::Error for ScheduleError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::jobs::{JobError, Jobs};
+    use crate::jobs::{JobError, Jobs, MemoryJobStore};
     use std::sync::atomic::AtomicUsize;
     use std::time::UNIX_EPOCH;
     use tokio::sync::{Notify, Semaphore};
@@ -675,6 +817,159 @@ mod tests {
         // dispatched: the next day, never the same occurrence again.
         assert_eq!(cadence.next(at(1, 8, 30), at(1, 8, 30)), Some(at(2, 8, 30)));
         assert_eq!(cadence.next(at(1, 8, 30), at(1, 8, 29)), Some(at(2, 8, 30)));
+    }
+
+    /// A queue over `store` whose `tick` handler counts its runs.
+    fn counting_queue(store: &Arc<MemoryJobStore>, count: &Arc<AtomicUsize>) -> JobQueue {
+        let output = count.clone();
+        Jobs::new()
+            .store(store.clone())
+            .poll_interval(Duration::from_millis(2))
+            .handler("tick", move |_: ()| {
+                let output = output.clone();
+                async move {
+                    output.fetch_add(1, Ordering::Relaxed);
+                    Ok(())
+                }
+            })
+            .start_with_shutdown(false)
+    }
+
+    async fn eventually(check: impl Fn() -> bool) {
+        for _ in 0..500 {
+            if check() {
+                return;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+        panic!("the condition never held");
+    }
+
+    /// The mark outlives the process: an occurrence that came due while
+    /// nothing was running fires once on the next start, however many were
+    /// missed, and the schedule then waits a whole interval again.
+    #[tokio::test]
+    async fn a_stored_schedule_catches_up_once_after_downtime() {
+        let store = Arc::new(MemoryJobStore::new());
+        let hour = Duration::from_secs(3_600);
+        let long_ago = unix_ms(SystemTime::now() - 5 * hour);
+        assert!(
+            store
+                .advance_schedule("hourly", None, long_ago)
+                .await
+                .unwrap()
+        );
+
+        let count = Arc::new(AtomicUsize::new(0));
+        let queue = counting_queue(&store, &count);
+        let scheduler = Scheduler::new(queue.clone())
+            .every("hourly", hour, "tick", ())
+            .unwrap()
+            .start_with_shutdown(false);
+        eventually(|| count.load(Ordering::Relaxed) == 1).await;
+        sleep(Duration::from_millis(30)).await;
+        scheduler.shutdown().await;
+        queue.shutdown().await;
+
+        assert_eq!(count.load(Ordering::Relaxed), 1);
+        assert_eq!(scheduler.metrics().due, 1);
+        let mark = store.schedule_mark("hourly").await.unwrap().unwrap();
+        assert!(mark > long_ago);
+    }
+
+    /// A schedule nothing has marked owes nothing: it waits its first
+    /// interval, as a memory schedule does.
+    #[tokio::test]
+    async fn a_stored_schedule_seen_for_the_first_time_does_not_fire_at_once() {
+        let store = Arc::new(MemoryJobStore::new());
+        let count = Arc::new(AtomicUsize::new(0));
+        let queue = counting_queue(&store, &count);
+        let scheduler = Scheduler::new(queue.clone())
+            .every("hourly", Duration::from_secs(3_600), "tick", ())
+            .unwrap()
+            .start_with_shutdown(false);
+        sleep(Duration::from_millis(30)).await;
+        scheduler.shutdown().await;
+        queue.shutdown().await;
+        assert_eq!(scheduler.metrics().due, 0);
+        assert_eq!(count.load(Ordering::Relaxed), 0);
+        assert!(
+            store.schedule_mark("hourly").await.unwrap().is_some(),
+            "the first sight is written down, so a later start counts from it"
+        );
+    }
+
+    /// Two schedulers on one store stand for two replicas: each occurrence
+    /// is submitted by exactly one of them.
+    #[tokio::test]
+    async fn processes_sharing_a_store_submit_each_occurrence_once() {
+        let store = Arc::new(MemoryJobStore::new());
+        let count = Arc::new(AtomicUsize::new(0));
+        let queue = counting_queue(&store, &count);
+        let replica = || {
+            Scheduler::new(queue.clone())
+                .every_allowing_overlap("shared", Duration::from_millis(20), "tick", ())
+                .unwrap()
+                .start_with_shutdown(false)
+        };
+        let (first, second) = (replica(), replica());
+        eventually(|| count.load(Ordering::Relaxed) >= 3).await;
+        first.shutdown().await;
+        second.shutdown().await;
+        queue.shutdown().await;
+
+        let (first, second) = (first.metrics(), second.metrics());
+        assert_eq!(
+            (first.enqueued + second.enqueued) as usize,
+            count.load(Ordering::Relaxed)
+        );
+        assert_eq!(
+            first.due + second.due,
+            first.enqueued + second.enqueued,
+            "only the process that moved the mark dispatches"
+        );
+    }
+
+    /// A one-shot is marked with its instant, so a restart does not repeat
+    /// it; a different instant under the same name is a new occurrence.
+    #[tokio::test]
+    async fn a_stored_one_shot_fires_once_per_instant_across_restarts() {
+        let store = Arc::new(MemoryJobStore::new());
+        let count = Arc::new(AtomicUsize::new(0));
+        let queue = counting_queue(&store, &count);
+        let at = UNIX_EPOCH + Duration::from_secs(1_000);
+        for expected in [1, 1] {
+            let scheduler = Scheduler::new(queue.clone())
+                .once("import", at, "tick", ())
+                .unwrap()
+                .start_with_shutdown(false);
+            eventually(|| count.load(Ordering::Relaxed) == expected).await;
+            sleep(Duration::from_millis(20)).await;
+            scheduler.shutdown().await;
+            assert_eq!(count.load(Ordering::Relaxed), expected);
+        }
+
+        let moved = Scheduler::new(queue.clone())
+            .once("import", at + Duration::from_secs(1), "tick", ())
+            .unwrap()
+            .start_with_shutdown(false);
+        eventually(|| count.load(Ordering::Relaxed) == 2).await;
+        moved.shutdown().await;
+        queue.shutdown().await;
+    }
+
+    #[test]
+    fn the_occurrence_after_a_mark_may_already_be_past() {
+        let at = march_2026;
+        let daily = Cadence::Daily {
+            zone: crate::time::TimeZone::UTC,
+            hour: 8,
+            minute: 30,
+        };
+        assert_eq!(daily.after(at(1, 8, 30)), at(2, 8, 30));
+        assert_eq!(daily.after(at(1, 8, 29)), at(1, 8, 30));
+        let hourly = Cadence::Every(Duration::from_secs(3_600));
+        assert_eq!(hourly.after(at(1, 8, 30)), at(1, 9, 30));
     }
 
     #[tokio::test]

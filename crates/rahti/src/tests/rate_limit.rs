@@ -247,3 +247,28 @@ fn the_default_budget_follows_development_mode() {
     };
     assert_eq!(RateLimit::default().requests, expected);
 }
+
+/// The observability layer outside this one asks the file system first; its
+/// answer is read from the request rather than asked for again.
+#[test]
+fn a_public_file_answer_already_on_the_request_is_used() {
+    let state = RateLimitState {
+        public_dir: PathBuf::from("a-public-directory-that-does-not-exist"),
+    };
+    let policy = RateLimit::default();
+    let request = |known: Option<bool>| {
+        let mut request = Request::builder()
+            .uri("/css/app.css")
+            .body(Body::empty())
+            .unwrap();
+        if let Some(known) = known {
+            request.extensions_mut().insert(PublicFile(known));
+        }
+        request
+    };
+
+    assert!(exempt(&policy, &state, &request(Some(true))));
+    assert!(!exempt(&policy, &state, &request(Some(false))));
+    // Nothing recorded: this layer asks, and the file is not there.
+    assert!(!exempt(&policy, &state, &request(None)));
+}

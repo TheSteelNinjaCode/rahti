@@ -70,8 +70,9 @@ fn a_store_writes_its_table_and_points_the_queue_at_it() {
 
     assert!(root.join(STORE_FILE).is_file());
     assert!(root.join("src/models/job.rs").is_file());
+    assert!(root.join("src/models/job_schedule.rs").is_file());
     let migrations = fs::read_dir(root.join("src/migrations")).unwrap().count();
-    assert_eq!(migrations, 1);
+    assert_eq!(migrations, 2);
 
     let lib = fs::read_to_string(root.join(LIB_FILE)).unwrap();
     assert!(lib.contains("pub mod job_store;"), "{lib}");
@@ -93,7 +94,7 @@ fn a_store_is_the_first_table_of_a_project_with_none() {
 
     assert!(root.join("src/models/job.rs").is_file());
     let migrations = fs::read_dir(root.join("src/migrations")).unwrap().count();
-    assert_eq!(migrations, 1);
+    assert_eq!(migrations, 2);
 }
 
 /// `db.models` and `db.migrations` move the directories the build reads, so
@@ -107,7 +108,8 @@ fn a_store_follows_the_configured_directories() {
     job_store(&root).unwrap();
 
     assert!(root.join("src/entities/job.rs").is_file());
-    assert_eq!(fs::read_dir(root.join("src/schema")).unwrap().count(), 1);
+    assert!(root.join("src/entities/job_schedule.rs").is_file());
+    assert_eq!(fs::read_dir(root.join("src/schema")).unwrap().count(), 2);
     assert!(!root.join("src/models/job.rs").exists());
     assert_eq!(
         fs::read_dir(root.join("src/migrations")).unwrap().count(),
@@ -116,6 +118,25 @@ fn a_store_follows_the_configured_directories() {
 
     let message = job_store(&root).unwrap_err();
     assert!(message.contains("already exists"), "{message}");
+}
+
+/// A file in the way stops the generator before it writes anything.
+#[test]
+fn a_store_writes_nothing_when_one_of_its_files_exists() {
+    let root = project("store-partial", r#"{"db":{"backend":"sqlite"}}"#);
+    fs::write(root.join("src/models/job_schedule.rs"), "// mine\n").unwrap();
+
+    let message = job_store(&root).unwrap_err();
+    assert!(
+        message.contains("src/models/job_schedule.rs already exists"),
+        "{message}"
+    );
+    assert!(!root.join(STORE_FILE).exists());
+    assert!(!root.join("src/models/job.rs").exists());
+    assert_eq!(
+        fs::read_dir(root.join("src/migrations")).unwrap().count(),
+        0
+    );
 }
 
 #[test]
@@ -139,12 +160,73 @@ fn the_shipped_store_is_the_one_this_workspace_proves() {
             "src/migrations/m20261030_000001_create_job.rs",
             templates::MIGRATION_JOB,
         ),
+        (
+            "src/models/job_schedule.rs",
+            templates::MODEL_JOB_SCHEDULE_RS,
+        ),
+        (
+            "src/migrations/m20261129_000001_create_job_schedule.rs",
+            templates::MIGRATION_JOB_SCHEDULE,
+        ),
+        ("src/session_store.rs", templates::SESSION_STORE_RS),
+        ("src/models/session.rs", templates::MODEL_SESSION_RS),
+        (
+            "src/migrations/m20261129_000002_create_session.rs",
+            templates::MIGRATION_SESSION,
+        ),
     ] {
         let proven = fs::read_to_string(root.join(file))
             .unwrap()
             .replace('\r', "");
         assert_eq!(proven, template.replace('\r', ""), "{file} has drifted");
     }
+}
+
+#[test]
+fn a_session_store_writes_its_table_and_turns_itself_on() {
+    let root = project("sessions", r#"{"db":{"backend":"sqlite"}}"#);
+    let auth = "pub fn settings() -> AuthSettings {\n    AuthSettings {\n        sliding: false,\n        ..AuthSettings::from_env()\n    }\n}\n";
+    fs::write(root.join(AUTH_FILE), auth).unwrap();
+
+    session_store(&root).unwrap();
+
+    assert!(root.join(SESSION_STORE_FILE).is_file());
+    assert!(root.join("src/models/session.rs").is_file());
+    assert_eq!(
+        fs::read_dir(root.join("src/migrations")).unwrap().count(),
+        1
+    );
+    let lib = fs::read_to_string(root.join(LIB_FILE)).unwrap();
+    assert!(lib.contains("pub mod session_store;"), "{lib}");
+    let auth = fs::read_to_string(root.join(AUTH_FILE)).unwrap();
+    assert!(
+        auth.contains(&format!(
+            "        {SESSIONS_FIELD}\n        ..AuthSettings::from_env()"
+        )),
+        "{auth}"
+    );
+
+    let message = session_store(&root).unwrap_err();
+    assert!(message.contains("already exists"), "{message}");
+}
+
+#[test]
+fn a_session_store_needs_a_database() {
+    let root = project("sessions-no-db", "{}");
+    let message = session_store(&root).unwrap_err();
+    assert!(message.contains("cargo rahti upgrade --db"), "{message}");
+    assert!(!root.join(SESSION_STORE_FILE).exists());
+}
+
+/// A policy the generator cannot read is left alone, and one that already
+/// chose a store is not given a second.
+#[test]
+fn a_session_store_changes_only_a_policy_it_understands() {
+    assert_eq!(with_sessions("AuthSettings { secret, cookie }"), None);
+    assert_eq!(
+        with_sessions("    sessions: None,\n    ..AuthSettings::from_env()\n"),
+        None
+    );
 }
 
 #[test]

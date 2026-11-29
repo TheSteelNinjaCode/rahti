@@ -148,6 +148,25 @@ html! {
   a burst, not a sustained rate — so treat it as proof of a loop and look for
   the effect without a dependency list.
 
+## Diagnostics a Hook Logs
+
+Each of these reaches `.rahti/dev.log`. The line names the component, and
+the fix is in that block's script.
+
+| Line | Cause |
+| --- | --- |
+| `[PP-WARN] Hook order changed for component "…"` | a hook inside an `if`, a loop, or after an early `return`; call every hook on every render, in the same order |
+| `[PP-WARN] … hook for component "…" was called outside an active render` | a hook called from a handler, a timer, or an effect; call it in the script body |
+| `[PP-WARN] … hook for component "…" was called after the component was disposed` | a hook called from code that outlived its component |
+| `[PP-WARN] … dependencies for component "…" must be an array or omitted` | a dependency argument that is not an array |
+| `[PP-WARN] … returned a Promise` | an `async` effect function; an effect returns a cleanup or nothing, so run the `async` work inside it |
+| `[PP-WARN] pp.context(...) should be called while component "…" is rendering` | a context read inside a handler; read it in the script body and close over the value |
+| `[PP-WARN] Synchronous rerender limit exceeded for component "…"` | state set during the script body or in a `pp.layoutEffect` on every pass |
+
+Setting state in the script body or in a `pp.layoutEffect` re-renders
+synchronously, before the browser paints. After 25 such passes in a row the
+runtime stops and logs the last line above; make the write conditional.
+
 ## Controller Effects
 
 An effect that drives a subtree imperatively — attaching listeners, starting
@@ -392,8 +411,13 @@ html! {
 ```
 
 - A throw in a descendant's render or effects bubbles up the logical
-  component ancestry to the nearest boundary. Uncaught, the runtime logs
-  `[PP-ERROR] Render Cycle Failed`.
+  component ancestry to the nearest boundary. Uncaught, a render failure
+  logs `[PP-ERROR] Render Cycle Failed`, and an effect or cleanup failure
+  logs `[PP-ERROR] effect failed for component "…"` (or `layout effect`,
+  `effect cleanup`, `layout cleanup`).
+- A boundary that absorbs five errors without `reset()` stops catching and
+  logs `[PP-ERROR] Error boundary for component "…" absorbed 5 errors`;
+  call `reset()` to re-arm it.
 - A boundary also catches throws from its own render and effects, since its
   fallback markup lives in the same component.
 - Effect bodies and effect cleanups take the same path as render failures.
@@ -454,7 +478,8 @@ html! {
   `pp-ref={setRef}`. A ref whose function is new each render — an inline
   `pp-ref={(el) => …}`, or a plain function the script declares — is called
   with `null` and then the element on every render, so one that sets state
-  renders forever, with no warning.
+  renders forever; the only report is `[PP-WARN] Runaway renders`, and
+  nothing stops it.
 - Refs attach before layout effects and passive effects run, and detach with
   `null` (or the callback's returned cleanup) when the element unmounts.
 - Ref bindings survive re-renders, including re-renders that change nothing.

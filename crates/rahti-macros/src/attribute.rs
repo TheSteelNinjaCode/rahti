@@ -14,7 +14,7 @@
 //! pub fn UserCard(name: &str, children: Html) -> Html {
 //!     html! {
 //!         <article class="user-card">
-//!             <h2>{name}</h2>
+//!             <h2>@{name}</h2>
 //!             <slot />
 //!         </article>
 //!     }

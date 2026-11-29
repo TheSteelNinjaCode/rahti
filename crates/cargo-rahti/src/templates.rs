@@ -12,6 +12,11 @@ use rahti_build::Backend;
 pub const JOB_STORE_RS: &str = include_str!("../assets/templates/job_store.rs");
 pub const MODEL_JOB_RS: &str = include_str!("../assets/templates/job.rs");
 pub const MIGRATION_JOB: &str = include_str!("../assets/templates/create_job.rs");
+pub const MODEL_JOB_SCHEDULE_RS: &str = include_str!("../assets/templates/job_schedule.rs");
+pub const MIGRATION_JOB_SCHEDULE: &str = include_str!("../assets/templates/create_job_schedule.rs");
+pub const SESSION_STORE_RS: &str = include_str!("../assets/templates/session_store.rs");
+pub const MODEL_SESSION_RS: &str = include_str!("../assets/templates/session.rs");
+pub const MIGRATION_SESSION: &str = include_str!("../assets/templates/create_session.rs");
 
 /// The line that starts background workers, as `lib_rs` writes it and as
 /// `cargo rahti generate job` adds it to a project without it.
@@ -68,7 +73,7 @@ pub const JSCONFIG: &str = r#"{
 /// does — a published crate cannot read a file outside its own directory —
 /// and a test holds each one byte-identical to its canonical original.
 ///
-/// These twenty-four are unconditional. The two that depend on a scaffold choice —
+/// These twenty-eight are unconditional. The two that depend on a scaffold choice —
 /// `database.md` and `websockets.md` — are below, written only when the
 /// choice was made: a guide that documents a feature the project does not
 /// have teaches an agent to reach for it.
@@ -319,20 +324,8 @@ tower-http = {{ version = "0.7", features = ["catch-panic", "fs"] }}
 [build-dependencies]
 rahti-build = {build}
 
-# A development build keeps file and line numbers for this crate's backtraces
-# and no debug info for its dependencies, which is most of what the linker
-# otherwise carries: a smaller `target/` and a faster link on every restart.
-[profile.dev]
-debug = "line-tables-only"
-
-[profile.dev.package."*"]
-debug = false
-
-# Build scripts and proc macros (rahti-build, `html!`, derives) run on every
-# build, so optimizing them makes the compile itself faster.
-[profile.dev.build-override]
-opt-level = 3
-"#,
+{profile}"#,
+        profile = DEV_PROFILE,
         // Cargo's own rule for a library target's name: the package name with
         // its hyphens turned into underscores, because a crate name is a Rust
         // identifier. Written out rather than left implicit so that
@@ -345,6 +338,26 @@ opt-level = 3
         build = rahti.replace("crates/rahti\"", "crates/rahti-build\"")
     )
 }
+
+/// The development profile every project builds with.
+///
+/// One text for both writers: the scaffold's manifest template above, and
+/// `upgrade`'s wiring, which appends it to a manifest that says nothing about
+/// `[profile.dev]`.
+pub const DEV_PROFILE: &str = r#"# A development build keeps file and line numbers for this crate's backtraces
+# and no debug info for its dependencies, which is most of what the linker
+# otherwise carries: a smaller `target/` and a faster link on every restart.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+# Build scripts and proc macros (rahti-build, `html!`, derives) run on every
+# build, so optimizing them makes the compile itself faster.
+[profile.dev.build-override]
+opt-level = 3
+"#;
 
 /// The two dev-dependencies `src/tests/support.rs` drives the router with.
 ///
@@ -581,6 +594,8 @@ APP_TIMEZONE="UTC"
 # SERVER OVERRIDES (OPTIONAL)
 # Defaults come from rahti.config.json. Uncomment only to override them for
 # this process; deployment platforms commonly provide PORT themselves.
+# A development server answers on this machine only. Uncomment HOST to reach
+# it from another device on the network; the firewall may then ask.
 # =============================================================================
 
 # HOST="0.0.0.0"
@@ -1151,8 +1166,8 @@ pub fn layout(children: Html) -> Html {{
                 <meta charset="UTF-8" />
                 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
                 <link rel="icon" href="/favicon.ico" type="image/x-icon" />
-                <link href="/css/styles.css" rel="stylesheet" />
-                <script type="module" src="/js/main.js"></script>
+                <link href=@{{rahti::asset("/css/styles.css")}} rel="stylesheet" />
+                <script type="module" src=@{{rahti::asset("/js/main.js")}}></script>
             </head>
             <body>
                 <slot />
@@ -1470,14 +1485,17 @@ async fn the_database_connects_and_migrates() {
 /// `main.js`, with the Tailwind helper only where there is Tailwind.
 pub fn main_js(tailwind: bool) -> String {
     let mut out = String::from(
-        "import \"/js/pp-reactive-v2.min.js\";\n\
+        "// Relative imports, so each module is loaded beside this file: under the\n\
+         // versioned URL `rahti::asset` gives it in production, and at its plain path\n\
+         // in development and in a static export.\n\
+         import \"./pp-reactive-v2.min.js\";\n\
          // The application's client code, compiled ahead of time. PulsePoint runs\n\
          // nothing else, so it is registered before the first mount.\n\
-         import \"/_rahti/client.js\";\n",
+         import \"../_rahti/client.js\";\n",
     );
 
     if tailwind {
-        out.push_str("import { twMerge } from \"/js/tailwind-merge.mjs\";\n");
+        out.push_str("import { twMerge } from \"./tailwind-merge.mjs\";\n");
     }
 
     out.push_str("\nconst pp = (globalThis).pp;\n");
@@ -1685,7 +1703,8 @@ pub fn agents_md(name: &str, db: bool, ws: bool) -> String {
          `cargo rahti generate job <name> --params id:i64` adds a `#[job]` to\n\
          `src/jobs.rs`. Call it as `crate::jobs::<name>::enqueue(id).await?`, after\n\
          the write it follows commits; a wrong name or argument is a compile\n\
-         error. `jobs` in `.rahti/manifest.json`, or MCP `list_jobs`, gives each\n\
+         error. `enqueue_at(when, id)` and `enqueue_after(delay, id)` run it\n\
+         later. `jobs` in `.rahti/manifest.json`, or MCP `list_jobs`, gives each\n\
          job's parameters, policy and exact call. Retryable jobs run more than\n\
          once, so make them idempotent. Payloads are ids, never secrets. See\n\
          `docs/conventions/background-jobs.md`.\n\n",
@@ -2042,14 +2061,17 @@ pub fn agents_md(name: &str, db: bool, ws: bool) -> String {
     rules.push(
         "A background job is a `#[job]` function in `src/jobs.rs` or under\n\
          `src/jobs/`, enqueued as `crate::jobs::name::enqueue(args).await`, so a\n\
-         wrong name or argument is a compile error. `initialize_application`\n\
+         wrong name or argument is a compile error; `enqueue_at(when, args)`\n\
+         and `enqueue_after(delay, args)` give it a time of its own, which\n\
+         only a store keeps across a restart. `initialize_application`\n\
          calls `rahti::jobs::Jobs::new().install()` once. Enqueue after the\n\
          authoritative transaction commits, or inside it with\n\
          `job_store::enqueue_in`, and make retryable handlers\n\
          idempotent: delivery is at least once. Payloads are ids, never\n\
          secrets, and are not encrypted. The memory queue loses work on a\n\
-         crash; `cargo rahti generate job-store` keeps jobs in the\n\
-         application's database. Pin `name = \"…\"` before renaming a durable\n\
+         crash; `cargo rahti generate job-store` keeps jobs and schedule\n\
+         marks in the application's database, where a failed job stays\n\
+         seven days (`keep_failures`). Pin `name = \"…\"` before renaming a durable\n\
          job. Every host calls\n\
          `rahti::jobs::finish_shutdown()` after HTTP graceful shutdown."
             .to_string(),
@@ -2058,10 +2080,13 @@ pub fn agents_md(name: &str, db: bool, ws: bool) -> String {
         "Task scheduling submits registered background jobs; it never creates\n\
          a second execution path. Recurring schedules prevent overlap by\n\
          default, coalesce missed ticks, and skip instead of waiting when the\n\
-         bounded queue is full. Timers are process-local even when jobs are\n\
-         durable, so\n\
-         use one designated scheduler replica or external durable coordination\n\
-         when a fleet must produce one occurrence.\n\
+         bounded queue is full. A schedule follows its queue: over a memory\n\
+         queue its timers are process-local, so run one designated scheduler\n\
+         replica; over a job store each schedule keeps a mark in the\n\
+         `job_schedule` table, so an occurrence missed while stopped fires\n\
+         once on the next start and processes sharing the database submit\n\
+         each occurrence once. A schedule's name is its identity in the\n\
+         store.\n\
          `rahti::jobs::finish_shutdown()` stops schedulers before queues."
             .to_string(),
     );
@@ -2158,13 +2183,22 @@ pub fn agents_md(name: &str, db: bool, ws: bool) -> String {
         "Authentication is a signed session cookie and a route policy;\n\
          authorization is an application-defined gate of named abilities and\n\
          typed resource policies. Neither infers roles, and there are no OAuth\n\
-         providers. Both policies are application-owned (`src/auth.rs`) and\n\
-         installed once from `initialize_application` with\n\
+         providers. Both policies are application-owned, and a project has\n\
+         neither until it has private routes: write `src/auth.rs`, declare\n\
+         `mod auth;`, and uncomment the two lines `src/lib.rs` marks in\n\
+         `initialize_application`,\n\
          `rahti::auth::configure(auth::settings())` and\n\
          `rahti::authorization::configure(auth::authorization())`, before the router is\n\
          built. `#[rpc(auth)]` guards the call and `private_routes` guards\n\
          the page; an ability guards the action/resource. They do not\n\
-         substitute for each other, so enforce every applicable boundary."
+         substitute for each other, so enforce every applicable boundary.\n\
+         A session is stateless unless `AuthSettings::sessions` holds a\n\
+         store: `cargo rahti generate session-store` records each session\n\
+         as a row, the guard refuses a cookie the store no longer holds or\n\
+         cannot be asked about, `sign_out` deletes the row, and\n\
+         `rahti::auth::revoke_sessions(subject)` ends every session started\n\
+         with `sign_in_as` for that account. Never make a store failure\n\
+         admit a session."
             .to_string(),
     );
     rules.push(
@@ -2247,6 +2281,18 @@ pub fn agents_md(name: &str, db: bool, ws: bool) -> String {
          own, which stays. `#[rpc]`, `#[socket]`, `#[job]`, and `pub` items
          of a `pub mod` are not reported, so search for their callers.
          See \"Dead Code\" in `docs/conventions/configuration-and-tooling.md`."
+            .to_string(),
+    );
+
+    rules.push(
+        "Link a file that ships in `public/` through\n\
+         `rahti::asset(\"/css/styles.css\")`: in production the URL carries a\n\
+         version and is cached for a year. Never write a `/_rahti/v/…` URL or\n\
+         a `<link rel=\"modulepreload\">` by hand, and keep the relative\n\
+         imports in `public/js/main.js`. The router compresses every response\n\
+         once: add no compression layer and commit no `.br` or `.gz` copies.\n\
+         See \"Versioned asset URLs\" and \"Response compression\" in\n\
+         `docs/conventions/configuration-and-tooling.md`."
             .to_string(),
     );
 

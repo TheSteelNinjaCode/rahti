@@ -15,6 +15,12 @@ const JOBS_FILE: &str = "src/jobs.rs";
 const JOBS_DIR: &str = "src/jobs";
 const LIB_FILE: &str = "src/lib.rs";
 const STORE_FILE: &str = "src/job_store.rs";
+const SESSION_STORE_FILE: &str = "src/session_store.rs";
+const AUTH_FILE: &str = "src/auth.rs";
+/// The line that turns recorded sessions on, as it is written into an
+/// `AuthSettings { … }` literal.
+const SESSIONS_FIELD: &str =
+    "sessions: Some(std::sync::Arc::new(crate::session_store::SeaSessionStore)),";
 const JOBS_HEADER: &str = r#"//! Background jobs: work that runs after the response, with retries.
 //!
 //! A `#[job]` here is reached from anywhere as
@@ -34,9 +40,11 @@ pub fn run(args: &[&str]) -> Result<(), String> {
     match args {
         ["job", name, rest @ ..] => job(&root, name, rest),
         ["job-store"] => job_store(&root),
+        ["session-store"] => session_store(&root),
         _ => Err(
             "usage: cargo rahti generate job <name> [--params name:Type,…]\n       \
-             cargo rahti generate job-store"
+             cargo rahti generate job-store\n       \
+             cargo rahti generate session-store"
                 .to_string(),
         ),
     }
@@ -85,7 +93,8 @@ fn job(root: &Path, name: &str, args: &[&str]) -> Result<(), String> {
     Ok(())
 }
 
-fn job_store(root: &Path) -> Result<(), String> {
+/// `rahti.config.json`, of a project that has a database to keep a store in.
+fn database_config(root: &Path) -> Result<Value, String> {
     let config: Value = fs::read_to_string(root.join("rahti.config.json"))
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok())
@@ -97,6 +106,92 @@ fn job_store(root: &Path) -> Result<(), String> {
                 .to_string(),
         );
     }
+    Ok(config)
+}
+
+fn session_store(root: &Path) -> Result<(), String> {
+    let config = database_config(root)?;
+    let models = db_dir(&config, "models", "src/models");
+    let migrations = db_dir(&config, "migrations", "src/migrations");
+    let model = format!("{models}/session.rs");
+    let (year, month, day) = civil_date(now_seconds());
+    let migration = format!("{migrations}/m{year:04}{month:02}{day:02}_000003_create_session.rs");
+    for dir in [&migrations, &models] {
+        fs::create_dir_all(root.join(dir)).map_err(|error| error.to_string())?;
+    }
+
+    let files = [
+        (SESSION_STORE_FILE, templates::SESSION_STORE_RS),
+        (model.as_str(), templates::MODEL_SESSION_RS),
+        (migration.as_str(), templates::MIGRATION_SESSION),
+    ];
+    if let Some((path, _)) = files.iter().find(|(path, _)| root.join(path).exists()) {
+        return Err(format!("{path} already exists"));
+    }
+    for (path, contents) in files {
+        fs::write(root.join(path), contents).map_err(|error| error.to_string())?;
+        println!("wrote {path}");
+    }
+
+    amend_lib(root, |lib| {
+        with_module(
+            lib,
+            "session_store",
+            "Recorded sessions, which is what makes them revocable.",
+        )
+    })?;
+
+    let auth = root.join(AUTH_FILE);
+    let installed = match fs::read_to_string(&auth).ok().as_deref().map(with_sessions) {
+        Some(Some(amended)) => {
+            fs::write(&auth, amended).map_err(|error| error.to_string())?;
+            println!("changed {AUTH_FILE}: the auth settings now record sessions");
+            true
+        }
+        _ => false,
+    };
+    if !installed {
+        println!("Turn it on in the `AuthSettings` your application installs:");
+        println!("    {SESSIONS_FIELD}");
+    }
+    println!(
+        "Apply the new migration with `db::migrate()`, and add a test that calls \
+         `rahti::auth::conformance(&crate::session_store::SeaSessionStore).await`."
+    );
+    println!(
+        "Sign in with `rahti::auth::sign_in_as(account.id, &account)` so that \
+         `rahti::auth::revoke_sessions(account.id.to_string())` can sign that account out \
+         everywhere. Sessions signed before this change are refused: everyone signs in again."
+    );
+    Ok(())
+}
+
+/// Add the session store to the first `AuthSettings` literal that takes its
+/// remaining fields from the environment, unless one names `sessions`
+/// already. `None` when there is nothing this can safely change.
+pub(crate) fn with_sessions(auth: &str) -> Option<String> {
+    if auth
+        .lines()
+        .any(|line| line.trim_start().starts_with("sessions:"))
+    {
+        return None;
+    }
+    let line = auth
+        .lines()
+        .find(|line| line.trim() == "..AuthSettings::from_env()")?;
+    let indent = &line[..line.len() - line.trim_start().len()];
+    Some(auth.replacen(
+        line,
+        &format!(
+            "{indent}// Recorded in the database, so a session can be revoked.\n\
+             {indent}{SESSIONS_FIELD}\n{line}"
+        ),
+        1,
+    ))
+}
+
+fn job_store(root: &Path) -> Result<(), String> {
+    let config = database_config(root)?;
 
     if root.join(STORE_FILE).exists() {
         return Err(format!("{STORE_FILE} already exists"));
@@ -106,26 +201,34 @@ fn job_store(root: &Path) -> Result<(), String> {
     let models = db_dir(&config, "models", "src/models");
     let migrations = db_dir(&config, "migrations", "src/migrations");
     let model = format!("{models}/job.rs");
-    if root.join(&model).exists() {
-        return Err(format!("{model} already exists"));
-    }
+    let schedule_model = format!("{models}/job_schedule.rs");
 
     let (year, month, day) = civil_date(now_seconds());
-    let migration = format!("{migrations}/m{year:04}{month:02}{day:02}_000001_create_job.rs");
+    let dated = format!("{migrations}/m{year:04}{month:02}{day:02}");
+    let migration = format!("{dated}_000001_create_job.rs");
+    let schedule_migration = format!("{dated}_000002_create_job_schedule.rs");
     // A project with a database and no table yet has neither directory until
     // its first build; the job table may be the first one.
     for dir in [&migrations, &models] {
         fs::create_dir_all(root.join(dir)).map_err(|error| error.to_string())?;
     }
-    if root.join(&migration).exists() {
-        return Err(format!("{migration} already exists"));
-    }
-
-    for (path, contents) in [
+    let files = [
         (STORE_FILE, templates::JOB_STORE_RS),
         (model.as_str(), templates::MODEL_JOB_RS),
+        (schedule_model.as_str(), templates::MODEL_JOB_SCHEDULE_RS),
         (migration.as_str(), templates::MIGRATION_JOB),
-    ] {
+        (
+            schedule_migration.as_str(),
+            templates::MIGRATION_JOB_SCHEDULE,
+        ),
+    ];
+    // Nothing is written unless everything can be: a half-written store
+    // would compile against a table it has no migration for.
+    if let Some((path, _)) = files.iter().find(|(path, _)| root.join(path).exists()) {
+        return Err(format!("{path} already exists"));
+    }
+
+    for (path, contents) in files {
         fs::write(root.join(path), contents).map_err(|error| error.to_string())?;
         println!("wrote {path}");
     }
@@ -136,9 +239,9 @@ fn job_store(root: &Path) -> Result<(), String> {
     amend_lib(root, with_install)?;
     amend_lib(root, with_store)?;
 
-    println!("Accepted jobs now live in the application's database.");
+    println!("Accepted jobs and schedule marks now live in the application's database.");
     println!(
-        "Apply the new migration with `db::migrate()`, and add a test that calls \
+        "Apply the new migrations with `db::migrate()`, and add a test that calls \
          `rahti::jobs::conformance(&crate::job_store::SeaJobStore).await`."
     );
     println!(

@@ -224,7 +224,10 @@ preserve them, and documentation or scaffold changes must teach them.
     `src/auth.rs` — which routes are private, how a password is checked, and
     which authorization abilities exist. `rahti::authorization` evaluates
     application-defined abilities and typed resource policies without
-    inventing roles, permissions, users, or OAuth providers.
+    inventing roles, permissions, users, or OAuth providers. A session is
+    stateless unless `AuthSettings::sessions` holds a store, which makes
+    sign-out and `rahti::auth::revoke_sessions(subject)` end a session; a
+    store failure never admits one.
 21. The auth policy is installed once from `initialize_application` with
     `rahti::auth::configure(...)`, before the router is built. Everywhere
     else reads `rahti::auth::settings()` — the installed policy.
@@ -305,9 +308,12 @@ preserve them, and documentation or scaffold changes must teach them.
     metrics, plus liveness/readiness routes. Error handling preserves RPC
     shapes, uses Problem Details elsewhere, redacts private production
     diagnostics, and prevents failure responses from being cached.
-38. Background jobs and schedules are bounded and process-local. They are not
-    durable queues or distributed schedulers: applications must choose an
-    external backend when work must survive a process or coordinate replicas.
+38. Background jobs and schedules are bounded. Over the memory queue they are
+    process-local and lose work on a crash; over an application-owned
+    `JobStore` jobs survive a restart, and each schedule keeps a stored mark
+    so a missed occurrence fires once on the next start and processes sharing
+    the database submit each occurrence once. `rahti` itself never depends on
+    an ORM.
 39. Application calendar interpretation is installed once from the validated
     IANA `APP_TIMEZONE`. Local schedules and calendar queries use it; session
     expiry, cache TTLs, retries, and stored instants remain absolute/UTC.
@@ -383,6 +389,18 @@ preserve them, and documentation or scaffold changes must teach them.
     or the framework crates; a component-kit file a tool installs carries its
     own file-level allow, which stays. See "Dead Code" in
     `docs/conventions/configuration-and-tooling.md`.
+
+47. The generated router compresses every response once with
+    `rahti::compression()` (Brotli or gzip, never an event stream, a tiny
+    body, or already-compressed media). Do not add a second compression
+    layer. See "Response compression" in
+    `docs/conventions/configuration-and-tooling.md`.
+
+48. A template links a file that ships in `public/` through
+    `rahti::asset("/css/styles.css")`, which versions it under `/_rahti/v/`
+    in production; the root layout preloads `public/js/main.js`'s static
+    imports. Never write a versioned URL or a preload link by hand. See
+    "Versioned asset URLs" in `docs/conventions/configuration-and-tooling.md`.
 
 ## Repository Map
 

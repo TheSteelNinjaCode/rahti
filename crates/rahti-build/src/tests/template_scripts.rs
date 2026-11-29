@@ -425,3 +425,41 @@ fn a_name_a_script_publishes_on_the_window_is_declared_for_the_checker() {
     // It declares and is never itself checked.
     assert!(!globals.contains("@ts-check"));
 }
+
+/// A rewrite reads as a change to an editor watching the directory, so a
+/// script whose text is the same keeps its file as it was.
+#[test]
+fn an_unchanged_script_is_not_written_again_and_a_removed_one_is_deleted() {
+    let root = project("stable");
+    fs::write(root.join("src/app/page.rs"), PAGE).unwrap();
+    let scripts = write(&root);
+    let written = root.join(&scripts[0].generated);
+    let globals = root.join(GLOBALS);
+    let stale = root.join(DIR).join("src_app_gone_rs.0.js");
+    fs::write(&stale, "// a script whose template was deleted\n").unwrap();
+    let modified = |path: &Path| fs::metadata(path).unwrap().modified().unwrap();
+    let (first, first_globals) = (modified(&written), modified(&globals));
+
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    write(&root);
+
+    assert_eq!(modified(&written), first);
+    assert_eq!(modified(&globals), first_globals);
+    assert!(!stale.exists());
+
+    // An edit to the script is written.
+    fs::write(
+        root.join("src/app/page.rs"),
+        PAGE.replace("pp.state", "pp.state /* edited */"),
+    )
+    .unwrap();
+    let scripts = write(&root);
+    assert_eq!(fs::read_to_string(&written).unwrap(), scripts[0].text);
+    assert!(scripts[0].text.contains("/* edited */"));
+
+    // With no scripts left, nothing stays behind.
+    fs::remove_file(root.join("src/app/page.rs")).unwrap();
+    assert!(write(&root).is_empty());
+    assert!(!written.exists());
+    assert!(!globals.exists());
+}

@@ -38,7 +38,7 @@ mod tree;
 #[path = "tests/config.rs"]
 mod tests;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::{env, fs};
 
 pub struct Config {
@@ -579,13 +579,28 @@ fn check_schema(value: &serde_json::Value) {
 fn write_if_changed(path: &str, contents: &str) {
     // Rust output goes through rustfmt first. See [`formatted`].
     let owned;
+    let mut remember = None;
     let contents = if path.ends_with(".rs") {
-        owned = formatted(contents);
-        owned.as_str()
+        let memo = FormatMemo::for_file(path, contents);
+        if memo.as_ref().is_some_and(FormatMemo::still_holds) {
+            return;
+        }
+        match formatted(contents) {
+            Some(text) => {
+                owned = text;
+                remember = memo;
+                owned.as_str()
+            }
+            // No rustfmt: what `codegen` wrote is valid Rust as it stands.
+            None => contents,
+        }
     } else {
         contents
     };
 
+    if let Some(memo) = remember {
+        memo.record(contents);
+    }
     if fs::read_to_string(path).is_ok_and(|existing| existing == contents) {
         return;
     }
@@ -622,10 +637,11 @@ fn write_if_changed(path: &str, contents: &str) {
 /// compiles. The only thing lost is the `cargo fmt --check` gate, which is
 /// what the situation was before.
 ///
-/// Costs one process per changed generated file, around 60ms. It runs on every
-/// build rather than only on a change, because whether there *is* a change can
-/// only be decided after formatting — the file on disk is the formatted one.
-fn formatted(source: &str) -> String {
+/// Costs one process per generated file, around 60ms, so it runs only when
+/// it has to: see [`FormatMemo`].
+///
+/// `None` when rustfmt did not produce formatted text.
+fn formatted(source: &str) -> Option<String> {
     use std::io::Write;
     use std::process::{Command, Stdio};
 
@@ -636,22 +652,77 @@ fn formatted(source: &str) -> String {
         .stderr(Stdio::null())
         .spawn();
 
-    let Ok(mut child) = spawned else {
-        return source.to_string();
-    };
+    let mut child = spawned.ok()?;
 
     // Dropped after the write so rustfmt sees end-of-input and can finish;
     // holding it open would deadlock `wait_with_output`.
     if let Some(mut stdin) = child.stdin.take()
         && stdin.write_all(source.as_bytes()).is_err()
     {
-        return source.to_string();
+        return None;
     }
 
     match child.wait_with_output() {
-        Ok(output) if output.status.success() => {
-            String::from_utf8(output.stdout).unwrap_or_else(|_| source.to_string())
+        Ok(output) if output.status.success() => String::from_utf8(output.stdout).ok(),
+        _ => None,
+    }
+}
+
+/// What the last build learned about one generated Rust file: the text
+/// `codegen` produced, and the text rustfmt made of it, each as a hash.
+///
+/// Whether a generated file changed can only be seen after formatting — the
+/// file on disk is the formatted one — which would mean a rustfmt process per
+/// file on every build. This is the way out: when `codegen` produces the same
+/// text as last time and the file on disk is still what rustfmt made of it,
+/// the answer is already known, and the build asks nobody.
+///
+/// Kept in the build's `OUT_DIR`, which belongs to one toolchain and one
+/// build profile, so a different rustfmt starts with no memory. Without an
+/// `OUT_DIR` there is no memo and every file is formatted.
+struct FormatMemo {
+    record: PathBuf,
+    source_hash: String,
+    file: PathBuf,
+}
+
+impl FormatMemo {
+    fn for_file(path: &str, source: &str) -> Option<Self> {
+        let out_dir = std::env::var_os("OUT_DIR")?;
+        Some(Self::at(Path::new(&out_dir), path, source))
+    }
+
+    fn at(out_dir: &Path, path: &str, source: &str) -> Self {
+        Self {
+            record: out_dir
+                .join("rahti-format")
+                .join(sha256::hex(path.as_bytes())),
+            source_hash: sha256::hex(source.as_bytes()),
+            file: PathBuf::from(path),
         }
-        _ => source.to_string(),
+    }
+
+    /// The same source as last time, and the file is still its formatted
+    /// text: a hand edit or a `cargo fmt` with other settings both fail this,
+    /// and the file is formatted and written again.
+    fn still_holds(&self) -> bool {
+        let Ok(recorded) = fs::read_to_string(&self.record) else {
+            return false;
+        };
+        let Some((source_hash, formatted_hash)) = recorded.split_once(' ') else {
+            return false;
+        };
+        source_hash == self.source_hash
+            && fs::read(&self.file).is_ok_and(|bytes| sha256::hex(&bytes) == formatted_hash)
+    }
+
+    fn record(&self, formatted: &str) {
+        if let Some(parent) = self.record.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let _ = fs::write(
+            &self.record,
+            format!("{} {}", self.source_hash, sha256::hex(formatted.as_bytes())),
+        );
     }
 }

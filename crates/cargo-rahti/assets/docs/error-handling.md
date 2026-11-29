@@ -32,6 +32,10 @@ Use the constructors according to who may read the message:
 | `Error::internal(diagnostic).with_public_message(message)` | `diagnostic` | `message` |
 | an ordinary `std::error::Error` crossing `?` | its display text | generic |
 
+Only a type implementing `std::error::Error + Send + Sync + 'static` crosses
+`?`. A `String`, `&str`, `anyhow::Error` or `Box<dyn Error>` does not; write
+`.map_err(Error::internal)?` for those.
+
 The generic text is `An unexpected error occurred.`. A server status is private
 by default even when constructed with `Error::new`; use `Error::public` only
 when the exact text is intentionally safe, stable, and useful to every client.
@@ -69,7 +73,8 @@ reason, safe message, and optional production-observability request id. The
 request id is a correlation reference, not authentication or a database id.
 
 The boundary replaces the failed subtree. Layouts below it are skipped;
-layouts above it still wrap the result. A rendered boundary removes the
+layouts above it still wrap the result, and a `layout.rs` beside the
+`error.rs` counts as above it. A rendered boundary removes the
 internal failure marker, so an outer boundary does not render the same failure
 again. RPC responses never pass through page boundaries. A handler that
 returns a bare 5xx response without `Error` is rendered by the nearest

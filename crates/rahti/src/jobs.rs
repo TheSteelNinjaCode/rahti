@@ -40,7 +40,7 @@ use tokio::{
     time::{interval_at, sleep, timeout},
 };
 
-use store::now_ms;
+pub(crate) use store::now_ms;
 
 /// What a job handler returns.
 pub type JobFuture = Pin<Box<dyn Future<Output = Result<(), JobError>> + Send>>;
@@ -50,6 +50,9 @@ const DEFAULT_CAPACITY: usize = 1_024;
 const DEFAULT_STORED_CAPACITY: usize = 10_000;
 const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const DEFAULT_LEASE: Duration = Duration::from_secs(300);
+const DEFAULT_KEEP_FAILURES: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+/// The longest a queue waits between removals of old failed rows.
+const SWEEP_INTERVAL: Duration = Duration::from_secs(60 * 60);
 const RECENT_FAILURES: usize = 20;
 const DEFAULT_WORKERS: usize = 1;
 const DEFAULT_ATTEMPTS: u32 = 3;
@@ -71,6 +74,7 @@ pub struct Jobs {
     shutdown_grace: Duration,
     poll_interval: Duration,
     lease: Duration,
+    keep_failures: Duration,
 }
 
 impl Default for Jobs {
@@ -93,6 +97,7 @@ impl Jobs {
             shutdown_grace: DEFAULT_SHUTDOWN_GRACE,
             poll_interval: DEFAULT_POLL_INTERVAL,
             lease: DEFAULT_LEASE,
+            keep_failures: DEFAULT_KEEP_FAILURES,
         }
     }
 
@@ -120,6 +125,17 @@ impl Jobs {
             "rahti: background-job lease must be at least one second"
         );
         self.lease = lease;
+        self
+    }
+
+    /// How long a store keeps a failed or discarded job for inspection before
+    /// the queue deletes it: seven days unless set.
+    pub fn keep_failures(mut self, keep: Duration) -> Self {
+        assert!(
+            !keep.is_zero(),
+            "rahti: background-job failure retention must be greater than zero"
+        );
+        self.keep_failures = keep;
         self
     }
 
@@ -315,6 +331,11 @@ impl Jobs {
                         state.clone(),
                     ));
                 }
+                workers.spawn(sweep_failures(
+                    durable.clone(),
+                    self.keep_failures,
+                    state.clone(),
+                ));
                 Backend::Durable(durable)
             }
         };
@@ -389,6 +410,11 @@ impl JobQueue {
         self.handlers.contains_key(name)
     }
 
+    /// The store behind this queue, where a schedule keeps its marks.
+    pub(crate) fn store(&self) -> Option<Arc<dyn JobStore>> {
+        self.backend.durable().map(|durable| durable.store.clone())
+    }
+
     /// Wait for bounded capacity, then enqueue a serializable payload.
     ///
     /// A durable queue never waits: at capacity it answers
@@ -441,7 +467,11 @@ impl JobQueue {
         if job.unique_key.is_some() {
             return self.submit_now(job).await?.ok_or(EnqueueError::Closed);
         }
-        let permit = sender.reserve().await.map_err(|_| EnqueueError::Closed)?;
+        let permit = sender
+            .clone()
+            .reserve_owned()
+            .await
+            .map_err(|_| EnqueueError::Closed)?;
         let _gate = self
             .state
             .acceptance_gate
@@ -450,10 +480,32 @@ impl JobQueue {
         if !self.state.accepting.load(Ordering::Acquire) {
             return Err(EnqueueError::Closed);
         }
+        Ok(self.hand_over(permit, job))
+    }
+
+    /// Put an accepted job where a worker finds it: in the channel when it is
+    /// due, and otherwise with a timer that holds its place in the channel
+    /// until it is. The caller holds the acceptance gate.
+    fn hand_over(&self, permit: mpsc::OwnedPermit<Envelope>, job: NewJob) -> JobId {
         let id = JobId(job.id.clone());
-        self.state.queued.fetch_add(1, Ordering::Relaxed);
-        permit.send(job.into());
-        Ok(id)
+        let wait = job.run_at_ms.saturating_sub(now_ms());
+        let envelope = Envelope::from(job);
+        match u64::try_from(wait) {
+            Ok(wait) if wait > 0 => {
+                self.state.scheduled.fetch_add(1, Ordering::Relaxed);
+                tokio::spawn(deliver_when_due(
+                    permit,
+                    envelope,
+                    Duration::from_millis(wait),
+                    self.state.clone(),
+                ));
+            }
+            _ => {
+                self.state.queued.fetch_add(1, Ordering::Relaxed);
+                permit.send(envelope);
+            }
+        }
+        id
     }
 
     /// Accept a built job or report backpressure. `Ok(None)` means another
@@ -502,18 +554,14 @@ impl JobQueue {
                 return Ok(None);
             }
         }
-        let id = JobId(job.id.clone());
-        self.state.queued.fetch_add(1, Ordering::Relaxed);
-        match sender.try_send(job.into()) {
-            Ok(()) => Ok(Some(id)),
-            Err(mpsc::error::TrySendError::Full(envelope)) => {
-                self.state.queued.fetch_sub(1, Ordering::Relaxed);
-                self.state.release_key(&envelope);
+        match sender.clone().try_reserve_owned() {
+            Ok(permit) => Ok(Some(self.hand_over(permit, job))),
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                self.state.release_unique_key(job.unique_key.as_deref());
                 Err(EnqueueError::Full)
             }
-            Err(mpsc::error::TrySendError::Closed(envelope)) => {
-                self.state.queued.fetch_sub(1, Ordering::Relaxed);
-                self.state.release_key(&envelope);
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                self.state.release_unique_key(job.unique_key.as_deref());
                 Err(EnqueueError::Closed)
             }
         }
@@ -702,6 +750,10 @@ pub async fn finish_shutdown() {
         state.request_stop();
     }
     futures_util::future::join_all(states.iter().map(|state| state.finished())).await;
+    // Request records are written by a background thread: the last ones
+    // served must reach stderr before the host lets the process end.
+    crate::observability::flush();
+    // Last, because tooling reads the announcement going as "stopped".
     crate::dev::retire();
 }
 
@@ -778,6 +830,9 @@ struct State {
     done_notify: Notify,
     stop: watch::Sender<bool>,
     queued: AtomicU64,
+    /// Memory jobs a timer holds until they are due.
+    scheduled: AtomicU64,
+    scheduled_notify: Notify,
     active: AtomicU64,
     succeeded: AtomicU64,
     failed: AtomicU64,
@@ -799,6 +854,8 @@ impl State {
             done_notify: Notify::new(),
             stop,
             queued: AtomicU64::new(0),
+            scheduled: AtomicU64::new(0),
+            scheduled_notify: Notify::new(),
             active: AtomicU64::new(0),
             succeeded: AtomicU64::new(0),
             failed: AtomicU64::new(0),
@@ -833,6 +890,7 @@ impl State {
     fn metrics(&self) -> JobMetrics {
         JobMetrics {
             queued: self.queued.load(Ordering::Relaxed),
+            scheduled: self.scheduled.load(Ordering::Relaxed),
             active: self.active.load(Ordering::Relaxed),
             succeeded: self.succeeded.load(Ordering::Relaxed),
             failed: self.failed.load(Ordering::Relaxed),
@@ -915,8 +973,60 @@ async fn supervise(
             json!({ "abandoned": abandoned, "graceMs": grace.as_secs_f64() * 1000.0 }),
         );
     }
+    // Every timer wakes on the stop and lets go of its job, so the counters
+    // are final before anyone is told the queue has finished.
+    loop {
+        let notified = state.scheduled_notify.notified();
+        if state.scheduled.load(Ordering::Acquire) == 0 {
+            break;
+        }
+        notified.await;
+    }
     state.done.store(true, Ordering::Release);
     state.done_notify.notify_waiters();
+}
+
+/// Hold a memory job until it is due, then put it in the channel through the
+/// place reserved for it when it was accepted. A queue that stops first drops
+/// the job: running it early would be the wrong time, and memory keeps
+/// nothing for the next start.
+async fn deliver_when_due(
+    permit: mpsc::OwnedPermit<Envelope>,
+    envelope: Envelope,
+    wait: Duration,
+    state: Arc<State>,
+) {
+    let mut stop = state.stop.subscribe();
+    tokio::select! {
+        _ = sleep(wait) => {}
+        _ = stop.wait_for(|stopping| *stopping) => {}
+    }
+    let delivered = {
+        let _gate = state
+            .acceptance_gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let accepting = state.accepting.load(Ordering::Acquire);
+        if accepting {
+            state.queued.fetch_add(1, Ordering::Relaxed);
+            permit.send(envelope.clone());
+        }
+        accepting
+    };
+    if !delivered {
+        state.abandoned.fetch_add(1, Ordering::Relaxed);
+        state.release_key(&envelope);
+        record_job(
+            "warn",
+            "scheduled background job dropped at shutdown; only a job store keeps one \
+             across a restart",
+            &envelope,
+            0,
+            Duration::ZERO,
+        );
+    }
+    state.scheduled.fetch_sub(1, Ordering::Release);
+    state.scheduled_notify.notify_waiters();
 }
 
 /// Hand back what aborted workers held, so the next start runs it again
@@ -1004,6 +1114,33 @@ async fn durable_worker(
                     _ = stop.changed() => {}
                 }
             }
+        }
+    }
+}
+
+/// Delete failed and discarded rows older than `keep`, when the queue starts
+/// and then on a timer. Every process on the store does this; a purge that
+/// finds nothing is one indexed delete.
+async fn sweep_failures(durable: Arc<Durable>, keep: Duration, state: Arc<State>) {
+    let mut stop = state.stop.subscribe();
+    let keep_ms = i64::try_from(keep.as_millis()).unwrap_or(i64::MAX);
+    let every = keep.min(SWEEP_INTERVAL);
+    loop {
+        if state.stopping.load(Ordering::Acquire) {
+            return;
+        }
+        match durable.store.purge(now_ms().saturating_sub(keep_ms)).await {
+            Ok(0) => {}
+            Ok(removed) => record(
+                "info",
+                "old failed background jobs removed",
+                json!({ "removed": removed }),
+            ),
+            Err(error) => store_failed("purge", &error),
+        }
+        tokio::select! {
+            _ = sleep(every) => {}
+            _ = stop.changed() => {}
         }
     }
 }
@@ -1477,6 +1614,8 @@ impl std::error::Error for EnqueueError {
 #[serde(rename_all = "camelCase")]
 pub struct JobMetrics {
     pub queued: u64,
+    /// Memory jobs waiting for their time. A store counts its own as pending.
+    pub scheduled: u64,
     pub active: u64,
     pub succeeded: u64,
     pub failed: u64,
@@ -1650,6 +1789,78 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_memory_job_waits_for_its_time() {
+        let seen = Arc::new(AtomicUsize::new(0));
+        let output = seen.clone();
+        let queue = Jobs::new()
+            .handler("count", move |payload: Payload| {
+                let output = output.clone();
+                async move {
+                    output.fetch_add(payload.value, Ordering::Relaxed);
+                    Ok(())
+                }
+            })
+            .start_with_shutdown(false);
+
+        let later = NewJob::new("count", Payload { value: 7 })
+            .unwrap()
+            .after(Duration::from_millis(80));
+        queue.submit(later).await.unwrap();
+        // A time already past is due now.
+        let past = NewJob::new("count", Payload { value: 1 })
+            .unwrap()
+            .at(UNIX_EPOCH);
+        queue.submit(past).await.unwrap();
+
+        sleep(Duration::from_millis(20)).await;
+        assert_eq!(seen.load(Ordering::Relaxed), 1, "only the due job ran");
+        assert_eq!(queue.metrics().scheduled, 1);
+
+        sleep(Duration::from_millis(150)).await;
+        assert_eq!(seen.load(Ordering::Relaxed), 8);
+        assert_eq!(queue.metrics().scheduled, 0);
+        queue.shutdown().await;
+        assert_eq!(queue.metrics().succeeded, 2);
+    }
+
+    #[tokio::test]
+    async fn a_waiting_memory_job_holds_capacity_and_its_key_then_is_dropped_at_shutdown() {
+        let queue = Jobs::new()
+            .capacity(1)
+            .handler("never", |_: ()| async {
+                panic!("a job dropped at shutdown must not run")
+            })
+            .start_with_shutdown(false);
+
+        let waiting = NewJob::new("never", ())
+            .unwrap()
+            .unique("nightly")
+            .after(Duration::from_secs(3_600));
+        assert!(queue.submit_now(waiting).await.unwrap().is_some());
+        assert_eq!(
+            queue
+                .try_enqueue_unique("nightly", "never", ())
+                .await
+                .unwrap(),
+            None,
+            "a waiting job holds its key"
+        );
+        assert!(
+            matches!(
+                queue.try_enqueue("never", ()).await,
+                Err(EnqueueError::Full)
+            ),
+            "a waiting job holds its place"
+        );
+
+        queue.shutdown().await;
+        let metrics = queue.metrics();
+        assert_eq!(metrics.scheduled, 0);
+        assert_eq!(metrics.abandoned, 1);
+        assert_eq!(metrics.panicked, 0);
+    }
+
+    #[tokio::test]
     async fn a_memory_queue_reports_its_failures_without_payloads() {
         let queue = Jobs::new()
             .attempts(1)
@@ -1665,61 +1876,6 @@ mod tests {
         assert_eq!(status.recent_failures[0].outcome, Terminal::Discarded);
     }
 
-    /// A store shared by the two "processes" a test starts in turn.
-    #[derive(Clone, Default)]
-    struct Shared(Arc<MemoryJobStore>);
-
-    impl JobStore for Shared {
-        fn insert(&self, job: NewJob) -> JobStoreFuture<'_, Inserted> {
-            self.0.insert(job)
-        }
-        fn claim<'a>(&'a self, claim: Claim<'a>) -> JobStoreFuture<'a, Option<ClaimedJob>> {
-            self.0.claim(claim)
-        }
-        fn renew<'a>(
-            &'a self,
-            id: &'a str,
-            owner: &'a str,
-            lease_until_ms: i64,
-        ) -> JobStoreFuture<'a, bool> {
-            self.0.renew(id, owner, lease_until_ms)
-        }
-        fn complete<'a>(&'a self, id: &'a str, owner: &'a str) -> JobStoreFuture<'a, ()> {
-            self.0.complete(id, owner)
-        }
-        fn reschedule<'a>(
-            &'a self,
-            id: &'a str,
-            owner: &'a str,
-            run_at_ms: i64,
-            error: &'a str,
-        ) -> JobStoreFuture<'a, ()> {
-            self.0.reschedule(id, owner, run_at_ms, error)
-        }
-        fn finish<'a>(
-            &'a self,
-            id: &'a str,
-            owner: &'a str,
-            outcome: Terminal,
-            error: &'a str,
-            now_ms: i64,
-        ) -> JobStoreFuture<'a, ()> {
-            self.0.finish(id, owner, outcome, error, now_ms)
-        }
-        fn release<'a>(&'a self, id: &'a str, owner: &'a str) -> JobStoreFuture<'a, ()> {
-            self.0.release(id, owner)
-        }
-        fn counts(&self) -> JobStoreFuture<'_, JobCounts> {
-            self.0.counts()
-        }
-        fn failures(&self, limit: u32) -> JobStoreFuture<'_, Vec<FailedJob>> {
-            self.0.failures(limit)
-        }
-        fn purge(&self, before_ms: i64) -> JobStoreFuture<'_, u64> {
-            self.0.purge(before_ms)
-        }
-    }
-
     async fn eventually(check: impl AsyncFn() -> bool) {
         for _ in 0..500 {
             if check().await {
@@ -1732,7 +1888,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_durable_queue_runs_retries_and_keeps_the_failure() {
-        let store = Shared::default();
+        let store = Arc::new(MemoryJobStore::new());
         let seen = Arc::new(AtomicUsize::new(0));
         let attempts = seen.clone();
         let queue = Jobs::new()
@@ -1764,7 +1920,7 @@ mod tests {
 
     #[tokio::test]
     async fn stored_work_survives_the_queue_that_accepted_it() {
-        let store = Shared::default();
+        let store = Arc::new(MemoryJobStore::new());
         store
             .insert(NewJob::new("count", Payload { value: 3 }).unwrap())
             .await
@@ -1790,7 +1946,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_job_for_a_missing_handler_stays_pending() {
-        let store = Shared::default();
+        let store = Arc::new(MemoryJobStore::new());
         store
             .insert(NewJob::new("from-the-next-release", ()).unwrap())
             .await
@@ -1807,7 +1963,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_dead_workers_job_runs_again_and_spends_its_attempts() {
-        let store = Shared::default();
+        let store = Arc::new(MemoryJobStore::new());
         let job = NewJob::new("count", ()).unwrap();
         let id = job.id.clone();
         store.insert(job).await.unwrap();
@@ -1845,7 +2001,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_grace_expiry_returns_running_work_without_spending_it() {
-        let store = Shared::default();
+        let store = Arc::new(MemoryJobStore::new());
         let started = Arc::new(Notify::new());
         let running = started.clone();
         let queue = Jobs::new()
@@ -1872,7 +2028,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_durable_queue_is_bounded_and_honours_unique_keys() {
-        let store = Shared::default();
+        let store = Arc::new(MemoryJobStore::new());
         let queue = Jobs::new()
             .store(store.clone())
             .capacity(1)
@@ -1898,6 +2054,23 @@ mod tests {
             queue.try_enqueue_unique("held", "keyed", ()).await.unwrap(),
             None
         );
+        queue.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_durable_queue_removes_failures_it_has_kept_long_enough() {
+        let store = Arc::new(MemoryJobStore::new());
+        let queue = Jobs::new()
+            .store(store.clone())
+            .attempts(1)
+            .keep_failures(Duration::from_millis(20))
+            .poll_interval(Duration::from_millis(5))
+            .handler("refuse", |_: ()| async { Err(JobError::discard("no")) })
+            .start_with_shutdown(false);
+        queue.enqueue("refuse", ()).await.unwrap();
+
+        eventually(async || store.counts().await.unwrap().discarded == 1).await;
+        eventually(async || store.counts().await.unwrap().discarded == 0).await;
         queue.shutdown().await;
     }
 

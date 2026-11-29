@@ -40,7 +40,7 @@
       "properties": {
         "host": {
           "type": "string",
-          "description": "Bind address, unless the HOST environment variable names another. The default wildcard answers on every interface, which is what a container needs; narrow it to 127.0.0.1 to keep a development server off the local network.",
+          "description": "Bind address, unless the HOST environment variable names another. The default wildcard answers on every interface, which is what a container needs. In development mode a wildcard binds the loopback instead, so a development server stays on its machine; set HOST=0.0.0.0 to answer on the network.",
           "default": "0.0.0.0"
         },
         "port": {

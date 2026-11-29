@@ -31,6 +31,10 @@ public/css/app.css -> dist/css/app.css
 Page routes take precedence over an asset that maps to the same output path,
 the same precedence they have in the live router.
 
+An exported page links its assets by plain path: `rahti::asset` returns its
+argument unchanged while the export renders, because a static host serves
+`dist/css/app.css` and answers no versioned prefix.
+
 ## Dynamic Paths
 
 A dynamic page opts paths into the build by exporting this exact async

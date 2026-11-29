@@ -7,8 +7,10 @@
 //!
 //! Claiming is a compare-and-swap: find a due row, then update it only if it
 //! is still due. `UPDATE` is atomic on SQLite, Postgres and MySQL alike, so the
-//! loser of a race sees no rows affected and looks again. The test that calls
-//! `rahti::jobs::conformance` holds this file to the store contract.
+//! loser of a race sees no rows affected and looks again. A schedule's mark
+//! moves the same way, so several processes submit each occurrence once. The
+//! test that calls `rahti::jobs::conformance` holds this file to the store
+//! contract.
 
 use rahti::jobs::{
     Claim, ClaimedJob, FailedJob, Inserted, JobCounts, JobStore, JobStoreError, JobStoreFuture,
@@ -23,6 +25,7 @@ use sea_orm::{
 
 use crate::db::{db, is_connected};
 use crate::models::job::{self, Column, Entity};
+use crate::models::job_schedule;
 
 const PENDING: &str = "pending";
 const RUNNING: &str = "running";
@@ -62,8 +65,8 @@ pub async fn enqueue_in<C: ConnectionTrait>(
         lease_until: Set(None),
         owner: Set(None),
         last_error: Set(None),
-        created_at: Set(job.run_at_ms),
-        updated_at: Set(job.run_at_ms),
+        created_at: Set(job.created_at_ms),
+        updated_at: Set(job.created_at_ms),
     };
     match Entity::insert(row).exec_without_returning(connection).await {
         Ok(_) => Ok(Inserted::Accepted),
@@ -297,6 +300,55 @@ impl JobStore for SeaJobStore {
                 .await
                 .map_err(failed)?;
             Ok(deleted.rows_affected)
+        })
+    }
+
+    fn schedule_mark<'a>(&'a self, schedule: &'a str) -> JobStoreFuture<'a, Option<i64>> {
+        Box::pin(async move {
+            let row = job_schedule::Entity::find_by_id(schedule)
+                .one(connection()?)
+                .await
+                .map_err(failed)?;
+            Ok(row.map(|row| row.fired_at))
+        })
+    }
+
+    fn advance_schedule<'a>(
+        &'a self,
+        schedule: &'a str,
+        from: Option<i64>,
+        to_ms: i64,
+    ) -> JobStoreFuture<'a, bool> {
+        Box::pin(async move {
+            let Some(from) = from else {
+                let row = job_schedule::ActiveModel {
+                    name: Set(schedule.to_string()),
+                    fired_at: Set(to_ms),
+                };
+                return match job_schedule::Entity::insert(row)
+                    .exec_without_returning(connection()?)
+                    .await
+                {
+                    Ok(_) => Ok(true),
+                    Err(error)
+                        if matches!(
+                            error.sql_err(),
+                            Some(SqlErr::UniqueConstraintViolation(_))
+                        ) =>
+                    {
+                        Ok(false)
+                    }
+                    Err(error) => Err(failed(error)),
+                };
+            };
+            let moved = job_schedule::Entity::update_many()
+                .col_expr(job_schedule::Column::FiredAt, Expr::value(to_ms))
+                .filter(job_schedule::Column::Name.eq(schedule))
+                .filter(job_schedule::Column::FiredAt.eq(from))
+                .exec(connection()?)
+                .await
+                .map_err(failed)?;
+            Ok(moved.rows_affected == 1)
         })
     }
 }

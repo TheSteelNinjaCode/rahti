@@ -6,7 +6,8 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::Json;
@@ -335,7 +336,7 @@ pub async fn middleware(
 
     let method = request.method().clone();
     let path = request.uri().path().to_string();
-    let observed = should_observe(&state, &method, &path);
+    let observed = should_observe(&state, &mut request);
     let started = Instant::now();
     let _active = observed.then(ActiveRequest::start);
     let mut response = CURRENT_REQUEST_ID
@@ -360,12 +361,21 @@ pub async fn middleware(
     response
 }
 
-fn should_observe(state: &ObservabilityState, method: &Method, path: &str) -> bool {
+fn should_observe(state: &ObservabilityState, request: &mut Request) -> bool {
+    let path = request.uri().path();
     if !state.policy.log_health_checks && matches!(path, HEALTH_PATH | READY_PATH) {
         return false;
     }
-    !(matches!(method, &Method::GET | &Method::HEAD)
-        && crate::rate_limit::public_file(&state.public_dir, path))
+    if !matches!(request.method(), &Method::GET | &Method::HEAD) {
+        return true;
+    }
+    // One file-system lookup per request: the rate limiter inside this layer
+    // needs the same answer and reads it from the request.
+    let public = crate::rate_limit::public_file(&state.public_dir, path);
+    request
+        .extensions_mut()
+        .insert(crate::rate_limit::PublicFile(public));
+    !public
 }
 
 fn choose_request_id(value: Option<&HeaderValue>, policy: &Observability) -> RequestId {
@@ -390,7 +400,13 @@ fn valid_request_id(value: &str) -> bool {
 fn generated_request_id() -> String {
     let mut bytes = [0_u8; 16];
     if getrandom::fill(&mut bytes).is_ok() {
-        return bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut id = String::with_capacity(bytes.len() * 2);
+        for byte in bytes {
+            id.push(HEX[usize::from(byte >> 4)] as char);
+            id.push(HEX[usize::from(byte & 0x0f)] as char);
+        }
+        return id;
     }
 
     static FALLBACK: AtomicU64 = AtomicU64::new(0);
@@ -493,18 +509,24 @@ fn request_record(
     } else {
         "info"
     };
-    write_record(json!({
-        "kind": "request",
-        "timestampMs": now_ms(),
-        "level": level,
-        "service": policy.service_name,
-        "requestId": request_id.as_str(),
-        "method": method.as_str(),
-        "path": path,
-        "status": status.as_u16(),
-        "durationMs": elapsed.as_secs_f64() * 1000.0,
-        "slow": slow,
-    }));
+    // A failed request is written before this returns; the rest are handed
+    // to the writer, so answering a request does not wait on stderr.
+    let urgent = status.is_server_error();
+    write_record(
+        urgent,
+        json!({
+            "kind": "request",
+            "timestampMs": now_ms(),
+            "level": level,
+            "service": policy.service_name,
+            "requestId": request_id.as_str(),
+            "method": method.as_str(),
+            "path": path,
+            "status": status.as_u16(),
+            "durationMs": elapsed.as_secs_f64() * 1000.0,
+            "slow": slow,
+        }),
+    );
 }
 
 /// Write one application event to the same JSONL stream as request records.
@@ -543,7 +565,7 @@ pub fn record_with(level: &str, target: &str, message: &str, fields: Value) {
     if !fields.is_null() {
         record.insert("fields".into(), fields);
     }
-    write_record(Value::Object(record));
+    write_record(level == "error", Value::Object(record));
 }
 
 pub(crate) fn enabled() -> bool {
@@ -576,17 +598,125 @@ fn encode_record(record: &Value) -> Vec<u8> {
     line
 }
 
-fn write_record(record: Value) {
+/// What the writer thread is handed.
+enum Line {
+    /// One encoded record.
+    Record(Vec<u8>),
+    /// Answer once everything handed over before this has reached stderr.
+    Flush(mpsc::Sender<()>),
+}
+
+/// Records waiting for the writer before a request has to wait with them.
+const QUEUED_LINES: usize = 8192;
+
+/// The most records written to stderr in one call.
+const BATCH_LINES: usize = 256;
+
+/// How long a flush waits for a stderr that has stopped accepting writes.
+const FLUSH_WAIT: Duration = Duration::from_secs(5);
+
+/// The writer thread's queue, or `None` when the thread could not start and
+/// every record is written by its caller.
+fn writer() -> Option<&'static SyncSender<Line>> {
+    static WRITER: OnceLock<Option<SyncSender<Line>>> = OnceLock::new();
+    WRITER
+        .get_or_init(|| {
+            let (sender, receiver) = mpsc::sync_channel(QUEUED_LINES);
+            std::thread::Builder::new()
+                .name("rahti-log".to_string())
+                .spawn(move || write_lines(receiver, std::io::stderr()))
+                .ok()
+                .map(|_| sender)
+        })
+        .as_ref()
+}
+
+/// The writer thread: everything that is waiting goes out in one write, so a
+/// busy server makes one system call for many records instead of one each,
+/// and each record still reaches stderr whole.
+fn write_lines(receiver: Receiver<Line>, mut out: impl std::io::Write) {
+    let mut batch = Vec::new();
+    let mut waiting = Vec::new();
+    while let Ok(first) = receiver.recv() {
+        let mut next = Some(first);
+        let mut lines = 0;
+        while let Some(line) = next {
+            match line {
+                Line::Record(record) => {
+                    batch.extend_from_slice(&record);
+                    lines += 1;
+                }
+                // Everything before the flush is in the batch already; stop
+                // here so its answer does not wait on later records.
+                Line::Flush(done) => {
+                    waiting.push(done);
+                    break;
+                }
+            }
+            next = (lines < BATCH_LINES)
+                .then(|| receiver.try_recv().ok())
+                .flatten();
+        }
+
+        if !batch.is_empty() {
+            // One `write_all` on stderr holds its lock for the whole batch.
+            let _ = out.write_all(&batch);
+            let _ = out.flush();
+            batch.clear();
+        }
+        for done in waiting.drain(..) {
+            let _ = done.send(());
+        }
+    }
+}
+
+/// Write one record.
+///
+/// An `urgent` record has reached stderr when this returns, in order behind
+/// everything recorded before it: it is the record that explains a failure,
+/// and the process may not live to write it later. Any other record is
+/// queued for the writer thread; when the queue is full the caller waits for
+/// room, which is the backpressure a direct write had.
+fn write_record(urgent: bool, record: Value) {
+    let line = encode_record(&record);
+    let Some(writer) = writer() else {
+        return write_now(&line);
+    };
+    let sent = match writer.try_send(Line::Record(line)) {
+        Ok(()) => Ok(()),
+        Err(TrySendError::Full(line)) => writer.send(line).map_err(|refused| refused.0),
+        Err(TrySendError::Disconnected(line)) => Err(line),
+    };
+    match sent {
+        Ok(()) if urgent => flush(),
+        Ok(()) => {}
+        // The writer is gone; the record still has to be written.
+        Err(Line::Record(line)) => write_now(&line),
+        Err(Line::Flush(_)) => {}
+    }
+}
+
+fn write_now(line: &[u8]) {
     use std::io::Write;
 
-    static WRITE: Mutex<()> = Mutex::new(());
-    let line = encode_record(&record);
-    let _guard = WRITE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut stderr = std::io::stderr().lock();
-    let _ = stderr.write_all(&line);
+    let _ = stderr.write_all(line);
     let _ = stderr.flush();
+}
+
+/// Wait until every record written so far has reached stderr.
+///
+/// Request records are written by a background thread. A host calls this
+/// before the process ends — `rahti::jobs::finish_shutdown()` does — so the
+/// last requests served are in the log.
+pub fn flush() {
+    let Some(writer) = writer() else {
+        return;
+    };
+    let (done, finished) = mpsc::channel();
+    if writer.send(Line::Flush(done)).is_ok() {
+        let _ = finished.recv_timeout(FLUSH_WAIT);
+    }
 }
 
 fn now_ms() -> u64 {

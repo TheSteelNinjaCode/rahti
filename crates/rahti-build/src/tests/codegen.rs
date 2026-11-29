@@ -1110,11 +1110,42 @@ fn security_headers_wrap_the_complete_router() {
 
     let csrf = with_rpc.rfind("::rahti::csrf").unwrap();
     let rate = with_rpc.rfind("::rahti::rate_limit,").unwrap();
+    let compression = with_rpc.rfind(".layer(::rahti::compression())").unwrap();
     let security = with_rpc.rfind("::rahti::security_headers").unwrap();
     let observability = with_rpc.rfind(observability).unwrap();
     assert!(
-        csrf < rate && rate < security && security < observability,
+        csrf < rate && rate < compression && compression < security && security < observability,
         "{with_rpc}"
+    );
+}
+
+/// Compression is one layer over the whole router, outside every route group
+/// and so outside a page cache, which stores documents uncompressed.
+#[test]
+fn compression_wraps_the_complete_router_once() {
+    let out = gen_routes(&app(), &[], &config());
+    let compression = ".layer(::rahti::compression())";
+
+    assert_eq!(out.matches(compression).count(), 1, "{out}");
+    assert!(
+        out.rfind("ServeDir::new").unwrap() < out.rfind(compression).unwrap(),
+        "{out}"
+    );
+}
+
+/// The asset version and the entry's imports are read once, before the
+/// router is assembled, and the versioned prefix has one route.
+#[test]
+fn the_router_installs_assets_from_the_public_directory() {
+    let out = gen_routes(&app(), &[], &config());
+    let install = "::rahti::install_assets(&::rahti::public_dir(PUBLIC_DIR));";
+    let routes = ".merge(::rahti::asset_routes(::rahti::public_dir(PUBLIC_DIR)))";
+    assert_eq!(out.matches(routes).count(), 1, "{out}");
+
+    assert_eq!(out.matches(install).count(), 1, "{out}");
+    assert!(
+        out.find(install).unwrap() < out.find("Router::new()").unwrap(),
+        "{out}"
     );
 }
 
@@ -1322,7 +1353,10 @@ fn the_router_checks_the_rpc_names_at_startup() {
         &component_rpcs(&[("like_button", "like")]),
         &config(),
     );
-    assert!(out.contains("::rahti::check_rpc_names();"), "{out}");
+    assert!(
+        out.contains("::rahti::check_rpc_names(PAGE_RPCS);"),
+        "{out}"
+    );
 }
 
 /// The client posts to the page it is on, and the page cannot know which

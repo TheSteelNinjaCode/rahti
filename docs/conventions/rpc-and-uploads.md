@@ -612,11 +612,16 @@ parameter). The shape honors `rename`, `rename_all`, `rename_all_fields`,
 | `serde_json::Value` | `unknown` |
 | `RpcFile`, `RpcUpload` | `File` |
 
+A file parameter's manifest shape (`File`, `File[]`) names the Rust side.
+The call passes a `File`, or an `<input type="file">`'s `FileList` for a
+`Vec<RpcFile>`; never an array of files.
+
 `schemaStatus` is one of:
 
 - `resolved` — every part was followed to a definition or a known type.
 - `partial` — some part is `unknown`: a type from another crate, a
-  hand-written `Serialize` or `Deserialize`, or a `with = "…"` field.
+  hand-written `Serialize` or `Deserialize`, or a field with `with = "…"`,
+  `serialize_with` or `deserialize_with`.
 - `unresolved` — nothing about the type could be read.
 - `dynamic` — JSON of any shape, such as `serde_json::Value`.
 - `stream` — an `RpcStream`, whose events no type declares.
@@ -725,9 +730,13 @@ Compile-time diagnostic codes are `RAHTI_RPC_UNKNOWN_ARGUMENT`,
 `RAHTI_RPC_NAME_LITERAL`, and `RAHTI_RPC_NAME_MISSING` for the call, and
 `RAHTI_RPC_RESPONSE_FIELD`, `RAHTI_STATE_FIELD`, and
 `RAHTI_SERVER_VALUE_FIELD` for a field read that the response, the state, or
-the server value does not have. `RAHTI_UNSHAPED` is a warning: a state's
-reads could not be checked because a shape did not resolve. Unknown literal function
-names use Rust's unresolved-signature diagnostic. Each diagnostic names the
+the server value does not have. `RAHTI_UNSHAPED` appears only while
+`RAHTI_STATE_REPORT` is set: rustc reports it as a `deprecated` warning
+naming each server value whose struct has no shape, so its reads were not
+checked. Unknown literal function
+names use Rust's unresolved-signature diagnostic. A name that is not a Rust
+identifier, `pp.rpc("save-contact", …)`, is refused without a code: an rpc's
+name is its Rust function's name. Each diagnostic names the
 problem and the supported form to write.
 
 A missing or mistyped JSON argument that fails server deserialization returns
@@ -827,7 +836,15 @@ Other construction forms:
 - `RpcStream::new(stream)` for an asynchronous stream of serializable values;
 - `RpcStream::from_iter(values)` for an iterator;
 - `RpcStream::channel(capacity)` for `(RpcSender, RpcStream)`;
-- `RpcSender::send(value).await` sends one serialized event.
+- `RpcSender::send(value).await` sends one serialized event and returns a
+  `bool`: `false` once the browser has stopped reading, which is the signal
+  to break the producing loop, not an error to report;
+- `RpcSender::is_open()` asks the same question without sending.
+
+`#[rpc]` reads the return shape from how it is spelled: write a fallible rpc
+as `Result<…>` and a stream as `RpcStream`. A type alias such as
+`type Api<T> = rahti::Result<T>` is taken for a plain serializable value and
+does not compile.
 
 Return `rahti::Result<RpcStream>` to refuse before the stream starts: an
 `Err` is an ordinary RPC failure with its status and JSON error.
@@ -861,6 +878,14 @@ Useful APIs:
 - content: `bytes`, `into_bytes`, `text`, `reader`, `into_stream`;
 - persistence: consuming `save`, non-consuming `copy_to`.
 
+Content methods are `async` and fallible, because the file may be on disk:
+`file.bytes().await?` is `Bytes`, and `file.text().await?` is an
+`Option<String>` that is `None` when the content is not UTF-8.
+`safe_name()` returns `Option<String>`. A test that calls an `#[rpc]`
+function directly builds its argument with
+`RpcFile::from_bytes(name, content_type, bytes)`, where `content_type` is an
+`Option<String>`.
+
 The reported filename is user input. Use `safe_name()` before constructing a
 path, and still choose the destination directory yourself.
 
@@ -890,8 +915,10 @@ Rules:
 - a missing or non-multipart file is an RPC error.
 
 APIs include `name`, `safe_name`, `content_type`, `read_so_far`, `chunk`,
-`save`, `copy_to`, and `collect`. `collect` converts the remaining stream to an
-`RpcFile` with a chosen spill threshold.
+`save`, `copy_to`, and `collect`. `chunk().await?` is `Option<Bytes>`, `None`
+at the end; `save(path).await?` is the number of bytes written; and
+`collect(spill_at).await?` converts the remaining stream to an `RpcFile`,
+spilling to disk past `spill_at` bytes.
 
 ## Limits and Environment
 

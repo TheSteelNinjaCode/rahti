@@ -13,8 +13,10 @@ feature:
 rahti = { version = "…", features = ["ws"] }
 ```
 
-Two settings enable WebSockets together: that feature, and `"ws": true` in
-`rahti.config.json`. `cargo rahti new --ws` (or answering yes to "Use
+The `ws` cargo feature is what compiles sockets, and the endpoint is mounted
+as soon as one `#[socket]` exists. `"ws": true` in `rahti.config.json`
+records the choice for `cargo rahti upgrade` and MCP; it changes no build
+output. `cargo rahti new --ws` (or answering yes to "Use
 WebSockets?") writes both, and so does `cargo rahti upgrade --ws`, which
 folds `features = ["ws"]` into the `rahti` line in `Cargo.toml`, keeping its
 version or path and the features beside it. Without the feature none of the
@@ -89,11 +91,16 @@ at startup, the way component rpc names are.
   a send that returns `false` is a connection to forget.
 - `socket.is_open()` — whether the connection is open, without sending.
 - `socket.close().await` — say goodbye first. Dropping the socket closes the
-  connection too, so a handler that returns is a conversation that ends.
+  connection too, so a handler that returns is a conversation that ends:
+  both close with the normal code 1000, and the browser does not reconnect.
+- Each direction buffers 32 frames. `send` waits while a slow browser's
+  buffer is full, so a broadcast over many senders spawns a task or sets a
+  timeout per sender, and a handler that only sends still drains `recv`.
 - `rahti::auth::session()` answers inside a handler the way it does in an
   rpc: the session is read at the handshake and scoped around the
   conversation. `sign_in`/`sign_out` do not work here — there is no response
-  left to write a cookie onto.
+  left to write a cookie onto. A session revoked in a session store is
+  refused at the next handshake; a conversation already open stays open.
 
 Connections close themselves when the process is told to stop, so an open
 socket never holds Ctrl+C.
@@ -101,26 +108,40 @@ socket never holds Ctrl+C.
 ## The Client
 
 ```javascript
-const sock = pp.socket("chat", { room: "lobby" }, {
-    onOpen: ({ reconnected }) => {
-        if (reconnected) refreshRoom();
-    },
-    onMessage: value => …,
-    onError: error => …,
-    onClose: ({ code, reason, wasClean, willReconnect }) => …,
-    onReconnecting: ({ attempt, delay }) => …,
-});
+const sock = pp.ref(null);
 
-sock.send({ text: "hello" });
-sock.close();
+pp.effect(() => {
+    sock.current = pp.socket("chat", { room: "lobby" }, {
+        onOpen: ({ reconnected }) => {
+            if (reconnected) refreshRoom();
+        },
+        onMessage: value => …,
+        onError: error => …,
+        onClose: ({ code, reason, wasClean, willReconnect }) => …,
+        onReconnecting: ({ attempt, delay }) => …,
+    });
+    return () => sock.current.close();
+}, []);
+
+function say() {
+    sock.current.send({ text: "hello" });
+}
 ```
+
+Open a socket in a `pp.effect` with `[]` and close it in the cleanup. A
+component script runs again on every render, so a `pp.socket` call at its
+top level opens a new connection each time; and nothing closes a socket for
+you, so one that is not closed outlives an SPA navigation and keeps
+reconnecting.
 
 `pp.socket` returns its handle synchronously. Frames sent before the
 connection opens, or while reconnecting, are buffered and flushed after the
 argument frame. The buffer holds at most 256 frames; `sock.send` returns
 `false` if it is full or the handle is permanently closed. `sock.close()`
 ends the handle without reconnecting. Its `readyState` reports `CONNECTING`
-while a reconnect is waiting.
+while a reconnect is waiting. A text frame that is not JSON reaches
+`onMessage` as the raw string. `onError` also runs once when the first
+connection never opens, and not for a failed reconnect.
 
 A quiet connection sends `{"__pp":"ping"}` every 25 seconds by default.
 Rahti answers with `{"__pp":"pong"}` before the ping reaches a `#[socket]`

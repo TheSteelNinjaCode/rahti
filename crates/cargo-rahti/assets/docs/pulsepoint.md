@@ -189,6 +189,7 @@ html! {
         <button onclick={pick(id)}>"Pick"</button>
         <script>r##"
             const id = @{Json(&user.id)};
+            /** @param {number} id */
             function pick(id) { /* … */ }
         "##</script>
     </section>
@@ -468,6 +469,9 @@ one component owns. Direct DOM APIs are the narrow escape hatch for
 integrations, and even then they live behind `pp.ref` + `pp.effect` in the
 owning component.
 
+In this example `items` is a typed server value, `let items: Vec<Item> = …;`
+above the template, which is what types `item` in the `filter` callback.
+
 ```rust
 html! {
     <section>
@@ -531,8 +535,9 @@ nullish values vanish. Use a ternary, or `{items.length > 0 && "…"}`.
 
 There is no escape hatch to raw HTML from a `{…}` binding. Text bindings are
 always escaped, and an attribute value is escaped such that it cannot close its
-quote or introduce an event handler. Trusted markup is the server's job —
-`Html::from_raw` in Rust.
+quote or introduce an event handler. No object renders as markup, whatever
+its keys: an object is omitted with the warning above. Trusted markup is the
+server's job — `Html::from_raw` in Rust.
 
 **Attribute position.** `name={expression}` follows the same family of rules,
 split by the kind of attribute:
@@ -640,7 +645,10 @@ pub fn SubmitForm() -> Html {
     html! {
         <form onsubmit={handleSubmit(event)}>
             "…"
-            <script>r##"function handleSubmit(e) { e.preventDefault(); }"##</script>
+            <script>r##"
+                /** @param {Rahti.On<"form", "submit">} e */
+                function handleSubmit(e) { e.preventDefault(); }
+            "##</script>
         </form>
     }
 }
@@ -699,6 +707,7 @@ html! {
             const [saving, setSaving] = pp.state(false);
             const [errors, setErrors] = pp.state({});
 
+            /** @param {Rahti.On<"form", "submit">} event */
             async function save(event) {
                 event.preventDefault();
                 if (saving) return;
@@ -1000,6 +1009,8 @@ independent state, as `useState(props.x)` does.
   `websockets.md` for recovery and callback rules.
   The server half exists only when the app enables rahti's `ws` feature.
 - `pp.enablePerf()` / `pp.disablePerf()` toggle runtime performance sampling.
+  Mounting happens before a console call can run, so to sample the first
+  render set `localStorage["pp-perf"] = "1"` and reload.
 - `pp.getPerfStats()` returns per-component render-phase aggregates.
 - `pp.resetPerfStats()` clears the aggregates.
 
@@ -1107,6 +1118,22 @@ function label(domain) {
     return domain.name.toUpperCase();
 }
 ```
+
+A function a handler calls with `event` types that parameter as
+`Rahti.On<Tag, Event>`: the event that attribute names, with `currentTarget`
+the element the handler is written on. `Rahti.ElementOf<Tag>` is that
+element's type on its own.
+
+```javascript
+/** @param {Rahti.On<"form", "submit">} event */
+async function save(event) {
+    event.preventDefault();
+    const data = Object.fromEntries(new FormData(event.currentTarget));
+}
+```
+
+A plain `SubmitEvent` does not work there: its `currentTarget` is
+`EventTarget | null`, which `new FormData(…)` refuses.
 
 `@typedef`, `@type`, `@param`, `@returns`, `@template`, `@callback`,
 `@satisfies` and `@overload` are read. `@enum` is not: write a union,
@@ -1245,8 +1272,7 @@ the line above it; it becomes an error itself once the line is right. A
 script whose first line is `// @ts-nocheck` is not checked at all, and
 neither is its block's markup.
 
-Strictness is the project's own `jsconfig.json`, and a new project starts
-strict:
+Strictness is set in the project's `jsconfig.json`:
 
 - `"strict": true` — a parameter with no type is an error, and a value that
   may be `null` or `undefined` is checked before it is used;

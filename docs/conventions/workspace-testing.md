@@ -14,6 +14,8 @@ counterpart is `testing.md`, which teaches a scaffolded application's suite.
 - `crates/rahti/tests/router.rs` - the framework end to end, through a
   router built by hand the way codegen builds one, using only the public
   API.
+- `crates/rahti/tests/sessions.rs` - revocable sessions through the real
+  guard, a test binary of its own because the auth policy is process-wide.
 
 The workspace has no JavaScript test suite; the browser runtime is a prebuilt
 asset, tested in its own repository. Rahti's browser-test driver,

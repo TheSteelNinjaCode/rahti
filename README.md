@@ -132,7 +132,7 @@ Lines in `.rahti/dev.log`, a file an agent can read.
 | `rahti-js` | Compiles template bindings, handlers, and scripts ahead of time for the client registry. |
 | `rahti-macros` | `html!`, `#[component]`, `#[rpc]`, `#[job]`, `#[socket]`, `shapes!` — re-exported by `rahti`. |
 | `rahti-build` | The build step: scans conventions, generates the router and modules, compiles CSS. |
-| `cargo-rahti` | `cargo rahti new`, `upgrade`, `build --static`, `fmt`, `restart`, `stop`, `status`, and `generate`. |
+| `cargo-rahti` | `cargo rahti new`, `upgrade`, `build --static`, `fmt`, `restart`, `stop`, `status`, `clean`, `generate`, and the `native` delegation. |
 | `rahti-mcp` | Optional read-only project inspection over local stdio or secured Streamable HTTP. |
 
 This repository is the framework workspace: the crates above, and the

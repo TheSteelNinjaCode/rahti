@@ -333,6 +333,8 @@ struct Wiring {
     ws_feature: bool,
     /// The `mcp` feature folded into the `rahti` dependency.
     mcp_feature: bool,
+    /// The development profile appended to a manifest that had no profile.
+    dev_profile: bool,
     /// The files `DATABASE_URL` was added to.
     env: Vec<String>,
     /// The amended manifest, when there was one to amend. Handed back so the
@@ -357,9 +359,20 @@ impl Wiring {
         self.dependencies.is_empty()
             && !self.ws_feature
             && !self.mcp_feature
+            && !self.dev_profile
             && self.env.is_empty()
             && self.bumps.is_empty()
     }
+}
+
+/// Whether a directory above `root` holds a workspace manifest, which is then
+/// the one cargo reads profiles from.
+fn in_a_parent_workspace(root: &Path) -> bool {
+    let root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    root.ancestors().skip(1).any(|directory| {
+        fs::read_to_string(directory.join("Cargo.toml"))
+            .is_ok_and(|manifest| manifest.lines().any(|line| line.trim() == "[workspace]"))
+    })
 }
 
 /// Bring `Cargo.toml` and `.env` up to what `rahti.config.json` says.
@@ -445,6 +458,16 @@ fn wire(root: &Path, config: &Config, dry_run: bool) -> Result<Wiring, String> {
                 line: "rahti = { version = \"…\", features = [\"mcp\"] }".to_string(),
             }),
         }
+    }
+
+    // Cargo reads profiles from a workspace's root manifest alone and warns
+    // about one anywhere else, so a project inside someone's workspace is
+    // left to that workspace.
+    if !in_a_parent_workspace(root)
+        && let Some(amended) = wiring::with_dev_profile(&manifest)
+    {
+        manifest = amended;
+        wiring.dev_profile = true;
     }
 
     if manifest != original {
@@ -836,6 +859,13 @@ fn report(
     if wiring.mcp_feature {
         println!(
             "  {} Cargo.toml — the `mcp` feature on rahti",
+            verb("wired  ", "would wire")
+        );
+    }
+    if wiring.dev_profile {
+        println!(
+            "  {} Cargo.toml — the development profile: a faster link and faster macros, \
+             after one full rebuild",
             verb("wired  ", "would wire")
         );
     }

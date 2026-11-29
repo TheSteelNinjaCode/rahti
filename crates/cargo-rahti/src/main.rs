@@ -97,6 +97,7 @@ USAGE:
     cargo rahti clean [--dry-run] [--older-than <days>] [--all]
     cargo rahti generate job <name> [--params name:Type,...]
     cargo rahti generate job-store
+    cargo rahti generate session-store
 
 NEW:
     A flag adds a feature. Leaving it out is how you say no.
@@ -167,10 +168,10 @@ UPGRADE:
     -n, --dry-run      Print what would change, and change nothing.
     -f, --force [path...]
                        Take back scaffolded files you have edited. Bare,
-                       it takes the framework's own — src/main.rs, build.rs,
-                       the docs, the PulsePoint assets — and leaves
-                       everything else under src/, which is your
-                       application. Name paths to take those too, including
+                       it takes the framework's own — src/main.rs,
+                       src/lib.rs, build.rs, the docs, the PulsePoint
+                       assets — and leaves everything else under src/,
+                       which is your application. Name paths to take those too, including
                        an application file. Pair it with --dry-run first:
                        the replaced version is not kept anywhere.
     --db [backend]     Add a database to a project that has none — the same

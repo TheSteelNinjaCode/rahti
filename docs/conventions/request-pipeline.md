@@ -137,15 +137,16 @@ For a matched dynamic request, the effective request order is:
 ```text
 production observability (outermost)
   -> security headers
-    -> rate limiting
-      -> CSRF (when the application has RPCs)
-        -> development revalidation
-          -> route match
-            -> localization (when i18n is configured)
-              -> authentication/session scope
-                -> application request pipeline
-                  -> page cache / layouts / boundary / handler
-                     or RPC body limit / panic conversion / handler
+    -> response compression
+      -> rate limiting
+        -> CSRF (when the application has RPCs)
+          -> development revalidation
+            -> route match
+              -> localization (when i18n is configured)
+                -> authentication/session scope
+                  -> application request pipeline
+                    -> page cache / layouts / boundary / handler
+                       or RPC body limit / panic conversion / handler
 ```
 
 The response travels outward in reverse. Consequences worth preserving:

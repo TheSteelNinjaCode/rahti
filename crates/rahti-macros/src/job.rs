@@ -20,6 +20,10 @@
 //!     pub fn payload(order_id: i64) -> Result<Value, serde_json::Error> { … }
 //!     pub fn request(order_id: i64) -> Result<NewJob, EnqueueError> { … }
 //!     pub async fn enqueue(order_id: i64) -> Result<JobId, EnqueueError> { … }
+//!     pub async fn enqueue_at(run_at: SystemTime, order_id: i64)
+//!         -> Result<JobId, EnqueueError> { … }
+//!     pub async fn enqueue_after(delay: Duration, order_id: i64)
+//!         -> Result<JobId, EnqueueError> { … }
 //!     pub async fn enqueue_unique(key: &str, order_id: i64)
 //!         -> Result<Option<JobId>, EnqueueError> { … }
 //! }
@@ -219,6 +223,28 @@ pub fn expand(attr: TokenStream, item: TokenStream, file: &str) -> Result<TokenS
                 #(#declared),*
             ) -> ::core::result::Result<::rahti::jobs::JobId, ::rahti::jobs::EnqueueError> {
                 ::rahti::jobs::queue()?.submit(Self::request(#(#names),*)?).await
+            }
+
+            /// Hand this job to the installed queue to run at `run_at`. A
+            /// time already past runs it now.
+            pub async fn enqueue_at(
+                run_at: ::std::time::SystemTime,
+                #(#declared),*
+            ) -> ::core::result::Result<::rahti::jobs::JobId, ::rahti::jobs::EnqueueError> {
+                ::rahti::jobs::queue()?
+                    .submit(Self::request(#(#names),*)?.at(run_at))
+                    .await
+            }
+
+            /// Hand this job to the installed queue to run once `delay` has
+            /// passed.
+            pub async fn enqueue_after(
+                delay: ::core::time::Duration,
+                #(#declared),*
+            ) -> ::core::result::Result<::rahti::jobs::JobId, ::rahti::jobs::EnqueueError> {
+                ::rahti::jobs::queue()?
+                    .submit(Self::request(#(#names),*)?.after(delay))
+                    .await
             }
 
             /// Hand this job to the installed queue unless a pending or

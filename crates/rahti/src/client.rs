@@ -16,6 +16,7 @@ use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
 use axum::Router;
+use axum::body::Bytes;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -115,7 +116,7 @@ pub fn routes() -> Router {
     Router::new().route(PATH, get(serve))
 }
 
-async fn serve(headers: HeaderMap) -> Response {
+pub(crate) async fn serve(headers: HeaderMap) -> Response {
     let module = module();
     let etag = HeaderValue::from_str(&module.etag).expect("a hex ETag is a valid header");
     if headers
@@ -134,7 +135,8 @@ async fn serve(headers: HeaderMap) -> Response {
             (header::CACHE_CONTROL, HeaderValue::from_static("no-cache")),
             (header::ETAG, etag),
         ],
-        module.source.clone(),
+        // Borrowed from the process-wide module rather than copied per request.
+        Bytes::from_static(module.source.as_bytes()),
     )
         .into_response()
 }

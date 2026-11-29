@@ -273,3 +273,53 @@ fn a_project_with_no_template_scripts_needs_no_include() {
     assert_eq!(result["status"], "passed", "{result}");
     assert_eq!(result["templateScripts"], 0);
 }
+
+/// The fake compiler prints whatever `tsc-output.txt` holds when it runs, so
+/// changing that file without changing an input shows whether it ran.
+#[test]
+fn a_pass_is_reused_while_the_compiler_would_read_the_same_thing() {
+    let root = project("reused");
+    fs::write(root.join("public/js/a.js"), "// @ts-check\n").unwrap();
+    fake_tsc(&root, "", 0);
+    let first = run(&root);
+    assert_eq!(first["status"], "passed", "{first}");
+
+    let error = "public/js/a.js(1,1): error TS2304: Cannot find name 'nope'.\n";
+    fs::write(root.join("tsc-output.txt"), error).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let second = run(&root);
+    assert_eq!(
+        second["status"], "passed",
+        "the compiler was not run: {second}"
+    );
+    assert_eq!(second["inputs"], first["inputs"]);
+    assert_eq!(second["stale"], false);
+    assert!(second["checkedAtMs"].as_u64() > first["checkedAtMs"].as_u64());
+
+    // A script changed: the compiler runs, and its answer is the result.
+    fs::write(root.join("public/js/a.js"), "// @ts-check\nnope;\n").unwrap();
+    let third = run(&root);
+    assert_eq!(third["status"], "failed", "{third}");
+    assert_ne!(third["inputs"], first["inputs"]);
+
+    // A failure is never reused: the compiler runs again on the same inputs.
+    fs::write(root.join("tsc-output.txt"), "").unwrap();
+    let fourth = run(&root);
+    assert_eq!(fourth["status"], "passed", "{fourth}");
+    assert_eq!(fourth["inputs"], third["inputs"]);
+}
+
+#[test]
+fn a_changed_contract_or_config_is_a_changed_input() {
+    let root = project("inputs");
+    fake_tsc(&root, "", 0);
+    let first = run(&root)["inputs"].clone();
+
+    fs::create_dir_all(root.join(".rahti")).unwrap();
+    fs::write(root.join(CONTRACTS_PATH), "declare namespace Rahti {}\n").unwrap();
+    let with_contracts = run(&root)["inputs"].clone();
+    assert_ne!(with_contracts, first);
+
+    fs::write(root.join(CONFIG_PATH), "{ \"compilerOptions\": {} }").unwrap();
+    assert_ne!(run(&root)["inputs"], with_contracts);
+}

@@ -179,3 +179,70 @@ fn a_record_is_encoded_as_one_complete_line() {
     let parsed: serde_json::Value = serde_json::from_slice(body).unwrap();
     assert_eq!(parsed, record);
 }
+
+/// A sink the writer thread and the test can both see.
+#[derive(Clone, Default)]
+struct Written(Arc<std::sync::Mutex<Vec<Vec<u8>>>>);
+
+impl std::io::Write for Written {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().push(bytes.to_vec());
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn the_writer_keeps_records_whole_and_in_order_and_answers_a_flush() {
+    let (sender, receiver) = mpsc::sync_channel(16);
+    let written = Written::default();
+    let sink = written.clone();
+    let thread = std::thread::spawn(move || write_lines(receiver, sink));
+
+    for line in ["{\"n\":1}\n", "{\"n\":2}\n", "{\"n\":3}\n"] {
+        sender.send(Line::Record(line.as_bytes().to_vec())).unwrap();
+    }
+    let (done, finished) = mpsc::channel();
+    sender.send(Line::Flush(done)).unwrap();
+    finished
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the flush is answered once the records are out");
+
+    let all: Vec<u8> = written.0.lock().unwrap().concat();
+    assert_eq!(
+        String::from_utf8(all).unwrap(),
+        "{\"n\":1}\n{\"n\":2}\n{\"n\":3}\n"
+    );
+    // Every write ends on a record boundary, so a collector reading between
+    // two writes never sees half a line.
+    assert!(
+        written
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|write| write.ends_with(b"\n"))
+    );
+
+    // A record after the flush is written too, and the thread ends with the
+    // channel.
+    sender.send(Line::Record(b"{\"n\":4}\n".to_vec())).unwrap();
+    drop(sender);
+    thread.join().unwrap();
+    assert!(written.0.lock().unwrap().concat().ends_with(b"{\"n\":4}\n"));
+}
+
+#[test]
+fn a_generated_request_id_is_32_lowercase_hex_characters() {
+    let id = generated_request_id();
+    assert_eq!(id.len(), 32);
+    assert!(
+        id.bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
+        "{id}"
+    );
+    assert_ne!(id, generated_request_id());
+}

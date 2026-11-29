@@ -99,6 +99,11 @@ tokio-stream = { version = "0.1", features = ["sync"] }
 tokio-util = { version = "0.7", features = ["io"] }
 # Static export drives the generated Axum router in-process with `oneshot`.
 tower = { version = "0.5", features = ["util"] }
+# Response compression for the generated router — see src/compression.rs —
+# and `ServeDir` for versioned asset URLs — see src/assets.rs.
+# Brotli and gzip only: both are pure Rust, so a native package builds them
+# without a C toolchain.
+tower-http = { version = "0.7", features = ["compression-br", "compression-gzip", "fs"] }
 inventory = "0.3.24"
 # The DevTools-protocol connection behind the `browser-test` feature.
 tokio-tungstenite = { version = "0.30", optional = true }

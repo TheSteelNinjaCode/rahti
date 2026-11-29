@@ -341,7 +341,13 @@ fn exempt(policy: &RateLimit, state: &RateLimitState, request: &Request) -> bool
     {
         return true;
     }
-    matches!(request.method(), &Method::GET | &Method::HEAD) && public_file(&state.public_dir, path)
+    matches!(request.method(), &Method::GET | &Method::HEAD)
+        && request
+            .extensions()
+            .get::<PublicFile>()
+            // Observability sits outside this layer and has usually asked
+            // already; the answer costs a file-system lookup, so it is kept.
+            .map_or_else(|| public_file(&state.public_dir, path), |known| known.0)
 }
 
 fn path_matches(configured: &str, request: &str) -> bool {
@@ -355,7 +361,19 @@ fn path_matches(configured: &str, request: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
+/// Whether a request is for a real public file, as the first layer to ask
+/// found it. Carried on the request so the next layer does not ask the file
+/// system again.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PublicFile(pub(crate) bool);
+
 pub(crate) fn public_file(root: &Path, uri_path: &str) -> bool {
+    // A versioned asset URL is the same file under a prefix, and the client
+    // registry it can also name is served from memory.
+    if crate::assets::is_client_registry(uri_path) {
+        return true;
+    }
+    let uri_path = crate::assets::unversioned(uri_path).unwrap_or(uri_path);
     let Ok(decoded) = percent_decode_str(uri_path).decode_utf8() else {
         return false;
     };

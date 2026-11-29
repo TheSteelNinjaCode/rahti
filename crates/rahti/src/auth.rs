@@ -15,13 +15,25 @@
 //! rahti_session = <base64url(payload)>.<base64url(tag)>
 //! ```
 //!
-//! Nothing is stored on the server, so nothing has to be looked up: the check
-//! is a hash over a few dozen bytes. The cost of that trade is the one every
-//! stateless session pays — a cookie stays valid until it expires, because
-//! there is no server-side record to revoke. Keep [`AuthSettings::validity`]
-//! short if that matters, and note that the payload is *readable* by whoever
-//! holds it. Signed means unforgeable, not secret: put an id and a display
-//! name in there, not anything you would not show the user.
+//! By default nothing is stored on the server, so nothing has to be looked
+//! up: the check is a hash over a few dozen bytes. The cost of that trade is
+//! the one every stateless session pays — a cookie stays valid until it
+//! expires, because there is no server-side record to revoke. Keep
+//! [`AuthSettings::validity`] short if that matters, and note that the payload
+//! is *readable* by whoever holds it. Signed means unforgeable, not secret:
+//! put an id and a display name in there, not anything you would not show the
+//! user.
+//!
+//! ## Revocable sessions
+//!
+//! Give the policy a [`SessionStore`] in [`AuthSettings::sessions`] and every
+//! session is also a row. The cookie then carries a random session id beside
+//! the payload, and the guard asks the store about it on every request that
+//! shows one: a session the store does not hold is no session. [`sign_out`]
+//! removes the row, so a copied cookie stops working at once, and
+//! [`revoke_sessions`] removes every row of one subject — "sign out
+//! everywhere". A store that cannot answer is treated as "no": an outage
+//! signs visitors out rather than letting an unverifiable cookie through.
 //!
 //! ## The policy
 //!
@@ -84,6 +96,13 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use sha2::Sha256;
+
+mod store;
+
+pub use store::{
+    MemorySessionStore, SessionRecord, SessionStore, SessionStoreError, SessionStoreFuture,
+    conformance,
+};
 
 #[cfg(test)]
 #[path = "tests/auth.rs"]
@@ -169,6 +188,11 @@ pub struct AuthSettings {
     pub after_signin: String,
     /// Where they land after signing out.
     pub after_signout: String,
+    /// Where sessions are recorded, which is what makes them revocable.
+    /// `None` is the stateless session: valid until it expires. With a store,
+    /// the guard asks it about every cookie it is shown; see the module
+    /// documentation.
+    pub sessions: Option<Arc<dyn SessionStore>>,
 }
 
 impl Default for AuthSettings {
@@ -232,6 +256,7 @@ impl AuthSettings {
             signin: "/signin".to_string(),
             after_signin: "/".to_string(),
             after_signout: "/".to_string(),
+            sessions: None,
         }
     }
 
@@ -506,6 +531,12 @@ pub struct Session {
     /// Unix seconds. Checked here, so a browser that ignores `Max-Age` gains
     /// nothing.
     expires: u64,
+    /// What a [`SessionStore`] records this session under. `None` for a
+    /// stateless session.
+    id: Option<String>,
+    /// Whose session it is, as [`sign_in_as`] was told. Recorded in the
+    /// store and never written into the cookie.
+    subject: Option<String>,
 }
 
 impl Session {
@@ -522,6 +553,11 @@ impl Session {
     /// When it stops being valid, in unix seconds.
     pub fn expires_at(&self) -> u64 {
         self.expires
+    }
+
+    /// The id a [`SessionStore`] holds this session under, when one does.
+    pub fn id(&self) -> Option<&str> {
+        self.id.as_deref()
     }
 
     fn expired(&self) -> bool {
@@ -647,6 +683,20 @@ pub fn user<T: DeserializeOwned>() -> Option<T> {
 /// The payload is signed, not encrypted. Sign in an id and the handful of
 /// fields the UI needs; look the rest up.
 pub fn sign_in<T: Serialize>(user: &T) {
+    start_session(None, user);
+}
+
+/// Start a session for `user` and record whose it is.
+///
+/// `subject` is the account's stable identity — its id, not a display name —
+/// and is what [`revoke_sessions`] selects by. It is kept in the session
+/// store, not in the cookie, so without [`AuthSettings::sessions`] this is
+/// [`sign_in`].
+pub fn sign_in_as<T: Serialize>(subject: impl ToString, user: &T) {
+    start_session(Some(subject.to_string()), user);
+}
+
+fn start_session<T: Serialize>(subject: Option<String>, user: &T) {
     let Ok(value) = serde_json::to_value(user) else {
         super::dev::record_server(
             "error",
@@ -657,9 +707,14 @@ pub fn sign_in<T: Serialize>(user: &T) {
         return;
     };
 
+    let settings = settings();
     let session = Session {
         user: value,
-        expires: now() + settings().validity.as_secs(),
+        expires: now() + settings.validity.as_secs(),
+        // A new id for every sign-in, so a session that is replaced can be
+        // revoked without touching the one that replaces it.
+        id: settings.sessions.is_some().then(|| random_hex(16)),
+        subject,
     };
 
     with_context_mut("sign_in", |ctx| {
@@ -672,7 +727,28 @@ pub fn sign_in<T: Serialize>(user: &T) {
     });
 }
 
-/// End it. The cookie is cleared as the response leaves.
+/// End every session recorded for `subject`, on every device, and answer how
+/// many there were: "sign out everywhere", and what a password change or a
+/// disabled account calls.
+///
+/// It covers sessions started with [`sign_in_as`]. The caller's own session
+/// is among them; call [`sign_out`] as well when its cookie should be cleared
+/// in this response rather than refused on the next request.
+///
+/// An error when no [`AuthSettings::sessions`] store is installed: stateless
+/// sessions cannot be revoked, and answering `0` would say they had been.
+pub async fn revoke_sessions(subject: impl AsRef<str>) -> Result<u64, SessionStoreError> {
+    let settings = settings();
+    let Some(store) = &settings.sessions else {
+        return Err(SessionStoreError::new(
+            "no session store is installed: set `sessions` in the auth settings",
+        ));
+    };
+    store.revoke_subject(subject.as_ref()).await
+}
+
+/// End it. The cookie is cleared as the response leaves, and with a session
+/// store the session is forgotten there too.
 pub fn sign_out() {
     with_context_mut("sign_out", |ctx| {
         if let Ok(mut slot) = ctx.session.lock() {
@@ -720,9 +796,14 @@ pub async fn guard(req: Request, next: Next) -> Response {
     let policy_path = crate::i18n::policy_path(&path);
     let is_rpc = req.headers().get(FUNCTION_HEADER).is_some();
 
-    let session = read_cookie(req.headers(), &settings.cookie)
+    let carried = read_cookie(req.headers(), &settings.cookie)
         .and_then(|raw| decode(&raw, &settings.secret))
         .filter(|session| !session.expired());
+    let session = match (&settings.sessions, carried) {
+        (Some(store), Some(session)) => recorded(store.as_ref(), session).await,
+        (_, carried) => carried,
+    };
+    let arrived = session.as_ref().and_then(|session| session.id.clone());
 
     // A call from `pp.rpc` is read by `fetch`, which follows a redirect and
     // hands the page's HTML to a caller expecting JSON. Say what happened
@@ -776,7 +857,11 @@ pub async fn guard(req: Request, next: Next) -> Response {
     let pending = context.pending.lock().ok().and_then(|slot| slot.clone());
     match pending {
         Some(Pending::Set(session)) => {
-            if let Some(value) = encode(&session, &settings.secret) {
+            let kept = match &settings.sessions {
+                Some(store) => record(store.as_ref(), &session, arrived.as_deref()).await,
+                None => true,
+            };
+            if kept && let Some(value) = encode(&session, &settings.secret) {
                 set_cookie(
                     &mut res,
                     &cookie_line(&settings.cookie, &value, session.expires),
@@ -784,12 +869,104 @@ pub async fn guard(req: Request, next: Next) -> Response {
             }
         }
         Some(Pending::Clear) => {
+            if let (Some(store), Some(id)) = (&settings.sessions, &arrived)
+                && let Err(error) = store.revoke(id).await
+            {
+                store_failed("revoke", &error);
+            }
             set_cookie(&mut res, &cleared_cookie_line(&settings.cookie));
         }
         None => {}
     }
 
     res
+}
+
+/// The carried session, if the store still holds it.
+///
+/// A cookie with no id was signed before sessions were recorded and can never
+/// be revoked, so it is refused like one the store has forgotten. A store
+/// that cannot answer is a "no" as well: letting the cookie through would
+/// turn every outage into a window in which a revoked session works again.
+async fn recorded(store: &dyn SessionStore, session: Session) -> Option<Session> {
+    let id = session.id.as_deref()?;
+    match store.is_live(id, now()).await {
+        Ok(true) => Some(session),
+        Ok(false) => None,
+        Err(error) => {
+            store_failed("lookup", &error);
+            None
+        }
+    }
+}
+
+/// Write down the session a response is about to hand out, and answer
+/// whether its cookie may be sent. `arrived` is the id the request came in
+/// with: the same id is a sliding refresh, and a different one is a sign-in
+/// that replaces it.
+async fn record(store: &dyn SessionStore, session: &Session, arrived: Option<&str>) -> bool {
+    let Some(id) = session.id.as_deref() else {
+        // Signed in under a policy with no store, and written out under one
+        // that has it: nothing could revoke this cookie, so it is not sent.
+        return false;
+    };
+    if arrived == Some(id) {
+        if let Err(error) = store.extend(id, session.expires).await {
+            store_failed("extend", &error);
+        }
+        return true;
+    }
+
+    let created = now();
+    let inserted = store
+        .insert(SessionRecord {
+            id: id.to_string(),
+            subject: session.subject.clone(),
+            expires: session.expires,
+            created,
+        })
+        .await;
+    if let Err(error) = inserted {
+        // No row means no session, so a cookie for it would only be refused
+        // on the next request. Better that the sign-in visibly did not take.
+        store_failed("insert", &error);
+        return false;
+    }
+    if let Some(replaced) = arrived
+        && let Err(error) = store.revoke(replaced).await
+    {
+        store_failed("revoke", &error);
+    }
+    purge_expired(store, created).await;
+    true
+}
+
+/// Reclaim expired rows at most once an hour per process, on the back of a
+/// sign-in: the one request that already writes to the store.
+async fn purge_expired(store: &dyn SessionStore, now: u64) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    const EVERY: u64 = 60 * 60;
+    static LAST: AtomicU64 = AtomicU64::new(0);
+
+    let last = LAST.load(Ordering::Relaxed);
+    if now.saturating_sub(last) < EVERY
+        || LAST
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+    {
+        return;
+    }
+    if let Err(error) = store.purge(now).await {
+        store_failed("purge", &error);
+    }
+}
+
+fn store_failed(operation: &str, error: &SessionStoreError) {
+    let message = format!("session store {operation} failed: {error}");
+    crate::observability::record_with("error", "auth", &message, serde_json::json!({}));
+    if super::dev::enabled() {
+        super::dev::record_server("error", "auth", &message);
+    }
 }
 
 /// Return the session the guard should re-issue when sliding refresh is on.
@@ -860,7 +1037,10 @@ fn read_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
 
 /// `<payload>.<tag>`, both base64url without padding.
 fn encode(session: &Session, secret: &str) -> Option<String> {
-    let payload = serde_json::json!({ "user": session.user, "exp": session.expires });
+    let mut payload = serde_json::json!({ "user": session.user, "exp": session.expires });
+    if let Some(id) = &session.id {
+        payload["sid"] = Value::String(id.clone());
+    }
     let body = B64.encode(serde_json::to_vec(&payload).ok()?);
     let tag = B64.encode(tag(body.as_bytes(), secret)?);
     Some(format!("{body}.{tag}"))
@@ -884,6 +1064,11 @@ fn decode(raw: &str, secret: &str) -> Option<Session> {
     Some(Session {
         user: payload.get("user")?.clone(),
         expires: payload.get("exp")?.as_u64()?,
+        id: payload
+            .get("sid")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        subject: None,
     })
 }
 

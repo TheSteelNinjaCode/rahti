@@ -568,14 +568,24 @@ fn raw_text_element_len(tail: &str) -> Option<usize> {
             .is_some_and(|tag| tag.eq_ignore_ascii_case(name))
             && tail[after..].starts_with(|c: char| c.is_ascii_whitespace() || c == '>' || c == '/')
     })?;
-    let lower = tail.to_ascii_lowercase();
-    let close = format!("</{name}");
-    let Some(close_at) = lower[1..].find(&close).map(|at| at + 1) else {
-        return Some(tail.len());
-    };
-    Some(
-        lower[close_at..]
-            .find('>')
-            .map_or(tail.len(), |end| close_at + end + 1),
-    )
+    // Each `</` is a candidate, compared in place: lowercasing a copy of the
+    // input to search it would copy the rest of the document once per
+    // `<script>` on the page.
+    let mut from = 1;
+    while let Some(found) = tail[from..].find("</") {
+        let close_at = from + found;
+        let after = close_at + 2;
+        if tail
+            .get(after..after + name.len())
+            .is_some_and(|tag| tag.eq_ignore_ascii_case(name))
+        {
+            return Some(
+                tail[close_at..]
+                    .find('>')
+                    .map_or(tail.len(), |end| close_at + end + 1),
+            );
+        }
+        from = after;
+    }
+    Some(tail.len())
 }

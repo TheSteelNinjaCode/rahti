@@ -105,8 +105,11 @@ security-relevant ones:
 - Take the caller's identity from the session, never from an RPC parameter. A
   submitted resource id is input to an authorization policy, not proof that
   the caller owns that resource.
-- Sessions are stateless and cannot be revoked before they expire. Sign-out
-  clears the cookie; it does not invalidate a copy taken elsewhere.
+- A session is stateless unless the auth policy has a session store. Without
+  one, sign-out clears the cookie and does not invalidate a copy taken
+  elsewhere. With one, sign-out and `rahti::auth::revoke_sessions` end the
+  session on the server, and a store that cannot answer refuses the cookie.
+  Revoke an account's sessions when its password changes.
 - Do not add roles, permission strings, or OAuth providers to `rahti::auth`.
   Define application abilities with `rahti::authorization`, and enforce them
   in the handler before a protected read or side effect.

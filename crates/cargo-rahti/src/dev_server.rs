@@ -15,8 +15,13 @@
 //! `.rahti/dev-server/` and runs the copy, which leaves `target/` free for
 //! the next build — this command's, or a plain `cargo build` beside it. A
 //! server started some other way still holds cargo's file, and for that one
-//! start the source is type-checked first and the server stopped before the
-//! build.
+//! start the library is built first and the server stopped before the
+//! executable is linked.
+//!
+//! One build answers every question. Whether the source compiles is read from
+//! the build's own diagnostics, never from a second `cargo check`: a check
+//! keeps artifacts of its own, and filling them costs a full pass over every
+//! dependency.
 //!
 //! Another program can hold a file the linker writes: an editor's language
 //! server loads the compiled macro library, and Windows will not replace a
@@ -48,6 +53,16 @@ const STAGED_DIR: &str = ".rahti/dev-server";
 /// The pid of the server started from that copy.
 const STAGED_PID: &str = ".rahti/dev-server/pid";
 const POLL: Duration = Duration::from_millis(100);
+
+/// How often a restart looks at what the server itself wrote: its
+/// announcement appearing when it is ready, and going when it has stopped.
+/// Reading a small file costs nothing, so this is short.
+const SERVER_POLL: Duration = Duration::from_millis(25);
+
+/// How often a restart asks the operating system whether a process is still
+/// there. On Windows that is a `tasklist` run of a third of a second, so it is
+/// the fallback for a server that died without saying so, not the signal.
+const PROCESS_POLL: Duration = Duration::from_millis(500);
 
 pub(crate) fn say(message: &str) {
     println!("[rahti] {message}");
@@ -97,12 +112,21 @@ pub fn run_restart(args: &[&str]) -> Result<(), String> {
         )
     };
 
+    let project = Project::read(&root);
     let built = match &running {
-        // Nothing holds cargo's file, so the build can run beside the server.
-        Some(info) if !holds_cargo_binary(&root, info.pid) => {
+        Some(info) => {
+            // The server holds cargo's executable, which the linker could not
+            // replace. The library is everything an edit changes, so building
+            // that proves the source compiles and leaves only the link.
+            let target = if holds_cargo_binary(&root, info.pid) && project.library {
+                Target::Library
+            } else {
+                Target::Server
+            };
             say("Building while the running server stays up.");
-            match build(&root, &mut phases, &mut live)? {
+            match build(&root, &project, target, &mut phases, &mut live)? {
                 Built::Executable(executable) => Some(executable),
+                Built::Library => None,
                 // Held by something other than the server: stopping the
                 // server would release nothing and leave nothing running.
                 Built::Locked(file) if !held_by(&file, info.pid) => {
@@ -112,22 +136,11 @@ pub fn run_restart(args: &[&str]) -> Result<(), String> {
                         info.url
                     ));
                 }
-                // A failed build is a compile error, unless the server holds
-                // some other file the linker writes. A type check tells the
-                // two apart, and only the second is worth stopping for.
-                Built::Locked(_) => None,
-                Built::Failed if cargo(&root, &["check"])? => None,
+                // The source compiled and the link did not: the server holds
+                // a file the linker writes, which only stopping it releases.
+                Built::Locked(_) | Built::LinkFailed => None,
                 Built::Failed => return Err(old_code(info)),
             }
-        }
-        Some(info) => {
-            say("Checking the source while the running server stays up.");
-            let check = Instant::now();
-            if !cargo(&root, &["check"])? {
-                return Err(old_code(info));
-            }
-            phases.check = Some(check.elapsed());
-            None
         }
         None => None,
     };
@@ -141,7 +154,7 @@ pub fn run_restart(args: &[&str]) -> Result<(), String> {
         Some(executable) => executable,
         None => {
             say("Building.");
-            match build(&root, &mut phases, &mut live)? {
+            match build(&root, &project, Target::Server, &mut phases, &mut live)? {
                 Built::Executable(executable) => executable,
                 Built::Locked(file) => {
                     return Err(format!(
@@ -149,7 +162,7 @@ pub fn run_restart(args: &[&str]) -> Result<(), String> {
                         locked_advice(&file)
                     ));
                 }
-                Built::Failed => {
+                Built::Failed | Built::LinkFailed | Built::Library => {
                     return Err("the build failed, and no server is running now.".to_string());
                 }
             }
@@ -168,12 +181,19 @@ pub fn run_restart(args: &[&str]) -> Result<(), String> {
         info.url, info.pid, info.boot
     ));
     say(&format!("Took {}", phases.describe(began.elapsed())));
-    say(&describe_sweep(&build_output::sweep(
-        &root,
-        build_output::KEEP,
-        &live,
-        true,
-    )));
+    // Stale means untouched for days, so measuring a build directory of many
+    // gigabytes on every restart buys nothing: once an hour finds the same.
+    let last = build_output::report(&root);
+    if swept_recently(&last, now_ms()) {
+        print!("[rahti] {}", describe_build_output(&last));
+    } else {
+        say(&describe_sweep(&build_output::sweep(
+            &root,
+            build_output::KEEP,
+            &live,
+            true,
+        )));
+    }
 
     // The Rust side is applied whatever this finds: a type error in a script
     // does not stop the server serving it, in `public/js` or in a template.
@@ -240,6 +260,23 @@ pub fn run_status(args: &[&str]) -> Result<(), String> {
     } else {
         std::process::exit(1)
     }
+}
+
+/// How long a sweep's measurement stands before a restart takes another.
+const SWEEP_EVERY_MS: u64 = 60 * 60 * 1000;
+
+/// Whether `report`, the last recorded sweep, is recent enough to stand.
+pub(crate) fn swept_recently(report: &Value, now_ms: u64) -> bool {
+    report["status"] == "measured"
+        && report["measuredAtMs"]
+            .as_u64()
+            .is_some_and(|at| now_ms.saturating_sub(at) < SWEEP_EVERY_MS)
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis() as u64)
 }
 
 /// The report as an agent or a person reads it in a terminal.
@@ -599,17 +636,30 @@ fn stop_server(root: &Path, info: &ServerInfo, timeout: Duration) -> Result<(), 
     }
 
     let deadline = Instant::now() + timeout;
+    let mut process_asked = Instant::now();
     while Instant::now() < deadline {
+        // A server that shut down cleanly takes its announcement back as the
+        // last thing it does, after its listener is closed and its jobs have
+        // drained, so the file going is the stop.
+        let retired = dev_server::read_info(root).is_none_or(|current| current.boot != info.boot);
         // The process, not the address: a connection to a port nobody
-        // listens on takes Windows two seconds to refuse.
-        if process_gone(info.pid) {
+        // listens on takes Windows two seconds to refuse. Asked only now and
+        // then, for a server that ended without retiring.
+        let gone = retired || {
+            let due = process_asked.elapsed() >= PROCESS_POLL;
+            if due {
+                process_asked = Instant::now();
+            }
+            due && process_gone(info.pid)
+        };
+        if gone {
             // A crash leaves this file behind, and the next start reads it
             // to tell its own boot from the last one.
             let _ = fs::remove_file(root.join(dev_server::INFO_PATH));
             say(&format!("Stopped the server at {}.", info.url));
             return Ok(());
         }
-        std::thread::sleep(POLL);
+        std::thread::sleep(SERVER_POLL);
     }
     Err(format!(
         "the server at {} did not finish shutting down within {}s. Jobs may still be \
@@ -622,7 +672,6 @@ fn stop_server(root: &Path, info: &ServerInfo, timeout: Duration) -> Result<(), 
 /// How long each part of a restart took, for the line that says so.
 #[derive(Default)]
 pub(crate) struct Phases {
-    pub check: Option<Duration>,
     /// Up to the application's library: the code an edit changes.
     pub compile: Option<Duration>,
     /// From the library to the executable.
@@ -636,7 +685,6 @@ impl Phases {
     pub(crate) fn describe(&self, total: Duration) -> String {
         let seconds = |duration: Duration| format!("{:.1}s", duration.as_secs_f64());
         let parts = [
-            ("check", self.check),
             ("compile", self.compile),
             ("link", self.link),
             ("stop", self.stop),
@@ -703,15 +751,6 @@ fn stage(root: &Path, built: &Path) -> Result<PathBuf, String> {
     Ok(staged)
 }
 
-fn cargo(root: &Path, args: &[&str]) -> Result<bool, String> {
-    let status = Command::new(cargo_program())
-        .args(args)
-        .current_dir(root)
-        .status()
-        .map_err(|error| format!("cannot run cargo: {error}"))?;
-    Ok(status.success())
-}
-
 fn cargo_program() -> String {
     std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string())
 }
@@ -720,8 +759,12 @@ fn cargo_program() -> String {
 enum Built {
     /// The path cargo reports for the project's binary.
     Executable(PathBuf),
-    /// The source did not compile, or did not link.
+    /// The project's library, which is all that was asked for.
+    Library,
+    /// The source did not compile, or its build script refused it.
     Failed,
+    /// The source compiled and the linker failed.
+    LinkFailed,
     /// The linker could not replace this file because a process has it open.
     Locked(PathBuf),
 }
@@ -733,7 +776,13 @@ enum Built {
 /// as `cargo build` while the path is never guessed. Standard error passes
 /// through this process on the way, which is where a file the linker could
 /// not replace is noticed.
-fn build(root: &Path, phases: &mut Phases, live: &mut HashSet<String>) -> Result<Built, String> {
+fn build(
+    root: &Path,
+    project: &Project,
+    target: Target,
+    phases: &mut Phases,
+    live: &mut HashSet<String>,
+) -> Result<Built, String> {
     let began = Instant::now();
     let color = if std::io::stderr().is_terminal() {
         "--color=always"
@@ -742,11 +791,18 @@ fn build(root: &Path, phases: &mut Phases, live: &mut HashSet<String>) -> Result
     };
     let mut command = Command::new(cargo_program());
     command.args(["build", "--message-format=json-render-diagnostics", color]);
-    // A project with tools beside its server (a migrate or import binary)
-    // builds them all, in an order cargo does not promise; the server is the
-    // one `cargo run` would start, so that is the one built and started.
-    if let Some(name) = server_binary(root) {
-        command.args(["--bin", &name]);
+    match (target, &project.server) {
+        (Target::Library, _) => {
+            command.arg("--lib");
+        }
+        // A project with tools beside its server (a migrate or import binary)
+        // builds them all, in an order cargo does not promise; the server is
+        // the one `cargo run` would start, so that is the one built and
+        // started.
+        (Target::Server, Some(name)) => {
+            command.args(["--bin", name]);
+        }
+        (Target::Server, None) => {}
     }
     let mut child = command
         .current_dir(root)
@@ -773,6 +829,8 @@ fn build(root: &Path, phases: &mut Phases, live: &mut HashSet<String>) -> Result
     // it is compiling, and what follows is the executable being linked.
     let mut compiled = began.elapsed();
     let mut linked = compiled;
+    let mut source_errors = false;
+    let mut link_errors = false;
     for line in BufReader::new(stdout).lines().map_while(Result::ok) {
         build_output::note_live(&line, live);
         if let Some(path) = artifact_executable(&line) {
@@ -780,18 +838,73 @@ fn build(root: &Path, phases: &mut Phases, live: &mut HashSet<String>) -> Result
             linked = began.elapsed();
         } else if line.contains("\"compiler-artifact\"") {
             compiled = began.elapsed();
+        } else {
+            match build_error(&line) {
+                Some(BuildError::Source) => source_errors = true,
+                Some(BuildError::Link) => link_errors = true,
+                None => {}
+            }
         }
     }
 
     let status = child.wait().map_err(|error| error.to_string())?;
     let locked = diagnostics.join().ok().flatten();
     if !status.success() {
-        return Ok(locked.map_or(Built::Failed, Built::Locked));
+        return Ok(match locked {
+            Some(file) => Built::Locked(file),
+            None if link_errors && !source_errors => Built::LinkFailed,
+            None => Built::Failed,
+        });
+    }
+    // A restart that builds twice says what both cost.
+    let spent = |before: Option<Duration>, now: Duration| Some(before.unwrap_or_default() + now);
+    if target == Target::Library {
+        phases.compile = spent(phases.compile, began.elapsed());
+        return Ok(Built::Library);
     }
     let executable = executable.ok_or("cargo built no executable: is this a binary project?")?;
-    phases.compile = Some(compiled);
-    phases.link = Some(linked.saturating_sub(compiled));
+    phases.compile = spent(phases.compile, compiled);
+    phases.link = spent(phases.link, linked.saturating_sub(compiled));
     Ok(Built::Executable(executable))
+}
+
+/// What a build is asked for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Target {
+    /// The executable the server runs.
+    Server,
+    /// The application's library alone: everything but the link.
+    Library,
+}
+
+/// Why a build stopped, as one of rustc's own messages says it.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum BuildError {
+    /// The source did not compile.
+    Source,
+    /// The linker failed, which no edit to the source causes.
+    Link,
+}
+
+/// The error in one line of cargo's JSON output, if it is one. rustc ends
+/// every failure with a summary line, which says nothing about which kind.
+pub(crate) fn build_error(line: &str) -> Option<BuildError> {
+    if !line.contains("\"compiler-message\"") {
+        return None;
+    }
+    let message: Value = serde_json::from_str(line).ok()?;
+    let diagnostic = &message["message"];
+    if message["reason"] != "compiler-message" || diagnostic["level"] != "error" {
+        return None;
+    }
+    let text = diagnostic["message"].as_str()?;
+    if text.starts_with("aborting due to") {
+        None
+    } else if text.starts_with("linking with") {
+        Some(BuildError::Link)
+    } else {
+        Some(BuildError::Source)
+    }
 }
 
 /// The longest diagnostic line passed on whole.
@@ -919,31 +1032,64 @@ fn holders(_file: &Path) -> Vec<(u64, String)> {
     Vec::new()
 }
 
-/// The binary `cargo run` starts in the project at `root`, when cargo's
-/// metadata names one; `None` leaves the choice to the build's own report.
-fn server_binary(root: &Path) -> Option<String> {
-    let output = Command::new(cargo_program())
-        .args(["metadata", "--no-deps", "--format-version", "1"])
-        .current_dir(root)
-        .stderr(Stdio::null())
-        .output()
-        .ok()
-        .filter(|output| output.status.success())?;
-    let metadata: Value = serde_json::from_slice(&output.stdout).ok()?;
-    let manifest = fs::canonicalize(root.join("Cargo.toml")).ok()?;
-    server_binary_in(&metadata, &manifest)
+/// What cargo's metadata says a restart builds in the project.
+#[derive(Default)]
+struct Project {
+    /// The binary `cargo run` starts, when the metadata names one; `None`
+    /// leaves the choice to the build's own report.
+    server: Option<String>,
+    /// Whether the package has a library target to build on its own.
+    library: bool,
 }
 
-/// [`server_binary`] over metadata already read: the package whose manifest
-/// is `manifest`, then its `default-run`, its only binary, or the binary
-/// named after it — the order `cargo run` decides in.
-fn server_binary_in(metadata: &Value, manifest: &Path) -> Option<String> {
-    let package = metadata["packages"].as_array()?.iter().find(|package| {
+impl Project {
+    fn read(root: &Path) -> Self {
+        let read = || {
+            let output = Command::new(cargo_program())
+                .args(["metadata", "--no-deps", "--format-version", "1"])
+                .current_dir(root)
+                .stderr(Stdio::null())
+                .output()
+                .ok()
+                .filter(|output| output.status.success())?;
+            let metadata: Value = serde_json::from_slice(&output.stdout).ok()?;
+            let manifest = fs::canonicalize(root.join("Cargo.toml")).ok()?;
+            Some(Self {
+                server: server_binary_in(&metadata, &manifest),
+                library: has_library_in(&metadata, &manifest),
+            })
+        };
+        read().unwrap_or_default()
+    }
+}
+
+/// The package whose manifest is `manifest`.
+fn package_in<'a>(metadata: &'a Value, manifest: &Path) -> Option<&'a Value> {
+    metadata["packages"].as_array()?.iter().find(|package| {
         package["manifest_path"]
             .as_str()
             .and_then(|path| fs::canonicalize(path).ok())
             .is_some_and(|path| path == manifest)
-    })?;
+    })
+}
+
+/// Whether that package has a library target.
+fn has_library_in(metadata: &Value, manifest: &Path) -> bool {
+    package_in(metadata, manifest)
+        .and_then(|package| package["targets"].as_array())
+        .is_some_and(|targets| {
+            targets.iter().any(|target| {
+                target["kind"]
+                    .as_array()
+                    .is_some_and(|kinds| kinds.iter().any(|kind| kind == "lib"))
+            })
+        })
+}
+
+/// The binary `cargo run` starts in that package: its `default-run`, its only
+/// binary, or the binary named after it — the order `cargo run` decides in.
+fn server_binary_in(metadata: &Value, manifest: &Path) -> Option<String> {
+    let package = package_in(metadata, manifest)?;
     if let Some(name) = package["default_run"].as_str() {
         return Some(name.to_string());
     }
@@ -995,20 +1141,29 @@ fn start(
     }
 
     let deadline = Instant::now() + timeout;
+    let mut process_asked = Instant::now();
     while Instant::now() < deadline {
-        if server_exited(root, &mut direct) {
-            return Err(format!(
-                "the server exited during startup. Its output:\n{}",
-                tail(&log)
-            ));
-        }
+        // Readiness first: it is a file the server writes and one request to
+        // the address in it, and it is the answer nearly every time.
         if let Some(info) = dev_server::read_info(root)
             && Some(info.boot.as_str()) != previous
             && dev_server::live_status(&info).is_some()
         {
             return Ok(info);
         }
-        std::thread::sleep(POLL);
+        // A child this process spawned is asked directly, which is free. A
+        // server launched outside it is found through the process list, so
+        // that question is asked only now and then.
+        if (direct.is_some() || process_asked.elapsed() >= PROCESS_POLL) && {
+            process_asked = Instant::now();
+            server_exited(root, &mut direct)
+        } {
+            return Err(format!(
+                "the server exited during startup. Its output:\n{}",
+                tail(&log)
+            ));
+        }
+        std::thread::sleep(SERVER_POLL);
     }
     Err(format!(
         "the server did not become ready within {}s. Is RAHTI_DEV turned off? Output so \

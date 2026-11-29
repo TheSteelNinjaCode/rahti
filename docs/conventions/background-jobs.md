@@ -82,6 +82,8 @@ this line.
 | Call | Result |
 | --- | --- |
 | `send_receipt::enqueue(id).await` | `Result<JobId, EnqueueError>`, waiting for capacity on a memory queue |
+| `send_receipt::enqueue_at(when, id).await` | the same, to run at `when`, a `std::time::SystemTime` |
+| `send_receipt::enqueue_after(delay, id).await` | the same, to run once `delay`, a `std::time::Duration`, has passed |
 | `send_receipt::enqueue_unique("key", id).await` | `Result<Option<JobId>, EnqueueError>`: `Ok(Some(JobId))`, or `Ok(None)` while a pending or running job holds `key` |
 | `send_receipt::request(id)` | `Result<NewJob, EnqueueError>`, a value for a store to insert in a transaction |
 | `send_receipt::payload(id)` | `Result<serde_json::Value, serde_json::Error>`, the stored arguments, for a schedule |
@@ -96,6 +98,55 @@ unique key is 1–128 bytes with no NUL byte; any other key returns
 Enqueue after the authoritative transaction commits. A fast worker may
 otherwise observe state that later rolls back. With a store, enqueue inside the
 transaction instead; see below.
+
+## Run a Job Later
+
+A job runs at a time of its own when it is enqueued with one:
+
+```rust
+use std::time::{Duration, SystemTime};
+
+// At an instant: the publish time of a post stored as Unix milliseconds.
+let publish_at = SystemTime::UNIX_EPOCH + Duration::from_millis(post.publish_at_ms as u64);
+crate::jobs::announce_post::enqueue_at(publish_at, post.id).await?;
+
+// After a delay.
+crate::jobs::send_reminder::enqueue_after(Duration::from_secs(3_600), order.id).await?;
+```
+
+A time already past runs the job now. `request(id)?` takes the same two
+choices as `.at(when)` and `.after(delay)`, which is how a job with a time is
+also unique or joins a transaction:
+
+```rust
+let job = crate::jobs::announce_post::request(post.id)?
+    .unique(format!("announce-post:{}", post.id))
+    .at(publish_at);
+crate::job_store::enqueue_in(&transaction, job).await?;
+```
+
+`enqueue_in` returns `Inserted::Accepted`, or `Inserted::Duplicate` when a
+`.unique(…)` key is already held; match on it when the caller needs to know.
+It writes the row directly, so the queue's capacity bound does not apply to
+it.
+
+`rahti::jobs::queue()?.submit_now(job).await` hands the same value to a memory
+queue.
+
+- **Only a store keeps a waiting job across a restart.** A memory queue holds
+  it in the process and drops it at shutdown, counted as abandoned, rather
+  than run it at the wrong time. Use a store for a time that matters.
+- **A waiting job counts toward `capacity`** and holds its unique key until it
+  ends, in memory and in a store alike.
+- **A stored job runs within one poll interval of its time**, one second by
+  default.
+- **Nothing cancels or moves a waiting job.** The handler decides: load the
+  row, and return `Ok(())` when it no longer applies — the post was
+  unpublished, or its publish time moved and another job now owns it. Store
+  the time on the row and compare it there.
+
+Retries count from the first attempt, not from the enqueue: a job due in a
+week still gets every attempt and the usual backoff once it starts.
 
 Do not put sessions, secrets, password material, access tokens, or unnecessary
 personal data in a parameter. Pass an id and load the rest in the handler.
@@ -136,7 +187,8 @@ rahti::jobs::Jobs::new()
 
 Defaults are one worker, capacity 1,024 in memory and 10,000 in a store, three
 attempts, 250 ms initial exponential backoff capped at 30 seconds, a 30-second
-attempt timeout, and a 30-second shutdown grace. `#[job]` options override the
+attempt timeout, a 30-second shutdown grace, and, in a store, seven days of
+kept failures. `#[job]` options override the
 attempt policy for that job. Every count or duration setter panics on zero, `backoff` panics
 when the maximum is shorter than the initial delay, and `lease` panics below
 one second.
@@ -152,20 +204,26 @@ In a project with a database:
 cargo rahti generate job-store
 ```
 
-This writes three application-owned files and changes `src/lib.rs`:
+This writes five application-owned files and changes `src/lib.rs`:
 
 | File | Purpose |
 | --- | --- |
 | `src/job_store.rs` | `SeaJobStore`, the adapter, and `enqueue_in` |
 | `src/models/job.rs` | the `job` table's entity |
-| `src/migrations/m…_create_job.rs` | the migration that creates it |
+| `src/models/job_schedule.rs` | the `job_schedule` table's entity |
+| `src/migrations/m…_000001_create_job.rs` | the migration that creates `job` |
+| `src/migrations/m…_000002_create_job_schedule.rs` | the migration that creates `job_schedule` |
 
-The migration is `mYYYYMMDD_000001_create_job.rs`, dated in UTC. The entity
-and the migration go to the directories `db.models` and `db.migrations` name
-in `rahti.config.json`, `src/models` and `src/migrations` by default. The
-generator refuses a project with no `db` object in
-`rahti.config.json` and overwrites nothing: an existing file at any of the
-three paths stops it.
+The migrations are named `mYYYYMMDD_…`, dated in UTC. The entities and the
+migrations go to the directories `db.models` and `db.migrations` name in
+`rahti.config.json`, `src/models` and `src/migrations` by default. The
+generator refuses a project with no `db` object in `rahti.config.json` and
+overwrites nothing: an existing file at any of the five paths stops it before
+it writes the first.
+
+`job` holds accepted work. `job_schedule` holds one row per recurring
+schedule, the instant it last fired, which is what makes a schedule over this
+queue survive a restart; see `task-scheduling.md`.
 
 Apply the migration, and add a test that holds the adapter to the contract:
 
@@ -178,6 +236,8 @@ async fn the_job_store_keeps_the_contract() {
 ```
 
 `conformance` needs an empty `job` table and panics on the first broken rule.
+It leaves one `job_schedule` row named `rahti.conformance` behind and starts
+from it on a later run.
 With the store generated, the queue starts with `Jobs::new().store(job_store::SeaJobStore).install()`.
 Workers wake at once for work this process accepts, and poll for the rest; set
 the interval with `.poll_interval(…)`, one second by default.
@@ -191,9 +251,13 @@ What a store changes:
   renews it while it runs. When the lease expires, another worker claims the
   job, and the interrupted attempt counts. Set the length with `.lease(…)`.
 - **A retry survives a restart.** Backoff is a stored due time, not a sleep.
-- **A failure stays.** Failed and discarded jobs keep their last error for
-  inspection until `store.purge(before_ms)` deletes them. Successful jobs are
-  deleted.
+- **A failure stays for a week.** Failed and discarded jobs keep their last
+  error for inspection, and the queue deletes them seven days after they
+  ended. Set the time with `.keep_failures(…)`. Successful jobs are deleted
+  at once.
+- **Schedules survive too.** A `Scheduler` over this queue keeps its marks in
+  the store, so a missed occurrence fires after a restart and several
+  processes submit each occurrence once.
 - **Shutdown does not drain.** Pending jobs simply stay stored. Running jobs get
   the shutdown grace, and the rest return to pending without spending an
   attempt.
@@ -230,8 +294,10 @@ their next poll.
 `rahti::jobs::JobStore` is a small trait, and `Jobs::store` takes any
 implementation. `MemoryJobStore` is the reference implementation and a test
 double. `conformance` states the contract in executable form: claiming is
-atomic, a lease belongs to its owner, an expired lease moves on, and unique keys
-are held until a job ends.
+atomic, a lease belongs to its owner, an expired lease moves on, unique keys
+are held until a job ends, and a schedule's mark moves for exactly one of
+several callers holding the same reading. `Arc<S>` is a store when `S` is, so
+one value can back a queue and still be read by the code that started it.
 
 ## Failure and Retry
 
@@ -256,8 +322,9 @@ uniqueness key, a provider idempotency key, or a recorded completion marker
 based on the job's business identity. Error messages enter diagnostics, so keep
 them useful and free of credentials and payload values.
 
-`rahti::jobs::context()` inside a handler gives its job id, stable name,
-one-based attempt, and the request id that enqueued it. Background tasks do not
+`rahti::jobs::context()` returns an `Option`: inside a handler it is `Some`,
+with the job id, stable name, one-based attempt, and the request id that
+enqueued it, and anywhere else it is `None`. Background tasks do not
 inherit the request's authentication session or authorization decision.
 Authorize the write before enqueueing, and re-check mutable business rules in
 the handler.
@@ -286,8 +353,8 @@ handlers, counters, stored counts, and the newest failures with their errors.
 `list_jobs` and `jobs` in `.rahti/manifest.json` give every job's parameters,
 policy, source location, and the exact call that enqueues it.
 
-`queue.metrics()` returns fixed-cardinality process counters for queued, active,
-succeeded, failed, retried, timed-out, panicking, and abandoned work. They reset
+`queue.metrics()` returns fixed-cardinality process counters for queued,
+scheduled (memory jobs waiting for their time), active, succeeded, failed, retried, timed-out, panicking, and abandoned work. They reset
 on restart and carry no user-controlled labels. `queue.status().await` adds
 stored counts and recent failures, and never carries a payload.
 
@@ -310,8 +377,8 @@ nothing checks a call at compile time, and it appears in no manifest. Prefer
 - Without a store, a process crash, forced deployment, or machine failure loses
   queued and active jobs. Use a store when an accepted job must survive.
 - With a store, delivery is at least once, never exactly once.
-- The queue owns no timers. `rahti::schedule` provides process-local interval,
-  local/UTC daily, and one-shot dispatch, and those timers are not durable even
-  when the jobs they submit are.
-- There is no dashboard, cross-process cancellation, or built-in cleanup of
-  failed rows.
+- A job's own time is `enqueue_at` or `enqueue_after`, and a store keeps it.
+  Recurring work is `rahti::schedule`: interval, local/UTC daily, and one-shot
+  dispatch. Its timers are process-local over a memory queue and marked in
+  the store over a durable one.
+- There is no dashboard and no cancellation of a waiting or running job.

@@ -29,7 +29,7 @@ rahti-build scans conventions
 Rust handlers render Html
         |
         v
-browser loads /js/main.js, which imports /_rahti/client.js
+browser loads js/main.js, which imports the client registry
         |
         v
 PulsePoint v2 mounts reactive blocks with the registered code
@@ -70,15 +70,25 @@ The server runtime exports:
 - `Attrs`, `Attributes`, `AttrList`, `Presence`, and `attribute`: whether an
   attribute is written at all, and what a `@{..spread}` puts on a tag;
   `Bindings` carries a component tag's `{…}` props;
+- `compression`: the Brotli/gzip layer the generated router applies over
+  every response;
+- `document` (internal): the framework's own markup — root-layout identity,
+  module preloads, managed metadata, loading regions, the development client —
+  decided against a rendered document and written into its buffer together;
+- `asset`, `install_assets`, and `asset_routes`: versioned URLs for public
+  files and the client registry, the startup hash that versions them, the
+  `/_rahti/v/` route that serves them as immutable, and the entry script's
+  imports for the root layout to preload in each document's head;
 - layout and error-boundary response layers, including the root-layout layer
   that names the document a response was rendered in;
 - `Error`, `ErrorInfo`, and `Result`: nested page boundaries, production-safe
   message redaction, Problem Details fallbacks, RPC-preserving JSON failures,
   request correlation, and non-cacheable error responses;
 - RPC parsing, serialization, CSRF, streaming, and upload types;
-- `auth`: a signed session cookie, a route-protection policy, and the guard
-  layer that applies it — no user storage, no password handling, no providers,
-  no roles;
+- `auth`: a signed session cookie, a route-protection policy, the guard
+  layer that applies it, and an optional `SessionStore` contract with a
+  conformance test that makes sessions revocable — no user storage, no
+  password handling, no providers, no roles;
 - `authorization`: application-defined named abilities, typed session and
   resource policies, optional before hooks, and fail-closed 401/403 decisions;
 - `security`: application-wide browser security headers, a PulsePoint-compatible
@@ -96,10 +106,14 @@ The server runtime exports:
 - `jobs`: typed `#[job]` handlers registered at link time, one installed queue
   in memory or over a `JobStore`, explicit backpressure, retry/backoff and
   attempt timeouts, leased claiming, a store conformance test, request-origin
-  correlation, fixed-cardinality counters, and grace-bounded shutdown;
-- `schedule`: process-local interval, application-timezone/UTC daily, and
-  one-shot timers that submit registered jobs, prevent overlap by default,
-  coalesce missed ticks, and stop before job queues drain;
+  correlation, fixed-cardinality counters, timed removal of kept failures,
+  and grace-bounded shutdown;
+- `schedule`: interval, application-timezone/UTC daily, and one-shot timers
+  that submit registered jobs, prevent overlap by default, coalesce missed
+  ticks, and stop before job queues drain; process-local over a memory queue,
+  and over a `JobStore` driven by a stored mark per schedule, which catches
+  up one missed occurrence after a restart and lets one process of several
+  submit each occurrence;
 - `time`: validated IANA application time, aware local `now`/`today`, UTC
   conversion and half-open local-day query bounds, kept deliberately separate
   from absolute expiry and duration clocks;
@@ -124,10 +138,13 @@ The server runtime exports:
 - in-process static export through the real application router, including
   guarded output ownership, public-asset copying, and a route-by-route report;
 - `listen`: the server's listener — `PORT` and `HOST` override the configured
-  address so a deployment needs no code change, and a busy port falls forward
-  to the next free one in dev mode while release treats it as an error;
+  address so a deployment needs no code change, a configured wildcard binds
+  the loopback in dev mode so a development server stays on its machine, and
+  a busy port falls forward to the next free one in dev mode while release
+  treats it as an error;
 - `local_url`: where to open a browser for a listener, printing a wildcard
-  bind address as `localhost` because `0.0.0.0` is not a destination;
+  bind address, and the loopback dev mode binds in its place, as `localhost`
+  because `0.0.0.0` is not a destination;
 - development reload routes, the token-protected status and shutdown routes
   tooling reads from `.rahti/dev-server.json`, and graceful-shutdown
   coordination — `shutdown_signal` for Ctrl+C or a request from inside the process, and
@@ -199,8 +216,8 @@ The server runtime exports:
   reading the payload; `auth` is the only argument the attribute takes.
 - `#[job]` preserves the Rust function and adds a shim that reads its stored
   arguments, a link-time `JobEntry`, and a variant-less enum of the same name
-  whose `enqueue`, `enqueue_unique`, `request`, `payload` and `NAME` make an
-  enqueue a checked call. It refuses a job outside `src/jobs.rs` or `src/jobs/`.
+  whose `enqueue`, `enqueue_at`, `enqueue_after`, `enqueue_unique`,
+  `request`, `payload` and `NAME` make an enqueue a checked call. It refuses a job outside `src/jobs.rs` or `src/jobs/`.
 - `#[socket]` preserves the Rust function and generates the shim that reads
   the connection's first frame into the parameters, plus its registry entry.
   `#[socket(auth)]` marks the entry so the handshake is refused with a 401
@@ -274,7 +291,13 @@ over the scripts in `public/js/` and records the result in
 `.rahti/script-check.json`. Every error is listed. Without TypeScript the
 check fails and says how to install it. A change
 to `.rahti/contracts.d.ts` makes a recorded result stale, as a script edit
-does.
+does. A passed result records a hash of everything the compiler read, and a
+later check that would read the same reuses it instead of running `tsc`.
+
+Generated Rust goes through rustfmt before it is written, and only when it
+has to: the build's `OUT_DIR` remembers, per file, the text `codegen`
+produced and the formatted text, and a build that produces the same text
+over an untouched file spawns no formatter.
 
 It also exports `template_scripts`, which the check runs first: every
 `<script>` of every template under `src/` (test directories aside) is written
@@ -311,7 +334,9 @@ against it from the file the tag is written in.
   sweep on request; `--all` is `cargo clean`.
 - `cargo rahti generate job <name> [--params name:Type,...]` adds a `#[job]`
   to `src/jobs.rs`, declares the module, and installs the queue. `cargo rahti generate job-store` adds the
-  application-owned SeaORM adapter, entity, and migration from
+  application-owned SeaORM adapter and the entities and migrations of its
+  `job` and `job_schedule` tables, and `cargo rahti generate session-store`
+  adds the session adapter with its `session` entity and migration, from
   `crates/cargo-rahti/assets/templates/`, which a test holds byte-identical to
   the copies this workspace proves.
 - `cargo rahti new <name>` scaffolds a project and records hashes of owned
@@ -347,7 +372,8 @@ against it from the file the tag is written in.
 - `cargo rahti upgrade` replaces only scaffold files whose recorded hashes
   still match, preserving user-edited files.
 - `cargo rahti upgrade --force` takes edited files back: bare, the framework's
-  own, leaving everything under `src/` except `src/main.rs`; with paths, only
+  own, leaving everything under `src/` except `src/main.rs` and `src/lib.rs`;
+  with paths, only
   those. `Cargo.toml` is never forced, and an unknown path is refused. A file
   the ledger has no entry for is taken only when named.
 - `cargo rahti upgrade` moves the `rahti` and `rahti-build` version pins to
@@ -445,6 +471,18 @@ The current implementation covers:
   policy matching and redirects, `Content-Language`, and automatic static
   expansion when locale is a page's only dynamic segment;
 
+- response compression in the generated router: Brotli or gzip by
+  `Accept-Encoding` over pages, RPC and API answers, the client registry and
+  public files, leaving event streams, small bodies and already-compressed
+  media untouched;
+- versioned asset URLs: `rahti::asset(path)` puts a hash of the public
+  directory and the client registry in a file's URL, served `immutable` for a
+  year under the current version and `no-cache` under any other, with plain
+  paths in development and static export;
+- module preloads: the static imports of `public/js/main.js`, read once at
+  startup and written as `<link rel="modulepreload">` into every document
+  that loads the entry, under the entry's version when it has one;
+
 - static, dynamic, catch-all, optional catch-all, and route-group paths;
 - static site generation through the application's real startup and generated
   router: fixed pages automatically, dynamic pages through async
@@ -500,7 +538,8 @@ The current implementation covers:
   wiring for `src/models/` and a generated `Migrator` for `src/migrations/`,
   and a process-wide connection reached without handler state — the framework
   itself depends on no ORM;
-- authentication as a signed, stateless session cookie plus an app-owned route
+- authentication as a signed session cookie, stateless or recorded in an
+  application-owned store for sign-out and per-account revocation, plus an app-owned route
   policy: public-first or private-first, subtree-covering route scopes,
   `?next=` round-tripping with open-redirect refusal, and `#[rpc(auth)]` for
   the call as opposed to the page — user storage and password checking are the
@@ -545,13 +584,16 @@ The current implementation covers:
   or tag; no distributed adapter or implicit caching is implied;
 - typed background jobs through `#[job]`, with compile-checked enqueues, a
   bounded memory queue or an application-owned durable store, transactional
-  enqueue, leased claiming with crash recovery, retries and backoff, attempt
+  enqueue, a job's own run time (`enqueue_at`, `enqueue_after`), leased
+  claiming with crash recovery, retries and backoff, attempt
   timeouts, unique keys, request-origin correlation, fixed-cardinality metrics,
-  retained failures, and grace-bounded shutdown;
-- process-local task scheduling for intervals, one-shot instants, and daily
+  failures retained for a set time, and grace-bounded shutdown;
+- task scheduling for intervals, one-shot instants, and daily
   application-timezone or UTC wall times, submitting registered jobs with
   overlap prevention by default, missed-tick coalescing, bounded-queue
-  behavior, and shutdown ordering ahead of job-queue drain;
+  behavior, and shutdown ordering ahead of job-queue drain; durable over a
+  job store, with catch-up after downtime and one submission per occurrence
+  across processes;
 - application time fixed once at startup from a validated IANA
   `APP_TIMEZONE`, defaulting to UTC, with aware local `now`/`today`, UTC
   conversion, DST-correct half-open local-day query bounds, and deliberate
@@ -580,8 +622,10 @@ The current implementation covers:
   `rahti::shapes!()`, written at the end of the generated `src/routes.rs`,
   gives each a shape the compiler can follow a read through;
 - prop names checked at compile time: a `{…}` prop a component's file never
-  reads as `pp.props.name` is refused at the tag, and a `pp.props.name` a
-  component's root can never be given is refused in the component;
+  reads as `pp.props.name` is refused at the tag, a `pp.props.name` a
+  component's root can never be given is refused in the component, and a tag
+  that leaves out a prop the component's `Props` type requires is refused
+  (`RAHTI_PROP_MISSING`);
 - names checked at compile time: a name a script, a binding or a handler
   reads that the block's script does not declare, no enclosing `pp-for`
   supplies, and the window does not have is refused on the name, with the
@@ -611,7 +655,7 @@ The current implementation covers:
 - attribute presence from the value — `Option::None` and a `false` on an
   HTML boolean attribute write nothing — and `@{..expr}` attribute spreads;
 - `cargo rahti fmt` for authored `html!` markup, and `cargo rahti generate
-  job` and `generate job-store`;
+  job`, `generate job-store` and `generate session-store`;
 - browser tests through `rahti::browser`, behind the `browser-test` cargo
   feature: the installed Chrome, Chromium or Edge driven headless over the
   DevTools protocol against the application's own router;
@@ -658,7 +702,8 @@ crates/cargo-rahti/assets/js/pp-reactive-v2.min.js
 ```
 
 A scaffolded application's `public/js/main.js` imports the minified runtime and the client registry
-(`/_rahti/client.js`) and calls `pp.mount()` once the DOM is ready. The
+(`/_rahti/client.js`) by relative paths, so both follow the entry's versioned
+URL, and calls `pp.mount()` once the DOM is ready. The
 Tailwind entry also imports the bundled class-merging helper and publishes
 `globalThis.twMerge` before mounting; the plain entry does not. This does not
 automatically merge static class attributes. The agent contract and a

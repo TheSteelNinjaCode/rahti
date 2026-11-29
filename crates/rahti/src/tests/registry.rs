@@ -41,6 +41,19 @@ fn an_empty_registry_is_fine() {
     assert!(duplicate(&[]).is_none());
 }
 
+/// Two pages may each declare `save`: each is matched on its own URL and
+/// neither is answered from the registry, so the pair is not a clash.
+#[test]
+fn two_pages_sharing_a_name_are_not_a_clash() {
+    let a = entry("save", "src/app/posts/page.rs:12");
+    let b = entry("save", "src/app/users/page.rs:30");
+    let c = entry("bump", "src/components/counter.rs:51");
+
+    let answerable = unreserved([&a, &b, &c].into_iter(), &["save"]);
+    assert_eq!(answerable.len(), 1);
+    assert!(duplicate(&answerable).is_none());
+}
+
 // ----------------------------------------------------------------- reserved
 
 /// A page's rpcs are in the registry too, because `#[rpc]` cannot tell where

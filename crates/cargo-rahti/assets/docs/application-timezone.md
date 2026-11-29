@@ -70,7 +70,7 @@ names them without depending on the crate itself:
 
 A `Date` or `DateTime` has no instant until a zone interprets it.
 `TimeZone::get("Europe/Berlin")` resolves a zone by name and `iana_name()`
-returns it. A `ZonedDateTime` displays as
+returns it as an `Option<&str>`. A `ZonedDateTime` displays as
 `2026-01-14T21:30:00-05:00[America/New_York]`; `value.strftime("%Z")` gives
 the zone's abbreviation (`EST`), and `strftime` formats any of these types
 for display. `year()`, `month()`, `day()`, `hour()` and `minute()` read the
@@ -133,7 +133,9 @@ contract is still UTC. Make that assumption explicit:
 let shown = rahti::time::from_naive_utc(stored_naive_utc)?;
 ```
 
-`from_naive_utc` takes a `DateTime` and returns
+`from_naive_utc` takes a `rahti::time::DateTime` — the civil type in the
+table above, not SeaORM's `DateTime`, which goes through the `local`
+function above — and returns
 `AppTimeError::UnrepresentableDate` for a value outside the supported range
 (years -9999 to 9999). Do not use it for user-entered local wall time. Local
 input can be nonexistent during spring-forward or ambiguous during fall-back
@@ -145,6 +147,10 @@ offset:
 ```rust
 let database_value = rahti::time::as_naive_utc(aware_value);
 ```
+
+The result is a `rahti::time::DateTime`. A SeaORM `DateTime` column takes
+its own type; build that one from the instant's Unix seconds
+(`Timestamp::as_second()`).
 
 Removing an offset without first converting to UTC changes the represented
 instant.
@@ -194,9 +200,10 @@ Use `daily_utc(...)` when the schedule is intentionally tied to UTC rather
 than the business calendar. Interval and one-shot schedules are absolute and
 never change with `APP_TIMEZONE`.
 
-As with every built-in schedule, local daily timing is process-local and not
-durable. See `task-scheduling.md` for overlap, missed-occurrence, replica,
-and shutdown behavior.
+As with every built-in schedule, local daily timing is process-local over a
+memory queue and kept in the store over a durable one. See
+`task-scheduling.md` for overlap, missed-occurrence, replica, and shutdown
+behavior.
 
 ## Security and Expiration Boundary
 

@@ -131,6 +131,8 @@ pub async fn export_static(
     let public_dir = absolute(public_dir.as_ref())?;
     let output_dir = absolute(output_dir.as_ref())?;
     guard_output(&public_dir, &output_dir)?;
+    // A file host answers no versioned prefix: pages name assets plainly.
+    let _plain_assets = PlainAssets::hold();
     prepare_output(&output_dir)?;
 
     let mut report = StaticExportReport {
@@ -469,3 +471,20 @@ fn uses_runtime_backend(html: &str) -> bool {
 #[cfg(test)]
 #[path = "tests/static_export.rs"]
 mod tests;
+
+/// Plain asset paths for as long as an export renders, restored on every way
+/// out of it.
+struct PlainAssets;
+
+impl PlainAssets {
+    fn hold() -> Self {
+        crate::assets::exporting(true);
+        Self
+    }
+}
+
+impl Drop for PlainAssets {
+    fn drop(&mut self) {
+        crate::assets::exporting(false);
+    }
+}

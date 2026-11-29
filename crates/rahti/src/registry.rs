@@ -73,8 +73,13 @@ pub async fn dispatch(name: &str, reserved: &[&str], req: Request) -> Response {
 /// Checked once at startup rather than on every call, and fatal rather than
 /// logged: the alternative is an app that works on the machine it was built
 /// on and misroutes somewhere else.
-pub fn check_rpc_names() {
-    let all: Vec<&RpcEntry> = entries().collect();
+///
+/// `reserved` is the app's own page rpc names. A page's rpc is matched on that
+/// page's URL by generated code and never answered from the registry, so two
+/// pages may share a name; the build has already refused a component rpc that
+/// takes one.
+pub fn check_rpc_names(reserved: &[&str]) {
+    let all: Vec<&RpcEntry> = unreserved(entries(), reserved);
     if let Some((first, second)) = duplicate(&all) {
         panic!(
             "rahti: two rpcs are named `{}`.\n  {}\n  {}\n  \
@@ -83,6 +88,16 @@ pub fn check_rpc_names() {
             first.name, first.source, second.source
         );
     }
+}
+
+/// The entries the registry can answer for: every one but a page's.
+fn unreserved<'a>(
+    entries: impl Iterator<Item = &'a RpcEntry>,
+    reserved: &[&str],
+) -> Vec<&'a RpcEntry> {
+    entries
+        .filter(|entry| !reserved.contains(&entry.name))
+        .collect()
 }
 
 /// The first pair sharing a name, if there is one.

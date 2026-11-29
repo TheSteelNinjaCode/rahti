@@ -128,8 +128,15 @@ src/app/(marketing)/pricing/page.rs     -> /pricing
 ```
 
 Optional catch-all pages are registered for two shapes. A handler that must
-serve both cannot require an extractor that is absent on the base URL; branch
-using an optional-compatible handler design.
+serve both cannot require an extractor that is absent on the base URL. Take
+the parameter as `Option<Path<String>>`, which is `None` on the base URL:
+
+```rust
+pub async fn page(slug: Option<Path<String>>) -> Html {
+    let slug = slug.map(|Path(slug)| slug).unwrap_or_default();
+    html! { <p>@{slug}</p> }
+}
+```
 
 ## Query Strings
 
@@ -215,7 +222,19 @@ page renders first, then its result climbs from the deepest layout to the root.
 `<slot />` places the `children: Html`.
 
 Only responses marked as Rahti page bodies are wrapped. JSON, redirects,
-static assets, API routes, and RPC responses remain untouched.
+static assets, API routes, and RPC responses remain untouched. A response is
+a page body when it is built from `rahti::Html` — returned directly, inside
+`rahti::Result`, through `Page::new`, or in a `(StatusCode, Html)` tuple. A
+page that returns a `String` or `axum::response::Html` is served as it is,
+with no layout, metadata or error boundary.
+
+`layout`, `error` and `loading` are synchronous functions that take exactly
+the argument their file convention names: no `async` and no extractors. Read
+request state inside them through `rahti::auth::session()` or
+`rahti::i18n::locale()`.
+
+A page body larger than 8 MiB is not wrapped: the response is a 500 that
+says the body is too large for its layout.
 
 The root layout owns the complete HTML document, stylesheet, runtime entry,
 and the hydration cloak. Write its slot plainly:
@@ -245,7 +264,7 @@ The injection anchors on `<slot />` and on nothing else. Interpolating
 it — the page renders, and client navigation breaks with nothing looking
 wrong — so the build refuses a root layout whose `html!` contains no
 `<slot />`: `app/layout.rs`, a layout declaring `ROOT_LAYOUT`, and the
-outermost layout of a route group when there is no `app/layout.rs`.
+outermost layout above any page when there is no `app/layout.rs`.
 
 A layout that needs the boundary somewhere else — around its own reactive
 chrome rather than only the page — writes a `pp-component` itself. That is the
@@ -323,7 +342,8 @@ nearest ancestor `error.rs` can render. The boundary receives:
 - `error.request_id()` - optional production correlation reference.
 
 The error UI replaces the failed subtree. Layouts below the selected boundary
-are skipped; layouts above it still wrap the rendered error. The root layout
+are skipped; layouts above it still wrap the rendered error, and a `layout.rs`
+in the same directory as the `error.rs` counts as above it. The root layout
 always wraps it, even when that layout sits below the boundary. RPC failures do
 not pass through page error boundaries; they remain JSON errors for
 `pp.rpc(...)`.

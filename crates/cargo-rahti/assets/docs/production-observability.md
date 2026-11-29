@@ -9,6 +9,21 @@ off. Records are newline-delimited JSON written to stderr, which container
 runtimes and process supervisors can collect without access to the application
 filesystem.
 
+Records are written by one background thread, so answering a request does
+not wait on stderr:
+
+- each record reaches stderr whole, in the order it was recorded, and records
+  that are waiting together go out in a single write;
+- a request record with a 5xx status and an event recorded at level `error`
+  have reached stderr before the call that recorded them returns;
+- every other record is queued. When 8,192 records are waiting, the next
+  caller waits for room rather than dropping a record;
+- `rahti::observability::flush()` returns once everything recorded so far has
+  been written. `rahti::jobs::finish_shutdown()` calls it, so a host that ends
+  with that call loses no record. Call `flush()` yourself before any other
+  exit, such as `std::process::exit`. `flush()` waits at most five seconds
+  for a stderr that has stopped accepting writes, then returns.
+
 In development mode the default policy is disabled: responses carry no
 `X-Request-Id`, `request_id()` returns `None`, no request records or metrics
 are produced, and `record` and `record_with` write nothing. `.enabled(true)`

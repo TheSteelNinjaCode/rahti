@@ -111,7 +111,10 @@ Rahti also records framework-handled backend failures:
 - JSON RPC argument contract failures, with stable diagnostic codes and no input values;
 - upload spooling failures and invalid upload-limit configuration;
 - RPC stream serialization failures;
-- CSRF random-source failures.
+- CSRF random-source failures;
+- socket refusals and failures, session and session-store failures,
+  authorization policies that failed closed, page-cache failures, and
+  background job and schedule failures.
 
 Arbitrary application `println!`, `eprintln!`, or third-party Rust logging is
 not intercepted. Those remain terminal output. Production request records,
@@ -123,7 +126,7 @@ separate contract in `production-observability.md`.
 Example:
 
 ```json
-{"kind":"browser","receivedAtMs":1785300000000,"boot":"...","level":"error","message":"[PP-ERROR] Handler failed: ...","stack":"Error: console.error\n ...","url":"http://127.0.0.1:3000/dashboard","source":"http://127.0.0.1:3000/dashboard","line":42,"column":17,"component":"page_7db1cef0 (section)","timestamp":"2026-07-29T12:00:00.000Z"}
+{"kind":"browser","receivedAtMs":1785300000000,"boot":"...","level":"error","message":"[PP-ERROR] Handler failed: ...","stack":"Error: console.error\n ...","url":"http://127.0.0.1:3000/dashboard","component":"page_7db1cef0 (section)","timestamp":"2026-07-29T12:00:00.000Z"}
 ```
 
 Fields:
@@ -134,22 +137,28 @@ Fields:
 - `level`: `warn`, `error`, `uncaught`, `unhandledrejection`,
   `resource-error`, or `load` — one `load` record, message `page loaded`, per
   full page load, which is evidence for `cargo rahti status` and not a
-  problem;
+  problem. A route reached by clicking a link writes none; open it by URL;
 - `message`: safely serialized console arguments or error reason;
 - `stack`: browser stack when available;
 - `url`: document URL;
-- `source`, `line`, `column`: browser-reported source location when available;
-- `component`: best-effort active `pp-component` boundary;
-- `file`: the application file that boundary comes from (`src/app/page.rs`),
-  when the build manifest knows it — resolved from `component`, or from a
-  `/_rahti/client.js` frame in the stack;
+- `source`, `line`, `column`: the browser-reported source location, present
+  on an `uncaught` record; a `resource-error` carries `source` alone, and a
+  console record (`warn`, `error`) carries none of them;
+- `component`: the `pp-component` boundary that holds the focused element
+  when the record was captured, `""` when nothing inside a boundary has
+  focus. It says where the user was, not where the failure is;
+- `file`: an application file (`src/app/page.rs`), when the build manifest
+  knows it — resolved from `component` first, and from a
+  `/_rahti/client.js` frame in the stack only when there is no component.
+  Confirm it against `stack` before trusting it;
 - `timestamp`: browser capture time.
 
 Console APIs do not expose their call-site filename separately. Their captured
 stack is therefore the source-location evidence. The PulsePoint bundle ships
 minified and without a source map, so a stack that lands inside it gives a
 bundle line/column and nothing more readable. Identify such a record by its
-message text and by the `component` boundary it came from.
+message text, which names the component the runtime detected the condition
+in.
 
 Code that runs in a component's own `<script>` is different: it runs as a
 function in `/_rahti/client.js` named after its boundary, so its frames read
@@ -161,7 +170,7 @@ the position inside the client registry.
 Example:
 
 ```json
-{"kind":"server","receivedAtMs":1785300000000,"boot":"...","level":"warn","target":"rpc","message":"rahti: rpc 422 Unprocessable Entity — The text field is required."}
+{"kind":"server","receivedAtMs":1785300000000,"boot":"...","level":"warn","target":"rpc","message":"rahti: 422 Unprocessable Entity — The text field is required."}
 ```
 
 `target` identifies the framework subsystem, such as `page`, `page-panic`,
@@ -181,7 +190,8 @@ truncates the log:
 ## Limits and Failure Behavior
 
 - one browser request is limited to 128 KiB;
-- a batch is limited to 50 entries;
+- a batch is limited to 50 entries, and entries past the fiftieth are
+  dropped without a record; a request over the size limit is refused whole;
 - individual accepted string fields are limited to 16 KiB;
 - the client serializes circular values and truncates large console arguments;
 - diagnostic delivery failures are silent to prevent recursive
@@ -198,12 +208,13 @@ network failure can lose its final batch.
 2. Reproduce the frontend behavior in a browser.
 3. Read `.rahti/dev.log` from the beginning of the current session.
 4. Group records by `boot`, URL, component, and message.
-5. Open the record's `file` when present — it is the page, layout, error
-   boundary or loading region the failure came from. Use `source`/line/column
-   when present; otherwise inspect `stack`, where a `/_rahti/client.js` frame
-   names the component boundary.
-6. A message from the runtime itself names the condition it detected — read
-   it against the markup and script of the reported `component`.
+5. Read `stack` first: a `/_rahti/client.js` frame names the component
+   boundary the code ran in. Use `source`/line/column on an `uncaught`
+   record. The record's `file` and `component` follow the focused element,
+   so treat them as a hint and confirm them against the stack.
+6. A message from the runtime itself names the condition it detected and the
+   component it detected it in — read it against that block's markup and
+   script.
 7. Fix the smallest owning block and rerun the reproduction.
 8. Confirm no new matching record appears after the server restarts.
 

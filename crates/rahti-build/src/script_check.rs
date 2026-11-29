@@ -102,6 +102,19 @@ fn check(root: &Path) -> Value {
     // template unchecked, and a clean result would say otherwise.
     let included = fs::read_to_string(root.join(CONFIG_PATH))
         .is_ok_and(|config| config.contains(TEMPLATES_INCLUDE));
+
+    // The compiler is a pure function of what it reads. When the last check
+    // passed and read exactly this, its answer still stands: most restarts
+    // follow an edit to Rust that no script, binding or contract felt.
+    let inputs = inputs(root, &tsc);
+    let stands = fs::read_to_string(root.join(RECORD_PATH))
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .is_some_and(|last| last["status"] == "passed" && last["inputs"] == inputs.as_str());
+    if stands && (included || scripts.is_empty()) {
+        return passed_or_failed(root, &tsc, &scripts, checked_at, &inputs, Vec::new());
+    }
+
     let output = Command::new(&tsc)
         .args(["-p", CONFIG_PATH, "--pretty", "false", "--noEmit"])
         .current_dir(root)
@@ -147,13 +160,28 @@ fn check(root: &Path) -> Value {
             ),
         }));
     }
+    passed_or_failed(root, &tsc, &scripts, checked_at, &inputs, errors)
+}
+
+/// The record of a check that ran, or of one whose last answer still stands.
+fn passed_or_failed(
+    root: &Path,
+    tsc: &Path,
+    scripts: &[crate::template_scripts::Script],
+    checked_at: u64,
+    inputs: &str,
+    errors: Vec<Value>,
+) -> Value {
     // Every error is listed: an agent that is shown the first fifty fixes
     // fifty and is told about the next fifty.
     let count = errors.len();
     json!({
         "status": if count == 0 { "passed" } else { "failed" },
         "checkedAtMs": checked_at,
-        "tool": tsc.strip_prefix(root).unwrap_or(&tsc).to_string_lossy().replace('\\', "/"),
+        // What the compiler read, as one hash: a later check that would read
+        // the same reuses a pass instead of running the compiler again.
+        "inputs": inputs,
+        "tool": tsc.strip_prefix(root).unwrap_or(tsc).to_string_lossy().replace('\\', "/"),
         "templateScripts": scripts.len(),
         "markupBindings": scripts.iter().map(|script| script.markup).sum::<usize>(),
         // Components that declare a `Props` type, and the props handed to
@@ -171,6 +199,52 @@ fn check(root: &Path) -> Value {
         "errorCount": count,
         "errors": errors,
     })
+}
+
+/// Everything the compiler reads, as one hash: its own identity, the
+/// project's `jsconfig.json`, the server contracts, every template script as
+/// written for the check, and every script under the public directory.
+fn inputs(root: &Path, tsc: &Path) -> String {
+    let mut files = vec![root.join(CONFIG_PATH), root.join(CONTRACTS_PATH)];
+    collect_files(
+        &root.join(crate::template_scripts::DIR),
+        &["js"],
+        &mut files,
+    );
+    collect_files(&root.join(public_dir(root)), SCRIPT_EXTENSIONS, &mut files);
+    files.sort();
+
+    let mut material = Vec::new();
+    // A compiler that was replaced may answer differently.
+    material.extend_from_slice(tsc.to_string_lossy().as_bytes());
+    material.extend_from_slice(&modified_ms(tsc).unwrap_or(0).to_le_bytes());
+    for file in files {
+        let name = file.strip_prefix(root).unwrap_or(&file).to_string_lossy();
+        let bytes = fs::read(&file).unwrap_or_default();
+        material.extend_from_slice(name.replace('\\', "/").as_bytes());
+        material.push(0);
+        material.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+        material.extend_from_slice(&bytes);
+    }
+    crate::sha256::hex(&material)
+}
+
+fn collect_files(dir: &Path, extensions: &[&str], out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_files(&path, extensions, out);
+        } else if path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| extensions.contains(&extension))
+        {
+            out.push(path);
+        }
+    }
 }
 
 /// An error in a file written for a template's script is an error in the

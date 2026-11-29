@@ -22,6 +22,24 @@
 //! into a container. A project that narrowed it to the loopback is the one
 //! that needs `HOST` set in a deployment.
 //!
+//! ## Development stays on this machine
+//!
+//! In dev mode a configured wildcard binds the loopback instead: `0.0.0.0`
+//! becomes `127.0.0.1`. A development server carries diagnostics and tooling
+//! endpoints nobody else on the network should reach, and an operating
+//! system's firewall asks before an unknown program may accept connections
+//! from other machines — Windows asks again for every new executable path,
+//! which is every restart. A loopback listener is asked about by nothing.
+//! `HOST` is never rewritten, so `HOST=0.0.0.0` is how a development server
+//! answers a phone on the same network or a container's port mapping.
+//!
+//! A loopback bind has one hazard a wildcard does not. Windows lets
+//! `127.0.0.1` be bound over another process's `0.0.0.0` on the same port,
+//! and then gives the loopback's traffic to the newcomer: a second
+//! application would start on the first one's port and take `localhost` from
+//! it without either saying so. So a loopback port something already answers
+//! on counts as busy, exactly as a refused bind does.
+//!
 //! ## When the port is taken
 //!
 //! Binding's overwhelmingly common failure — `AddrInUse` — has two correct
@@ -54,6 +72,7 @@
 
 use std::io::ErrorKind;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use tokio::net::TcpListener;
 
@@ -68,6 +87,21 @@ pub const PORT_ENV: &str = "PORT";
 /// address says so here; most only need the default `0.0.0.0` a container
 /// image already uses.
 pub const HOST_ENV: &str = "HOST";
+
+/// Whether this process narrowed a configured wildcard to the loopback. Such
+/// a listener is still named `localhost`, as the wildcard it stands for is.
+static NARROWED: AtomicBool = AtomicBool::new(false);
+
+/// The loopback a configured wildcard binds in development, or `None` when
+/// the host is bound as configured: outside dev mode, and for any address
+/// that names an interface.
+fn development_host(host: &str, dev: bool) -> Option<&'static str> {
+    match host {
+        "0.0.0.0" if dev => Some("127.0.0.1"),
+        "[::]" if dev => Some("[::1]"),
+        _ => None,
+    }
+}
 
 /// Bind the address the environment names, or the one `routes.rs` configures.
 ///
@@ -86,14 +120,27 @@ async fn bind(host: &str, port: u16) -> TcpListener {
     // from `db::connect` and the auth policy too.
     crate::load_env();
 
-    let host = from_env(HOST_ENV).unwrap_or_else(|| host.to_string());
+    let host = match from_env(HOST_ENV) {
+        Some(host) => host,
+        None => match development_host(host, crate::dev::enabled()) {
+            Some(loopback) => {
+                NARROWED.store(true, Ordering::Release);
+                println!(
+                    "rahti dev: answering on this machine only. Set {HOST_ENV}={host} to \
+                     answer on the network."
+                );
+                loopback.to_string()
+            }
+            None => host.to_string(),
+        },
+    };
     let (port, source) = match from_env(PORT_ENV) {
         Some(raw) => (parse_port(&raw), PortSource::Environment),
         None => (port, PortSource::Config),
     };
 
     let addr = format!("{host}:{port}");
-    match TcpListener::bind(&addr).await {
+    match bind_unclaimed(&addr).await {
         Ok(listener) if shadowed(&listener).await => {
             if crate::dev::enabled() {
                 drop(listener);
@@ -203,6 +250,7 @@ pub fn local_url(listener: &TcpListener) -> String {
         listener
             .local_addr()
             .expect("a bound listener has an address"),
+        NARROWED.load(Ordering::Acquire),
     )
 }
 
@@ -218,14 +266,21 @@ pub(crate) fn local_address(addr: SocketAddr) -> String {
 
 /// The printing half, separated from the socket so it can be tested over the
 /// addresses that matter rather than over whatever this machine will bind.
-fn url_of(addr: SocketAddr) -> String {
+fn url_of(addr: SocketAddr, narrowed: bool) -> String {
     // Both wildcards — `0.0.0.0` and `[::]` — answer on the loopback the
-    // browser is about to use.
-    if addr.ip().is_unspecified() {
+    // browser is about to use, and so does the loopback development binds in
+    // a wildcard's place.
+    if named_localhost(addr, narrowed) {
         return format!("http://localhost:{}", addr.port());
     }
     // `SocketAddr`'s own formatting brackets IPv6, which is what a URL wants.
     format!("http://{addr}")
+}
+
+/// Whether a listener on `addr` is printed as `localhost`: a wildcard, or the
+/// loopback that development bound instead of one.
+fn named_localhost(addr: SocketAddr, narrowed: bool) -> bool {
+    addr.ip().is_unspecified() || (narrowed && addr.ip().is_loopback())
 }
 
 /// The first port after `port` that accepts a bind.
@@ -237,7 +292,7 @@ fn url_of(addr: SocketAddr) -> String {
 /// configurations.
 async fn next_free(host: &str, port: u16) -> Option<TcpListener> {
     for candidate in port.checked_add(1)?..=u16::MAX {
-        if let Ok(listener) = TcpListener::bind((host, candidate)).await
+        if let Ok(listener) = bind_unclaimed(&format!("{host}:{candidate}")).await
             && !shadowed(&listener).await
         {
             return Some(listener);
@@ -246,28 +301,88 @@ async fn next_free(host: &str, port: u16) -> Option<TcpListener> {
     None
 }
 
-/// Whether `localhost` on this listener's port reaches another process: an
-/// IPv4 wildcard bind, with something else accepting connections on `[::1]`.
+/// Bind `addr`, refusing a loopback port another server already answers on.
 ///
-/// Asked by connecting, not by binding: Windows lets `[::1]` be bound over
-/// another process's `[::]`, so a bind probe misses exactly the server that
-/// hides an application. A live loopback listener accepts at once; a closed
-/// port is refused at once on Linux and macOS, and Windows retries it until
-/// the timeout, which is all this check can cost.
-async fn shadowed(listener: &TcpListener) -> bool {
-    let Ok(addr) = listener.local_addr() else {
-        return false;
-    };
-    if !(addr.is_ipv4() && addr.ip().is_unspecified()) {
+/// An operating system refuses most such binds itself. Windows does not: it
+/// lets a loopback address be bound over another process's wildcard and
+/// routes the loopback's connections to the newer socket, which would hand
+/// this server a port that belongs to a running application.
+async fn bind_unclaimed(addr: &str) -> std::io::Result<TcpListener> {
+    if let Ok(target) = addr.parse::<SocketAddr>()
+        && target.ip().is_loopback()
+        && target.port() != 0
+    {
+        // Asked together with the question `shadowed` asks next, because on
+        // Windows each costs its whole timeout when the answer is no.
+        let (claimed, _) = tokio::join!(answered(target), shadow_probe(target));
+        if claimed {
+            return Err(ErrorKind::AddrInUse.into());
+        }
+    }
+    TcpListener::bind(addr).await
+}
+
+/// What [`shadowed`] is about to ask about a listener on `addr`, asked early
+/// and remembered, so that a start pays for the two probes once.
+async fn shadow_probe(addr: SocketAddr) -> bool {
+    let narrowed = NARROWED.load(Ordering::Acquire);
+    if !(addr.is_ipv4() && named_localhost(addr, narrowed)) {
         return false;
     }
-    let probe = SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, addr.port()));
+    let taken = answered(SocketAddr::from((
+        std::net::Ipv6Addr::LOCALHOST,
+        addr.port(),
+    )))
+    .await;
+    *SHADOW
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((addr.port(), taken));
+    taken
+}
+
+/// The last answer [`shadow_probe`] got, with the port it asked about.
+static SHADOW: std::sync::Mutex<Option<(u16, bool)>> = std::sync::Mutex::new(None);
+
+/// Whether something accepts a connection on `addr`.
+///
+/// Asked by connecting, not by binding: Windows lets a loopback address be
+/// bound over another process's wildcard, so a bind probe misses exactly the
+/// server in the way. A live listener accepts at once; a closed port is
+/// refused at once on Linux and macOS, and Windows retries it until the
+/// timeout, which is all this check can cost.
+async fn answered(addr: SocketAddr) -> bool {
     matches!(
         tokio::time::timeout(
             std::time::Duration::from_millis(100),
-            tokio::net::TcpStream::connect(probe),
+            tokio::net::TcpStream::connect(addr),
         )
         .await,
         Ok(Ok(_))
     )
+}
+
+/// Whether `localhost` on this listener's port reaches another process: an
+/// IPv4 bind printed as `localhost`, with something else accepting
+/// connections on `[::1]`.
+async fn shadowed(listener: &TcpListener) -> bool {
+    let Ok(addr) = listener.local_addr() else {
+        return false;
+    };
+    if !(addr.is_ipv4() && named_localhost(addr, NARROWED.load(Ordering::Acquire))) {
+        return false;
+    }
+    let remembered = SHADOW
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    match remembered {
+        Some((port, taken)) if port == addr.port() => taken,
+        _ => {
+            answered(SocketAddr::from((
+                std::net::Ipv6Addr::LOCALHOST,
+                addr.port(),
+            )))
+            .await
+        }
+    }
 }

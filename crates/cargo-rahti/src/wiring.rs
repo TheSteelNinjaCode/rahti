@@ -52,6 +52,27 @@ pub fn with_dev_dependency(manifest: &str, name: &str, line: &str) -> Option<Str
     Some(append_to_table(manifest, "[dev-dependencies]", line))
 }
 
+/// The manifest with the scaffold's development profile at its end, or `None`
+/// when it already says anything about profiles.
+///
+/// Any profile the author wrote is a decision — a `[profile.dev]` with other
+/// settings, a `[profile.release]`, a `[profile]` table written inline — and a
+/// second `[profile.dev]` beside theirs is a manifest cargo refuses to parse.
+/// So this adds the profile only to a manifest that has none.
+pub fn with_dev_profile(manifest: &str) -> Option<String> {
+    let has_profile = manifest.lines().any(|line| {
+        let line = line.trim();
+        line.starts_with("[profile") || line.starts_with("profile.")
+    });
+    if has_profile {
+        return None;
+    }
+    let mut out = manifest.trim_end().to_string();
+    out.push_str("\n\n");
+    out.push_str(t::DEV_PROFILE);
+    Some(out)
+}
+
 /// Whether `[dependencies]` names `name`, in either form cargo accepts.
 ///
 /// Matched on the key rather than on the text, so `sea-orm-migration` is not

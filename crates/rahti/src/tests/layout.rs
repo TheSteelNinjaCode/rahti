@@ -247,3 +247,125 @@ async fn a_document_assembled_by_hand_can_be_marked() {
     );
     assert!(body_of(out).await.contains("content=\"layout_root\""));
 }
+
+// ------------------------------------------------- one pass, same document
+//
+// The pieces used to be written one after another, each into a fresh copy of
+// the document and each searching the copy the last one left. They are now
+// decided against the layout's own output and written in one pass. This is
+// the old procedure, kept as the reference the new one must agree with.
+
+fn sequential_insert(html: String, at: usize, text: &str) -> String {
+    let mut out = String::with_capacity(html.len() + text.len());
+    out.push_str(&html[..at]);
+    out.push_str(text);
+    out.push_str(&html[at..]);
+    out
+}
+
+fn sequential(
+    html: &str,
+    client: Option<&str>,
+    head: &str,
+    tags: &str,
+    regions: &'static str,
+) -> String {
+    use crate::document::open_tag_end;
+    let mut html = html.to_string();
+
+    if let Some(client) = client {
+        html = match html.rfind("</body>").or_else(|| html.rfind("</html>")) {
+            Some(at) => sequential_insert(html, at, client),
+            None => html + client,
+        };
+    }
+
+    if !head.is_empty() {
+        html = if let Some(at) = open_tag_end(&html, "<head") {
+            sequential_insert(html, at, head)
+        } else if let Some(at) = open_tag_end(&html, "<body") {
+            sequential_insert(html, at, head)
+        } else {
+            format!("{head}{html}")
+        };
+    }
+
+    if !tags.is_empty() {
+        html = if let Some(at) = html.find("</head>") {
+            sequential_insert(html, at, tags)
+        } else if let Some(at) = open_tag_end(&html, "<html") {
+            sequential_insert(html, at, &format!("<head>{tags}</head>"))
+        } else {
+            format!("<head>{tags}</head>{html}")
+        };
+    }
+    let template = format!("<template id=\"rahti-metadata\">{tags}</template>");
+    html = match html.find("</body>") {
+        Some(at) => sequential_insert(html, at, &template),
+        None => format!("{html}{template}"),
+    };
+
+    match html.rfind("</body>") {
+        Some(at) => sequential_insert(html, at, regions),
+        None => format!("{html}{regions}"),
+    }
+}
+
+fn one_pass(
+    html: &str,
+    client: Option<&str>,
+    head: &str,
+    tags: &str,
+    regions: &'static str,
+) -> String {
+    let mut plan = Vec::new();
+    if let Some(client) = client {
+        let at = html
+            .rfind("</body>")
+            .or_else(|| html.rfind("</html>"))
+            .unwrap_or(html.len());
+        plan.push(Insertion::before(at, client.to_string()));
+    }
+    if !head.is_empty() {
+        plan.push(head_placement(html, head.to_string()));
+    }
+    crate::metadata::plan(html, tags.to_string(), &mut plan);
+    plan.push(crate::loading::placement(html, regions));
+    assemble(html.to_string(), plan)
+}
+
+#[test]
+fn one_pass_writes_the_document_the_separate_passes_wrote() {
+    let documents = [
+        "<!DOCTYPE html><html lang=\"en\"><head><title>t</title></head><body><p>x</p></body></html>",
+        "<html><head></head><body></body></html>",
+        "<html><head></head><body><pre>&lt;/body&gt;</pre><script>const s = \"</body>\";</script></body></html>",
+        "<html><body><header>h</header><p>x</p></body></html>",
+        "<html><p>no body tags</p></html>",
+        "<body><p>no html tag</p></body>",
+        "<p>a fragment</p>",
+        "",
+        "<html><head><meta charset=\"UTF-8\" /></head></html>",
+        "<html lang=\"en\"><header></header><body class=\"app\">x</body></html>",
+        "<html><head></head><body>one</body><body>two</body></html>",
+        "<html><head></head><head></head><body>x</body></html>",
+    ];
+    let client = "<script data-client src=\"/c.js\"></script>";
+    let head = "<meta name=\"id\" content=\"x\" /><link rel=\"modulepreload\" href=\"/a.js\" />";
+    let tags = "<title data-rahti-metadata=\"\">T</title>";
+    let regions = "<div id=\"regions\" hidden></div>";
+
+    for document in documents {
+        for client in [None, Some(client)] {
+            for head in ["", head] {
+                for tags in ["", tags] {
+                    assert_eq!(
+                        one_pass(document, client, head, tags, regions),
+                        sequential(document, client, head, tags, regions),
+                        "document {document:?}, client {client:?}, head {head:?}, tags {tags:?}"
+                    );
+                }
+            }
+        }
+    }
+}

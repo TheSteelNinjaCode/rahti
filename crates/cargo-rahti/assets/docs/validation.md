@@ -104,7 +104,9 @@ impl Validate for ProfileInput {
 construction happen together: it consumes the validator and returns
 `Ok(value)` when no rule failed. `ValidationErrors` can also be built directly;
 it provides `add`, `has`, `field`, `first`, `fields`, `len`, `is_empty`, and
-`into_result`. `add` panics on an empty field name or a blank message.
+`into_result`. `add` panics on a field name that is empty, only whitespace,
+or contains a NUL byte, and on a blank message. `Validator::errors()` reads
+what has been collected so far.
 
 ## Error Contract
 

@@ -42,8 +42,10 @@ dialects stand out from the HTML:
   — apostrophes, `#` and any punctuation included. Write every piece of text
   quoted. Several pieces sit side by
   side: `"Clicked "{count}" times"`. Whitespace between tokens is never text,
-  so a space that belongs on the page goes inside the quotes. Write a literal
-  `<` as `&lt;` and a literal brace as `&#123;`/`&#125;`.
+  so a space that belongs on the page goes inside the quotes. Inside the
+  quotes a `<`, `>` or bare `&` is escaped for you, and a character reference
+  such as `&lt;` or `&amp;` passes through as written. Write a literal brace
+  as `&#123;`/`&#125;`.
 - **Attributes** are written as in HTML. A literal value is a quoted string,
   `class="card"`; a PulsePoint binding is a braced expression, `hidden={!open}`;
   a server value is `@{…}`, `href=@{url}`. A handler is a binding,

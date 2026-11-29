@@ -371,3 +371,35 @@ fn the_directories_above_a_new_file_are_created() {
     write_if_changed(&path, "{}\n");
     assert_eq!(tree.read(".rahti/manifest.json"), "{}\n");
 }
+
+/// The memo answers without rustfmt only while both halves hold: `codegen`
+/// produced the same text, and the file is still what rustfmt made of it.
+#[test]
+fn a_generated_file_is_formatted_again_only_when_its_source_or_the_file_changed() {
+    let tree = Tree::new("format-memo");
+    let out_dir = tree.path().join("out");
+    let file = tree.path().join("routes.rs");
+    let path = file.to_string_lossy().to_string();
+
+    let memo = FormatMemo::at(&out_dir, &path, "fn  a ( ) { }\n");
+    assert!(!memo.still_holds(), "nothing is remembered yet");
+
+    fs::write(&file, "fn a() {}\n").unwrap();
+    memo.record("fn a() {}\n");
+    assert!(FormatMemo::at(&out_dir, &path, "fn  a ( ) { }\n").still_holds());
+
+    // `codegen` produced something else: a route was added.
+    assert!(!FormatMemo::at(&out_dir, &path, "fn  b ( ) { }\n").still_holds());
+
+    // The file was edited by hand, or reformatted with other settings.
+    fs::write(&file, "fn a() {} // edited\n").unwrap();
+    assert!(!FormatMemo::at(&out_dir, &path, "fn  a ( ) { }\n").still_holds());
+
+    // The file is gone.
+    fs::remove_file(&file).unwrap();
+    assert!(!FormatMemo::at(&out_dir, &path, "fn  a ( ) { }\n").still_holds());
+
+    // Another generated file has a memo of its own.
+    let other = tree.path().join("mod.rs").to_string_lossy().to_string();
+    assert!(!FormatMemo::at(&out_dir, &other, "fn  a ( ) { }\n").still_holds());
+}

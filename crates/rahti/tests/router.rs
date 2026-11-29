@@ -113,7 +113,11 @@ fn app() -> Router {
     // A route handler inherits neither.
     let api = Router::new().route("/api/health", get(health));
 
-    Router::new().merge(pages).merge(guarded).merge(api)
+    Router::new()
+        .merge(pages)
+        .merge(guarded)
+        .merge(api)
+        .layer(rahti::compression())
 }
 
 // ------------------------------------------------------------ driving it
@@ -133,6 +137,24 @@ async fn get_url(url: &str) -> (StatusCode, String, Response<Body>) {
 }
 
 // ---------------------------------------------------------------- pages
+
+#[tokio::test]
+async fn a_page_travels_compressed_when_the_browser_accepts_it() {
+    let res = app()
+        .oneshot(
+            Request::builder()
+                .uri("/users")
+                .header(header::ACCEPT_ENCODING, "gzip, br")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .expect("the router answered");
+
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers()[header::CONTENT_ENCODING], "br");
+    assert_eq!(res.headers()[header::VARY], "accept-encoding");
+}
 
 #[tokio::test]
 async fn a_page_is_rendered_inside_its_layout() {

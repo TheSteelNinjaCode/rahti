@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 use axum::response::{IntoResponse, Response};
 
+use crate::document::{Insertion, open_tag_end};
 use crate::html::PageBody;
 
 /// Metadata managed by Rahti in a root document's `<head>`.
@@ -276,26 +277,38 @@ pub(crate) fn merge_into_response(metadata: Metadata, response: &mut Response) {
     response.extensions_mut().insert(ResolvedMetadata(merged));
 }
 
-/// Inject the resolved tags and a body template used by same-shell navigation.
-pub(crate) fn inject(html: String, metadata: Metadata) -> String {
-    let tags = metadata.tags();
-    let mut html = if tags.is_empty() {
-        html
-    } else if let Some(at) = close_tag_start(&html, "</head>") {
-        insert(html, at, &tags)
-    } else if let Some(at) = open_tag_end(&html, "<html") {
-        insert(html, at, &format!("<head>{tags}</head>"))
-    } else {
-        format!("<head>{tags}</head>{html}")
-    };
+/// The resolved tags, and the body template same-shell navigation reads
+/// them back from.
+pub(crate) fn insertions(html: &str, metadata: Metadata, out: &mut Vec<Insertion>) {
+    plan(html, metadata.tags(), out);
+}
 
+pub(crate) fn plan(html: &str, tags: String, out: &mut Vec<Insertion>) {
     let template = format!("<template id=\"rahti-metadata\">{tags}</template>");
-    html = if let Some(at) = close_tag_start(&html, "</body>") {
-        insert(html, at, &template)
-    } else {
-        format!("{html}{template}")
-    };
-    html
+
+    // In the head the document has; in one written for it when it has none.
+    if !tags.is_empty() {
+        out.push(if let Some(at) = html.find("</head>") {
+            Insertion::before(at, tags)
+        } else {
+            let at = open_tag_end(html, "<html").unwrap_or(0);
+            Insertion::after(at, format!("<head>{tags}</head>"))
+        });
+    }
+
+    out.push(Insertion::before(
+        html.find("</body>").unwrap_or(html.len()),
+        template,
+    ));
+}
+
+/// The tags and template written into a document, the way a root layout
+/// does it.
+#[cfg(test)]
+fn inject(html: String, metadata: Metadata) -> String {
+    let mut plan = Vec::new();
+    insertions(&html, metadata, &mut plan);
+    crate::document::assemble(html, plan)
 }
 
 fn meta_name(name: &str, value: &str, out: &mut String) {
@@ -304,29 +317,6 @@ fn meta_name(name: &str, value: &str, out: &mut String) {
     out.push_str("\" content=\"");
     escape_attr(value, out);
     out.push_str("\" />");
-}
-
-fn open_tag_end(html: &str, name: &str) -> Option<usize> {
-    html.match_indices(name).find_map(|(at, _)| {
-        let rest = &html[at + name.len()..];
-        let next = rest.chars().next()?;
-        if !(next.is_whitespace() || next == '>' || next == '/') {
-            return None;
-        }
-        rest.find('>').map(|end| at + name.len() + end + 1)
-    })
-}
-
-fn close_tag_start(html: &str, tag: &str) -> Option<usize> {
-    html.find(tag)
-}
-
-fn insert(html: String, at: usize, value: &str) -> String {
-    let mut out = String::with_capacity(html.len() + value.len());
-    out.push_str(&html[..at]);
-    out.push_str(value);
-    out.push_str(&html[at..]);
-    out
 }
 
 fn escape_text(value: &str, out: &mut String) {

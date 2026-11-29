@@ -1844,8 +1844,8 @@ impl Parser {
 
     /// Note whether the root element handles its own events.
     ///
-    /// A handler written literally on the tag — `onsubmit={save(event)}` or
-    /// `onsubmit="save(event)"` — is this block's source, so the block owns
+    /// A handler written literally on the tag — `onsubmit={save(event)}` — is
+    /// this block's source, so the block owns
     /// it. A caller's handler can only arrive at runtime, through a spread of
     /// its `Bindings` (an `on…=@{expr}` is refused while parsing), and one
     /// element has one event owner: a spread beside an owned handler is

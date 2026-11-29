@@ -52,6 +52,8 @@ use tokio::sync::broadcast;
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::{Stream, StreamExt};
 
+use crate::document::Insertion;
+
 #[cfg(test)]
 #[path = "tests/dev.rs"]
 mod tests;
@@ -283,19 +285,16 @@ pub async fn revalidate(request: axum::extract::Request, next: axum::middleware:
     response
 }
 
-/// Put the client into a finished document.
+/// The client, for a document that does not have it yet.
 ///
-/// Called on every layout in the chain; the marker keeps the second and
-/// later passes from stacking another copy.
-pub fn inject(html: String) -> String {
-    if !enabled() || html.contains(MARKER) {
-        return html;
-    }
-    insert_client(html)
+/// Asked on every layout in the chain; the marker keeps the second and later
+/// passes from stacking another copy.
+pub(crate) fn insertion(html: &str) -> Option<Insertion> {
+    (enabled() && !html.contains(MARKER)).then(|| client_insertion(html))
 }
 
-/// Where the client goes in a document that does not have one yet.
-fn insert_client(html: String) -> String {
+/// Where the client goes in a document.
+fn client_insertion(html: &str) -> Insertion {
     // A classic script at the end of the parsed body executes before deferred
     // module scripts from the document head. That lets it wrap `console` and
     // install global error listeners before PulsePoint's `mount()` can report
@@ -303,16 +302,27 @@ fn insert_client(html: String) -> String {
     let tag = format!("<script {MARKER} src=\"{SCRIPT_PATH}\"></script>");
 
     // Last `</body>`, so a literal one inside page content cannot capture
-    // the tag. `</html>` covers documents that omit the body close tag.
-    if let Some(at) = html.rfind("</body>").or_else(|| html.rfind("</html>")) {
-        let mut out = String::with_capacity(html.len() + tag.len());
-        out.push_str(&html[..at]);
-        out.push_str(&tag);
-        out.push_str(&html[at..]);
-        return out;
-    }
+    // the tag. `</html>` covers documents that omit the body close tag, and a
+    // fragment gets it appended.
+    let at = html
+        .rfind("</body>")
+        .or_else(|| html.rfind("</html>"))
+        .unwrap_or(html.len());
+    Insertion::before(at, tag)
+}
 
-    html + &tag
+/// The client written into a document, the way a layout does it.
+#[cfg(test)]
+fn insert_client(html: String) -> String {
+    let insertion = client_insertion(&html);
+    crate::document::assemble(html, vec![insertion])
+}
+
+/// A whole pass: nothing when the document already has the client.
+#[cfg(test)]
+fn inject(html: String) -> String {
+    let plan = insertion(&html).into_iter().collect();
+    crate::document::assemble(html, plan)
 }
 
 async fn script() -> Response {

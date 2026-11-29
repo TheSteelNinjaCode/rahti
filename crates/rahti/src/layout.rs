@@ -19,6 +19,7 @@ use axum::body::{Body, to_bytes};
 use axum::http::{HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 
+use super::document::{Insertion, assemble, open_tag_end};
 use super::html::{Html, PageBody};
 use super::metadata::{Metadata, ResolvedMetadata};
 
@@ -101,8 +102,12 @@ pub fn root_document(id: &'static str, html: Html) -> Response {
 
 /// Assemble a generated fallback document with its inherited metadata.
 pub fn root_document_metadata(id: &'static str, html: Html, metadata: Metadata) -> Response {
-    let body = super::metadata::inject(mark(html.into_string(), id), metadata);
-    let mut res = Html::from_raw(super::loading::inject(body)).into_response();
+    let html = html.into_string();
+    let mut plan = Vec::with_capacity(4);
+    plan.extend(head_insertion(&html, id));
+    super::metadata::insertions(&html, metadata, &mut plan);
+    plan.extend(super::loading::insertion(&html));
+    let mut res = Html::from_raw(assemble(html, plan)).into_response();
     set_root_header(&mut res, id);
     res
 }
@@ -145,25 +150,32 @@ async fn wrap(
         }
     };
 
-    let wrapped = layout(Html::from_raw(inner));
+    let wrapped = layout(Html::from_raw(inner)).into_string();
+
+    // What the framework adds is decided against the document as the layout
+    // rendered it and written in one pass, rather than one copy of the
+    // document per piece.
+    let mut plan = Vec::with_capacity(5);
 
     // Every page passes through here, so this is the one place the dev
-    // client can be added without an app having to opt in. No-op outside
+    // client can be added without an app having to opt in. Nothing outside
     // dev mode.
-    let mut body = super::dev::inject(wrapped.into_string());
+    plan.extend(super::dev::insertion(&wrapped));
 
     // The root layout owns the document, so it is the one wrap that can carry
     // the app-wide furniture: the identity the client navigates by, and the
     // loading regions it reads at the start of a navigation.
     if let Some(id) = root {
-        body = mark(body, id);
+        plan.extend(head_insertion(&wrapped, id));
         let metadata = parts
             .extensions
             .remove::<ResolvedMetadata>()
             .map(|resolved| resolved.0)
             .unwrap_or_default();
-        body = super::loading::inject(super::metadata::inject(body, metadata));
+        super::metadata::insertions(&wrapped, metadata, &mut plan);
+        plan.extend(super::loading::insertion(&wrapped));
     }
+    let body = assemble(wrapped, plan);
 
     // The length changed, and the marker stays so any outer layout in the
     // chain still recognises this as a page.
@@ -181,55 +193,41 @@ fn set_root_header(res: &mut Response, id: &str) {
     }
 }
 
-/// Put `<meta name="pp-root-layout">` into a finished document.
+/// The document's head furniture: its `<meta name="pp-root-layout">`
+/// identity, and a module preload for each import of the application entry
+/// it loads.
 ///
-/// A layout that already carries one wrote it by hand; leave it, so an author
-/// who wants to pin the identity themselves can.
-fn mark(html: String, id: &str) -> String {
-    if html.contains(ROOT_LAYOUT_META) {
-        return html;
+/// A layout that already carries the meta wrote it by hand; leave it, so an
+/// author who wants to pin the identity themselves can.
+fn head_insertion(html: &str, id: &str) -> Option<Insertion> {
+    let mut tags = String::new();
+    if !html.contains(ROOT_LAYOUT_META) {
+        tags.push_str("<meta ");
+        tags.push_str(ROOT_LAYOUT_META);
+        tags.push_str(" content=\"");
+        tags.push_str(&escape(id));
+        tags.push_str("\" />");
     }
+    if let Some(links) = super::preload::links_for(html) {
+        tags.push_str(links);
+    }
+    (!tags.is_empty()).then(|| head_placement(html, tags))
+}
 
-    let tag = format!("<meta {ROOT_LAYOUT_META} content=\"{}\" />", escape(id));
-
+/// Where `tags` go at the top of the document's head.
+fn head_placement(html: &str, tags: String) -> Insertion {
     // Straight after the opening `<head>`, ahead of the stylesheet and the
-    // runtime entry: the client only ever queries for it, but a document
-    // reads better with its identity at the top.
-    if let Some(at) = open_tag_end(&html, "<head") {
-        return insert(html, at, &tag);
-    }
-
+    // runtime entry: the client only ever queries for the identity, but a
+    // document reads better with it at the top, and a preload is worth most
+    // when the browser meets it first.
+    //
     // A layout is free to render a document without a head. The parser keeps
     // a `<meta>` in the body where it finds it, and `querySelector` finds it
-    // there, so the pair still matches.
-    if let Some(at) = open_tag_end(&html, "<body") {
-        return insert(html, at, &tag);
-    }
-
-    format!("{tag}{html}")
-}
-
-/// The index just past the `>` of the first `name` tag, if the document has
-/// one.
-fn open_tag_end(html: &str, name: &str) -> Option<usize> {
-    // `<header>` starts with `<head`, so the character after the name has to
-    // be one an open tag may continue with: whitespace, `>` or `/`.
-    html.match_indices(name).find_map(|(at, _)| {
-        let rest = &html[at + name.len()..];
-        let next = rest.chars().next()?;
-        if !(next.is_whitespace() || next == '>' || next == '/') {
-            return None;
-        }
-        rest.find('>').map(|end| at + name.len() + end + 1)
-    })
-}
-
-fn insert(html: String, at: usize, tag: &str) -> String {
-    let mut out = String::with_capacity(html.len() + tag.len());
-    out.push_str(&html[..at]);
-    out.push_str(tag);
-    out.push_str(&html[at..]);
-    out
+    // there, so the pair still matches. With neither, the tags lead.
+    let at = open_tag_end(html, "<head")
+        .or_else(|| open_tag_end(html, "<body"))
+        .unwrap_or(0);
+    Insertion::after(at, tags)
 }
 
 /// Attribute-safe. Ids are build-derived identifiers, so this only matters

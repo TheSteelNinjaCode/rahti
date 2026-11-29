@@ -35,10 +35,17 @@ lang/
 ├── en/
 │   ├── app.ftl
 │   └── validation.ftl
-└── es/
-    ├── app.ftl
-    └── validation.ftl
+├── es/
+│   ├── app.ftl
+│   └── validation.ftl
+└── es-NI/
+    └── app.ftl
 ```
+
+Every configured locale needs its own directory, named with the canonical
+identifier (`es-NI`, not `es-ni` or `es_NI`); a configured locale without
+one is a build error. A regional directory may hold only the messages that
+differ and rely on its fallback chain for the rest.
 
 Files may be nested further. The build watches, parses, and embeds them in the
 application binary. Invalid Fluent and duplicate message identifiers within
@@ -109,7 +116,12 @@ let items = t_with("cart-items", &[("count", Argument::from(3_u32))]);
 let label = t("navigation-account");
 ```
 
-`Argument` accepts strings and Rust integer or floating-point values. Fluent
+`Argument::from` takes `&str`, `String`, and the integer and float types up
+to 64 bits (`i8`–`i64`, `u8`–`u64`, `isize`, `usize`, `f32`, `f64`). Pass a
+`String` field as `name.as_str()` or `name.clone()`; a `&String` does not
+convert. `t` and `t_with` return a message's value: a Fluent attribute
+(`.placeholder = …`) is not addressable, so give each string its own
+message id. Fluent
 selects the locale's plural category. Interpolated values carry Unicode
 directionality isolation.
 

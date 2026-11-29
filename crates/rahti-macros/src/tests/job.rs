@@ -35,6 +35,18 @@ fn keeps_the_function_and_adds_a_typed_handle() {
         out.contains("pub async fn enqueue_unique (key : & str , order_id : i64)"),
         "{out}"
     );
+    assert!(
+        out.contains(
+            "pub async fn enqueue_at (run_at : :: std :: time :: SystemTime , order_id : i64)"
+        ),
+        "{out}"
+    );
+    assert!(
+        out.contains(
+            "pub async fn enqueue_after (delay : :: core :: time :: Duration , order_id : i64)"
+        ),
+        "{out}"
+    );
     assert!(out.contains("pub fn request (order_id : i64)"), "{out}");
     assert!(out.contains("JobEntry"), "{out}");
     assert!(

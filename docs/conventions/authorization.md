@@ -69,8 +69,9 @@ A second `configure` replaces the gate. This makes router integration tests
 deterministic; production startup should install it once.
 
 Ability names are application-wide. Use stable, namespaced names such as
-`posts.update` or `billing.refund`. Empty names, whitespace, NUL bytes, and
-duplicate definitions are startup errors. An ability used by a handler but
+`posts.update` or `billing.refund`. `define`, `define_resource` and
+`define_value` panic on an empty name, whitespace, a NUL byte, or a duplicate
+definition, so a bad gate stops startup. An ability used by a handler but
 not defined by the gate fails closed.
 
 ## Enforce inside the handler
@@ -100,8 +101,10 @@ pub async fn update_post(id: i32, title: String) -> rahti::Result<Post> {
 exists. `authorize_resource` answers 403 when an authenticated session is not
 allowed. `authorize` and `authorize_resource` themselves answer 401 when no
 session exists, so they also protect a page or `route.rs` handler that has no
-`#[rpc(auth)]`. The route guard only protects page loading; it does not protect an
-RPC, API endpoint, or operation on a particular row.
+`#[rpc(auth)]`. The route guard decides by path alone: a request to a listed
+private path with no session is redirected, or answered 401 when it is an RPC
+call. It does not cover a component RPC, which answers on every page URL, an
+endpoint outside the listed paths, or an operation on a particular row.
 
 Take caller identity from the signed session. Never trust a `user_id` argument
 as proof of who is calling. If an identifier alone contains enough policy
@@ -153,9 +156,10 @@ For diagnostics or branching, `inspect` and `inspect_resource` return:
 | `Undefined` | no policy defines the ability |
 
 Missing resources, session/resource type mismatches, malformed ability names,
-and undefined abilities never grant access. Policy shape failures and enforced
-undefined abilities are written to `.rahti/dev.log` in development without
-exposing their details in the HTTP response.
+and undefined abilities never grant access. Policy shape failures, malformed
+ability names and enforced undefined abilities are recorded without exposing
+their details in the HTTP response: in `.rahti/dev.log` in development, and
+as a `warn` event with target `authorization` in the production log stream.
 
 ## Testing
 

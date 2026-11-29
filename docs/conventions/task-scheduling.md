@@ -5,9 +5,16 @@ time. It does not execute application logic itself: the background-job queue
 continues to own payload decoding, capacity, retries, timeouts, observability,
 and graceful completion.
 
-Schedules are process-local and in memory. They are appropriate for periodic
-maintenance and best-effort automation. They are not a durable promise that an
-occurrence will run.
+A schedule follows its queue:
+
+| The queue | A schedule's timers | After a restart | Several processes |
+| --- | --- | --- | --- |
+| in memory | process-local | start again from nothing | each submits its own copy |
+| over a job store | marked in the store | an occurrence missed while stopped fires once | each occurrence is submitted once |
+
+Nothing is configured for this. `Scheduler::new(queue)` over a queue started
+with `Jobs::new().store(…)` keeps its marks in that store; see "Durable
+Schedules" below.
 
 ## Define the Schedule
 
@@ -74,10 +81,15 @@ example does.
 
 The supported timing forms are:
 
-- `every`: fixed delay, with the first occurrence one interval after startup;
+- `every`: fixed delay, with the first occurrence one interval after the
+  schedule is first seen;
 - `daily`: every calendar day in the configured application timezone;
 - `daily_utc`: every day at an explicit UTC hour and minute;
-- `once`: one occurrence at a `SystemTime`; a past instant runs promptly;
+- `once`: one occurrence at a `SystemTime`, known at startup; a past instant
+  runs promptly. Over a store the same instant never runs twice. A time that
+  belongs to a record — a post's publish time, a
+  reminder — is `enqueue_at` on the job instead, which a store keeps across a
+  restart; see `background-jobs.md`;
 - `every_allowing_overlap`: an explicit overlapping form for work designed
   to run concurrently.
 
@@ -108,8 +120,45 @@ When a process sleeps, stalls, or starts late, missed occurrences are
 coalesced. Rahti schedules the next interval from the current observation time
 rather than replaying every missed tick in a burst. A daily schedule that
 sleeps through several days dispatches once on waking, and its next occurrence
-is the first one after that moment. A daily occurrence missed while the
-process is stopped is not replayed.
+is the first one after that moment. Over a memory queue, a daily occurrence
+missed while the process is stopped is not replayed.
+
+## Durable Schedules
+
+Over a queue with a job store, each schedule has a mark in that store: the
+instant it last fired, kept under the schedule's name. The store
+`cargo rahti generate job-store` writes keeps marks in the `job_schedule`
+table. A scheduler works from the mark, not from when its process started:
+
+- **A restart resumes.** The next occurrence is counted from the mark. An
+  hourly schedule that fired at 10:00 fires at 11:00 whether or not the
+  process restarted at 10:40, and an interval longer than any one process's
+  life still comes due.
+- **Downtime is caught up once.** An occurrence that came due while no process
+  was running fires when one starts. Several missed occurrences are one
+  dispatch, and the schedule then waits a whole interval again.
+- **Several processes submit one job.** Each process moves the mark before it
+  submits, and only the one that moved it submits. The rest count the
+  occurrence in `claimedElsewhere` and wait for the next one. Three web
+  replicas running the same schedule enqueue one daily job.
+- **A schedule seen for the first time owes nothing.** Its mark starts at that
+  moment, so a schedule added today does not fire for yesterday.
+- **A one-shot is marked with its instant.** `once` at an instant that already
+  fired does nothing on a later start or in another process. A different
+  instant under the same name is a new occurrence, so an instant computed
+  from the start time, such as `SystemTime::now() + delay`, runs on every
+  start.
+
+A schedule's name is its identity in the store. Renaming a schedule starts a
+new mark and leaves the old row behind; changing its cadence keeps the mark,
+and the next occurrence is counted from it.
+
+The mark moves first and the job is enqueued second. A process that dies
+between the two loses that one occurrence; nothing ever submits it twice. An
+occurrence skipped for overlap or a full queue is still marked, exactly as a
+memory schedule skips it. A store that cannot be read or written is recorded
+as a failure and asked again after five seconds, and no occurrence is
+submitted on a guess.
 
 ## Shutdown
 
@@ -138,8 +187,10 @@ effects.
 - due occurrences;
 - successfully enqueued jobs;
 - occurrences skipped to prevent overlap;
+- occurrences another process on the same store submitted first
+  (`claimed_elsewhere`, always zero over a memory queue);
 - occurrences skipped because the queue was full;
-- other enqueue failures.
+- other enqueue failures, and schedule-mark reads or writes a store refused.
 
 Production events and development diagnostics use the `schedule` target and
 include the stable schedule name, target job name, and job id when dispatch
@@ -150,14 +201,20 @@ dispatch-failure growth when scheduled work matters operationally.
 
 ## Deployment Boundary
 
-Every application process that starts a scheduler owns an independent copy.
-With three web replicas, the same daily schedule can therefore enqueue three
-jobs. The built-in overlap guard coordinates only within one process.
+Over a memory queue, every application process that starts a scheduler owns
+an independent copy. With three web replicas, the same daily schedule
+enqueues three jobs, and the overlap guard coordinates only within one
+process. Run scheduling in exactly one designated replica, or give the queue
+a store.
 
-Run scheduling in exactly one designated application replica when one
-best-effort occurrence is sufficient. Use a durable external scheduler and
-queue when execution must survive downtime, coordinate across replicas, catch
-up missed occurrences, use cron/calendar expressions, observe a dead-letter
-queue, or provide an exactly-once business guarantee. Even with external
-coordination, handlers must remain idempotent because a crash can happen after
-a side effect and before acknowledgement.
+Over a job store, replicas sharing the database coordinate through the marks,
+and a schedule survives restarts and downtime. On SQLite that is every
+process on one machine; on Postgres or MySQL it includes several machines.
+Clocks on those machines should agree to within the schedule's tolerance,
+because each process decides an occurrence is due from its own clock.
+
+Use a durable external scheduler when work needs cron or calendar
+expressions, a replay of every missed occurrence rather than one, a
+dead-letter queue, or an exactly-once business guarantee. Handlers must stay
+idempotent in every arrangement, because a crash can happen after a side
+effect and before acknowledgement.

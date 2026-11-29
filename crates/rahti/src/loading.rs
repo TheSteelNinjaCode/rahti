@@ -20,6 +20,7 @@
 
 use std::sync::OnceLock;
 
+use super::document::Insertion;
 use super::html::Html;
 
 #[cfg(test)]
@@ -82,12 +83,9 @@ pub(crate) fn markup() -> Option<&'static str> {
     REGIONS.get().map(String::as_str)
 }
 
-/// Put the container into a finished document.
-pub(crate) fn inject(html: String) -> String {
-    match markup() {
-        Some(block) => place(html, block),
-        None => html,
-    }
+/// The container, for a finished document.
+pub(crate) fn insertion(html: &str) -> Option<Insertion> {
+    markup().map(|block| placement(html, block))
 }
 
 /// Last thing in the `<body>`, so the regions are inert markup below the page
@@ -95,17 +93,22 @@ pub(crate) fn inject(html: String) -> String {
 ///
 /// A layout is free to render a document without a `<body>`; the parser puts
 /// the container in one either way, and `getElementById` finds it there.
-fn place(html: String, block: &str) -> String {
-    match html.rfind("</body>") {
-        Some(at) => {
-            let mut out = String::with_capacity(html.len() + block.len());
-            out.push_str(&html[..at]);
-            out.push_str(block);
-            out.push_str(&html[at..]);
-            out
-        }
-        None => format!("{html}{block}"),
-    }
+pub(crate) fn placement(html: &str, block: &'static str) -> Insertion {
+    Insertion::before(html.rfind("</body>").unwrap_or(html.len()), block)
+}
+
+/// The container written into a document, the way a root layout does it.
+#[cfg(test)]
+fn place(html: String, block: &'static str) -> String {
+    let insertion = placement(&html, block);
+    crate::document::assemble(html, vec![insertion])
+}
+
+/// A whole pass: nothing when no container is installed.
+#[cfg(test)]
+fn inject(html: String) -> String {
+    let plan = insertion(&html).into_iter().collect();
+    crate::document::assemble(html, plan)
 }
 
 /// Attribute-safe. URLs come from directory names, so this only matters for a

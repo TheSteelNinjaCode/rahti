@@ -177,7 +177,67 @@ fn the_server_is_the_binary_cargo_run_would_start() {
         None,
         "a virtual workspace root has no package"
     );
+
+    // The library is what a restart builds beside a server holding the
+    // executable, so a package without one is known not to have it.
+    assert!(has_library_in(
+        &package(Value::Null, vec![lib, bin("drive")]),
+        &manifest
+    ));
+    assert!(!has_library_in(
+        &package(Value::Null, vec![bin("drive")]),
+        &manifest
+    ));
+    assert!(!has_library_in(&json!({ "packages": [] }), &manifest));
     fs::remove_dir_all(&root).unwrap();
+}
+
+/// A restart stops the server only for a failure the server causes, and reads
+/// which kind it was from the build that failed rather than compiling again.
+#[test]
+fn a_failed_build_says_whether_the_source_or_the_linker_failed() {
+    let message = |level: &str, text: &str| {
+        json!({
+            "reason": "compiler-message",
+            "message": { "level": level, "message": text },
+        })
+        .to_string()
+    };
+    assert_eq!(
+        build_error(&message("error", "mismatched types")),
+        Some(BuildError::Source)
+    );
+    assert_eq!(
+        build_error(&message(
+            "error",
+            "linking with `link.exe` failed: exit code: 1104"
+        )),
+        Some(BuildError::Link)
+    );
+    assert_eq!(
+        build_error(&message("error", "aborting due to 1 previous error")),
+        None,
+        "the summary line follows either kind"
+    );
+    assert_eq!(build_error(&message("warning", "unused variable")), None);
+    assert_eq!(
+        build_error(&json!({ "reason": "compiler-artifact" }).to_string()),
+        None
+    );
+    assert_eq!(build_error("not json"), None);
+}
+
+/// Stale means days, so a restart measures the build output once an hour and
+/// otherwise repeats what the last sweep found.
+#[test]
+fn a_recent_sweep_stands_for_the_next_restart() {
+    let hour = 60 * 60 * 1000;
+    let measured = json!({ "status": "measured", "measuredAtMs": 10 * hour });
+    assert!(swept_recently(&measured, 10 * hour + 1));
+    assert!(swept_recently(&measured, 11 * hour - 1));
+    assert!(!swept_recently(&measured, 11 * hour));
+    assert!(!swept_recently(&json!({ "status": "unmeasured" }), hour));
+    assert!(!swept_recently(&json!({ "status": "measured" }), hour));
 }
 
 #[test]
@@ -187,13 +247,12 @@ fn a_restart_says_where_its_time_went() {
         link: Some(Duration::from_millis(2_100)),
         stop: Some(Duration::from_millis(310)),
         boot: Some(Duration::from_millis(1_260)),
-        ..Phases::default()
     };
     assert_eq!(
         phases.describe(Duration::from_millis(11_510)),
         "11.5s: compile 7.8s, link 2.1s, stop 0.3s, boot 1.3s."
     );
-    // A first start has nothing to stop and checks nothing.
+    // A first start has nothing to stop.
     let first = Phases {
         compile: Some(Duration::from_secs(40)),
         link: Some(Duration::from_secs(3)),

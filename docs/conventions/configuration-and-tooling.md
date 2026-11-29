@@ -77,20 +77,33 @@ that is correct in both places a project runs. A platform routes traffic into
 the container from outside the process, so a server bound to the loopback
 address accepts nothing and fails the platform's health check without ever
 logging a refusal — the failure that costs an afternoon precisely because
-nothing reports it. The wildcard develops just as well, so there is no second
-value to remember at deploy time and `HOST` is an override rather than a
-requirement.
+nothing reports it. So there is no second value to remember at deploy time and
+`HOST` is an override rather than a requirement.
 
-What it costs is that a development server answers on the local network as well
-as on this machine. On an untrusted network, or for a project that simply wants
-the narrower default, write `"host": "127.0.0.1"` here — or set `HOST`, which
-is the same override a deployment would use, applied the other way.
+In development mode that wildcard binds the loopback instead: a configured
+`0.0.0.0` listens on `127.0.0.1`, and `[::]` on `[::1]`. A development server
+carries diagnostics and tooling routes that belong to this machine, and an
+operating system's firewall asks before an unknown program may accept
+connections from other machines. Windows asks per executable path, and
+`cargo rahti restart` starts each server from a new path, so a wildcard would
+raise that dialog on every restart; a loopback listener raises none. The
+server says so when it starts:
+
+```text
+rahti dev: answering on this machine only. Set HOST=0.0.0.0 to answer on the network.
+```
+
+`HOST` is never rewritten. Set `HOST=0.0.0.0` in `.env` to reach a development
+server from a phone on the same network or through a container's port mapping,
+and expect the firewall to ask. A release build binds the configured address
+as written, and so does any configured address that names an interface.
 
 The startup line names where to open a browser, which is not always the address
 that bound. `0.0.0.0` and `[::]` mean "every interface on this machine" — a
 sentence about listening, not a destination — and a browser handed one refuses
 it outright. So a wildcard bind prints as `localhost`, the same server named
-the way this machine reaches it; any other address prints as it is. That is
+the way this machine reaches it, and so does the loopback development binds in
+its place; any other address prints as it is. That is
 `rahti::local_url(&listener)`, which the scaffold's `main.rs` calls.
 
 In development a busy port is not fatal: the server increments from the port it
@@ -149,7 +162,7 @@ only when the project enables MCP.
 | `AUTH_COOKIE_NAME` | generated per project | Application-specific session cookie name. |
 | `SESSION_LIFETIME_HOURS` | `1` | Whole-number session lifetime used by fixed or sliding policy. |
 | `APP_TIMEZONE` | `UTC` | IANA application timezone and local-schedule calendar. |
-| `HOST` | `server.host` | Runtime listener-address override. |
+| `HOST` | `server.host` | Runtime listener-address override. Unset, a configured wildcard binds the loopback in development mode. |
 | `PORT` | `server.port` | Runtime listener-port override. |
 | `RAHTI_PUBLIC_DIR` | `app.public` | Runtime public-assets directory override. |
 | `RAHTI_MAX_UPLOAD` | `134217728` | Maximum total RPC upload request in bytes. |
@@ -188,20 +201,121 @@ a variable the environment already carries.
 Explicit application routes win. Public files are the router fallback, and
 the root 404 runs only when neither claims a path.
 
+### Versioned asset URLs
+
+`rahti::asset(path)` returns the URL to load a public file by. Write it
+wherever a template links a file that ships with the application:
+
+```rust
+html! {
+    <head>
+        <link href=@{rahti::asset("/css/styles.css")} rel="stylesheet" />
+        <script type="module" src=@{rahti::asset("/js/main.js")}></script>
+    </head>
+}
+```
+
+In production the URL carries a version of the whole public directory:
+
+```text
+/css/styles.css -> /_rahti/v/3f9c2a41d07b/css/styles.css
+```
+
+- The version is a hash of every file under the public directory and of the
+  client registry, computed once when the server starts. It changes when a
+  deploy changes any of them, and replicas of one build agree on it.
+- A file is hashed by path, length and content, with content read up to
+  8 MiB per file and 64 MiB across the directory. Past either limit a file
+  counts by path and length alone, so replacing a large video with one of
+  exactly the same length keeps the version: rename such a file.
+- A response under the current version carries
+  `Cache-Control: public, max-age=31536000, immutable`: a returning browser
+  makes no request for it.
+- A request under any other version is answered with the file this server
+  has and `Cache-Control: no-cache`, so a document rendered by another deploy
+  still loads and nothing mismatched is kept.
+- A relative URL inside a versioned file stays under the version: a
+  stylesheet's `url(../fonts/inter.woff2)`, and each relative `import` in
+  `main.js`. A URL written from the root (`/fonts/inter.woff2`) is loaded at
+  its plain path, without the long cache.
+- In development, and while `cargo rahti build --static` renders, `asset`
+  returns the path unchanged: development reloads files by path, and a static
+  host answers no versioned prefix.
+- `asset` takes a path from the URL root. A relative path, a full URL and a
+  `//host/…` URL are returned unchanged.
+- Use it only for files that ship with the application. A file the running
+  application writes or replaces, such as an upload, is not in the version:
+  link it by its plain path.
+- Do not write `/_rahti/v/…` by hand or store a versioned URL: the version
+  belongs to one build. The plain path keeps working beside it.
+- `/_rahti/v/` is reserved. Versioned requests are exempt from the rate
+  limiter and from request logs the way plain public files are.
+
+### Response compression
+
+The generated router compresses responses with one layer,
+`rahti::compression()`, over pages, API and RPC answers, the client registry
+and public files. Applications do not add a compression layer of their own,
+and a reverse proxy in front of the application may leave compression off.
+
+- The encoding is Brotli or gzip, chosen from the request's
+  `Accept-Encoding`. A request that names neither is answered uncompressed.
+- A compressed response carries `Content-Encoding` and
+  `Vary: Accept-Encoding`, and has no `Content-Length`.
+- Left uncompressed: a body under 32 bytes; `text/event-stream`, so a
+  streamed RPC still delivers each chunk as it is written; images other than
+  SVG, audio, video, WOFF fonts, and zip or gzip archives; and any response
+  that already sets `Content-Encoding` or `Content-Range`.
+- A handler that must send its bytes untouched sets `Content-Encoding:
+  identity` on its response.
+- The page cache sits inside this layer and stores a document uncompressed;
+  it is compressed again for each reader.
+- Files are compressed as they are served. Do not commit `.br` or `.gz`
+  copies beside files in the public directory.
+
 ## PulsePoint Assets
 
 The application entry `public/js/main.js`:
 
-1. imports `/js/pp-reactive-v2.min.js`;
-2. imports `/_rahti/client.js`, the client registry — every binding, handler
-   and component script `html!` compiled — before anything mounts;
-3. for a Tailwind project, imports `/js/tailwind-merge.mjs` and assigns its
+1. imports `./pp-reactive-v2.min.js`;
+2. imports `../_rahti/client.js`, the client registry — every binding,
+   handler and component script `html!` compiled — before anything mounts;
+3. for a Tailwind project, imports `./tailwind-merge.mjs` and assigns its
    `twMerge` export to `globalThis.twMerge`;
 4. calls `pp.mount()` after DOM readiness.
 
 Keep the registry import first after the runtime and publish the Tailwind
 helper before mounting. PulsePoint runs only registered code; mounting
 without the registry leaves bindings inert.
+
+The imports are relative on purpose. A layout loads the entry through
+`rahti::asset("/js/main.js")`, and a relative import is fetched beside the
+entry: under the same versioned URL in production, and at the plain path in
+development and in a static export. `../_rahti/client.js` reaches the client
+registry both ways. Write a module of your own the same way,
+`import "./office/store.js";`. An import written from the root
+(`"/js/office/store.js"`) still works and is revalidated on each page load
+instead of being kept.
+
+### Module preloads
+
+The browser learns what `main.js` imports only after `main.js` arrives. The
+generated router therefore reads `public/js/main.js` once at startup and the
+root layout writes one `<link rel="modulepreload" href="…" />` per import at
+the top of the `<head>` of every document that loads `main.js`, so the
+runtime, the client registry and the entry are fetched together.
+
+- Static `import` declarations that load from this origin are preloaded, the
+  first 16 in source order: a relative specifier (`"./…"`, `"../…"`) and a
+  path from the root (`"/js/…"`). Bare and cross-origin specifiers and dynamic
+  `import(…)` are not.
+- In a document that loads the versioned entry, a relative import is
+  preloaded under the same version, which is the URL the browser then
+  imports. A root path is preloaded as written.
+- The list is read when the server starts. After adding or removing an import
+  in `main.js`, restart the server to refresh it.
+- Do not write these links by hand. A root layout that writes any
+  `rel="modulepreload"` link of its own receives none from the framework.
 
 ### Tailwind class merging: agent contract
 
@@ -284,7 +398,7 @@ Under `plain` the build refuses an entry with a line that starts with
 
 Tailwind configuration:
 
-- `version` pins the standalone release;
+- `version` pins the standalone release, `4.3.3` when omitted;
 - `download` allows the build to fetch a missing binary;
 - `minify` controls deterministic output style;
 - `sha256` maps platform keys such as `windows-x64` to trusted hashes.
@@ -375,6 +489,25 @@ artifacts, bounded recent diagnostics, the generated manifest, public
 configuration, and these convention documents. It validates generated file
 references but never writes source or generated output.
 
+| Tool | Returns |
+| --- | --- |
+| `project_summary` | the project and its authentication boundaries |
+| `list_routes` | generated page and API routes |
+| `list_components` | components and their component-owned RPCs |
+| `list_rpcs` | each `#[rpc]` contract: parameters, payload and response shapes, source location, auth requirement, transport, checking limits |
+| `list_sockets` | each `#[socket]` and whether its handshake requires a session |
+| `list_jobs` | each `#[job]`: parameters, retry policy, source location, and the call that enqueues it |
+| `list_database_artifacts` | the configured backend, model files and migration files |
+| `site_info` | the public service description from `/llms.txt` |
+| `validate_project` | whether the generated manifest's references resolve |
+| `recent_diagnostics` | the newest `.rahti/dev.log` records; `limit` is 1 to 200, 50 by default |
+| `server_status` | whether the dev server runs the current source: `running`, `url`, `stale`, `changedFiles`, the browser report, job health, `buildOutput` |
+| `browser_status` | the routes browsers loaded on the current server boot, with error and warning counts |
+
+Resources are `rahti://project/config`, `rahti://project/manifest`,
+`rahti://site/llms`, and `rahti://conventions/<name>` for each convention
+document. Configuration is returned with secret-like keys redacted.
+
 The stdio process is local tooling, not an application request. It never reads
 `.env`, never receives or reuses the browser's signed session cookie, and
 cannot call an authenticated RPC or open an authenticated socket as the user.
@@ -389,9 +522,11 @@ cannot downgrade HTTPS and a POST body is retained. `/.well-known/mcp.json`
 advertises the relative endpoint and `/llms.txt` is public agent-facing context
 the application owner edits with its services, constraints, and contact path.
 
-Set `RAHTI_MCP_AUTH_TOKEN` to a distinct random bearer credential. A debug
-build is open when it is absent for first-run development; a release build
-fails the endpoint closed with `503`. Invalid or missing credentials receive
+Set `RAHTI_MCP_AUTH_TOKEN` to a distinct random bearer credential. When it
+is absent, the endpoint is open only in development mode — a debug build, or
+`RAHTI_DEV` set to `1`, `true`, `on` or `yes` — and otherwise fails closed
+with `503`. A release build started with `RAHTI_DEV=1` and no token is
+therefore open. Invalid or missing credentials receive
 `401` and `WWW-Authenticate: Bearer realm="Rahti MCP"`. Public deployments
 also set `RAHTI_MCP_ALLOWED_HOSTS` to a comma-separated hostname allowlist;
 browser callers may set `RAHTI_MCP_ALLOWED_ORIGINS` to full origins. Neither
@@ -421,13 +556,30 @@ written to `.rahti/check/` and the result to `.rahti/script-check.json`. See
 "Typed Scripts" in `pulsepoint.md` for what is checked and "Script Type
 Errors" in `diagnostics.md` for the report.
 
+The compiler runs only when it would read something new. The result records
+one hash, `inputs`, over everything `tsc` reads: `jsconfig.json`,
+`.rahti/contracts.d.ts`, each template script as written to `.rahti/check/`,
+every script under the public directory, and the compiler itself. A check
+whose inputs match the last one, when that one passed, reports `passed`
+without running `tsc`; an edit to Rust that changes no script, binding or
+contract is such a check. A failed check is never reused. A file in
+`.rahti/check/` whose text is unchanged is not rewritten.
+
 The server runs a copy of the built binary under `.rahti/dev-server/`, never
 the file in `target/`. Windows refuses to replace a running executable, and
 the copy is what lets this build, a plain `cargo build`, or `cargo test` run
 beside the server. On Windows a server started another way — `cargo run`,
-`cargo dev` — holds the file in `target/`; for that one restart the source is
-type-checked first and the server is stopped before the build, and the timing
-line begins with a `check` part.
+`cargo dev` — holds the file in `target/`; for that one restart the
+application's library is built first and the server is stopped before the
+executable is linked.
+
+A restart never runs `cargo check`. Whether the source compiles is read from
+the build's own diagnostics, so a compile error is reported from the one build
+that found it. The closing line says where the time went — `Took 6.2s: compile
+2.3s, link 2.4s, stop 0.2s, boot 1.3s.` — and a `compile` part of a minute or
+more means dependencies were rebuilt, which an edit to the application never
+causes: look for a changed dependency, feature, toolchain, or build
+environment.
 
 ### A build file held by another program
 
@@ -533,7 +685,9 @@ project worked on every day grows by gigabytes a week with no upper bound:
 hundreds of gibibytes in one `target/` is the ordinary result of months of
 work, not a fault in the project.
 
-Restart therefore ends with a sweep and says what it did:
+Restart therefore ends with a sweep, at most once an hour, and says what it
+did; a restart inside that hour repeats the last measurement instead of
+walking the build directory again:
 
 ```text
 [rahti] Build output: 6.4 GiB after removing 2.1 GiB in 212 build directories nothing had written for 3 days.
@@ -650,6 +804,7 @@ cargo rahti status [--json]
 cargo rahti clean [-n|--dry-run] [--older-than <days>] [--all]
 cargo rahti generate job <name> [--params name:Type,...]
 cargo rahti generate job-store
+cargo rahti generate session-store
 cargo rahti native <command> [options]
 cargo rahti help | --help | -h
 cargo rahti --version | -V
@@ -657,8 +812,9 @@ cargo rahti --version | -V
 
 That is every command. An option a command does not list is an error, and
 `build` requires `--static`. A project `<name>` is ASCII letters, digits, `-`
-and `_`, and does not start with a digit. `generate` is covered in
-`background-jobs.md`.
+and `_`, and does not start with a digit. `generate job` and
+`generate job-store` are covered in `background-jobs.md`, and
+`generate session-store` in `authentication.md`.
 
 Every feature flag adds something, and leaving it out is how you say no. One
 spelling per answer, so there are no opposing flags to reconcile. An
@@ -722,6 +878,14 @@ the render contract and output safety rules.
   requirement you wrote to float — a caret, a wildcard, a pre-release — which
   is you asking for something other than one exact version. A shape it cannot
   read is reported with the line rather than guessed at.
+- `upgrade` appends the scaffold's development profile to a `Cargo.toml` that
+  declares no profile at all: `[profile.dev]` with `debug =
+  "line-tables-only"`, no debug info for dependencies, and optimized build
+  scripts and macros. That is what keeps a restart's link short and `html!`
+  expansion fast, and the first build after it recompiles every dependency
+  once. A manifest with any `[profile…]` table of its own is left as written,
+  and so is a project inside another workspace, where cargo reads profiles
+  from the workspace root alone.
 - `upgrade` never regenerates `Cargo.toml` or `.env` from a template — that
   would undo your dependencies, a `--local` path dependency, or a real
   credential — but it does amend them, by the smallest edit that makes the
@@ -743,9 +907,11 @@ the render contract and output safety rules.
   scaffold recorded, so a Windows clone keeps receiving fixes.
 - `--force` takes edited files back anyway, which is how a project that
   diverged from the scaffold rejoins it. Bare, it takes the framework's own
-  files — `src/main.rs`, `build.rs`, `.cargo/config.toml`, the documents, the
-  PulsePoint assets — and leaves `.vscode/settings.json` and everything else
-  under `src/`, because that is your editor and your application, and a flag
+  files — `src/main.rs`, `src/lib.rs`, `build.rs`, `.cargo/config.toml`, the
+  documents, the PulsePoint assets — and leaves `.vscode/settings.json` and
+  everything else under `src/`. `src/lib.rs` holds `initialize_application`,
+  your startup policy: preview with `--dry-run` and re-apply your edits to
+  it afterwards. The rest of `src/` is left, because that is your editor and your application, and a flag
   that deleted a homepage for saying "update my framework files" would be a
   trap. Naming paths takes exactly those, an
   application file included: `--force src/app/page.rs`. A path that is not a

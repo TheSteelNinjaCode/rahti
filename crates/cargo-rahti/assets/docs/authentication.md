@@ -38,8 +38,9 @@ The payload is `{"user": <whatever you signed in>, "exp": <unix seconds>}`.
   Put an id and the handful of fields the UI needs in it. Never a hash, a
   token, an email verification state you rely on, or anything you would not
   show the user.
-- **Stateless.** Nothing is stored server-side, so nothing can be revoked. A
-  cookie is valid until it expires. Keep `validity` short if that matters.
+- **Stateless unless recorded.** With no session store, nothing is stored
+  server-side, so nothing can be revoked: a cookie is valid until it expires.
+  Keep `validity` short, or record sessions; see "Revocable Sessions".
 - **`HttpOnly`, `SameSite=Lax`, `Path=/`,** and `Secure` outside development.
   Unlike the CSRF cookie, nothing in the browser reads this one.
 - **Expiry is checked on the server** from the payload, not from `Max-Age`.
@@ -200,6 +201,7 @@ function.
 | `signin` | Where a signed-out visitor to a private route is sent, with `?next=`. |
 | `after_signin` | Default landing route. |
 | `after_signout` | Where signing out lands. |
+| `sessions` | A session store, which makes sessions revocable. `None` by default. |
 
 Two ways round, and the choice is the application's:
 
@@ -235,8 +237,9 @@ A trailing slash is not a different route.
 ## The guard
 
 `rahti::auth_guard` is installed by generated code as the outermost layer of
-every page group, every `route.rs` group, the rpc router, and the WebSocket
-router — inside only locale resolution, when the project configures `i18n`. It is not
+every page group, every `route.rs` group, and the rpc router — inside only
+locale resolution, when the project configures `i18n`. The WebSocket router
+carries the same guard itself. It is not
 installed over `public/`: a stylesheet needs no session, and an all-private
 application whose stylesheet redirected to the sign-in page would render that
 page unstyled.
@@ -247,7 +250,8 @@ lookup.
 
 Per request, in order:
 
-1. Decode and verify the cookie; discard it if expired.
+1. Decode and verify the cookie; discard it if expired. With a session
+   store, also discard it unless the store still holds that session.
 2. **RPC calls** (a request carrying the `X-PP-Function` header, which
    `pp.rpc` sends) on a private route with no
    session get `401` with `{"error": …}` — never a redirect, because `fetch`
@@ -260,7 +264,7 @@ Per request, in order:
    `?next=/account%3Ftab%3Dbilling`.
 5. Otherwise the handler runs, inside a task-local session scope.
 6. On the way out, whatever `sign_in` or `sign_out` asked for is written as a
-   `Set-Cookie`.
+   `Set-Cookie`, and recorded in or removed from the session store.
 
 ## Reading the session
 
@@ -272,12 +276,15 @@ rahti::auth::is_authenticated() -> bool
 rahti::auth::session()          -> Option<Session>
 rahti::auth::user::<T>()        -> Option<T>   // T: DeserializeOwned
 rahti::auth::sign_in(&value)                   // value: Serialize
+rahti::auth::sign_in_as(subject, &value)       // subject: ToString
 rahti::auth::sign_out()
+rahti::auth::revoke_sessions(subject).await -> Result<u64, SessionStoreError>
 rahti::auth::require()          -> Result<Session, Response>
 ```
 
 A `Session` is read with `user() -> &serde_json::Value`,
-`user_as::<T>() -> Option<T>`, and `expires_at() -> u64` (unix seconds).
+`user_as::<T>() -> Option<T>`, `expires_at() -> u64` (unix seconds), and
+`id() -> Option<&str>`, the id a session store holds it under.
 
 `sign_in` and `sign_out` do not write headers. They record what the guard
 should do, and the guard does it as the response leaves — so they are callable
@@ -320,8 +327,8 @@ pub async fn rename(name: String) -> rahti::Result<SessionUser> { … }
 `auth` is the only argument `#[rpc]` accepts. The check runs before the payload
 is read and answers `401` with `{"error": …}` — the shape `pp.rpc` already
 throws on, so the client needs no special case. The CSRF check runs earlier,
-at dispatch: a call without a valid token is answered `403` before
-`#[rpc(auth)]` is consulted.
+in the router's outer `rahti::csrf` layer, before the session guard: a call
+without a valid token is answered `403` before `#[rpc(auth)]` is consulted.
 
 **A route guard is not a substitute.** The guard decides who may load a page;
 an rpc is a POST anyone can send, and a session that expires while a page is
@@ -352,7 +359,9 @@ is never echoed back as it arrived:
 
 - `rahti::auth` normalizes it before redirecting to it.
 - The sign-in page checks it again before answering with it, because the
-  value it echoes is the one that reaches the browser.
+  value it echoes is the one that reaches the browser. That check is
+  application code in the sign-in page; `rahti::auth` exports no function
+  for it.
 
 A scheme, a host, a protocol-relative `//host`, a backslash, or any control
 character or whitespace (a browser drops a tab or newline from a URL, which
@@ -375,7 +384,7 @@ and completes it on the client. Two behaviours matter here:
 That last part is the piece the server cannot do. A browser never sends the
 fragment, so an SPA click on `/account#billing` reaches Rust as `/account`, and
 the guard can only write `?next=/account`. The runtime re-attaches `#billing`,
-so the URL becomes `/signin?next=/account%23billing` and the visitor lands back
+so the URL becomes `/signin?next=%2Faccount%23billing` and the visitor lands back
 on the exact place they were headed.
 
 The two halves are complementary — the runtime never *creates* `?next=`, it only
@@ -412,6 +421,109 @@ Application-owned, in `src/auth.rs`. What a sound implementation looks like:
 - A wire type (a `SessionUser`) with no field for the hash, so what may leave the
   server is answered by a type rather than by care.
 
+## Revocable Sessions
+
+A signed cookie proves a session was issued. It cannot say the session is
+still wanted, so a copy taken before sign-out keeps working until it expires.
+Recording sessions closes that. In a project with a database:
+
+```bash
+cargo rahti generate session-store
+```
+
+This writes three application-owned files, declares `pub mod session_store;`
+in `src/lib.rs`, and adds the store to the `AuthSettings` in `src/auth.rs`
+when that file ends its literal with `..AuthSettings::from_env()`:
+
+| File | Purpose |
+| --- | --- |
+| `src/session_store.rs` | `SeaSessionStore`, the adapter |
+| `src/models/session.rs` | the `session` table's entity |
+| `src/migrations/m…_000003_create_session.rs` | the migration that creates it |
+
+The generator refuses a project with no `db` object in `rahti.config.json`
+and overwrites nothing. Apply the migration, and make sure the policy carries
+the store:
+
+```rust
+AuthSettings {
+    sessions: Some(std::sync::Arc::new(crate::session_store::SeaSessionStore)),
+    ..AuthSettings::from_env()
+}
+```
+
+Sign in with the account's stable id as the subject, so the account's
+sessions can be found again:
+
+```rust
+rahti::auth::sign_in_as(account.id, &account);
+```
+
+What a store changes:
+
+- **A session is a row.** The cookie carries a random session id beside the
+  payload: `{"user": …, "exp": …, "sid": "…"}`. The row holds the id, the
+  subject, and the expiry, never the payload.
+- **Every request with a session cookie costs one lookup.** The guard asks
+  the store whether that id is still held. A request with no cookie costs
+  nothing.
+- **Signing out ends the session everywhere.** `sign_out` deletes the row, so
+  a copy of the cookie is refused on its next request.
+- **An account can be signed out of every device.**
+  `rahti::auth::revoke_sessions(account.id.to_string()).await` deletes every
+  session started with `sign_in_as` for that subject and returns how many.
+  Call it after a password change, and when an account is disabled. It
+  includes the caller's own session; also call `sign_out()` to clear that
+  cookie in the same response. Without a store it returns an error rather
+  than a count of zero.
+- **Signing in again replaces the session.** A handler that calls `sign_in_as`
+  for a visitor who already has a session, to re-sign a changed payload, gets
+  a new id, and the old one is deleted.
+- **A store that cannot answer means signed out.** A failed lookup is logged
+  under the `auth` target and the request is treated as anonymous. A sign-in
+  whose row cannot be written sets no cookie. A database outage therefore
+  signs visitors out; it never lets an unverifiable cookie through.
+- **A cookie with no session id is refused.** A cookie signed while no store
+  was installed carries none, so it is refused once a store is installed.
+- **A sliding session keeps its id.** The refresh moves the row's expiry.
+- **Expired rows are deleted** at most once an hour per process, on a sign-in.
+
+`sign_in`, with no subject, still records the session and `sign_out` still
+revokes it; only `revoke_sessions` cannot find it.
+
+A WebSocket conversation is checked once, at its handshake. Revoking a
+session does not close a socket that is already open.
+
+Add a test that holds the adapter to the contract:
+
+```rust
+#[tokio::test]
+async fn the_session_store_keeps_the_contract() {
+    setup().await;
+    rahti::auth::conformance(&crate::session_store::SeaSessionStore).await;
+}
+```
+
+`rahti::auth::SessionStore` is a small trait, and `sessions` takes any
+implementation that is `Debug + Send + Sync + 'static`. Each method returns a
+`SessionStoreFuture`, a boxed future of `Result<T, SessionStoreError>`, and
+every time is Unix seconds:
+
+| Method | Does |
+| --- | --- |
+| `insert(SessionRecord)` | records a session that was just started |
+| `is_live(id, now) -> bool` | whether `id` is recorded and `now` is before its expiry |
+| `extend(id, expires)` | moves a recorded session's expiry; an unrecorded id stays unrecorded |
+| `revoke(id)` | forgets one session |
+| `revoke_subject(subject) -> u64` | forgets every session of that subject, returning how many |
+| `purge(now) -> u64` | deletes sessions whose expiry is at or before `now`, returning how many |
+
+A `SessionRecord` is `{ id: String, subject: Option<String>, expires: u64,
+created: u64 }`. Build a failure with `SessionStoreError::new(message)`; the
+message enters diagnostics, so it never carries a session id or a connection
+string. `MemorySessionStore::new()` is the reference implementation and a
+test double; it forgets everything when the process ends.
+
 ## Testing
 
 Inside `setup()` in `src/tests/support.rs`, install the same policy
@@ -435,6 +547,4 @@ way a browser would. An rpc sent without the CSRF cookie and its matching
   a call has a session. Anything finer is a named ability or resource policy
   the application defines through `rahti::authorization`; see
   `authorization.md`.
-- **Server-side revocation.** The session is stateless. Sign-out clears the
-  cookie; it does not invalidate one already copied elsewhere.
 - **Remember-me, refresh tokens, device lists, MFA.**

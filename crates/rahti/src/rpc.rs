@@ -153,9 +153,11 @@ impl RpcCall {
     /// box is a line generated code would have to carry for every argument.
     #[allow(clippy::result_large_err)]
     pub fn arg<T: DeserializeOwned>(&self, name: &str) -> Result<T, Response> {
-        let value = self.args.get(name).cloned().unwrap_or(Value::Null);
+        // Read in place: the payload was parsed once, and an argument that
+        // is a long list should not be copied to be looked at.
+        let value = self.args.get(name).unwrap_or(&Value::Null);
 
-        if let Ok(value) = serde_json::from_value::<T>(value.clone()) {
+        if let Ok(value) = T::deserialize(value) {
             return Ok(value);
         }
 
@@ -165,7 +167,7 @@ impl RpcCall {
         // the value as it stands does not fit — a `String` parameter still
         // gets the characters the browser sent, and a `serde_json::Value`
         // parameter gets the string, since a string already is one.
-        if let Value::String(raw) = &value
+        if let Value::String(raw) = value
             && let Ok(value) = serde_json::from_str::<T>(raw)
         {
             return Ok(value);

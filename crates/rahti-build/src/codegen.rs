@@ -577,7 +577,7 @@ pub fn routes_rs(
         // one name would have whichever the linker placed first answer for
         // both, so the whole set is checked once, here, where everything that
         // will ever be linked in is present.
-        out.push_str("    ::rahti::check_rpc_names();\n\n");
+        out.push_str("    ::rahti::check_rpc_names(PAGE_RPCS);\n\n");
     }
 
     // Rendered once and held, then written into every root document: a
@@ -595,6 +595,11 @@ pub fn routes_rs(
         }
         out.push_str("    ]);\n\n");
     }
+
+    // The version `rahti::asset` writes into a URL, hashed once from the
+    // public directory and the client registry, and the entry script's
+    // imports for every document to name as module preloads.
+    out.push_str("    ::rahti::install_assets(&::rahti::public_dir(PUBLIC_DIR));\n\n");
 
     // One immutable snapshot supplies the probes and the outer lifecycle
     // middleware, so configuration cannot differ between them.
@@ -864,6 +869,10 @@ pub fn routes_rs(
     // templates compiled. The browser runtime runs nothing else.
     out.push_str("        .merge(::rahti::client::routes())\n");
 
+    // Public files and the registry again, under the version prefix
+    // `rahti::asset` writes, where a browser may keep them for a year.
+    out.push_str("        .merge(::rahti::asset_routes(::rahti::public_dir(PUBLIC_DIR)))\n");
+
     // Empty outside dev mode, so this costs a release build nothing.
     out.push_str("        .merge(::rahti::dev_routes(::rahti::public_dir(PUBLIC_DIR)))\n");
 
@@ -895,6 +904,11 @@ pub fn routes_rs(
          ::rahti::rate_limit_state(::rahti::public_dir(PUBLIC_DIR)),\n            \
          ::rahti::rate_limit,\n        ))\n",
     );
+
+    // Brotli or gzip, by `Accept-Encoding`, over pages, rpc answers, the
+    // client registry and public files alike. Outside the page cache, which
+    // stores a document uncompressed and refuses one that is already encoded.
+    out.push_str("        .layer(::rahti::compression())\n");
 
     // Every response, including probes, needs the same browser security policy.
     out.push_str("        .layer(axum::middleware::from_fn(::rahti::security_headers))\n");

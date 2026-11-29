@@ -8,6 +8,43 @@ const MANIFEST: &str = "[package]\nname = \"demo\"\nedition = \"2024\"\n\n\
                         [dependencies]\naxum = \"0.8.9\"\nrahti = \"0.1\"\n\n\
                         [build-dependencies]\nrahti-build = \"0.1\"\n";
 
+// ------------------------------------------------------------------- profile
+
+/// A manifest that says nothing about profiles gains the scaffold's, which is
+/// what makes its development builds link quickly and its macros run fast.
+#[test]
+fn a_manifest_without_a_profile_gains_the_development_one() {
+    let out = with_dev_profile(MANIFEST).expect("an amended manifest");
+
+    assert!(out.starts_with(MANIFEST.trim_end()), "{out}");
+    assert!(out.contains("\n\n# A development build"), "{out}");
+    assert!(
+        out.contains("[profile.dev]\ndebug = \"line-tables-only\""),
+        "{out}"
+    );
+    assert!(
+        out.contains("[profile.dev.build-override]\nopt-level = 3\n"),
+        "{out}"
+    );
+    assert_eq!(with_dev_profile(&out), None, "a second run adds nothing");
+}
+
+/// A profile the author wrote is theirs, whichever profile it is: a second
+/// `[profile.dev]` would be a manifest cargo refuses.
+#[test]
+fn a_manifest_with_any_profile_is_left_alone() {
+    for theirs in [
+        "[profile.dev]\nopt-level = 1\n",
+        "[profile.dev.package.\"*\"]\nopt-level = 2\n",
+        "[profile.release]\nlto = true\n",
+        "[profile]\ndev = { opt-level = 1 }\n",
+        "profile.dev.opt-level = 1\n",
+    ] {
+        let manifest = format!("{MANIFEST}\n{theirs}");
+        assert_eq!(with_dev_profile(&manifest), None, "{theirs}");
+    }
+}
+
 // ------------------------------------------------------------------ versions
 
 /// A pin left behind is the failure that hides best: the project compiles,
