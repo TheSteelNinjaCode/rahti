@@ -125,6 +125,7 @@ pub fn project_files(
         (".cargo/config.toml".into(), t::CARGO_CONFIG.into()),
         (".vscode/settings.json".into(), t::VSCODE_SETTINGS.into()),
         (".gitignore".into(), t::gitignore(db.is_some()).into_bytes()),
+        ("README.md".into(), t::readme_md(name, db).into_bytes()),
         ("src/lib.rs".into(), t::lib_rs(db.is_some()).into_bytes()),
         ("src/main.rs".into(), t::main_rs(name).into_bytes()),
         // Born passing: one collector, a shared harness, and focused page and
@@ -524,6 +525,7 @@ fn report(name: &str, tailwind: bool, db: Option<Backend>, ws: bool, mcp: bool) 
     // about listening rather than a destination. This is the same name
     // `local_url` prints once the server is up.
     println!("  Then open http://localhost:3000 and edit src/app/page.rs.\n");
+    println!("  README.md has the project's startup and test instructions.\n");
     println!("  `cargo dev` runs the same server but rebuilds and restarts it on");
     println!("  every edit, and the open tab reloads itself. It needs cargo-watch");
     println!("  installed once: `cargo install cargo-watch`.\n");

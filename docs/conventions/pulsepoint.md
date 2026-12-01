@@ -1023,6 +1023,10 @@ reported on the Rust file, line and column. Every error is listed in one
 run. The check is strict: a value's type is inferred wherever it can be, and
 a function's parameters, which nothing can infer, are declared.
 
+The Rust build generates the RPC contracts. If `cargo rahti status` checks
+scripts before the first build, narrow an RPC result before passing it to
+typed state. The starter page checks that the greeting is a string.
+
 ```rust
 html! {
     <section>

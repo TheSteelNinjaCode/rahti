@@ -1179,6 +1179,36 @@ pub fn layout(children: Html) -> Html {{
     )
 }
 
+/// The project name, local startup instructions, and development commands.
+pub fn readme_md(name: &str, db: Option<Backend>) -> String {
+    let database = match db {
+        None => "",
+        Some(Backend::Sqlite) => {
+            "The generated `.env` configures a local SQLite database. See the \
+             [database guide](docs/conventions/database.md) for setup and migrations.\n\n"
+        }
+        Some(_) => {
+            "Set `DATABASE_URL` in `.env` to your database connection string before starting. \
+             See the [database guide](docs/conventions/database.md) for setup and migrations.\n\n"
+        }
+    };
+
+    format!(
+        "# {name}\n\n\
+         A Rust web application built with Rahti.\n\n\
+         ## Run locally\n\n\
+         {database}\
+         ```sh\n\
+         cargo run\n\
+         ```\n\n\
+         Open [localhost:3000](http://localhost:3000). Edit `src/app/page.rs` to change the home page.\n\n\
+         ## Develop\n\n\
+         - Run `cargo test` to check the application's routes and RPCs.\n\
+         - Run `cargo rahti status` to check browser scripts and report server status. The script checker uses TypeScript's `tsc`.\n\
+         - Use [AGENTS.md](AGENTS.md) and the [Rahti conventions](docs/conventions/) to find project and framework guidance.\n"
+    )
+}
+
 /// The one page a new project has, in the classes its engine can style.
 pub fn page_rs(name: &str, tailwind: bool) -> String {
     let (section, heading, lede, button) = if tailwind {
@@ -1211,7 +1241,10 @@ pub async fn page() -> Html {{
                 const [message, setMessage] = pp.state("");
 
                 async function greet() {{
-                    setMessage(await pp.rpc("hello", {{}}));
+                    const greeting = await pp.rpc("hello", {{}});
+                    if (typeof greeting === "string") {{
+                        setMessage(greeting);
+                    }}
                 }}
             "##</script>
         </section>

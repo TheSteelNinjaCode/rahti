@@ -737,8 +737,11 @@ fn a_database_changes_only_what_it_must() {
     let a = scaffold_with(&without, true, None);
     let b = scaffold_with(&with, true, Some(Backend::Sqlite));
 
+    assert!(with.read("README.md").contains("local SQLite database"));
+
     // The guide is one of them: a database project's `AGENTS.md` carries the
-    // database rules and the `database.md` table row.
+    // database rules and the `database.md` table row. The README describes
+    // the database setup.
     //
     // `src/lib.rs` rather than `src/main.rs`, because that is where startup
     // is: the binary only knows an address, and an address does not change
@@ -753,6 +756,7 @@ fn a_database_changes_only_what_it_must() {
         "src/tests/mod.rs",
         "src/tests/support.rs",
         ".gitignore",
+        "README.md",
         "AGENTS.md",
     ];
     for path in a.keys().filter(|p| b.contains_key(*p)) {
@@ -880,6 +884,12 @@ fn every_project_carries_its_own_documentation() {
     let tree = Tree::new("docs");
     let ledger = scaffold(&tree, false);
 
+    assert!(ledger.contains_key("README.md"));
+    let readme = tree.read("README.md");
+    assert!(readme.starts_with("# demo\n"));
+    assert!(readme.contains("cargo run"));
+    assert!(readme.contains("cargo test"));
+    assert!(!readme.contains("docs/conventions/database.md"));
     assert!(ledger.contains_key("AGENTS.md"));
     assert!(ledger.contains_key("CLAUDE.md"));
     assert_eq!(tree.read("CLAUDE.md"), "@AGENTS.md\n");
@@ -889,6 +899,19 @@ fn every_project_carries_its_own_documentation() {
         assert!(ledger.contains_key(&path), "{path} is not in the ledger");
         assert!(tree.0.join(&path).is_file(), "{path} was not written");
     }
+}
+
+#[test]
+fn the_home_page_passes_the_script_check_before_the_first_rust_build() {
+    let tree = Tree::new("starter-script");
+    scaffold(&tree, false);
+    if rahti_build::script_check::find_tsc(&tree.0).is_none() {
+        return;
+    }
+
+    let report = rahti_build::script_check::run(&tree.0);
+    assert_eq!(report["templateScripts"], 1, "{report}");
+    assert_eq!(report["status"], "passed", "{report}");
 }
 
 /// The guide must only ever name documents the project actually has: a table

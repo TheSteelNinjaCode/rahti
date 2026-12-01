@@ -850,9 +850,9 @@ the render contract and output safety rules.
   place. What a clone has to supply is the environment reference at
   <https://rahti.tsnc.tech/docs/environment>; the variables
   themselves are covered in `authentication.md` and `database.md`.
-- Every project is written with its own documentation: `AGENTS.md` — the
-  project guide `CLAUDE.md` points at — and the convention documents under
-  `docs/conventions/`, with `database.md` and `websockets.md` only where the
+- Every project includes a `README.md` with startup and test instructions,
+  an `AGENTS.md` project guide that `CLAUDE.md` points at, and convention
+  documents under `docs/conventions/`, with `database.md` and `websockets.md` only where the
   feature was chosen. They are ledgered scaffold files, so `upgrade`
   refreshes unedited copies as the framework evolves and leaves edited ones
   alone.
@@ -908,7 +908,8 @@ the render contract and output safety rules.
 - `--force` takes edited files back anyway, which is how a project that
   diverged from the scaffold rejoins it. Bare, it takes the framework's own
   files — `src/main.rs`, `src/lib.rs`, `build.rs`, `.cargo/config.toml`, the
-  documents, the PulsePoint assets — and leaves `.vscode/settings.json` and
+  convention documents, the PulsePoint assets — and leaves an edited
+  `README.md`, `.vscode/settings.json`, and
   everything else under `src/`. `src/lib.rs` holds `initialize_application`,
   your startup policy: preview with `--dry-run` and re-apply your edits to
   it afterwards. The rest of `src/` is left, because that is your editor and your application, and a flag

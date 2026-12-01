@@ -69,15 +69,14 @@ const NEVER_REWRITTEN: [&str; 1] = ["Cargo.toml"];
 /// a project whose `initialize_application` is missing or old cannot be
 /// packaged, and `cargo rahti native doctor` sends people here to fix it.
 ///
-/// `.vscode/settings.json` is the author's too: it is written once, so that
-/// rust-analyzer does not hold cargo's build files, and from then on it is
-/// where somebody keeps their editor.
+/// The README and `.vscode/settings.json` hold the author's project
+/// documentation and editor preferences.
 ///
 /// Taking an application file back is still possible, but it has to be asked
 /// for by name: `--force src/app/page.rs` is a sentence somebody meant to
 /// write, and a bare `--force` that quietly deleted a homepage is not.
 fn authored(path: &str) -> bool {
-    path == ".vscode/settings.json"
+    matches!(path, "README.md" | ".vscode/settings.json")
         || (path.starts_with("src/") && !matches!(path, "src/main.rs" | "src/lib.rs"))
 }
 

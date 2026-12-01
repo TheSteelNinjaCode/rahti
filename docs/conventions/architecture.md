@@ -352,8 +352,9 @@ against it from the file the tag is written in.
 - `cargo rahti build --static` runs the application binary in export mode,
   writing fixed pages and declared dynamic paths to `dist/` (or `--out`) and
   copying public assets without binding a listener.
-- Every scaffolded project carries its own documentation: `AGENTS.md`,
-  `CLAUDE.md`, and the applicable convention documents under
+- Every scaffolded project carries its own documentation, including a
+  `README.md` with startup and test instructions, `AGENTS.md`, `CLAUDE.md`,
+  and the applicable convention documents under
   `docs/conventions/`. The documents are embedded from copies in
   `crates/cargo-rahti/assets/docs/`, which a test holds byte-identical to
   the canonical set here.
