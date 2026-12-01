@@ -48,6 +48,17 @@ fn ignores_comments_and_blank_lines() {
     assert_eq!(parsed(contents), [("A".into(), "1".into())]);
 }
 
+/// A byte-order mark is not part of the first line, whether that line is a
+/// comment or a pair.
+#[test]
+fn ignores_a_byte_order_mark() {
+    assert_eq!(parsed("\u{feff}A=1"), [("A".into(), "1".into())]);
+    assert_eq!(
+        parsed("\u{feff}# === a heading ===\nA=1"),
+        [("A".into(), "1".into())]
+    );
+}
+
 #[test]
 fn accepts_an_export_prefix() {
     assert_eq!(parsed("export A=1"), [("A".into(), "1".into())]);

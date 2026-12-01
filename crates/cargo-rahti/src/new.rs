@@ -30,7 +30,7 @@ mod tests;
 pub type Ledger = BTreeMap<String, String>;
 
 pub fn run(args: &[&str]) -> Result<(), String> {
-    let options = Options::parse(args)?;
+    let mut options = Options::parse(args)?;
 
     let root = PathBuf::from(&options.name);
     if root.exists() {
@@ -61,12 +61,16 @@ pub fn run(args: &[&str]) -> Result<(), String> {
     // in Cargo.toml, but the scaffold should not make anyone learn which.
     let ws = options.ws || confirm("Use WebSockets?");
     let mcp = options.mcp || confirm("Use MCP developer tooling?");
+    options.a2a = options.a2a || confirm("Enable A2A for this project?");
 
     let mut ledger = Ledger::new();
     write_project(&root, &options, tailwind, db, ws, mcp, &mut ledger)?;
-    write_config(&root, tailwind, db, ws, mcp, &ledger)?;
+    write_config(&root, tailwind, db, ws, mcp, options.a2a, &ledger)?;
 
     report(&options.name, tailwind, db, ws, mcp);
+    if options.a2a {
+        t::report_a2a_setup();
+    }
     Ok(())
 }
 
@@ -95,6 +99,7 @@ pub fn project_files(
     db: Option<Backend>,
     ws: bool,
     mcp: bool,
+    a2a: bool,
     local: Option<&str>,
 ) -> Vec<(String, Vec<u8>)> {
     let rahti = match local {
@@ -119,7 +124,7 @@ pub fn project_files(
     let mut files: Vec<(String, Vec<u8>)> = vec![
         (
             "Cargo.toml".into(),
-            t::cargo_toml(name, &rahti, db, ws, mcp).into_bytes(),
+            t::cargo_toml(name, &rahti, db, ws, mcp, a2a).into_bytes(),
         ),
         ("build.rs".into(), t::BUILD_RS.into()),
         (".cargo/config.toml".into(), t::CARGO_CONFIG.into()),
@@ -174,7 +179,7 @@ pub fn project_files(
         // agent nothing to read — and the guide is for people just as much.
         (
             "AGENTS.md".into(),
-            t::agents_md(name, db.is_some(), ws).into_bytes(),
+            t::agents_md(name, db.is_some(), ws, a2a).into_bytes(),
         ),
         ("CLAUDE.md".into(), t::CLAUDE_MD.into()),
     ];
@@ -193,6 +198,11 @@ pub fn project_files(
     if mcp {
         files.push((".mcp.json".into(), t::MCP_CONFIG.into()));
         files.push(("public/llms.txt".into(), t::llms_txt(name).into_bytes()));
+    }
+
+    if a2a {
+        files.push(("src/a2a_agent.rs".into(), t::A2A_AGENT.into()));
+        files.push(("docs/conventions/a2a.md".into(), t::DOC_A2A.into()));
     }
 
     if tailwind {
@@ -256,6 +266,7 @@ fn write_project(
         db,
         ws,
         mcp,
+        options.a2a,
         options.local.as_deref(),
     ) {
         binary(root, &path, &contents, ledger)?;
@@ -270,7 +281,10 @@ fn write_project(
     // a database setting, and a project whose `.env` only appeared when you
     // chose SQLite would be a trap.
     let values = t::EnvValues::generate();
-    untracked.push((".env".to_string(), t::env(db, mcp, &values).into_bytes()));
+    untracked.push((
+        ".env".to_string(),
+        t::env(db, mcp, options.a2a, &values).into_bytes(),
+    ));
 
     for (path, contents) in untracked {
         let mut throwaway = Ledger::new();
@@ -292,6 +306,7 @@ pub fn write_config(
     db: Option<Backend>,
     ws: bool,
     mcp: bool,
+    a2a: bool,
     ledger: &Ledger,
 ) -> Result<(), String> {
     let engine = if tailwind { "tailwind" } else { "plain" };
@@ -327,6 +342,10 @@ pub fn write_config(
     }
     if mcp {
         out.push_str("  \"mcp\": true,\n\n");
+    }
+
+    if a2a {
+        out.push_str("  \"a2a\": true,\n\n");
     }
 
     out.push_str("  \"css\": {\n");
@@ -408,6 +427,7 @@ struct Options {
     ws: bool,
     /// `--mcp` was given: enable local stdio and optional public HTTP MCP.
     mcp: bool,
+    a2a: bool,
     /// A Rahti checkout to depend on by path, for framework development.
     local: Option<String>,
 }
@@ -419,6 +439,7 @@ impl Options {
         let mut db: Option<Backend> = None;
         let mut ws = false;
         let mut mcp = false;
+        let mut a2a = false;
         let mut local: Option<String> = None;
 
         let mut rest = args.iter();
@@ -427,6 +448,7 @@ impl Options {
                 "--tailwind" => tailwind = true,
                 "--ws" => ws = true,
                 "--mcp" => mcp = true,
+                "--a2a" => a2a = true,
                 // A bare `--db` is SQLite: it is the backend that needs no
                 // server running, so it is the one worth having as the short
                 // form.
@@ -464,6 +486,7 @@ impl Options {
             db,
             ws,
             mcp,
+            a2a,
             local,
         })
     }

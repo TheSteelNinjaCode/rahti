@@ -88,7 +88,7 @@ Create and maintain Rahti projects.
 USAGE:
     cargo rahti new <name> [options]
     cargo rahti build --static [--out <directory>]
-    cargo rahti upgrade [--dry-run] [--force [path...]] [--db [backend]] [--ws] [--mcp]
+    cargo rahti upgrade [--dry-run] [--force [path...]] [--db [backend]] [--ws] [--mcp] [--a2a]
     cargo rahti native <command> [options]
     cargo rahti fmt [--check] [path...]
     cargo rahti restart [--timeout <seconds>]
@@ -112,6 +112,7 @@ NEW:
                        `#[socket]` attribute.
     --mcp              Add Rahti's MCP developer tooling configuration.
                        Requires `cargo install rahti-mcp` once per machine.
+    --a2a              Add an inbound Agent2Agent starter.
     --local <path>     Depend on a Rahti checkout by path rather than by
                        version. For working on the framework itself.
 
@@ -182,6 +183,7 @@ UPGRADE:
                        all.
     --mcp              Add MCP tooling to a project without it, including
                        the recorded .mcp.json client configuration.
+    --a2a              Add an inbound Agent2Agent starter to the project.
 
     Rewrites the scaffolded files you have not edited, and leaves the ones
     you have. Which is which is decided by the hashes in rahti.config.json,

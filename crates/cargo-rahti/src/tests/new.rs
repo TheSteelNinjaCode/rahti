@@ -50,12 +50,13 @@ fn scaffold_features(
         db,
         ws,
         mcp,
+        a2a: false,
         local: None,
     };
     let mut ledger = Ledger::new();
     write_project(&tree.0, &options, tailwind, db, ws, mcp, &mut ledger)
         .expect("a written project");
-    write_config(&tree.0, tailwind, db, ws, mcp, &ledger).expect("a written config");
+    write_config(&tree.0, tailwind, db, ws, mcp, options.a2a, &ledger).expect("a written config");
     ledger
 }
 
@@ -213,14 +214,16 @@ fn an_mcp_project_gets_a_recorded_client_configuration() {
             .contains("/.well-known/mcp.json")
     );
     let env = tree.read(".env");
-    assert!(env.contains("RAHTI_MCP_AUTH_TOKEN="), "{env}");
-    assert!(env.contains("RAHTI_MCP_ALLOWED_HOSTS="), "{env}");
-    assert!(env.contains("RAHTI_MCP_ALLOWED_ORIGINS="), "{env}");
+    assert!(env.contains("\nRAHTI_MCP_TOKEN="), "{env}");
+    assert!(env.contains("# RAHTI_MCP_ALLOWED_ORIGINS="), "{env}");
+    // The host the endpoint answers to is APP_URL's, stated once.
+    assert!(!env.contains("ALLOWED_HOSTS"), "{env}");
+    assert_eq!(env.matches("APP_URL=").count(), 1, "{env}");
 }
 
 #[test]
 fn mcp_and_websockets_share_the_rahti_feature_list() {
-    let manifest = t::cargo_toml("demo", "\"0.0.7\"", None, true, true);
+    let manifest = t::cargo_toml("demo", "\"0.0.7\"", None, true, true, false);
     assert!(
         manifest.contains("features = [\"mcp\", \"ws\"]")
             || manifest.contains("features = [\"ws\", \"mcp\"]"),
@@ -690,6 +693,7 @@ fn the_env_file_lists_every_optional_application_override() {
     let env = tree.read(".env");
 
     for key in [
+        "APP_URL",
         "HOST",
         "PORT",
         "RAHTI_PUBLIC_DIR",
@@ -942,7 +946,7 @@ fn the_guide_names_only_documents_the_project_has() {
 /// scraping a terminal, so the guide has to name where those reports are.
 #[test]
 fn the_guide_teaches_the_native_agent_surface() {
-    let guide = t::agents_md("example", false, false);
+    let guide = t::agents_md("example", false, false, false);
     for surface in [
         "cargo rahti native doctor --json",
         "cargo rahti native icon <image>",
@@ -964,6 +968,7 @@ fn shipped_docs_match_the_canonical_conventions() {
     let mut shipped: Vec<(&str, &str)> = t::CORE_DOCS.to_vec();
     shipped.push(("database.md", t::DOC_DATABASE));
     shipped.push(("websockets.md", t::DOC_WEBSOCKETS));
+    shipped.push(("a2a.md", t::DOC_A2A));
 
     for (doc, embedded) in shipped {
         let original = fs::read_to_string(canonical.join(doc))
@@ -989,7 +994,7 @@ fn ws_is_off_unless_asked_for() {
 /// dependency takes — a published version, or a `--local` path.
 #[test]
 fn ws_puts_the_feature_on_the_rahti_dependency() {
-    let with = t::cargo_toml("demo", "\"0.0.7\"", None, true, false);
+    let with = t::cargo_toml("demo", "\"0.0.7\"", None, true, false, false);
     assert!(
         with.contains("rahti = { version = \"0.0.7\", features = [\"ws\"] }"),
         "{with}"
@@ -1000,6 +1005,7 @@ fn ws_puts_the_feature_on_the_rahti_dependency() {
         "{ path = \"/checkout/crates/rahti\" }",
         None,
         true,
+        false,
         false,
     );
     assert!(
@@ -1012,7 +1018,7 @@ fn ws_puts_the_feature_on_the_rahti_dependency() {
         "{local}"
     );
 
-    let without = t::cargo_toml("demo", "\"0.0.7\"", None, false, false);
+    let without = t::cargo_toml("demo", "\"0.0.7\"", None, false, false, false);
     assert!(without.contains("rahti = \"0.0.7\""), "{without}");
     assert!(!without.contains("ws"), "{without}");
 }
@@ -1043,4 +1049,53 @@ fn the_database_template_names_where_it_is_connected() {
     );
     assert!(db.contains("not called by `connect_if_configured`"), "{db}");
     assert!(!db.contains("`main`"), "{db}");
+}
+
+#[test]
+fn a2a_and_mcp_are_independent_scaffold_choices() {
+    let bare = Options::parse(&["demo"]).unwrap();
+    assert!(!bare.a2a);
+    assert!(!bare.mcp);
+    let a2a = Options::parse(&["demo", "--a2a"]).unwrap();
+    assert!(a2a.a2a);
+    assert!(!a2a.mcp);
+    let both = Options::parse(&["demo", "--a2a", "--mcp"]).unwrap();
+    assert!(both.a2a && both.mcp);
+
+    let tree = Tree::new("a2a");
+    let mut ledger = Ledger::new();
+    write_project(&tree.0, &a2a, false, None, false, false, &mut ledger).unwrap();
+    write_config(&tree.0, false, None, false, false, true, &ledger).unwrap();
+    assert!(ledger.contains_key("src/a2a_agent.rs"));
+    assert!(ledger.contains_key("docs/conventions/a2a.md"));
+    assert!(!ledger.contains_key(".mcp.json"));
+    assert!(tree.read("Cargo.toml").contains("features = [\"a2a\"]"));
+    let config: serde_json::Value = serde_json::from_str(&tree.read("rahti.config.json")).unwrap();
+    assert_eq!(config["a2a"], true);
+    assert!(config.get("mcp").is_none());
+
+    assert!(!ledger.contains_key(".env"));
+    let env = tree.read(".env");
+    let token = env
+        .lines()
+        .find_map(|line| line.strip_prefix("RAHTI_A2A_TOKEN="))
+        .expect("the generated A2A bearer token")
+        .trim_matches('"');
+    assert_eq!(token.len(), 64);
+    assert!(token.bytes().all(|b| b.is_ascii_hexdigit()));
+    // The origin the card advertises is the application's, stated once.
+    assert!(!env.contains("RAHTI_A2A_ORIGIN"), "{env}");
+    assert_eq!(env.matches("# APP_URL=").count(), 1, "{env}");
+    assert!(env.contains("# RAHTI_A2A_CALLERS="));
+
+    // The guide names the A2A document and file only in a project that has
+    // them.
+    let guide = tree.read("AGENTS.md");
+    assert!(guide.contains("docs/conventions/a2a.md"));
+    assert!(guide.contains("src/a2a_agent.rs"));
+    assert!(!t::agents_md("example", false, false, false).contains("a2a"));
+
+    let disabled = Tree::new("a2a-disabled");
+    scaffold(&disabled, false);
+    assert!(!disabled.read(".env").contains("RAHTI_A2A_TOKEN="));
 }

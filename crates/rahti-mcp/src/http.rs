@@ -3,7 +3,7 @@ use std::{env, sync::Arc};
 use axum::{
     Json, Router,
     extract::Request,
-    http::{HeaderValue, Method, StatusCode, header},
+    http::{HeaderValue, Method, StatusCode, Uri, header},
     middleware::{self, Next},
     response::{IntoResponse, Redirect, Response},
     routing::{any, get},
@@ -16,8 +16,12 @@ use subtle::ConstantTimeEq;
 
 use crate::{Project, RahtiMcp};
 
-pub const AUTH_TOKEN_ENV: &str = "RAHTI_MCP_AUTH_TOKEN";
-pub const ALLOWED_HOSTS_ENV: &str = "RAHTI_MCP_ALLOWED_HOSTS";
+/// The bearer credential the endpoint accepts.
+pub const TOKEN_ENV: &str = "RAHTI_MCP_TOKEN";
+/// The application's public origin, as `rahti` reads it: the host the
+/// endpoint answers to, and the one browser origin it admits by default.
+pub const APP_URL_ENV: &str = "APP_URL";
+/// Full origins admitted for browser-based clients, in place of `APP_URL`.
 pub const ALLOWED_ORIGINS_ENV: &str = "RAHTI_MCP_ALLOWED_ORIGINS";
 /// The flag that overrides profile-based development mode, as `rahti` reads it.
 const DEV_ENV: &str = "RAHTI_DEV";
@@ -31,10 +35,17 @@ pub fn routes() -> Router {
             .map_err(std::io::Error::other)
     };
     let mut config = StreamableHttpServerConfig::default();
-    if let Some(hosts) = csv_env(ALLOWED_HOSTS_ENV) {
+    let app_url = env::var(APP_URL_ENV).ok();
+    let development = development_mode(env::var(DEV_ENV).ok().as_deref(), cfg!(debug_assertions));
+    let (hosts, origins) = allowed(
+        app_url.as_deref(),
+        csv_env(ALLOWED_ORIGINS_ENV),
+        development,
+    );
+    if let Some(hosts) = hosts {
         config = config.with_allowed_hosts(hosts);
     }
-    if let Some(origins) = csv_env(ALLOWED_ORIGINS_ENV) {
+    if let Some(origins) = origins {
         config = config.with_allowed_origins(origins);
     }
     let service: StreamableHttpService<RahtiMcp, LocalSessionManager> =
@@ -60,7 +71,7 @@ async fn discovery() -> Json<serde_json::Value> {
         "name": "rahti",
         "transport": "streamable-http",
         "endpoint": "/mcp/",
-        "authentication": { "type": "bearer", "environment": AUTH_TOKEN_ENV },
+        "authentication": { "type": "bearer", "environment": TOKEN_ENV },
         "siteInfo": "/llms.txt",
     }))
 }
@@ -69,7 +80,7 @@ async fn authorize(request: Request, next: Next) -> Response {
     if request.method() == Method::OPTIONS {
         return next.run(request).await;
     }
-    let configured = env::var(AUTH_TOKEN_ENV)
+    let configured = env::var(TOKEN_ENV)
         .ok()
         .filter(|value| !value.trim().is_empty());
     let provided = request
@@ -86,7 +97,7 @@ async fn authorize(request: Request, next: Next) -> Response {
         }
         None => (
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "error": format!("{AUTH_TOKEN_ENV} is not configured") })),
+            Json(json!({ "error": format!("{TOKEN_ENV} is not configured") })),
         )
             .into_response(),
     }
@@ -117,6 +128,40 @@ fn unauthorized() -> Response {
         HeaderValue::from_static("Bearer realm=\"Rahti MCP\""),
     );
     response
+}
+
+/// The hosts and browser origins the endpoint admits, or `None` for the MCP
+/// SDK's own default: loopback hosts, and no origin restriction.
+///
+/// The host is the one `APP_URL` names, so a deployment states its address
+/// once. Development mode keeps the loopback beside it. An `APP_URL` that is
+/// not an origin names no host, which leaves the loopback default: a
+/// misconfigured deployment refuses rather than admitting every host.
+fn allowed(
+    app_url: Option<&str>,
+    origins: Option<Vec<String>>,
+    development: bool,
+) -> (Option<Vec<String>>, Option<Vec<String>>) {
+    let origin = app_url
+        .map(|url| url.trim().trim_end_matches('/'))
+        .filter(|url| {
+            url.parse::<Uri>().is_ok_and(|uri| {
+                uri.authority().is_some()
+                    && matches!(uri.scheme_str(), Some("https" | "http"))
+                    && matches!(uri.path(), "" | "/")
+                    && uri.query().is_none()
+            })
+        });
+    let hosts = origin.and_then(|origin| {
+        let authority = origin.split_once("://")?.1;
+        let mut hosts = vec![authority.to_owned()];
+        if development {
+            hosts.extend(["localhost", "127.0.0.1", "::1"].map(str::to_owned));
+        }
+        Some(hosts)
+    });
+    let origins = origins.or_else(|| origin.map(|origin| vec![origin.to_owned()]));
+    (hosts, origins)
 }
 
 fn csv_env(name: &str) -> Option<Vec<String>> {
@@ -156,6 +201,36 @@ mod tests {
         // Anything unrecognized is off: fail closed.
         assert!(!development_mode(Some(""), true));
         assert!(!development_mode(Some("maybe"), true));
+    }
+
+    #[test]
+    fn the_application_origin_names_the_admitted_host_and_origin() {
+        let (hosts, origins) = allowed(Some("https://app.example.test/"), None, false);
+        assert_eq!(hosts.unwrap(), ["app.example.test"]);
+        assert_eq!(origins.unwrap(), ["https://app.example.test"]);
+
+        // Development keeps the loopback beside the public host.
+        let (hosts, _) = allowed(Some("https://app.example.test:8443"), None, true);
+        assert_eq!(
+            hosts.unwrap(),
+            ["app.example.test:8443", "localhost", "127.0.0.1", "::1"]
+        );
+
+        // Explicit origins replace the default; the host is still APP_URL's.
+        let explicit = vec!["https://tool.example.test".to_owned()];
+        let (hosts, origins) = allowed(Some("https://app.example.test"), Some(explicit), false);
+        assert_eq!(hosts.unwrap(), ["app.example.test"]);
+        assert_eq!(origins.unwrap(), ["https://tool.example.test"]);
+    }
+
+    #[test]
+    fn without_a_usable_origin_the_sdk_default_stands() {
+        assert_eq!(allowed(None, None, false), (None, None));
+        assert_eq!(allowed(Some("app.example.test"), None, false), (None, None));
+        assert_eq!(
+            allowed(Some("https://app.example.test/path"), None, true),
+            (None, None)
+        );
     }
 
     #[tokio::test]

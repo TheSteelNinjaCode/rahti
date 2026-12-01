@@ -230,7 +230,7 @@ not repair an unavailable database.
 ## Pipeline Position
 
 Production observability is the outermost generated layer. It sees page, API,
-RPC, static, probe, development, MCP, fallback, rate-limit, CSRF, auth, and
+RPC, static, probe, development, MCP, A2A, fallback, rate-limit, CSRF, auth, and
 application-middleware responses. Suppression policy decides which successful
 requests become lifecycle records; early 4xx/5xx responses remain observable.
 

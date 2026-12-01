@@ -43,6 +43,7 @@ application, which is the perspective every rule below serves.
 | SPA navigation, scroll, loading regions, `pp.redirect` | `docs/conventions/pulsepoint-navigation.md` |
 | Browser/backend development diagnostics and `.rahti/dev.log` | `docs/conventions/diagnostics.md` |
 | `#[rpc]`, errors, component RPCs, streams, files | `docs/conventions/rpc-and-uploads.md` |
+| Inbound Agent2Agent discovery, authentication, and application skills | `docs/conventions/a2a.md` |
 | WebSockets: `#[socket]`, `pp.socket`, the optional `ws` feature | `docs/conventions/websockets.md` |
 | Sessions, route protection, `#[rpc(auth)]` | `docs/conventions/authentication.md` |
 | Abilities, resource policies, 401/403 decisions | `docs/conventions/authorization.md` |
@@ -277,7 +278,8 @@ preserve them, and documentation or scaffold changes must teach them.
     `/mcp/`; a project without the option has none of those generated MCP
     routes or application dependencies. Local stdio through `.mcp.json`
     remains available for opted-in development. Release HTTP access must fail
-    closed when `RAHTI_MCP_AUTH_TOKEN` is absent.
+    closed when `RAHTI_MCP_TOKEN` is absent; allowed hosts come from
+    `APP_URL`.
 31. Route metadata is server-resolved request state. Static `metadata()`
     values merge root layout to nested layout to page, and `Page::new`
     provides the dynamic request-specific override. Managed SEO tags belong
@@ -404,6 +406,16 @@ preserve them, and documentation or scaffold changes must teach them.
     in production; the root layout preloads `public/js/main.js`'s static
     imports. Never write a versioned URL or a preload link by hand. See
     "Versioned asset URLs" in `docs/conventions/configuration-and-tooling.md`.
+
+49. A2A is optional end to end. `"a2a": true`, the `a2a` feature on `rahti`
+    and the application-owned `src/a2a_agent.rs` travel together; the
+    generated router declares and merges that module. `/a2a` and
+    `/.well-known/agent-card.json` are reserved while enabled and mounted only
+    when `APP_URL` (read with `rahti::app_url()`) and a credential
+    (`RAHTI_A2A_TOKEN`, `RAHTI_A2A_CALLERS`, in `.env`) are valid.
+    `message.caller` is the only verified field: authorize from it. Sessions,
+    CSRF and the request pipeline do not apply to `/a2a`; tasks are
+    process-local, so durable work is a `#[job]`. See `docs/conventions/a2a.md`.
 
 ## Repository Map
 

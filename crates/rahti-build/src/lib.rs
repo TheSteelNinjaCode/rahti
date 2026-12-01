@@ -48,6 +48,8 @@ pub struct Config {
     pub port: u16,
     /// The optional authenticated HTTP MCP endpoint.
     pub mcp: bool,
+    /// The optional inbound A2A agent.
+    pub a2a: bool,
     /// Optional server-side localization and its embedded catalogs.
     pub i18n: Option<I18n>,
     pub css: Css,
@@ -236,7 +238,7 @@ pub fn run() {
     let scan = scanner::scan(Path::new(&config.app_dir));
     let components = components::scan(Path::new(components::COMPONENTS_DIR));
 
-    check_reserved_routes(&scan.entries, config.mcp);
+    check_reserved_routes(&scan.entries, config.mcp, config.a2a);
     scanner::check_static_paths(&scan.entries, config.i18n.is_some());
 
     // Only when the project configured one. An app with no `db` object never
@@ -328,13 +330,20 @@ pub fn run() {
     );
 }
 
-fn check_reserved_routes(entries: &[scanner::Entry], mcp: bool) {
+fn check_reserved_routes(entries: &[scanner::Entry], mcp: bool, a2a: bool) {
     let mut reserved = vec![
         ("/health", "production liveness"),
         ("/ready", "production readiness"),
     ];
     if mcp {
         reserved.extend([("/mcp", "MCP"), ("/.well-known/mcp.json", "MCP discovery")]);
+    }
+
+    if a2a {
+        reserved.extend([
+            ("/a2a", "A2A"),
+            ("/.well-known/agent-card.json", "A2A discovery"),
+        ]);
     }
 
     for (url, owner) in reserved {
@@ -465,6 +474,11 @@ fn parse_config(raw: &str) -> Config {
                 .unwrap_or(true),
             Some(value) => value.as_bool().unwrap_or(false),
             None => false,
+        },
+        a2a: match value.get("a2a") {
+            Some(serde_json::Value::Bool(enabled)) => *enabled,
+            None => false,
+            Some(_) => panic!("rahti: rahti.config.json a2a must be true or false"),
         },
         i18n: i18n::parse(&value),
         css,

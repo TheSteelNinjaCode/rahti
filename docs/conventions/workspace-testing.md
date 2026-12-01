@@ -169,6 +169,14 @@ writes and ledgers `.mcp.json` and `public/llms.txt`, records and wires the
 feature, provisions HTTP protection in `.env`, and leaves all MCP pieces
 entirely absent when not selected.
 
+For A2A changes, run `cargo test -p rahti --features a2a-client a2a` first:
+those tests drive the Agent Card, named credentials, the message contract,
+tasks, streams, and each documented error through the mounted routes, and the
+client against a real loopback listener. `rahti-build` tests cover the
+generated module and merge, the reserved paths and the manifest entry; `cargo-rahti` tests cover
+the `--a2a` scaffold files, the feature wiring, the generated `.env` token,
+and the guide's A2A entries.
+
 Before completing a framework-wide change:
 
 ```text

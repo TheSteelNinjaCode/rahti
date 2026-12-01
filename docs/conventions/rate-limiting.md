@@ -15,7 +15,10 @@ than 10,000 client buckets. Defaults require no startup call.
 Pages, API routes, RPCs, redirects, missing routes, and WebSocket handshakes
 share the client's budget. So do the framework's own dynamic routes: the
 client registry at its plain path `/_rahti/client.js`, which a full page load
-requests in development mode, and the `/mcp/` endpoint when MCP is enabled.
+requests in development mode, the `/mcp/` endpoint when MCP is enabled, and
+the `/a2a` endpoint and its Agent Card when A2A is enabled. A request is
+counted before its bearer token is checked, so guessing a token spends the
+guesser's budget.
 These requests are exempt:
 
 - `OPTIONS` preflight requests;

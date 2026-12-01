@@ -225,7 +225,7 @@ fn check_is_read_only_and_generated_files_are_excluded() {
 
 #[test]
 fn scaffold_teaches_the_formatting_commands_and_preservation_rules() {
-    let guide = crate::templates::agents_md("example", false, false);
+    let guide = crate::templates::agents_md("example", false, false, false);
     for rule in [
         "cargo rahti fmt",
         "cargo rahti fmt --check",

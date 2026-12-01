@@ -149,7 +149,7 @@ pub fn with_mcp_feature(manifest: &str) -> Result<Option<String>, String> {
     with_rahti_feature(manifest, "mcp")
 }
 
-fn with_rahti_feature(manifest: &str, feature: &str) -> Result<Option<String>, String> {
+pub(crate) fn with_rahti_feature(manifest: &str, feature: &str) -> Result<Option<String>, String> {
     if manifest.lines().any(|l| l.trim() == "[dependencies.rahti]") {
         return Err("`rahti` is declared as a [dependencies.rahti] table".to_string());
     }
@@ -176,15 +176,7 @@ fn with_rahti_feature(manifest: &str, feature: &str) -> Result<Option<String>, S
         return Ok(None);
     }
 
-    let wired = format!(
-        "{key}= {}",
-        if feature == "ws" {
-            t::with_ws_feature(value)
-        } else {
-            t::with_mcp_feature(value)
-        }
-    );
-    lines[at] = wired;
+    lines[at] = format!("{key}= {}", t::with_feature(value, feature));
 
     let mut out = lines.join("\n");
     if manifest.ends_with('\n') {
@@ -351,6 +343,16 @@ pub fn with_database_url(env: &str, backend: Backend) -> Option<String> {
     let mut out = t::database_env(backend);
     out.push_str(env);
     Some(out)
+}
+
+/// Whether an active assignment already supplies the given environment key.
+pub fn has_env_key(env: &str, key: &str) -> bool {
+    env.lines().any(|line| {
+        let line = line.trim_start();
+        let line = line.strip_prefix("export ").unwrap_or(line);
+        line.split_once('=')
+            .is_some_and(|(name, _)| name.trim() == key)
+    })
 }
 
 #[cfg(test)]

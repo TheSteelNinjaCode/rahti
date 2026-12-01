@@ -82,7 +82,7 @@ fn the_liveness_route_is_always_framework_owned() {
     let tree = Tree::new("reserved-health");
     tree.layout("layout.rs").page("health/page.rs");
     let scan = scanner::scan(tree.path());
-    check_reserved_routes(&scan.entries, false);
+    check_reserved_routes(&scan.entries, false, false);
 }
 
 #[test]
@@ -90,9 +90,9 @@ fn mcp_routes_are_reserved_only_when_the_endpoint_is_enabled() {
     let tree = Tree::new("reserved-mcp");
     tree.layout("layout.rs").page("mcp/page.rs");
     let scan = scanner::scan(tree.path());
-    check_reserved_routes(&scan.entries, false);
+    check_reserved_routes(&scan.entries, false, false);
 
-    let refused = std::panic::catch_unwind(|| check_reserved_routes(&scan.entries, true));
+    let refused = std::panic::catch_unwind(|| check_reserved_routes(&scan.entries, true, false));
     assert!(refused.is_err());
 }
 
@@ -402,4 +402,22 @@ fn a_generated_file_is_formatted_again_only_when_its_source_or_the_file_changed(
     // Another generated file has a memo of its own.
     let other = tree.path().join("mod.rs").to_string_lossy().to_string();
     assert!(!FormatMemo::at(&out_dir, &other, "fn  a ( ) { }\n").still_holds());
+}
+
+#[test]
+fn a2a_reserves_its_paths_only_when_enabled() {
+    assert!(!parse_config("{}").a2a);
+    assert!(parse_config(r#"{"a2a":true}"#).a2a);
+    for (path, root) in [
+        ("a2a/page.rs", "reserved-a2a"),
+        (".well-known/agent-card.json/page.rs", "reserved-a2a-card"),
+    ] {
+        let tree = Tree::new(root);
+        tree.layout("layout.rs").page(path);
+        let scan = scanner::scan(tree.path());
+        check_reserved_routes(&scan.entries, false, false);
+        assert!(
+            std::panic::catch_unwind(|| check_reserved_routes(&scan.entries, false, true)).is_err()
+        );
+    }
 }

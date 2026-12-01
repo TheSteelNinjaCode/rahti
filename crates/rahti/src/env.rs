@@ -58,6 +58,9 @@ pub fn load_env() {
 /// process's own environment, which every other test shares.
 fn parse(contents: &str) -> Vec<(String, String)> {
     let mut pairs = Vec::new();
+    // Editors on Windows save a byte-order mark, which is not whitespace: left
+    // in place it becomes part of the first line's key.
+    let contents = contents.strip_prefix('\u{feff}').unwrap_or(contents);
 
     for line in contents.lines() {
         let line = line.trim();

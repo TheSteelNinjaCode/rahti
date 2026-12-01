@@ -72,6 +72,7 @@
 
 use std::io::ErrorKind;
 use std::net::SocketAddr;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use tokio::net::TcpListener;
@@ -92,6 +93,15 @@ pub const HOST_ENV: &str = "HOST";
 /// a listener is still named `localhost`, as the wildcard it stands for is.
 static NARROWED: AtomicBool = AtomicBool::new(false);
 
+/// Where [`listen`] bound, as [`local_url`] names it.
+static BOUND_URL: OnceLock<String> = OnceLock::new();
+
+/// The address [`listen`] bound, once it has: what development mode
+/// advertises when `APP_URL` is unset.
+pub(crate) fn bound_url() -> Option<String> {
+    BOUND_URL.get().cloned()
+}
+
 /// The loopback a configured wildcard binds in development, or `None` when
 /// the host is bound as configured: outside dev mode, and for any address
 /// that names an interface.
@@ -110,6 +120,7 @@ fn development_host(host: &str, dev: bool) -> Option<&'static str> {
 /// server that cannot start says why once, without a backtrace.
 pub async fn listen(host: &str, port: u16) -> TcpListener {
     let listener = bind(host, port).await;
+    let _ = BOUND_URL.set(local_url(&listener));
     crate::dev::announce(&listener);
     listener
 }

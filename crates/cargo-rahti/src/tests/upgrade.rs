@@ -370,7 +370,8 @@ fn config_dir(ledger: &Ledger) -> PathBuf {
     ));
     let _ = fs::remove_dir_all(&root);
     fs::create_dir_all(&root).expect("a temporary directory");
-    crate::new::write_config(&root, true, None, false, false, ledger).expect("a written config");
+    crate::new::write_config(&root, true, None, false, false, false, ledger)
+        .expect("a written config");
     root
 }
 
@@ -399,7 +400,7 @@ fn an_edited_config_survives_the_rewrite() {
     fs::write(&path, &edited).expect("an edited config");
 
     ledger.insert("build.rs".to_string(), sha256::hex(b"new"));
-    rewrite_config(&root, &ledger, None, false, false).expect("a rewritten config");
+    rewrite_config(&root, &ledger, None, false, false, false).expect("a rewritten config");
 
     let raw = fs::read_to_string(&path).expect("the rewritten config");
     let _ = fs::remove_dir_all(&root);
@@ -432,7 +433,7 @@ fn an_untouched_config_round_trips_byte_identically() {
     let path = root.join("rahti.config.json");
     let before = fs::read_to_string(&path).expect("the written config");
 
-    rewrite_config(&root, &ledger, None, false, false).expect("a rewritten config");
+    rewrite_config(&root, &ledger, None, false, false, false).expect("a rewritten config");
 
     let after = fs::read_to_string(&path).expect("the rewritten config");
     let _ = fs::remove_dir_all(&root);
@@ -510,7 +511,7 @@ fn an_added_feature_is_recorded_in_the_config() {
     let path = root.join("rahti.config.json");
     let before = fs::read_to_string(&path).expect("the written config");
 
-    let raw = record_features(before.clone(), Some(Backend::Postgres), true, true);
+    let raw = record_features(before.clone(), Some(Backend::Postgres), true, true, false);
     let _ = fs::remove_dir_all(&root);
 
     let value: serde_json::Value = serde_json::from_str(&raw).expect("still valid JSON");
@@ -523,7 +524,10 @@ fn an_added_feature_is_recorded_in_the_config() {
     assert!(raw.contains("\"migrations\": \"src/migrations\""), "{raw}");
 
     // Nothing added, nothing touched: the round trip is the identity.
-    assert_eq!(record_features(before.clone(), None, false, false), before);
+    assert_eq!(
+        record_features(before.clone(), None, false, false, false),
+        before
+    );
 }
 
 // ------------------------------------------------------------------ database
@@ -546,7 +550,8 @@ fn config_of(db: Option<Backend>, mcp: bool) -> Result<Config, String> {
 
     let mut ledger = Ledger::new();
     ledger.insert("build.rs".to_string(), sha256::hex(b""));
-    crate::new::write_config(&root, true, db, false, mcp, &ledger).expect("a written config");
+    crate::new::write_config(&root, true, db, false, mcp, false, &ledger)
+        .expect("a written config");
 
     let manifest = match db {
         Some(_) => "[package]\nname = \"demo\"\n\n[dependencies]\nsea-orm = \"1\"\n",
@@ -571,8 +576,16 @@ fn the_manifest_and_env_are_wired_to_the_config() {
 
     let mut ledger = Ledger::new();
     ledger.insert("build.rs".to_string(), sha256::hex(b""));
-    crate::new::write_config(&root, true, Some(Backend::Sqlite), true, false, &ledger)
-        .expect("a written config");
+    crate::new::write_config(
+        &root,
+        true,
+        Some(Backend::Sqlite),
+        true,
+        false,
+        false,
+        &ledger,
+    )
+    .expect("a written config");
     fs::write(
         root.join("Cargo.toml"),
         "[package]\nname = \"demo\"\n\n[dependencies]\nrahti = \"0.0.7\"\n",
@@ -678,4 +691,17 @@ fn database_advice_names_the_file_startup_lives_in() {
     // An edited `src/main.rs` binds an address and nothing else.
     assert_eq!(database_advice(&["src/main.rs".to_string()]), None);
     assert_eq!(database_advice(&[]), None);
+}
+
+#[test]
+fn a2a_enables_the_existing_top_level_key_without_enabling_mcp() {
+    assert!(!Options::parse(&[]).unwrap().a2a);
+    assert!(Options::parse(&["--a2a"]).unwrap().a2a);
+    let prior = r#"{"custom":{"a2a":false},"a2a" : false,"scaffold":{}}"#;
+    let updated = record_features(prior.to_owned(), None, false, false, true);
+    assert_eq!(
+        updated,
+        r#"{"custom":{"a2a":false},"a2a" : true,"scaffold":{}}"#
+    );
+    assert!(!updated.contains("mcp"));
 }

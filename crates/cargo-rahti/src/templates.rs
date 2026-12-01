@@ -250,7 +250,24 @@ pub const MCP_CONFIG: &str = r#"{
 pub const TAILWIND_MERGE: &[u8] = include_bytes!("../assets/js/tailwind-merge.mjs");
 pub const FAVICON: &[u8] = include_bytes!("../assets/favicon.ico");
 
-pub fn cargo_toml(name: &str, rahti: &str, db: Option<Backend>, ws: bool, mcp: bool) -> String {
+pub const A2A_AGENT: &str = include_str!("../assets/templates/a2a_agent.rs");
+pub const DOC_A2A: &str = include_str!("../assets/docs/a2a.md");
+
+pub fn report_a2a_setup() {
+    println!(
+        "  A2A is installed. Set APP_URL in .env for a deployment and keep the bearer token private."
+    );
+    println!("  Customize the skill in src/a2a_agent.rs. See docs/conventions/a2a.md.\n");
+}
+
+pub fn cargo_toml(
+    name: &str,
+    rahti: &str,
+    db: Option<Backend>,
+    ws: bool,
+    mcp: bool,
+    a2a: bool,
+) -> String {
     // WebSockets are a feature of the `rahti` dependency, not a crate of
     // their own: the wire brings tokio-tungstenite with it, so a project
     // that never opens a socket should not compile it. The build dependency
@@ -261,6 +278,10 @@ pub fn cargo_toml(name: &str, rahti: &str, db: Option<Backend>, ws: bool, mcp: b
     }
     if mcp {
         rahti_dep = with_feature(&rahti_dep, "mcp");
+    }
+
+    if a2a {
+        rahti_dep = with_feature(&rahti_dep, "a2a");
     }
 
     // SeaORM is the application's dependency, not the framework's — `rahti`
@@ -412,15 +433,7 @@ pub fn sea_orm_dependencies(backend: Backend) -> [(&'static str, String); 2] {
 /// features keeps them and gains one, because this also runs over a manifest
 /// somebody has been editing: `upgrade` adds the feature to a project that
 /// gained WebSockets after it was created.
-pub(crate) fn with_ws_feature(rahti: &str) -> String {
-    with_feature(rahti, "ws")
-}
-
-pub(crate) fn with_mcp_feature(rahti: &str) -> String {
-    with_feature(rahti, "mcp")
-}
-
-fn with_feature(rahti: &str, feature: &str) -> String {
+pub(crate) fn with_feature(rahti: &str, feature: &str) -> String {
     let rahti = rahti.trim();
 
     // An existing list is joined rather than replaced. Found by the bracket
@@ -549,7 +562,7 @@ DATABASE_URL="{url}"
 /// secret. What every variable means, and what a clone has to fill in, is
 /// the environment reference at <https://rahti.tsnc.tech/docs/environment>
 /// — one account of it, kept beside the runtime that reads them.
-pub fn env(backend: Option<Backend>, mcp: bool, values: &EnvValues) -> String {
+pub fn env(backend: Option<Backend>, mcp: bool, a2a: bool, values: &EnvValues) -> String {
     let mut out = String::new();
 
     if let Some(backend) = backend {
@@ -589,6 +602,17 @@ SESSION_LIFETIME_HOURS="{lifetime}"
 # =============================================================================
 
 APP_TIMEZONE="UTC"
+
+# =============================================================================
+# APPLICATION URL
+# The one public origin clients use to reach this application: a scheme and a
+# host, with an optional port, and no path. HTTPS; development mode also
+# accepts loopback HTTP. Every feature that names the application's address
+# reads it here. Unset in development, it is the address the server bound.
+# This is not the listener: HOST and PORT below say where the process binds.
+# =============================================================================
+
+# APP_URL="https://app.example.com"
 
 # =============================================================================
 # SERVER OVERRIDES (OPTIONAL)
@@ -641,18 +665,52 @@ APP_TIMEZONE="UTC"
 # MODEL CONTEXT PROTOCOL
 # Protects the optional Streamable HTTP endpoint at /mcp/. Generate a distinct
 # value for every environment and send it only to MCP clients you authorize.
-# Production also sets RAHTI_MCP_ALLOWED_HOSTS to its public hostnames.
+# The endpoint answers to the host APP_URL names, and to the loopback in
+# development.
 # =============================================================================
 
-RAHTI_MCP_AUTH_TOKEN="{token}"
-RAHTI_MCP_ALLOWED_HOSTS="localhost,127.0.0.1"
-# Optional. Full origins allowed for browser-based MCP clients.
-# RAHTI_MCP_ALLOWED_ORIGINS="http://localhost:3000"
+RAHTI_MCP_TOKEN="{token}"
+# Optional. Full origins allowed for browser-based MCP clients, in place of
+# APP_URL.
+# RAHTI_MCP_ALLOWED_ORIGINS="https://tool.example.com"
 "#,
             token = values.mcp_token,
         ));
     }
 
+    if a2a {
+        out.push_str("\n\n");
+        out.push_str(&a2a_env(false));
+    }
+
+    out
+}
+
+/// The Agent2Agent section of a `.env`, with a fresh token.
+///
+/// `include_app_url_hint` adds the commented `APP_URL` example, for a `.env`
+/// that does not already carry one.
+pub fn a2a_env(include_app_url_hint: bool) -> String {
+    let token = hex(&random(32));
+    let mut out = format!(
+        "# =============================================================================\n\
+         # AGENT2AGENT (A2A)\n\
+         # Bearer credentials for /a2a. The Agent Card advertises APP_URL.\n\
+         # =============================================================================\n\
+         \n\
+         # Generated for this project; a request that presents it is the caller\n\
+         # named `default`. Keep it private.\n\
+         RAHTI_A2A_TOKEN=\"{token}\"\n\
+         # Optional. One named credential per calling agent, as name=token pairs.\n\
+         # RAHTI_A2A_CALLERS=\"partner-a=<token>,partner-b=<token>\"\n"
+    );
+    if include_app_url_hint {
+        out.push_str(
+            "# The public origin clients use to reach this application. Unset in\n\
+             # development, it is the address the server bound.\n\
+             # APP_URL=\"https://app.example.com\"\n",
+        );
+    }
     out
 }
 
@@ -1676,7 +1734,7 @@ body {
 /// Concatenated rather than formatted for the same reason `main_rs` is: the
 /// body is full of `@{…}` and `{…}` braces, and escaping every one to
 /// satisfy a placeholder makes a template nobody can read.
-pub fn agents_md(name: &str, db: bool, ws: bool) -> String {
+pub fn agents_md(name: &str, db: bool, ws: bool, a2a: bool) -> String {
     let mut out = String::new();
     out.push_str(&format!("# {name} — Agent Guide\n\n"));
     out.push_str(
@@ -1836,6 +1894,12 @@ pub fn agents_md(name: &str, db: bool, ws: bool) -> String {
         out.push_str(
             "| WebSockets: `#[socket]`, `pp.socket` | \
              `docs/conventions/websockets.md` |\n",
+        );
+    }
+    if a2a {
+        out.push_str(
+            "| Inbound Agent2Agent discovery, authentication, and the application skill | \
+             `docs/conventions/a2a.md` |\n",
         );
     }
     out.push_str(
@@ -2213,6 +2277,30 @@ pub fn agents_md(name: &str, db: bool, ws: bool) -> String {
              parameter, and receives its other arguments as the connection's\n\
              first frame. `#[socket(auth)]` refuses the handshake with a 401\n\
              when there is no session."
+                .to_string(),
+        );
+    }
+    if a2a {
+        rules.push(
+            "Agent2Agent is application-owned in `src/a2a_agent.rs`, which the\n\
+             generated router declares and merges: keep its\n\
+             `pub(super) fn routes() -> axum::Router` and do not declare the\n\
+             module again. `/a2a` and `/.well-known/agent-card.json` are\n\
+             reserved, and both are mounted only when `APP_URL`, the public\n\
+             origin the Agent Card advertises, and a credential are valid; in\n\
+             development an unset `APP_URL` is the address the server bound.\n\
+             Credentials are `RAHTI_A2A_TOKEN` (the\n\
+             caller `default`) and `RAHTI_A2A_CALLERS` (`name=token` pairs), in\n\
+             the ignored `.env`, never in `rahti.config.json`. The handler takes\n\
+             a `rahti::a2a::Message` and returns a `Reply`: text, data, or\n\
+             `Reply::task` for work that outlives the request. `message.caller`\n\
+             is the only verified field; `context_id`, `metadata`, text and data\n\
+             are caller-supplied and prove nothing, so authorize from `caller`\n\
+             in the handler. The session, `#[rpc(auth)]`, CSRF and application\n\
+             middleware do not apply to `/a2a`. Tasks live in this process's\n\
+             memory and a restart forgets them. A 4xx `rahti::Error` sends its\n\
+             message to the caller, and any other error sends only a\n\
+             deliberately public one. See `docs/conventions/a2a.md`."
                 .to_string(),
         );
     }

@@ -198,6 +198,7 @@ fn the_shipped_store_is_the_one_this_workspace_proves() {
             "src/migrations/m20261129_000001_create_job_schedule.rs",
             templates::MIGRATION_JOB_SCHEDULE,
         ),
+        ("src/a2a_agent.rs", templates::A2A_AGENT),
         ("src/session_store.rs", templates::SESSION_STORE_RS),
         ("src/models/session.rs", templates::MODEL_SESSION_RS),
         (

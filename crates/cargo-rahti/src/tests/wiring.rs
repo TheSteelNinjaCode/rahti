@@ -422,3 +422,15 @@ fn a_dev_dependency_table_form_is_named() {
     let err = with_version(manifest, "rahti", "0.0.9").unwrap_err();
     assert!(err.contains("[dev-dependencies.rahti]"), "{err}");
 }
+
+#[test]
+fn upgrading_to_a2a_adds_the_requested_feature_without_adding_mcp() {
+    let upgraded = with_rahti_feature(MANIFEST, "a2a").unwrap().unwrap();
+    assert!(upgraded.contains("features = [\"a2a\"]"));
+    assert!(!upgraded.contains("\"mcp\""));
+    assert!(with_rahti_feature(&upgraded, "a2a").unwrap().is_none());
+
+    let with_mcp = with_mcp_feature(MANIFEST).unwrap().unwrap();
+    let with_both = with_rahti_feature(&with_mcp, "a2a").unwrap().unwrap();
+    assert!(with_both.contains("features = [\"a2a\", \"mcp\"]"));
+}

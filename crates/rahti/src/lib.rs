@@ -8,6 +8,7 @@
 //! crate itself rather than a path inside whoever is compiling — so the
 //! expansion compiles the same wherever it is written.
 
+mod app_url;
 mod assets;
 mod attrs;
 pub mod auth;
@@ -52,9 +53,13 @@ pub mod ws;
 #[cfg(feature = "mcp")]
 pub use rahti_mcp as mcp;
 
+#[cfg(feature = "a2a")]
+pub mod a2a;
+
 /// Versioned asset URLs: `asset("/css/styles.css")` is a URL the browser
 /// keeps without revalidating until a deploy changes a public file. The
 /// generated router installs the version and the route that answers it.
+pub use app_url::{APP_URL_ENV, app_url};
 pub use assets::{asset, install as install_assets, routes as asset_routes};
 /// The auth layer, under the name generated code calls it by — beside `csrf`
 /// and `revalidate`, which is where it sits in the router.

@@ -156,17 +156,46 @@ only information safe for any visitor; never put credentials, private source,
 customer data, or internal diagnostics there.
 
 The `/mcp/` Streamable HTTP endpoint is a deeper read-only inspection surface.
-Protect it with a unique `RAHTI_MCP_AUTH_TOKEN`; it does not accept the browser
+Protect it with a unique `RAHTI_MCP_TOKEN`; it does not accept the browser
 session as authorization. Outside development mode the endpoint fails closed
 with 503 when the token is absent,
-and invalid credentials receive a Bearer challenge. Set
-`RAHTI_MCP_ALLOWED_HOSTS` to the deployment's public hostnames so the MCP
-transport's DNS-rebinding guard accepts the intended origin and nothing else.
-Use `RAHTI_MCP_ALLOWED_ORIGINS` when browser-based MCP clients are allowed.
+and invalid credentials receive a Bearer challenge. Set `APP_URL` to the
+deployment's public origin: the MCP transport's DNS-rebinding guard accepts
+requests addressed to that host and nothing else, and a browser's request
+only from that origin. Use `RAHTI_MCP_ALLOWED_ORIGINS` to admit other
+browser-based MCP clients instead.
 
 The discovery document deliberately publishes a relative endpoint and no
 credential. `/mcp` redirects relatively to `/mcp/` with `307`, preserving the
 client's HTTPS origin and request method across reverse proxies.
+
+## Agent2Agent
+
+A2A is absent unless the project enables it, and unmounted until
+`APP_URL` and at least one credential are valid. The Agent Card at
+`/.well-known/agent-card.json` is public and carries no credential. `/a2a`
+accepts only a bearer credential from `RAHTI_A2A_TOKEN` or
+`RAHTI_A2A_CALLERS`, compared in constant time against every entry, and
+answers anything else with 401 and a Bearer challenge; it does not accept the
+browser session, and CSRF does not apply to it.
+
+A credential names its caller and nothing more. `message.caller` is the one
+verified value a handler receives; `contextId`, message `metadata`, text and
+data are caller supplied and prove nothing. Give each calling agent its own
+`RAHTI_A2A_CALLERS` entry so one can be revoked alone, decide what a caller
+may reach from `message.caller` in the handler, and keep the handler
+read-only and limited to public data until it does. A caller sees only the
+tasks its own credential started.
+
+A handler's 4xx error message is sent to the caller; any other error, and a
+failed task, sends only a message the application made public. The advertised
+origin must be HTTPS outside development mode, so a card never directs a
+client to send a credential over plain HTTP.
+
+The optional client sends a bearer token only to the HTTPS origin the
+application named: the card's endpoint must be on that origin and redirects
+are not followed. What a remote agent returns is untrusted input, and its
+errors stay private diagnostics. See `a2a.md` in a project that enabled A2A.
 
 ## Development Mode
 

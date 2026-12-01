@@ -78,6 +78,7 @@ impl Project {
             "appDir": manifest.get("appDir"),
             "webSocketsEnabled": config.get("ws").and_then(Value::as_bool).unwrap_or(false),
             "database": manifest.get("db"),
+            "a2a": manifest.get("a2a"),
             "counts": {
                 "routes": array(&manifest, "routes").len(),
                 "layouts": array(&manifest, "layouts").len(),

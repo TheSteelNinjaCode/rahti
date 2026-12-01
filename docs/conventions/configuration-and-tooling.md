@@ -46,6 +46,13 @@ schema its `$schema` key names documents and validates its shape.
   `{ "http": false }` keeps the tooling and mounts no endpoint, for an
   application that serves its own `/mcp`: the build then reserves neither
   `/mcp` nor `/.well-known/mcp.json`.
+- `a2a` is absent unless the project opted into Agent2Agent. When true,
+  `rahti` carries its optional `a2a` Cargo feature, the generated router
+  merges the application-owned `src/a2a_agent.rs`, and the build reserves
+  `/a2a` and `/.well-known/agent-card.json`. Both endpoints are mounted only
+  when `APP_URL` and a credential (`RAHTI_A2A_TOKEN` or
+  `RAHTI_A2A_CALLERS`) are set. Calling other agents is the separate
+  `a2a-client` Cargo feature, added to `Cargo.toml` by hand. See `a2a.md`.
 - `i18n` is absent unless the project uses localization. When present it names
   the supported/default locales, fallback chains, and the Fluent catalog
   directory. Catalog contents are application data embedded at build time;
@@ -145,6 +152,43 @@ IANA name such as `America/Santo_Domingo`; an invalid name stops startup.
 It controls application calendar interpretation and local daily schedules,
 not absolute expiry or storage. See `application-timezone.md`.
 
+## Application URL
+
+`APP_URL` is the application's public origin, stated once: a scheme and a
+host, with an optional port, and no path, query, or credentials, such as
+`https://app.example.com`. It must be HTTPS; development mode also accepts
+HTTP on the loopback. Every feature that has to name the application's
+address reads this one variable:
+
+- the Agent2Agent card advertises `APP_URL` followed by `/a2a`;
+- the HTTP MCP endpoint answers requests addressed to the host `APP_URL`
+  names, and admits that origin for browser-based clients.
+
+It is not the listener. `HOST` and `PORT` say where the process binds;
+`APP_URL` says how a client reaches it, which behind a proxy or a platform's
+router is a different host, port, and scheme. Set `APP_URL` in the deployment
+environment and do not repeat the domain anywhere else.
+
+In development mode an unset `APP_URL` is the address the server bound, so a
+project runs with nothing configured and a port that moved off a busy one is
+still the one advertised. A release build never guesses: unset, it has no
+public origin. A value that is not an origin is never repaired; it counts as
+no origin, and startup says which feature that leaves inactive.
+
+Application code reads the same value with `rahti::app_url()`, which returns
+`Option<String>` without a trailing slash:
+
+```rust
+let Some(origin) = rahti::app_url() else {
+    return Err(rahti::Error::internal("APP_URL is not set"));
+};
+let link = format!("{origin}/invoices/{id}");
+```
+
+Use it for an absolute link in an email, a webhook callback, or a canonical
+URL. Never build one from the request's `Host` header, which the client
+controls.
+
 ## Environment Reference
 
 `cargo rahti new` writes the settings required by the selected project and
@@ -152,8 +196,8 @@ lists the optional overrides the running application reads as commented
 entries. Uncomment an optional entry to replace its documented default.
 `RAHTI_TAILWIND` is read by the build script from the process environment, so
 `.env` does not list it: export it in the shell or CI instead. A setting that does not apply to the
-project stays inert; MCP credentials are written as active generated values
-only when the project enables MCP.
+project stays inert; MCP credentials and the A2A token are written as active
+generated values only when the project enables that feature.
 
 | Variable | Default or availability | Purpose |
 | --- | --- | --- |
@@ -162,6 +206,7 @@ only when the project enables MCP.
 | `AUTH_COOKIE_NAME` | generated per project | Application-specific session cookie name. |
 | `SESSION_LIFETIME_HOURS` | `1` | Whole-number session lifetime used by fixed or sliding policy. |
 | `APP_TIMEZONE` | `UTC` | IANA application timezone and local-schedule calendar. |
+| `APP_URL` | unset; in development, the bound address | The application's public origin, read by every feature that names its address. See "Application URL". |
 | `HOST` | `server.host` | Runtime listener-address override. Unset, a configured wildcard binds the loopback in development mode. |
 | `PORT` | `server.port` | Runtime listener-port override. |
 | `RAHTI_PUBLIC_DIR` | `app.public` | Runtime public-assets directory override. |
@@ -173,9 +218,10 @@ only when the project enables MCP.
 | `RAHTI_TAILWIND` | binary lookup | Path to a Tailwind CLI executable, read by the build script from the process environment, not from `.env`. |
 | `RAHTI_BROWSER` | browser search | Browser executable for the browser test suite; see `testing.md`. |
 | `RAHTI_BROWSER_REQUIRED` | unset | Any value but `0` or empty makes a missing browser fail a browser test instead of skipping it. |
-| `RAHTI_MCP_AUTH_TOKEN` | MCP projects only | Distinct bearer credential for the HTTP MCP endpoint. |
-| `RAHTI_MCP_ALLOWED_HOSTS` | MCP SDK default | Comma-separated host allowlist for the HTTP MCP endpoint. |
-| `RAHTI_MCP_ALLOWED_ORIGINS` | MCP SDK default | Comma-separated full origins allowed for browser MCP clients. |
+| `RAHTI_MCP_TOKEN` | MCP projects only | Distinct bearer credential for the HTTP MCP endpoint. |
+| `RAHTI_MCP_ALLOWED_ORIGINS` | `APP_URL` | Comma-separated full origins allowed for browser MCP clients, in place of `APP_URL`. |
+| `RAHTI_A2A_TOKEN` | A2A projects only | Bearer credential for the `/a2a` endpoint, as the caller named `default`: at least 32 letters, digits, `-` or `_`. |
+| `RAHTI_A2A_CALLERS` | A2A projects only; unset | One named credential per calling agent, as comma-separated `name=token` pairs. |
 
 Authorization policies, security headers, rate limiting, the request pipeline,
 observability, cache adapters, jobs, and schedules are configured through
@@ -522,15 +568,18 @@ cannot downgrade HTTPS and a POST body is retained. `/.well-known/mcp.json`
 advertises the relative endpoint and `/llms.txt` is public agent-facing context
 the application owner edits with its services, constraints, and contact path.
 
-Set `RAHTI_MCP_AUTH_TOKEN` to a distinct random bearer credential. When it
+Set `RAHTI_MCP_TOKEN` to a distinct random bearer credential. When it
 is absent, the endpoint is open only in development mode — a debug build, or
 `RAHTI_DEV` set to `1`, `true`, `on` or `yes` — and otherwise fails closed
 with `503`. A release build started with `RAHTI_DEV=1` and no token is
 therefore open. Invalid or missing credentials receive
-`401` and `WWW-Authenticate: Bearer realm="Rahti MCP"`. Public deployments
-also set `RAHTI_MCP_ALLOWED_HOSTS` to a comma-separated hostname allowlist;
-browser callers may set `RAHTI_MCP_ALLOWED_ORIGINS` to full origins. Neither
-credential belongs in `rahti.config.json` or `public/llms.txt`.
+`401` and `WWW-Authenticate: Bearer realm="Rahti MCP"`. The endpoint answers
+only requests addressed to the host `APP_URL` names, and to the loopback in
+development mode; with `APP_URL` unset it answers the loopback alone, so a
+public deployment sets `APP_URL`. A request carrying an `Origin` header is a
+browser's and must come from `APP_URL`; set `RAHTI_MCP_ALLOWED_ORIGINS` to a
+comma-separated list of full origins to admit other browser clients instead.
+The credential belongs in neither `rahti.config.json` nor `public/llms.txt`.
 
 
 ## Applying an Edit
@@ -794,9 +843,9 @@ Formatting an already formatted file produces no changes. Embedded JavaScript
 and CSS use their authored formatting; no JavaScript tooling is required.
 
 ```text
-cargo rahti new <name> [--tailwind] [--db [backend]] [--ws] [--mcp] [--local <path>]
+cargo rahti new <name> [--tailwind] [--db [backend]] [--ws] [--mcp] [--a2a] [--local <path>]
 cargo rahti build --static [--out <directory>]
-cargo rahti upgrade [-n|--dry-run] [-f|--force [path...]] [--db [backend]] [--ws] [--mcp]
+cargo rahti upgrade [-n|--dry-run] [-f|--force [path...]] [--db [backend]] [--ws] [--mcp] [--a2a]
 cargo rahti fmt [--check] [path...]
 cargo rahti restart [--timeout <seconds>]
 cargo rahti stop [--timeout <seconds>]
@@ -840,24 +889,31 @@ the render contract and output safety rules.
   enables rahti's optional `mcp` feature. That feature mounts the secured HTTP
   endpoint; a project that leaves it out compiles no MCP application code.
   The separate stdio executable is still installed once per machine.
+- `--a2a` adds inbound Agent2Agent support, independently of MCP. It writes
+  `src/a2a_agent.rs` and `docs/conventions/a2a.md`, enables the `a2a` Cargo
+  feature, and records `"a2a": true`. The CLI generates a bearer token in
+  `.env` and leaves `RAHTI_A2A_CALLERS` as a commented example; the Agent
+  Card advertises `APP_URL`. See `a2a.md` in a project that enabled this
+  option.
 - `new` writes one `.env`, carrying this project's generated `AUTH_SECRET` and
   `AUTH_COOKIE_NAME`, an explicit `SESSION_LIFETIME_HOURS="8"` and
-  `APP_TIMEZONE="UTC"`, every optional override the running application
-  reads as a commented entry, and, with `--db`, a
+  `APP_TIMEZONE="UTC"`, a commented `APP_URL`, every optional override the
+  running application reads as a commented entry, and, with `--db`, a
   `DATABASE_URL`. MCP projects additionally receive their generated endpoint
-  credential and local host allowlist. The file is gitignored and untracked by
+  credential, and A2A projects their generated `RAHTI_A2A_TOKEN` with a
+  commented `RAHTI_A2A_CALLERS` example. The file is gitignored and untracked by
   the ledger, so no upgrade rewrites it, and nothing is committed in its
   place. What a clone has to supply is the environment reference at
   <https://rahti.tsnc.tech/docs/environment>; the variables
   themselves are covered in `authentication.md` and `database.md`.
 - Every project includes a `README.md` with startup and test instructions,
   an `AGENTS.md` project guide that `CLAUDE.md` points at, and convention
-  documents under `docs/conventions/`, with `database.md` and `websockets.md` only where the
+  documents under `docs/conventions/`, with `database.md`, `websockets.md` and `a2a.md` only where the
   feature was chosen. They are ledgered scaffold files, so `upgrade`
   refreshes unedited copies as the framework evolves and leaves edited ones
   alone.
-- `upgrade` can add a database, WebSockets, or MCP to a project that started
-  without them: `--db`/`--ws`/`--mcp` say yes outright, and an interactive run asks
+- `upgrade` can add a database, WebSockets, MCP, or A2A to a project that started
+  without them. `--db`, `--ws`, `--mcp`, and `--a2a` say yes outright, and an interactive run asks
   about whichever the project lacks, defaulting to no. A dry run never asks —
   name the feature to preview adding it. The feature's files are written and
   the choice is recorded in `rahti.config.json`. `upgrade` does not change
@@ -892,9 +948,13 @@ the render contract and output safety rules.
   files it just wrote compile and run: the version pins above, `sea-orm` and
   `sea-orm-migration` appended to `[dependencies]`, `http-body-util` and
   `tower` appended to `[dev-dependencies]` for the test suite,
-  `features = ["ws"]` and `features = ["mcp"]` folded into the `rahti` line,
+  `features = ["ws"]`, `features = ["mcp"]` and `features = ["a2a"]` folded
+  into the `rahti` line,
   `DATABASE_URL` added above what is already in an existing `.env`. It writes
-  no `RAHTI_MCP_AUTH_TOKEN`; set that yourself after `upgrade --mcp`.
+  no `RAHTI_MCP_TOKEN`; set that yourself after `upgrade --mcp`.
+  For an A2A-enabled project, it appends a fresh `RAHTI_A2A_TOKEN` to `.env`
+  when the key is absent, creating the file if needed, and never replaces an
+  existing one.
   Driven by `rahti.config.json` rather than by what this run
   added, so a project that gained a feature by editing its config is repaired
   by running `upgrade` again; every edit is skipped when it is already there,

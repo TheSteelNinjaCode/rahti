@@ -283,6 +283,9 @@ pub fn routes_rs(
     out.push_str(&config.app_dir);
     out.push_str("/\n\n");
     out.push_str("use axum::Router;\n\n");
+    if config.a2a {
+        out.push_str("#[path = \"a2a_agent.rs\"]\nmod a2a_agent;\n\n");
+    }
 
     out.push_str("/// Host from rahti.config.json.\n");
     out.push_str(&format!("pub const HOST: &str = \"{}\";\n", config.host));
@@ -861,6 +864,10 @@ pub fn routes_rs(
         out.push_str("        .merge(::rahti::mcp::http_routes())\n");
     }
 
+    if config.a2a {
+        out.push_str("        .merge(a2a_agent::routes())\n");
+    }
+
     // Framework-owned probes are deliberately outside application route
     // groups, sessions, and the application request pipeline.
     out.push_str("        .merge(::rahti::observability::routes(observability.clone()))\n");
@@ -1174,6 +1181,16 @@ pub fn manifest_json(manifest: &Manifest) -> String {
         _ => out.push_str("  \"db\": null,\n"),
     }
 
+    // Whether other agents can reach this application, and through which
+    // file. The skills themselves are declared in Rust and published on the
+    // Agent Card at runtime.
+    if config.a2a {
+        out.push_str(
+            "  \"a2a\": { \"file\": \"src/a2a_agent.rs\", \"endpoint\": \"/a2a\", \"agentCard\": \"/.well-known/agent-card.json\", \"protocolVersion\": \"1.0\" },\n",
+        );
+    } else {
+        out.push_str("  \"a2a\": null,\n");
+    }
     out.push_str("  \"rpcContractVersion\": 1,\n");
     out.push_str(&format!("  \"rpcContracts\": {},\n", contracts));
     out.push_str(&format!("  \"rpcTypes\": {}\n", rpc_types));

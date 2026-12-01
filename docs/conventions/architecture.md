@@ -136,6 +136,14 @@ The server runtime exports:
     replies (see `websockets.md`);
 - behind the optional `mcp` cargo feature: the bearer-protected Streamable
   HTTP endpoint, its relative canonical redirect, and public discovery;
+- behind the optional `a2a` cargo feature: `rahti::a2a` — the public Agent
+  Card and the bearer-protected A2A 1.0 JSON-RPC endpoint for the
+  application's declared skills and handler, with named caller credentials,
+  text and data parts, in-memory tasks, and streamed task updates, mounted
+  only when its origin and a credential are configured (see `a2a.md`);
+- behind the optional `a2a-client` cargo feature: `rahti::a2a::Client`, which
+  discovers another agent through its Agent Card and exchanges messages and
+  tasks with it over HTTPS;
 - public-directory resolution;
 - in-process static export through the real application router, including
   guarded output ownership, public-asset copying, and a route-by-route report;
@@ -342,13 +350,16 @@ against it from the file the tag is written in.
   `crates/cargo-rahti/assets/templates/`, which a test holds byte-identical to
   the copies this workspace proves.
 - `cargo rahti new <name>` scaffolds a project and records hashes of owned
-  scaffold files. `--tailwind`, `--db [backend]`, `--ws`, and `--mcp` answer its
-  questions from the command line; each flag only ever says yes. `--local
-  <path>` depends on a Rahti checkout by path. The scaffold includes
+  scaffold files. `--tailwind`, `--db [backend]`, `--ws`, `--mcp`, and `--a2a` answer its
+  questions from the command line. `--local <path>` depends on a Rahti checkout by path. The scaffold includes
   `jsconfig.json` and `public/js/pp.d.ts`, which type the runtime for
   `// @ts-check` scripts; `jsconfig.json` also brings in the application's
   own `public/js/**/*.d.ts`, the generated `.rahti/contracts.d.ts`, and the
   template scripts under `.rahti/check/`.
+- Opted-in A2A projects carry an application-owned text skill in
+  `src/a2a_agent.rs`. The generated router mounts Agent Card discovery and
+  a bearer-protected A2A 1.0 JSON-RPC endpoint when runtime settings are present.
+  See [Agent2Agent](a2a.md).
 - `cargo rahti build --static` runs the application binary in export mode,
   writing fixed pages and declared dynamic paths to `dist/` (or `--out`) and
   copying public assets without binding a listener.
@@ -383,11 +394,11 @@ against it from the file the tag is written in.
   the running tool's version — forward only, never onto a `--local` path
   dependency or a floating requirement — because the framework ships in
   lockstep and a stale pin runs the new files against an older runtime.
-- `cargo rahti upgrade --db`/`--ws`/`--mcp` add a feature to a project that started
+- `cargo rahti upgrade --db`/`--ws`/`--mcp`/`--a2a` add a feature to a project that started
   without it. `Cargo.toml` and `.env` are never regenerated from a template,
   but `crates/cargo-rahti/src/wiring.rs` amends them — the version pins, the
-  SeaORM dependencies, the test suite's dev-dependencies, the `ws` feature on
-  `rahti`, `DATABASE_URL` — so the files the upgrade just wrote compile and
+  SeaORM dependencies, the test suite's dev-dependencies, the `ws`, `mcp` and
+  `a2a` features on `rahti`, `DATABASE_URL`, a missing `RAHTI_A2A_TOKEN` — so the files the upgrade just wrote compile and
   run. Additive and idempotent, driven by
   `rahti.config.json` so a half-wired project is repaired by running it
   again.
@@ -603,6 +614,10 @@ The current implementation covers:
   `APP_TIMEZONE`, defaulting to UTC, with aware local `now`/`today`, UTC
   conversion, DST-correct half-open local-day query bounds, and deliberate
   separation from absolute expiration and duration clocks;
+- one public origin, `APP_URL`, read with `rahti::app_url()` and by every
+  feature that names the application's address — the Agent2Agent card and
+  the HTTP MCP endpoint's admitted host and origin — with the bound address
+  standing in for it in development mode;
 - generated manifest metadata for routes, layouts, errors, loading regions,
   components, RPCs, sockets, jobs, and the database;
 - RPC wire shapes: each `#[rpc]`'s payload and response read from source as
@@ -668,6 +683,14 @@ The current implementation covers:
   Streamable HTTP, selected with `cargo rahti new --mcp`, with public
   `llms.txt` and well-known discovery, and absent from an application that did
   not ask;
+- optional Agent2Agent support, selected with `cargo rahti new --a2a` or
+  `upgrade --a2a`: public Agent Card discovery and a bearer-protected A2A 1.0
+  JSON-RPC endpoint where application-owned skills answer text and data
+  messages directly or as tasks, with per-caller credentials, task reading,
+  listing, cancellation and streamed updates, reserved `/a2a` and
+  `/.well-known/agent-card.json`, an `a2a` entry in the manifest, and an
+  optional client for calling other agents; absent from an application that
+  did not ask;
 - scaffold creation — including each project's own `AGENTS.md`, `CLAUDE.md`,
   convention documentation, and a passing test suite in `src/tests/` — and
   non-destructive upgrades;

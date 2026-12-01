@@ -129,6 +129,12 @@ pub fn run(args: &[&str]) -> Result<(), String> {
         config.mcp = true;
     }
 
+    let added_a2a = !config.a2a
+        && (options.a2a || (!options.dry_run && confirm("Enable A2A for this project?")));
+    if added_a2a {
+        config.a2a = true;
+    }
+
     let dry_run = options.dry_run;
 
     let files = project_files(
@@ -137,6 +143,7 @@ pub fn run(args: &[&str]) -> Result<(), String> {
         config.db,
         config.ws,
         config.mcp,
+        config.a2a,
         config.local.as_deref(),
     );
     // A named path is checked against the scaffold before anything is
@@ -158,10 +165,16 @@ pub fn run(args: &[&str]) -> Result<(), String> {
                 db: added_db,
                 ws: added_ws,
                 mcp: added_mcp,
+                a2a: added_a2a,
             },
             options.force.as_deref(),
         );
         return Ok(());
+    }
+
+    // Check that Cargo wiring can be amended before writing the A2A starter.
+    if added_a2a {
+        wire(&root, &config, true)?;
     }
 
     for (path, contents) in &files {
@@ -198,7 +211,7 @@ pub fn run(args: &[&str]) -> Result<(), String> {
 
     // Written even when nothing else was, because `createdWith` moves with
     // the tool that last touched the project.
-    rewrite_config(&root, &ledger, added_db, added_ws, added_mcp)?;
+    rewrite_config(&root, &ledger, added_db, added_ws, added_mcp, added_a2a)?;
 
     report(
         &plan,
@@ -209,6 +222,7 @@ pub fn run(args: &[&str]) -> Result<(), String> {
             db: added_db,
             ws: added_ws,
             mcp: added_mcp,
+            a2a: added_a2a,
         },
         options.force.as_deref(),
     );
@@ -332,10 +346,13 @@ struct Wiring {
     ws_feature: bool,
     /// The `mcp` feature folded into the `rahti` dependency.
     mcp_feature: bool,
+    a2a_feature: bool,
     /// The development profile appended to a manifest that had no profile.
     dev_profile: bool,
     /// The files `DATABASE_URL` was added to.
     env: Vec<String>,
+    /// Whether the A2A token was added to .env.
+    a2a_env: bool,
     /// The amended manifest, when there was one to amend. Handed back so the
     /// ledger can record it: the edit was the scaffold's, and a hash left
     /// describing the file as it was would have the next run report this
@@ -358,8 +375,10 @@ impl Wiring {
         self.dependencies.is_empty()
             && !self.ws_feature
             && !self.mcp_feature
+            && !self.a2a_feature
             && !self.dev_profile
             && self.env.is_empty()
+            && !self.a2a_env
             && self.bumps.is_empty()
     }
 }
@@ -459,6 +478,21 @@ fn wire(root: &Path, config: &Config, dry_run: bool) -> Result<Wiring, String> {
         }
     }
 
+    if config.a2a {
+        match wiring::with_rahti_feature(&manifest, "a2a") {
+            Ok(Some(amended)) => {
+                manifest = amended;
+                wiring.a2a_feature = true;
+            }
+            Ok(None) => {}
+            Err(reason) => {
+                return Err(format!(
+                    "Cannot enable the rahti Cargo feature a2a: {reason}"
+                ));
+            }
+        }
+    }
+
     // Cargo reads profiles from a workspace's root manifest alone and warns
     // about one anywhere else, so a project inside someone's workspace is
     // left to that workspace.
@@ -500,6 +534,39 @@ fn wire(root: &Path, config: &Config, dry_run: bool) -> Result<Wiring, String> {
         }
     }
 
+    if config.a2a {
+        let path = root.join(".env");
+        let current = match fs::read_to_string(&path) {
+            Ok(current) => current,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(error) => return Err(format!("cannot read .env: {error}")),
+        };
+        if !wiring::has_env_key(&current, "RAHTI_A2A_TOKEN") {
+            if !dry_run {
+                use std::io::Write;
+
+                let mut section = String::new();
+                if !current.is_empty() {
+                    section.push_str("\n\n");
+                }
+                let needs_app_url = !wiring::has_env_key(&current, "APP_URL")
+                    && !current.lines().any(|line| {
+                        line.trim_start()
+                            .strip_prefix('#')
+                            .is_some_and(|comment| wiring::has_env_key(comment, "APP_URL"))
+                    });
+                section.push_str(&t::a2a_env(needs_app_url));
+                fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&path)
+                    .and_then(|mut file| file.write_all(section.as_bytes()))
+                    .map_err(|e| format!("cannot update .env: {e}"))?;
+            }
+            wiring.a2a_env = true;
+        }
+    }
+
     Ok(wiring)
 }
 
@@ -518,6 +585,8 @@ struct Options {
     ws: bool,
     /// `--mcp`: enable local stdio and optional public HTTP MCP.
     mcp: bool,
+    /// `--a2a`: add inbound Agent2Agent support.
+    a2a: bool,
     /// `--force`, and the paths that followed it. `None` is the ordinary
     /// upgrade, which never takes an edited file. `Some([])` is the bulk
     /// form, which takes the framework's files and leaves the application's;
@@ -531,6 +600,7 @@ impl Options {
         let mut db: Option<Backend> = None;
         let mut ws = false;
         let mut mcp = false;
+        let mut a2a = false;
         let mut force: Option<Vec<String>> = None;
 
         let mut rest = args.iter();
@@ -539,6 +609,7 @@ impl Options {
                 "--dry-run" | "-n" => dry_run = true,
                 "--ws" => ws = true,
                 "--mcp" => mcp = true,
+                "--a2a" => a2a = true,
                 // Every following argument that is not itself an option is a
                 // path, so `--force a b --dry-run` names two files.
                 "--force" | "-f" => {
@@ -571,6 +642,7 @@ impl Options {
             db,
             ws,
             mcp,
+            a2a,
             force,
         })
     }
@@ -652,6 +724,7 @@ fn rewrite_config(
     added_db: Option<Backend>,
     added_ws: bool,
     added_mcp: bool,
+    added_a2a: bool,
 ) -> Result<(), String> {
     let path = root.join("rahti.config.json");
     let raw =
@@ -660,7 +733,7 @@ fn rewrite_config(
     // A config that never had the key — hand-written, most likely — is left
     // without one rather than having a key invented into someone else's file.
     let raw = replace_string_value(&raw, "createdWith", VERSION).unwrap_or(raw);
-    let raw = record_features(raw, added_db, added_ws, added_mcp);
+    let raw = record_features(raw, added_db, added_ws, added_mcp, added_a2a);
     let raw = replace_scaffold(&raw, ledger)?;
 
     fs::write(&path, raw).map_err(|e| format!("cannot write rahti.config.json: {e}"))
@@ -674,10 +747,11 @@ fn rewrite_config(
 /// of the file stays the author's, byte for byte. JSON does not care about
 /// the order, and a reader finds the keys beside the ledger that ships them.
 fn record_features(
-    raw: String,
+    mut raw: String,
     added_db: Option<Backend>,
     added_ws: bool,
     added_mcp: bool,
+    added_a2a: bool,
 ) -> String {
     let mut block = String::new();
     if added_ws {
@@ -685,6 +759,9 @@ fn record_features(
     }
     if added_mcp {
         block.push_str("\"mcp\": true,\n\n  ");
+    }
+    if added_a2a && !enable_existing_a2a_key(&mut raw) {
+        block.push_str("\"a2a\": true,\n\n  ");
     }
     if let Some(backend) = added_db {
         block.push_str(&format!(
@@ -700,6 +777,46 @@ fn record_features(
         Some(at) => format!("{}{block}{}", &raw[..at], &raw[at..]),
         None => raw,
     }
+}
+
+/// Flip a top-level `"a2a": false` without touching unrelated config text.
+fn enable_existing_a2a_key(raw: &mut String) -> bool {
+    let mut depth = 0;
+    let mut chars = raw.char_indices();
+    while let Some((start, ch)) = chars.next() {
+        match ch {
+            '{' | '[' => depth += 1,
+            '}' | ']' => depth -= 1,
+            '"' => {
+                while let Some((end, ch)) = chars.next() {
+                    match ch {
+                        '\\' => {
+                            chars.next();
+                        }
+                        '"' => {
+                            if depth == 1
+                                && serde_json::from_str::<String>(&raw[start..=end])
+                                    .as_deref()
+                                    .ok()
+                                    == Some("a2a")
+                                && let Some(after_colon) =
+                                    raw[end + 1..].trim_start().strip_prefix(':')
+                                && let Some(value) = after_colon.trim_start().strip_prefix("false")
+                            {
+                                let end = raw.len() - value.len();
+                                raw.replace_range(end - "false".len()..end, "true");
+                                return true;
+                            }
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 /// The string value of `key` replaced with `value`, everything else untouched.
@@ -791,6 +908,7 @@ struct Added {
     db: Option<Backend>,
     ws: bool,
     mcp: bool,
+    a2a: bool,
 }
 
 fn report(
@@ -805,6 +923,7 @@ fn report(
         db: added_db,
         ws: added_ws,
         mcp: added_mcp,
+        a2a: added_a2a,
     } = added;
     fn verb<'a>(dry_run: bool, past: &'a str, future: &'a str) -> &'a str {
         if dry_run { future } else { past }
@@ -861,6 +980,12 @@ fn report(
             verb("wired  ", "would wire")
         );
     }
+    if wiring.a2a_feature {
+        println!(
+            "  {} Cargo.toml — the `a2a` feature on rahti",
+            verb("wired  ", "would wire")
+        );
+    }
     if wiring.dev_profile {
         println!(
             "  {} Cargo.toml — the development profile: a faster link and faster macros, \
@@ -874,6 +999,10 @@ fn report(
 
     let changed = plan.updated.len() + plan.added.len() + plan.forced.len();
     println!();
+
+    if wiring.a2a_env {
+        println!("  {} .env — RAHTI_A2A_TOKEN", verb("wired  ", "would wire"));
+    }
 
     // What could not be wired, with the line that does it. Printed in both
     // modes: a dry run that hid this would promise an upgrade that lands
@@ -911,6 +1040,9 @@ fn report(
         }
         if added_mcp {
             apply.push_str(" --mcp");
+        }
+        if added_a2a {
+            apply.push_str(" --a2a");
         }
         if let Some(paths) = force {
             apply.push_str(" --force");
@@ -970,9 +1102,12 @@ fn report(
     if added_mcp {
         println!("  MCP is optional and now enabled. The app serves discovery at");
         println!("  /.well-known/mcp.json and Streamable HTTP at /mcp/. Set a strong");
-        println!("  RAHTI_MCP_AUTH_TOKEN in the deployment environment before release.");
+        println!("  RAHTI_MCP_TOKEN and APP_URL in the deployment environment before release.");
         println!("  Local stdio is configured in .mcp.json; install that server once:\n");
         println!("    cargo install rahti-mcp\n");
+    }
+    if added_a2a || wiring.a2a_env {
+        t::report_a2a_setup();
     }
 
     // A backend that needs a server has to be pointed at one. The line the
@@ -1014,6 +1149,7 @@ struct Config {
     ws: bool,
     /// `"mcp": true` in the config: this project opts into MCP support.
     mcp: bool,
+    a2a: bool,
     /// A `path` dependency on a Rahti checkout, recovered from `Cargo.toml`
     /// so a project made with `--local` stays that way.
     local: Option<String>,
@@ -1074,6 +1210,12 @@ impl Config {
             );
         }
 
+        let a2a = match value.get("a2a") {
+            Some(serde_json::Value::Bool(enabled)) => *enabled,
+            None => false,
+            Some(_) => return Err("rahti.config.json a2a must be true or false".to_string()),
+        };
+
         let manifest = fs::read_to_string(root.join("Cargo.toml"))
             .map_err(|e| format!("cannot read Cargo.toml: {e}"))?;
 
@@ -1109,6 +1251,7 @@ impl Config {
             mcp: value
                 .get("mcp")
                 .is_some_and(|v| v.is_object() || v.as_bool() == Some(true)),
+            a2a,
             local: local_checkout(&manifest),
             ledger,
             from: value

@@ -495,7 +495,7 @@ application request pipeline.
 outside application route groups and the application request pipeline; an
 application convention file resolving to either exact URL is a build error.
 With MCP enabled, `/mcp` and `/.well-known/mcp.json` are reserved the same
-way.
+way, and with A2A enabled so are `/a2a` and `/.well-known/agent-card.json`.
 
 It also installs the auth guard around every group and the RPC router, outside
 the application request pipeline — but not over the static fallback, so

@@ -121,11 +121,12 @@ It does not run for:
 - Rahti development endpoints;
 - the static/not-found fallback;
 - the optional MCP endpoint;
+- the optional A2A endpoint and its Agent Card;
 - WebSocket conversations.
 
 A WebSocket is upgraded from HTTP and then has a different message lifecycle;
-put connection behavior in its `#[socket]` handler. MCP owns a separate bearer
-and protocol boundary. Framework fallbacks stay deterministic and cannot be
+put connection behavior in its `#[socket]` handler. MCP and A2A each own a separate
+bearer and protocol boundary. Framework fallbacks stay deterministic and cannot be
 silently replaced by an unrelated application hook.
 
 Static generation drives the real router, so application middleware does run

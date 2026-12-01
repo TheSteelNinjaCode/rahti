@@ -27,5 +27,5 @@ contract inventory.
 Projects created or upgraded with `--mcp` also enable Rahti's optional `mcp`
 feature. Their generated application router exposes Streamable HTTP at
 `/mcp/`, discovery at `/.well-known/mcp.json`, and public context at
-`/llms.txt`. HTTP access uses `RAHTI_MCP_AUTH_TOKEN`; production hosts must
-also be named by `RAHTI_MCP_ALLOWED_HOSTS`.
+`/llms.txt`. HTTP access uses `RAHTI_MCP_TOKEN`; a deployment also sets
+`APP_URL`, the public origin whose host the endpoint answers to.

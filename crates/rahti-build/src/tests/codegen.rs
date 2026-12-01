@@ -17,6 +17,7 @@ fn config() -> Config {
         host: "0.0.0.0".to_string(),
         port: 3000,
         mcp: false,
+        a2a: false,
         i18n: None,
         // The router is the same with a database and without one — the
         // connection is reached from a page, not routed to.
@@ -47,6 +48,17 @@ fn mcp_is_merged_only_when_configured() {
 
     let without_mcp = gen_routes(&app(), &[], &config());
     assert!(!without_mcp.contains("rahti::mcp"), "{without_mcp}");
+}
+
+#[test]
+fn a2a_uses_the_application_skill_only_when_configured() {
+    let mut enabled = config();
+    assert!(!gen_routes(&app(), &[], &enabled).contains("a2a_agent"));
+    enabled.a2a = true;
+    let generated = gen_routes(&app(), &[], &enabled);
+    assert!(generated.contains("#[path = \"a2a_agent.rs\"]"));
+    assert!(generated.contains(".merge(a2a_agent::routes())"));
+    assert!(!generated.contains("rahti::mcp"));
 }
 
 #[test]
@@ -1529,6 +1541,32 @@ fn the_manifest_lists_the_sockets() {
         ),
         "{out}"
     );
+}
+
+#[test]
+fn the_manifest_says_whether_other_agents_can_reach_the_application() {
+    let manifest = |config: &Config| {
+        let out = manifest_json(&Manifest {
+            entries: &app(),
+            components: &[],
+            component_rpcs: &[],
+            sockets: &[],
+            jobs: &[],
+            database: None,
+            config,
+            contracts: &serde_json::json!([]),
+            rpc_types: &serde_json::json!({}),
+        });
+        serde_json::from_str::<serde_json::Value>(&out).expect("a JSON manifest")
+    };
+    let mut config = config();
+    assert!(manifest(&config)["a2a"].is_null());
+    config.a2a = true;
+    let a2a = &manifest(&config)["a2a"];
+    assert_eq!(a2a["file"], "src/a2a_agent.rs");
+    assert_eq!(a2a["endpoint"], "/a2a");
+    assert_eq!(a2a["agentCard"], "/.well-known/agent-card.json");
+    assert_eq!(a2a["protocolVersion"], "1.0");
 }
 
 #[test]
