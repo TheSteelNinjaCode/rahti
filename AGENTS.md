@@ -510,3 +510,15 @@ When adding a feature:
 3. update the feature inventory in `docs/conventions/architecture.md`;
 4. update `rahti.schema.json` when configuration changes;
 5. update scaffold assets/templates when new applications need the change.
+
+## Release Loop
+
+This checkout is stage 1 of the release loop, whose canonical description is
+`PUBLISHING.md` in `../rahti-dev`. Changes are made in `rahti-dev` first and
+carried here as a patch; nothing originates here except the intentional
+differences (the `rahti-mcp` test fixture, `cargo-rahti`'s `new.rs`, and the
+demo-free `architecture.md` and `workspace-testing.md`). The version bump
+moves `[workspace.package] version` and the five `[workspace.dependencies]`
+pins together; publish `rahti-js`, `rahti-macros`, `rahti-build`,
+`rahti-mcp`, `rahti`, `cargo-rahti` in that order, only with the owner's
+go-ahead. Stage 2 (`rahti-icons`, `rahti-native`, `rahti-ui`) follows.
