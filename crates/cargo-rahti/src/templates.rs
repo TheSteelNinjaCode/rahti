@@ -253,13 +253,6 @@ pub const FAVICON: &[u8] = include_bytes!("../assets/favicon.ico");
 pub const A2A_AGENT: &str = include_str!("../assets/templates/a2a_agent.rs");
 pub const DOC_A2A: &str = include_str!("../assets/docs/a2a.md");
 
-pub fn report_a2a_setup() {
-    println!(
-        "  A2A is installed. Set APP_URL in .env for a deployment and keep the bearer token private."
-    );
-    println!("  Customize the skill in src/a2a_agent.rs. See docs/conventions/a2a.md.\n");
-}
-
 pub fn cargo_toml(
     name: &str,
     rahti: &str,

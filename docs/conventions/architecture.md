@@ -615,9 +615,11 @@ The current implementation covers:
   conversion, DST-correct half-open local-day query bounds, and deliberate
   separation from absolute expiration and duration clocks;
 - one public origin, `APP_URL`, read with `rahti::app_url()` and by every
-  feature that names the application's address — the Agent2Agent card and
-  the HTTP MCP endpoint's admitted host and origin — with the bound address
-  standing in for it in development mode;
+  feature that names the application's address — the Agent2Agent card, with
+  the bound address standing in for it in development mode, and the HTTP MCP
+  endpoint's admitted host and browser origin, which the generated router
+  passes to `rahti::mcp::http_routes` before the listener binds, so without
+  `APP_URL` it admits the loopback host and no browser origin;
 - generated manifest metadata for routes, layouts, errors, loading regions,
   components, RPCs, sockets, jobs, and the database;
 - RPC wire shapes: each `#[rpc]`'s payload and response read from source as

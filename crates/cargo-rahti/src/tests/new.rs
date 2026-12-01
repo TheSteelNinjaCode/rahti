@@ -54,8 +54,7 @@ fn scaffold_features(
         local: None,
     };
     let mut ledger = Ledger::new();
-    write_project(&tree.0, &options, tailwind, db, ws, mcp, &mut ledger)
-        .expect("a written project");
+    write_project(&tree.0, &options, &mut ledger).expect("a written project");
     write_config(&tree.0, tailwind, db, ws, mcp, options.a2a, &ledger).expect("a written config");
     ledger
 }
@@ -1064,7 +1063,7 @@ fn a2a_and_mcp_are_independent_scaffold_choices() {
 
     let tree = Tree::new("a2a");
     let mut ledger = Ledger::new();
-    write_project(&tree.0, &a2a, false, None, false, false, &mut ledger).unwrap();
+    write_project(&tree.0, &a2a, &mut ledger).unwrap();
     write_config(&tree.0, false, None, false, false, true, &ledger).unwrap();
     assert!(ledger.contains_key("src/a2a_agent.rs"));
     assert!(ledger.contains_key("docs/conventions/a2a.md"));

@@ -18,15 +18,19 @@ use crate::{Project, RahtiMcp};
 
 /// The bearer credential the endpoint accepts.
 pub const TOKEN_ENV: &str = "RAHTI_MCP_TOKEN";
-/// The application's public origin, as `rahti` reads it: the host the
-/// endpoint answers to, and the one browser origin it admits by default.
-pub const APP_URL_ENV: &str = "APP_URL";
 /// Full origins admitted for browser-based clients, in place of `APP_URL`.
 pub const ALLOWED_ORIGINS_ENV: &str = "RAHTI_MCP_ALLOWED_ORIGINS";
 /// The flag that overrides profile-based development mode, as `rahti` reads it.
 const DEV_ENV: &str = "RAHTI_DEV";
 
-pub fn routes() -> Router {
+/// The discovery document and the bearer-protected `/mcp/` endpoint.
+///
+/// `app_url` is the application's public origin as `rahti::app_url()` reads
+/// and validates it; the generated router passes exactly that, so this crate
+/// never parses `APP_URL` itself. It names the one host the endpoint answers
+/// to besides the loopback in development, and the one browser origin it
+/// admits unless `RAHTI_MCP_ALLOWED_ORIGINS` names others.
+pub fn routes(app_url: Option<String>) -> Router {
     let project = Project::open_http(".");
     let factory = move || {
         project
@@ -34,20 +38,19 @@ pub fn routes() -> Router {
             .map(RahtiMcp::new)
             .map_err(std::io::Error::other)
     };
-    let mut config = StreamableHttpServerConfig::default();
-    let app_url = env::var(APP_URL_ENV).ok();
     let development = development_mode(env::var(DEV_ENV).ok().as_deref(), cfg!(debug_assertions));
     let (hosts, origins) = allowed(
         app_url.as_deref(),
         csv_env(ALLOWED_ORIGINS_ENV),
         development,
     );
-    if let Some(hosts) = hosts {
-        config = config.with_allowed_hosts(hosts);
-    }
-    if let Some(origins) = origins {
-        config = config.with_allowed_origins(origins);
-    }
+    // Origin validation is always on: with no origin admitted, a request
+    // carrying `Origin` is refused, and a client that sends none — every
+    // non-browser MCP client — is unaffected.
+    let config = StreamableHttpServerConfig::default()
+        .with_allowed_hosts(hosts)
+        .with_allowed_origins(origins)
+        .enforce_origin_validation();
     let service: StreamableHttpService<RahtiMcp, LocalSessionManager> =
         StreamableHttpService::new(factory, Arc::default(), config);
     let protected = Router::new()
@@ -130,37 +133,40 @@ fn unauthorized() -> Response {
     response
 }
 
-/// The hosts and browser origins the endpoint admits, or `None` for the MCP
-/// SDK's own default: loopback hosts, and no origin restriction.
+/// The hosts and browser origins the endpoint admits.
 ///
-/// The host is the one `APP_URL` names, so a deployment states its address
-/// once. Development mode keeps the loopback beside it. An `APP_URL` that is
-/// not an origin names no host, which leaves the loopback default: a
-/// misconfigured deployment refuses rather than admitting every host.
+/// `app_url` is already a validated origin, or `None` when the application
+/// has none — unset, or a value `rahti` refused. Its host is admitted, and
+/// development mode keeps the loopback beside it; without one only the
+/// loopback answers. The browser origin admitted is `app_url`'s, with its
+/// port stated, unless explicit origins replace it; without either, none is,
+/// so a browser request fails closed.
 fn allowed(
     app_url: Option<&str>,
     origins: Option<Vec<String>>,
     development: bool,
-) -> (Option<Vec<String>>, Option<Vec<String>>) {
+) -> (Vec<String>, Vec<String>) {
     let origin = app_url
-        .map(|url| url.trim().trim_end_matches('/'))
-        .filter(|url| {
-            url.parse::<Uri>().is_ok_and(|uri| {
-                uri.authority().is_some()
-                    && matches!(uri.scheme_str(), Some("https" | "http"))
-                    && matches!(uri.path(), "" | "/")
-                    && uri.query().is_none()
-            })
+        .and_then(|url| url.parse::<Uri>().ok())
+        .and_then(|uri| {
+            let scheme = uri.scheme_str()?.to_owned();
+            let authority = uri.authority()?.clone();
+            let port = authority
+                .port_u16()
+                .unwrap_or(if scheme == "https" { 443 } else { 80 });
+            let origin = format!("{scheme}://{}:{port}", authority.host());
+            Some((authority, origin))
         });
-    let hosts = origin.and_then(|origin| {
-        let authority = origin.split_once("://")?.1;
-        let mut hosts = vec![authority.to_owned()];
-        if development {
-            hosts.extend(["localhost", "127.0.0.1", "::1"].map(str::to_owned));
-        }
-        Some(hosts)
-    });
-    let origins = origins.or_else(|| origin.map(|origin| vec![origin.to_owned()]));
+    let mut hosts = Vec::new();
+    if let Some((authority, _)) = &origin {
+        hosts.push(authority.as_str().to_owned());
+    }
+    if development || origin.is_none() {
+        hosts.extend(["localhost", "127.0.0.1", "::1"].map(str::to_owned));
+    }
+    let origins = origins
+        .or_else(|| origin.map(|(_, origin)| vec![origin]))
+        .unwrap_or_default();
     (hosts, origins)
 }
 
@@ -205,31 +211,102 @@ mod tests {
 
     #[test]
     fn the_application_origin_names_the_admitted_host_and_origin() {
-        let (hosts, origins) = allowed(Some("https://app.example.test/"), None, false);
-        assert_eq!(hosts.unwrap(), ["app.example.test"]);
-        assert_eq!(origins.unwrap(), ["https://app.example.test"]);
+        let (hosts, origins) = allowed(Some("https://app.example.test"), None, false);
+        assert_eq!(hosts, ["app.example.test"]);
+        // The port is stated, so the origin matches the default port alone.
+        assert_eq!(origins, ["https://app.example.test:443"]);
 
         // Development keeps the loopback beside the public host.
-        let (hosts, _) = allowed(Some("https://app.example.test:8443"), None, true);
+        let (hosts, origins) = allowed(Some("https://app.example.test:8443"), None, true);
         assert_eq!(
-            hosts.unwrap(),
+            hosts,
             ["app.example.test:8443", "localhost", "127.0.0.1", "::1"]
         );
+        assert_eq!(origins, ["https://app.example.test:8443"]);
 
         // Explicit origins replace the default; the host is still APP_URL's.
         let explicit = vec!["https://tool.example.test".to_owned()];
         let (hosts, origins) = allowed(Some("https://app.example.test"), Some(explicit), false);
-        assert_eq!(hosts.unwrap(), ["app.example.test"]);
-        assert_eq!(origins.unwrap(), ["https://tool.example.test"]);
+        assert_eq!(hosts, ["app.example.test"]);
+        assert_eq!(origins, ["https://tool.example.test"]);
     }
 
     #[test]
-    fn without_a_usable_origin_the_sdk_default_stands() {
-        assert_eq!(allowed(None, None, false), (None, None));
-        assert_eq!(allowed(Some("app.example.test"), None, false), (None, None));
+    fn without_an_application_origin_only_the_loopback_answers() {
+        let (hosts, origins) = allowed(None, None, false);
+        assert_eq!(hosts, ["localhost", "127.0.0.1", "::1"]);
+        assert!(origins.is_empty());
+
+        // Explicit origins still admit a browser client.
+        let explicit = vec!["http://localhost:6274".to_owned()];
+        let (_, origins) = allowed(None, Some(explicit), true);
+        assert_eq!(origins, ["http://localhost:6274"]);
+    }
+
+    /// A request to the real endpoint, as a browser on `origin` would send it.
+    async fn browser_request(
+        app_url: Option<&str>,
+        host: &str,
+        origin: Option<&str>,
+    ) -> StatusCode {
+        let mut request = Request::builder()
+            .method(Method::POST)
+            .uri("/mcp/")
+            .header(header::HOST, host)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::ACCEPT, "application/json, text/event-stream");
+        if let Some(origin) = origin {
+            request = request.header(header::ORIGIN, origin);
+        }
+        let body = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+        routes(app_url.map(str::to_owned))
+            .oneshot(request.body(Body::from(body)).unwrap())
+            .await
+            .unwrap()
+            .status()
+    }
+
+    #[tokio::test]
+    async fn a_browser_origin_is_refused_without_an_application_origin() {
+        // Test builds are development mode, so no token is needed to reach
+        // the transport's own host and origin checks.
         assert_eq!(
-            allowed(Some("https://app.example.test/path"), None, true),
-            (None, None)
+            browser_request(None, "localhost", Some("https://evil.example.test")).await,
+            StatusCode::FORBIDDEN
+        );
+        // A client that sends no Origin, as every non-browser client does,
+        // is past the check.
+        assert_ne!(
+            browser_request(None, "localhost", None).await,
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    #[tokio::test]
+    async fn the_application_origin_is_the_one_browser_origin_admitted() {
+        let app = Some("https://app.example.test");
+        assert_ne!(
+            browser_request(app, "app.example.test", Some("https://app.example.test")).await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            browser_request(app, "app.example.test", Some("https://evil.example.test")).await,
+            StatusCode::FORBIDDEN
+        );
+        // Another port on the same host is another origin.
+        assert_eq!(
+            browser_request(
+                app,
+                "app.example.test",
+                Some("https://app.example.test:8443")
+            )
+            .await,
+            StatusCode::FORBIDDEN
+        );
+        // A host APP_URL does not name is refused.
+        assert_eq!(
+            browser_request(app, "evil.example.test", None).await,
+            StatusCode::FORBIDDEN
         );
     }
 

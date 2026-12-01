@@ -573,12 +573,17 @@ is absent, the endpoint is open only in development mode — a debug build, or
 `RAHTI_DEV` set to `1`, `true`, `on` or `yes` — and otherwise fails closed
 with `503`. A release build started with `RAHTI_DEV=1` and no token is
 therefore open. Invalid or missing credentials receive
-`401` and `WWW-Authenticate: Bearer realm="Rahti MCP"`. The endpoint answers
-only requests addressed to the host `APP_URL` names, and to the loopback in
-development mode; with `APP_URL` unset it answers the loopback alone, so a
-public deployment sets `APP_URL`. A request carrying an `Origin` header is a
-browser's and must come from `APP_URL`; set `RAHTI_MCP_ALLOWED_ORIGINS` to a
-comma-separated list of full origins to admit other browser clients instead.
+`401` and `WWW-Authenticate: Bearer realm="Rahti MCP"`. The endpoint reads
+`APP_URL` through `rahti::app_url()`, so a value that function refuses — HTTP
+outside development's loopback, credentials, a path — counts as unset. It
+answers only requests addressed to the host `APP_URL` names, and to the
+loopback in development mode; without a valid `APP_URL` it answers the
+loopback alone, so a public deployment sets `APP_URL`. A request carrying an
+`Origin` header is a browser's and is admitted only from `APP_URL`'s origin,
+port included; set `RAHTI_MCP_ALLOWED_ORIGINS` to a comma-separated list of
+full origins to admit other browser clients instead. With neither, every
+request carrying `Origin` is refused with `403`; a client that sends no
+`Origin`, as non-browser MCP clients do, is unaffected.
 The credential belongs in neither `rahti.config.json` nor `public/llms.txt`.
 
 

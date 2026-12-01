@@ -129,8 +129,8 @@ pub fn run(args: &[&str]) -> Result<(), String> {
         config.mcp = true;
     }
 
-    let added_a2a = !config.a2a
-        && (options.a2a || (!options.dry_run && confirm("Enable A2A for this project?")));
+    let added_a2a =
+        !config.a2a && (options.a2a || (!options.dry_run && confirm("Add A2A (Agent2Agent)?")));
     if added_a2a {
         config.a2a = true;
     }
@@ -1107,7 +1107,11 @@ fn report(
         println!("    cargo install rahti-mcp\n");
     }
     if added_a2a || wiring.a2a_env {
-        t::report_a2a_setup();
+        println!("  A2A is optional and now enabled. src/a2a_agent.rs is the skill other");
+        println!("  agents call; the app serves its Agent Card at /.well-known/agent-card.json");
+        println!("  and the bearer-protected endpoint at /a2a. The generated RAHTI_A2A_TOKEN");
+        println!("  is in .env. Set APP_URL and a strong token in the deployment environment");
+        println!("  before release. See docs/conventions/a2a.md.\n");
     }
 
     // A backend that needs a server has to be pointed at one. The line the

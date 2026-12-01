@@ -861,7 +861,7 @@ pub fn routes_rs(
 
     if config.mcp {
         out.push_str("        // Optional authenticated Streamable HTTP MCP endpoint.\n");
-        out.push_str("        .merge(::rahti::mcp::http_routes())\n");
+        out.push_str("        .merge(::rahti::mcp::http_routes(::rahti::app_url()))\n");
     }
 
     if config.a2a {

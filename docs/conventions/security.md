@@ -163,7 +163,8 @@ and invalid credentials receive a Bearer challenge. Set `APP_URL` to the
 deployment's public origin: the MCP transport's DNS-rebinding guard accepts
 requests addressed to that host and nothing else, and a browser's request
 only from that origin. Use `RAHTI_MCP_ALLOWED_ORIGINS` to admit other
-browser-based MCP clients instead.
+browser-based MCP clients instead. With neither set, or with an `APP_URL`
+that `rahti::app_url()` refuses, no browser origin is admitted.
 
 The discovery document deliberately publishes a relative endpoint and no
 credential. `/mcp` redirects relatively to `/mcp/` with `307`, preserving the

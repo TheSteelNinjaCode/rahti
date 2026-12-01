@@ -42,7 +42,7 @@ fn mcp_is_merged_only_when_configured() {
     enabled.mcp = true;
     let with_mcp = gen_routes(&app(), &[], &enabled);
     assert!(
-        with_mcp.contains(".merge(::rahti::mcp::http_routes())"),
+        with_mcp.contains(".merge(::rahti::mcp::http_routes(::rahti::app_url()))"),
         "{with_mcp}"
     );
 

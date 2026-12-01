@@ -42,12 +42,14 @@ pub fn run(args: &[&str]) -> Result<(), String> {
 
     // A flag only ever says yes, so it short-circuits the question. Without
     // it there is nothing to skip: an interactive run asks, and anything else
-    // gets the answer that omitting the flag already means.
-    let tailwind = options.tailwind || confirm("Use Tailwind CSS?");
+    // gets the answer that omitting the flag already means. Every answer is
+    // settled onto `options`, so each feature takes the same path from the
+    // question to the files.
+    options.tailwind = options.tailwind || confirm("Use Tailwind CSS?");
 
     // Asked as one question rather than two — "a database?" then "which?" —
     // because the second answer is the whole of the first.
-    let db = match options.db {
+    options.db = match options.db {
         Some(backend) => Some(backend),
         None if confirm("Use a database?") => Some(backend_of(&choose(
             "Which one?",
@@ -59,18 +61,23 @@ pub fn run(args: &[&str]) -> Result<(), String> {
     // WebSockets are a cargo feature of `rahti`, so the choice has to be made
     // while the manifest is being written — turning it on later is one line
     // in Cargo.toml, but the scaffold should not make anyone learn which.
-    let ws = options.ws || confirm("Use WebSockets?");
-    let mcp = options.mcp || confirm("Use MCP developer tooling?");
-    options.a2a = options.a2a || confirm("Enable A2A for this project?");
+    options.ws = options.ws || confirm("Use WebSockets?");
+    options.mcp = options.mcp || confirm("Use MCP developer tooling?");
+    options.a2a = options.a2a || confirm("Use A2A (Agent2Agent)?");
 
+    let Options {
+        tailwind,
+        db,
+        ws,
+        mcp,
+        a2a,
+        ..
+    } = options;
     let mut ledger = Ledger::new();
-    write_project(&root, &options, tailwind, db, ws, mcp, &mut ledger)?;
-    write_config(&root, tailwind, db, ws, mcp, options.a2a, &ledger)?;
+    write_project(&root, &options, &mut ledger)?;
+    write_config(&root, tailwind, db, ws, mcp, a2a, &ledger)?;
 
-    report(&options.name, tailwind, db, ws, mcp);
-    if options.a2a {
-        t::report_a2a_setup();
-    }
+    report(&options.name, tailwind, db, ws, mcp, a2a);
     Ok(())
 }
 
@@ -250,23 +257,24 @@ pub fn project_files(
 /// which is written once and so cannot drift per project.
 const UNTRACKED: [(&str, &str); 1] = [("public/css/styles.css", "")];
 
-/// Everything but the config, which needs the ledger this fills in.
-fn write_project(
-    root: &Path,
-    options: &Options,
-    tailwind: bool,
-    db: Option<Backend>,
-    ws: bool,
-    mcp: bool,
-    ledger: &mut Ledger,
-) -> Result<(), String> {
+/// Everything but the config, which needs the ledger this fills in. The
+/// features are read from `options`, where `run` settled every answer.
+fn write_project(root: &Path, options: &Options, ledger: &mut Ledger) -> Result<(), String> {
+    let Options {
+        tailwind,
+        db,
+        ws,
+        mcp,
+        a2a,
+        ..
+    } = *options;
     for (path, contents) in project_files(
         &options.name,
         tailwind,
         db,
         ws,
         mcp,
-        options.a2a,
+        a2a,
         options.local.as_deref(),
     ) {
         binary(root, &path, &contents, ledger)?;
@@ -283,7 +291,7 @@ fn write_project(
     let values = t::EnvValues::generate();
     untracked.push((
         ".env".to_string(),
-        t::env(db, mcp, options.a2a, &values).into_bytes(),
+        t::env(db, mcp, a2a, &values).into_bytes(),
     ));
 
     for (path, contents) in untracked {
@@ -518,7 +526,7 @@ fn check_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn report(name: &str, tailwind: bool, db: Option<Backend>, ws: bool, mcp: bool) {
+fn report(name: &str, tailwind: bool, db: Option<Backend>, ws: bool, mcp: bool, a2a: bool) {
     let engine = if tailwind {
         "Tailwind CSS"
     } else {
@@ -575,5 +583,12 @@ fn report(name: &str, tailwind: bool, db: Option<Backend>, ws: bool, mcp: bool) 
         println!("  its generated bearer token is in .env. Local stdio is configured");
         println!("  in .mcp.json; install that server once:");
         println!("    cargo install rahti-mcp\n");
+    }
+    if a2a {
+        println!("  A2A is on: `rahti` carries its `a2a` feature, and src/a2a_agent.rs");
+        println!("  is the skill other agents call. The app serves its Agent Card at");
+        println!("  /.well-known/agent-card.json and the bearer-protected endpoint at");
+        println!("  /a2a; the generated RAHTI_A2A_TOKEN is in .env. Set APP_URL for a");
+        println!("  deployment and keep the token private. See docs/conventions/a2a.md.\n");
     }
 }
