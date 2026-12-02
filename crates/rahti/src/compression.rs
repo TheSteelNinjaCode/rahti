@@ -34,11 +34,13 @@ const COMPRESSED_MEDIA: [&str; 5] = [
     "application/gzip",
 ];
 
-/// Level 5 for both encodings. It is the first Brotli level that searches
-/// with a hash chain: the runtime bundle comes out about 7% smaller than at
-/// the library's default of 4, in no more time, while the levels above it
-/// buy little until the slowest ones, which cost too much per response.
-const QUALITY: CompressionLevel = CompressionLevel::Precise(5);
+/// Level 4 for both encodings, because every response is compressed as it is
+/// served. Level 4 is the last Brotli level before the hash-chain search,
+/// whose larger tables are set up again for each response: at level 5 a 13 KB
+/// page is 6% smaller but serves about six times fewer requests per second,
+/// and the 230 KB runtime bundle is 7% smaller at about two thirds the
+/// throughput. Gzip output barely shrinks past level 4.
+const QUALITY: CompressionLevel = CompressionLevel::Precise(4);
 
 /// The generated router's compression layer.
 pub fn layer() -> CompressionLayer<impl Predicate + Send + Sync + 'static> {

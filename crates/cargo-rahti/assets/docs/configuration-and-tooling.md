@@ -306,6 +306,9 @@ and a reverse proxy in front of the application may leave compression off.
 
 - The encoding is Brotli or gzip, chosen from the request's
   `Accept-Encoding`. A request that names neither is answered uncompressed.
+- Both encode at level 4. Each response is compressed as it is served, and
+  Brotli's higher levels cost several times the CPU per response for a few
+  percent fewer bytes.
 - A compressed response carries `Content-Encoding` and
   `Vary: Accept-Encoding`, and has no `Content-Length`.
 - Left uncompressed: a body under 32 bytes; `text/event-stream`, so a
