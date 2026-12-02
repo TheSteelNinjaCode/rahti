@@ -248,6 +248,63 @@ fn the_default_budget_follows_development_mode() {
     assert_eq!(RateLimit::default().requests, expected);
 }
 
+/// A path a route claims is answered by that route even when `public/` holds
+/// a file of the same name, so only an unrouted path and the versioned-asset
+/// route ask the file system.
+#[tokio::test]
+async fn a_routed_path_is_never_a_public_file() {
+    let root = std::env::temp_dir().join(format!("rahti-routed-public-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("routed.css"), "body{}").unwrap();
+    fs::write(root.join("served.css"), "body{}").unwrap();
+    let root = fs::canonicalize(&root).unwrap();
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let record = {
+        let (root, seen) = (root.clone(), seen.clone());
+        move |request: Request, next: Next| {
+            let (root, seen) = (root.clone(), seen.clone());
+            async move {
+                let public = request_for_public_file(&root, &request);
+                seen.lock()
+                    .unwrap()
+                    .push((request.uri().path().to_string(), public));
+                next.run(request).await
+            }
+        }
+    };
+    let router = Router::new()
+        .route("/routed.css", get(|| async { "from the route" }))
+        .route(
+            &format!("{}{{*rest}}", crate::assets::PREFIX),
+            get(|| async { "from the asset route" }),
+        )
+        .fallback(|| async { "from the fallback" })
+        .layer(axum::middleware::from_fn(record));
+
+    for path in [
+        "/routed.css",
+        "/served.css",
+        "/missing.css",
+        "/_rahti/v/0123abcd/served.css",
+    ] {
+        let request = Request::builder().uri(path).body(Body::empty()).unwrap();
+        router.clone().oneshot(request).await.unwrap();
+    }
+
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [
+            ("/routed.css".to_string(), false),
+            ("/served.css".to_string(), true),
+            ("/missing.css".to_string(), false),
+            ("/_rahti/v/0123abcd/served.css".to_string(), true),
+        ]
+    );
+    fs::remove_dir_all(&root).unwrap();
+}
+
 /// The observability layer outside this one asks the file system first; its
 /// answer is read from the request rather than asked for again.
 #[test]

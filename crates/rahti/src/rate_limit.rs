@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use axum::body::Body;
-use axum::extract::{ConnectInfo, Request, State};
+use axum::extract::{ConnectInfo, MatchedPath, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
@@ -347,7 +347,10 @@ fn exempt(policy: &RateLimit, state: &RateLimitState, request: &Request) -> bool
             .get::<PublicFile>()
             // Observability sits outside this layer and has usually asked
             // already; the answer costs a file-system lookup, so it is kept.
-            .map_or_else(|| public_file(&state.public_dir, path), |known| known.0)
+            .map_or_else(
+                || request_for_public_file(&state.public_dir, request),
+                |known| known.0,
+            )
 }
 
 fn path_matches(configured: &str, request: &str) -> bool {
@@ -366,6 +369,24 @@ fn path_matches(configured: &str, request: &str) -> bool {
 /// system again.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PublicFile(pub(crate) bool);
+
+/// Whether `request` is for a real public file.
+///
+/// A request that matched a route is answered by that route, never by the
+/// public directory behind the router's fallback, so the file system is asked
+/// only about a path no route claimed and about the versioned-asset route,
+/// which serves that directory under a prefix. Asking costs a `canonicalize`,
+/// which on a busy server was the most expensive step of a whole request.
+pub(crate) fn request_for_public_file(root: &Path, request: &Request) -> bool {
+    let path = request.uri().path();
+    if let Some(matched) = request.extensions().get::<MatchedPath>()
+        && !crate::assets::is_client_registry(path)
+        && !matched.as_str().starts_with(crate::assets::PREFIX)
+    {
+        return false;
+    }
+    public_file(root, path)
+}
 
 pub(crate) fn public_file(root: &Path, uri_path: &str) -> bool {
     // A versioned asset URL is the same file under a prefix, and the client

@@ -385,9 +385,10 @@ fn should_observe(state: &ObservabilityState, request: &mut Request) -> bool {
     if !matches!(request.method(), &Method::GET | &Method::HEAD) {
         return true;
     }
-    // One file-system lookup per request: the rate limiter inside this layer
-    // needs the same answer and reads it from the request.
-    let public = crate::rate_limit::public_file(&state.public_dir, path);
+    // At most one file-system lookup per request, and none for a routed
+    // path: the rate limiter inside this layer needs the same answer and
+    // reads it from the request.
+    let public = crate::rate_limit::request_for_public_file(&state.public_dir, request);
     request
         .extensions_mut()
         .insert(crate::rate_limit::PublicFile(public));

@@ -64,7 +64,9 @@ authorization header, CSRF token, upload contents, or response body. Statuses
 at 400–499 and slow requests use `warn`; 500–599 uses `error`; other responses
 use `info`. The default slow threshold is one second.
 
-Existing public files are omitted from lifecycle logs and metrics. `/health`
+Existing public files are omitted from lifecycle logs and metrics; a path an
+application route claims is the route's request, logged and counted, whatever
+`public/` holds under that name. `/health`
 and `/ready` are omitted by default as well, preventing frequent probes from
 distorting application traffic. Set `.log_health_checks(true)` to include the
 two probe routes. Every response still receives a request id.

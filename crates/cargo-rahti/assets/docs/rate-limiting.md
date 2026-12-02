@@ -34,7 +34,10 @@ Public-file exemption is based on the resolved file, not a URL extension or
 directory prefix. `/css/app.css` is exempt only when that file exists beneath
 `public/`; `/css/missing.css` is an ordinary limited 404, and so are
 `/health/anything` and, outside development mode, `/__rahti/anything`. Decoded traversal and
-symlink escape cannot turn a file outside `public/` into an exemption.
+symlink escape cannot turn a file outside `public/` into an exemption. A path
+an application route claims is never a public file, even when `public/` holds a
+file of that name: the route answers it, so it is limited like the route, and
+the file system is not consulted for it.
 
 ## Responses and headers
 
