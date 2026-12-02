@@ -12,8 +12,12 @@ filesystem.
 Records are written by one background thread, so answering a request does
 not wait on stderr:
 
-- each record reaches stderr whole, in the order it was recorded, and records
-  that are waiting together go out in a single write;
+- each record reaches stderr whole, in the order it was recorded;
+- records are written in batches. The first record of a batch wakes the
+  writer, which waits up to two milliseconds for the records behind it, or
+  for 1,024 of them, and writes them in a single call. A busy server
+  therefore makes a few hundred writes a second rather than one per request,
+  and a record reaches stderr a few milliseconds after it was recorded;
 - a request record with a 5xx status and an event recorded at level `error`
   have reached stderr before the call that recorded them returns;
 - every other record is queued. When 8,192 records are waiting, the next

@@ -2408,7 +2408,8 @@ pub fn agents_md(name: &str, db: bool, ws: bool, a2a: bool) -> String {
          version and is cached for a year. Never write a `/_rahti/v/…` URL or\n\
          a `<link rel=\"modulepreload\">` by hand, and keep the relative\n\
          imports in `public/js/main.js`. The router compresses every response\n\
-         once: add no compression layer and commit no `.br` or `.gz` copies.\n\
+         once, and a public file once per process: add no compression layer\n\
+         and commit no `.br` or `.gz` copies.\n\
          See \"Versioned asset URLs\" and \"Response compression\" in\n\
          `docs/conventions/configuration-and-tooling.md`."
             .to_string(),

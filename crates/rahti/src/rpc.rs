@@ -51,13 +51,14 @@
 //! app that never calls one pays nothing and sets no cookie.
 
 use std::any::Any;
+use std::borrow::Cow;
 use std::collections::HashMap;
+use std::convert::Infallible;
 use std::pin::Pin;
 
 use axum::body::to_bytes;
 use axum::extract::{FromRequest, Multipart, Request};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
-use axum::middleware::Next;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use serde::Serialize;
@@ -65,9 +66,11 @@ use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 use tokio::sync::mpsc;
 use tokio_stream::{Stream, StreamExt};
+use tower::Service;
 
 use super::error::Error;
 use super::html::PageBody;
+use super::middleware::{Answer, Around, AroundLayer, answered};
 use super::upload::{
     Limits, MAX_FILE_ENV, MAX_UPLOAD_ENV, RpcFile, RpcUpload, Spool, SpoolError, max_upload,
 };
@@ -914,40 +917,64 @@ fn json_error_with_details(
 /// an `#[rpc]` to protect. The cookie is deliberately not `HttpOnly`: the
 /// client has to read it to send it back, and that is the whole mechanism —
 /// what an attacker's page cannot do is read a cookie for another origin.
-pub async fn csrf(req: Request, next: Next) -> Response {
-    let secure = !super::dev::enabled();
-    let name = cookie_name(req.headers(), secure);
-    let existing = cookie(req.headers(), &name).map(str::to_string);
+pub fn csrf() -> AroundLayer<Csrf> {
+    AroundLayer(Csrf)
+}
 
-    // Refused here, outside the session guard and application middleware, so
-    // neither runs for a forged call. This is the one place the token is
-    // checked.
-    if req.method() == axum::http::Method::POST
-        && req.headers().contains_key(FUNCTION_HEADER)
-        && let Err(refusal) = check_csrf(req.headers())
+/// The step behind [`csrf`].
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug)]
+pub struct Csrf;
+
+impl Around for Csrf {
+    fn around<S>(&self, req: Request, inner: &mut S) -> Answer
+    where
+        S: Service<Request, Response = Response, Error = Infallible>
+            + Clone
+            + Send
+            + Sync
+            + 'static,
+        S::Future: Send + 'static,
     {
-        return refusal;
+        let secure = !super::dev::enabled();
+        let name = cookie_name(req.headers(), secure);
+        let existing = cookie(req.headers(), &name).is_some();
+
+        // Refused here, outside the session guard and application
+        // middleware, so neither runs for a forged call. This is the one
+        // place the token is checked.
+        if req.method() == axum::http::Method::POST
+            && req.headers().contains_key(FUNCTION_HEADER)
+            && let Err(refusal) = check_csrf(req.headers())
+        {
+            return answered(refusal);
+        }
+
+        let res = inner.call(req);
+        Box::pin(async move {
+            let mut res = res.await?;
+
+            // Only on a page. A stylesheet or a JSON answer is not where a
+            // session starts, and re-issuing on every request would race the
+            // calls in flight.
+            if existing || res.extensions().get::<PageBody>().is_none() {
+                return Ok(res);
+            }
+
+            let Some(token) = new_token() else {
+                return Ok(res);
+            };
+
+            // `SameSite=Lax` still sends the cookie on the top-level
+            // navigation that renders the page, which is when the client
+            // needs to read it.
+            let cookie = csrf_cookie_line(&name, &token, secure);
+            if let Ok(value) = HeaderValue::from_str(&cookie) {
+                res.headers_mut().append(header::SET_COOKIE, value);
+            }
+            Ok(res)
+        })
     }
-
-    let mut res = next.run(req).await;
-
-    // Only on a page. A stylesheet or a JSON answer is not where a session
-    // starts, and re-issuing on every request would race the calls in flight.
-    if existing.is_some() || res.extensions().get::<PageBody>().is_none() {
-        return res;
-    }
-
-    let Some(token) = new_token() else {
-        return res;
-    };
-
-    // `SameSite=Lax` still sends the cookie on the top-level navigation that
-    // renders the page, which is when the client needs to read it.
-    let cookie = csrf_cookie_line(&name, &token, secure);
-    if let Ok(value) = HeaderValue::from_str(&cookie) {
-        res.headers_mut().append(header::SET_COOKIE, value);
-    }
-    res
 }
 
 /// The token cookie. Readable by script on purpose, and `Secure` outside
@@ -988,17 +1015,17 @@ fn check_csrf(headers: &HeaderMap) -> Result<(), Response> {
 /// Outside development it is the fixed [`HOST_CSRF_COOKIE`]. In development
 /// it follows the port the page was served on, which the client reads from
 /// its own address — otherwise two apps on `localhost` would share a token.
-fn cookie_name(headers: &HeaderMap, secure: bool) -> String {
+fn cookie_name(headers: &HeaderMap, secure: bool) -> Cow<'static, str> {
     if secure {
-        return HOST_CSRF_COOKIE.to_string();
+        return Cow::Borrowed(HOST_CSRF_COOKIE);
     }
     match header_str(headers, header::HOST.as_str())
         .and_then(|host| host.rsplit_once(':'))
         .map(|(_, port)| port)
         .filter(|port| !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()))
     {
-        Some(port) => format!("{CSRF_COOKIE}_{port}"),
-        None => CSRF_COOKIE.to_string(),
+        Some(port) => Cow::Owned(format!("{CSRF_COOKIE}_{port}")),
+        None => Cow::Borrowed(CSRF_COOKIE),
     }
 }
 

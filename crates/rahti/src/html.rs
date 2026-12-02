@@ -46,7 +46,15 @@ impl Html {
     /// wherever `<slot />` puts them, inside whatever element the component
     /// wraps them in.
     pub fn concat<I: IntoIterator<Item = Html>>(parts: I) -> Self {
-        let mut out = String::new();
+        let mut parts = parts.into_iter();
+        let Some(Html(mut out)) = parts.next() else {
+            return Html::empty();
+        };
+        // A list's rows are about the same size, so the first one and the
+        // number still to come say how much room the rest need. The first
+        // row's own buffer is the one that grows, once.
+        let (remaining, _) = parts.size_hint();
+        out.reserve(out.len().saturating_mul(remaining));
         for part in parts {
             out.push_str(&part.0);
         }
@@ -226,6 +234,45 @@ macro_rules! render_via_display {
     };
 }
 
+/// Integers are the values a list writes most — an id in every row — so
+/// their digits are written directly rather than through the formatter.
+macro_rules! render_integer {
+    (unsigned: $($ty:ty),*) => {
+        $(impl Render for $ty {
+            fn render_into(&self, out: &mut String) {
+                push_integer(out, false, *self as u64);
+            }
+        })*
+    };
+    (signed: $($ty:ty),*) => {
+        $(impl Render for $ty {
+            fn render_into(&self, out: &mut String) {
+                push_integer(out, *self < 0, self.unsigned_abs() as u64);
+            }
+        })*
+    };
+}
+
+/// Write an integer's sign and decimal digits.
+fn push_integer(out: &mut String, negative: bool, mut magnitude: u64) {
+    // 20 digits hold `u64::MAX`.
+    let mut digits = [0_u8; 20];
+    let mut at = digits.len();
+    loop {
+        at -= 1;
+        digits[at] = b'0' + (magnitude % 10) as u8;
+        magnitude /= 10;
+        if magnitude == 0 {
+            break;
+        }
+    }
+    if negative {
+        out.push('-');
+    }
+    // Every byte written above is an ASCII digit.
+    out.push_str(std::str::from_utf8(&digits[at..]).unwrap_or_default());
+}
+
 /// A character is a one-character string, and is escaped as one.
 impl Render for char {
     fn render_into(&self, out: &mut String) {
@@ -237,9 +284,9 @@ impl Render for char {
     }
 }
 
-render_via_display!(
-    u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize, f32, f64
-);
+render_integer!(unsigned: u8, u16, u32, u64, usize);
+render_integer!(signed: i8, i16, i32, i64, isize);
+render_via_display!(u128, i128, f32, f64);
 
 // ------------------------------------------------------------------- script
 // The script half of interpolation. Mirrors `Render` from the document side
@@ -430,43 +477,44 @@ fn neutralise_script_breakouts(json: &str) -> String {
 // built through it keeps its braces live.
 
 fn escape_text_into(text: &str, out: &mut String) {
-    out.reserve(text.len());
-    for c in text.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '{' => out.push_str("&#123;"),
-            '}' => out.push_str("&#125;"),
-            c => out.push(c),
-        }
-    }
+    escape_into(text, out, false, true);
 }
 
 pub(crate) fn escape_attr_into(text: &str, out: &mut String) {
-    escape_attr_with(text, out, true);
+    escape_into(text, out, true, true);
 }
 
 /// The attribute rules for client source an author wrote — a `{…}` binding
 /// `html!` hands down — whose braces are the expression and stay live.
 pub(crate) fn escape_source_attr_into(text: &str, out: &mut String) {
-    escape_attr_with(text, out, false);
+    escape_into(text, out, true, false);
 }
 
-fn escape_attr_with(text: &str, out: &mut String, braces: bool) {
+/// Write `text` with its markup characters as references: the quotes too
+/// when `attr`, and the braces when `braces`.
+///
+/// Most text needs no escaping at all, so it is copied a run at a time
+/// rather than a character at a time. Every character that is escaped is
+/// ASCII, so a run always ends on a character boundary.
+fn escape_into(text: &str, out: &mut String, attr: bool, braces: bool) {
     out.reserve(text.len());
-    for c in text.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            '{' if braces => out.push_str("&#123;"),
-            '}' if braces => out.push_str("&#125;"),
-            c => out.push(c),
-        }
+    let mut from = 0;
+    for (at, byte) in text.bytes().enumerate() {
+        let reference = match byte {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            b'"' if attr => "&quot;",
+            b'\'' if attr => "&#39;",
+            b'{' if braces => "&#123;",
+            b'}' if braces => "&#125;",
+            _ => continue,
+        };
+        out.push_str(&text[from..at]);
+        out.push_str(reference);
+        from = at + 1;
     }
+    out.push_str(&text[from..]);
 }
 
 /// The brace references the client runtime recognises, matched without
@@ -489,29 +537,78 @@ const BRACE_REFERENCES: [&str; 6] = [
 #[doc(hidden)]
 pub fn render_deferred_children(children: &Html, out: &mut String) {
     let html = children.as_str();
+    let bytes = html.as_bytes();
     out.reserve(html.len() + 32);
-    let mut rest = html;
-    while let Some(at) = rest.find(['&', '<']) {
-        out.push_str(&rest[..at]);
-        let tail = &rest[at..];
-        let taken = if tail.starts_with('<') {
-            let end = raw_text_element_len(tail).unwrap_or(1);
-            out.push_str(&tail[..end]);
-            end
-        } else if let Some(reference) = BRACE_REFERENCES.iter().find(|reference| {
-            tail.get(..reference.len())
-                .is_some_and(|head| head.eq_ignore_ascii_case(reference))
-        }) {
-            out.push_str("&amp;");
-            out.push_str(&tail[1..reference.len()]);
-            reference.len()
-        } else {
-            out.push('&');
-            1
+    // Only a brace reference is rewritten, and a page has few `&` and far
+    // fewer of those, so the pass goes from one `&` to the next and copies
+    // everything between in one piece. `from` is where the text not yet
+    // written starts.
+    let mut from = 0;
+    let mut at = 0;
+    // Tags are read only as far as a reference makes it necessary: up to
+    // here, the document is known to be outside `<script>` and `<style>`.
+    let mut outside = 0;
+    while let Some(found) = memchr::memchr(b'&', &bytes[at..]) {
+        at += found;
+        let Some(reference) = brace_reference(&html[at..]) else {
+            at += 1;
+            continue;
         };
-        rest = &tail[taken..];
+        if let Some(end) = raw_text_around(html, &mut outside, at) {
+            // Inside a body the browser never decodes: as written.
+            at = end;
+            continue;
+        }
+        out.push_str(&html[from..at]);
+        out.push_str("&amp;");
+        from = at + 1;
+        at += reference.len();
     }
-    out.push_str(rest);
+    out.push_str(&html[from..]);
+}
+
+/// The brace reference `tail` starts with, if it starts with one.
+fn brace_reference(tail: &str) -> Option<&'static str> {
+    // Every reference continues `&#`, `&l` or `&r`; almost no `&` in a page
+    // does, and those are settled by one byte.
+    if !matches!(
+        tail.as_bytes().get(1),
+        Some(b'#' | b'l' | b'L' | b'r' | b'R')
+    ) {
+        return None;
+    }
+    BRACE_REFERENCES.into_iter().find(|reference| {
+        tail.get(..reference.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(reference))
+    })
+}
+
+/// The end of the `<script>` or `<style>` element `at` lies inside, if it
+/// lies inside one.
+///
+/// `outside` is how far the document's tags have been read, and is moved on
+/// to `at`, or past the element found around it. Elements are read in order
+/// from there because a `<script` inside a script's own text opens nothing.
+fn raw_text_around(html: &str, outside: &mut usize, at: usize) -> Option<usize> {
+    let bytes = html.as_bytes();
+    while *outside < at {
+        let Some(found) = memchr::memchr(b'<', &bytes[*outside..at]) else {
+            break;
+        };
+        let open = *outside + found;
+        // Only `<script` and `<style` open such a body, so the next letter
+        // rules out every other tag.
+        let len = match bytes.get(open + 1) {
+            Some(b's' | b'S') => raw_text_element_len(&html[open..]).unwrap_or(1),
+            _ => 1,
+        };
+        *outside = open + len;
+        if *outside > at {
+            return Some(*outside);
+        }
+    }
+    *outside = (*outside).max(at);
+    None
 }
 
 /// Separate a dollar sign from the client binding `html!` is about to write.

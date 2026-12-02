@@ -19,7 +19,7 @@ use axum::body::{Body, to_bytes};
 use axum::http::{HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 
-use super::document::{Insertion, assemble, open_tag_end};
+use super::document::{Insertion, assemble, contains, open_tag_end};
 use super::html::{Html, PageBody};
 use super::metadata::{Metadata, ResolvedMetadata};
 
@@ -201,7 +201,7 @@ fn set_root_header(res: &mut Response, id: &str) {
 /// author who wants to pin the identity themselves can.
 fn head_insertion(html: &str, id: &str) -> Option<Insertion> {
     let mut tags = String::new();
-    if !html.contains(ROOT_LAYOUT_META) {
+    if !contains(html, ROOT_LAYOUT_META) {
         tags.push_str("<meta ");
         tags.push_str(ROOT_LAYOUT_META);
         tags.push_str(" content=\"");

@@ -4,19 +4,25 @@
 //! outside handlers, layouts, page caching, and RPC dispatch. Framework-owned
 //! CSRF, rate limiting, and security-header layers remain outside it.
 
+use std::any::Any;
+use std::convert::Infallible;
 use std::fmt;
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock, RwLock};
 
-use axum::extract::{Request, State};
-use axum::middleware::Next as AxumNext;
+use axum::extract::Request;
 use axum::response::Response;
 use futures_util::FutureExt;
+use tower::Service;
+
+use crate::middleware::{Answer, Around, AroundLayer, infallible};
 
 type ResponseFuture = Pin<Box<dyn Future<Output = Response> + Send + 'static>>;
 type Step = dyn Fn(Request, Next) -> ResponseFuture + Send + Sync + 'static;
+/// What lies past the last step: the route, its layouts and its handler.
+type Terminal = Box<dyn FnOnce(Request) -> ResponseFuture + Send + Sync + 'static>;
 
 /// An ordered chain of application-defined request middleware.
 ///
@@ -74,7 +80,7 @@ impl fmt::Debug for RequestPipeline {
 pub struct Next {
     steps: Arc<[Arc<Step>]>,
     index: usize,
-    terminal: Option<AxumNext>,
+    terminal: Option<Terminal>,
 }
 
 impl Next {
@@ -84,11 +90,11 @@ impl Next {
             return step(request, self).await;
         }
 
-        self.terminal
+        let terminal = self
+            .terminal
             .take()
-            .expect("rahti: request-pipeline next called after the terminal handler")
-            .run(request)
-            .await
+            .expect("rahti: request-pipeline next called after the terminal handler");
+        terminal(request).await
     }
 }
 
@@ -127,25 +133,61 @@ pub fn state() -> RequestPipeline {
         .unwrap_or_else(|poisoned| poisoned.into_inner().clone())
 }
 
-/// Generated middleware entry point.
+/// The generated layer for a dynamic-route group.
 #[doc(hidden)]
-pub async fn middleware(
-    State(pipeline): State<RequestPipeline>,
-    request: Request,
-    next: AxumNext,
-) -> Response {
-    let rpc = request.headers().contains_key("x-pp-function");
-    let dispatch = Next {
-        steps: pipeline.steps,
-        index: 0,
-        terminal: Some(next),
-    }
-    .run(request);
+pub fn layer(pipeline: RequestPipeline) -> AroundLayer<RequestPipeline> {
+    AroundLayer(pipeline)
+}
 
-    match AssertUnwindSafe(dispatch).catch_unwind().await {
-        Ok(response) => response,
-        Err(panic) if rpc => crate::rpc_panic_response(panic),
-        Err(panic) => crate::panic_response(panic),
+impl Around for RequestPipeline {
+    fn around<S>(&self, request: Request, inner: &mut S) -> Answer
+    where
+        S: Service<Request, Response = Response, Error = Infallible>
+            + Clone
+            + Send
+            + Sync
+            + 'static,
+        S::Future: Send + 'static,
+    {
+        let rpc = request.headers().contains_key("x-pp-function");
+
+        // No application middleware, which is most applications: the route
+        // is called directly, and only its panic is caught here.
+        if self.steps.is_empty() {
+            let response = inner.call(request);
+            return Box::pin(async move {
+                Ok(match AssertUnwindSafe(response).catch_unwind().await {
+                    Ok(response) => infallible(response),
+                    Err(panic) => panicked(panic, rpc),
+                })
+            });
+        }
+
+        // The last step decides when the route runs, so a copy of it waits
+        // behind the chain.
+        let mut route = inner.clone();
+        let dispatch = Next {
+            steps: self.steps.clone(),
+            index: 0,
+            terminal: Some(Box::new(move |request| {
+                Box::pin(route.call(request).map(infallible))
+            })),
+        }
+        .run(request);
+        Box::pin(async move {
+            Ok(match AssertUnwindSafe(dispatch).catch_unwind().await {
+                Ok(response) => response,
+                Err(panic) => panicked(panic, rpc),
+            })
+        })
+    }
+}
+
+fn panicked(panic: Box<dyn Any + Send + 'static>, rpc: bool) -> Response {
+    if rpc {
+        crate::rpc_panic_response(panic)
+    } else {
+        crate::panic_response(panic)
     }
 }
 

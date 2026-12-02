@@ -133,7 +133,7 @@ fn router() -> Router {
             }),
         )
         .route("/private", get(|| async { "secret" }))
-        .layer(axum::middleware::from_fn(rahti::auth_guard))
+        .layer(rahti::auth_guard())
 }
 
 /// One request. Answers the status, the body, and the session cookie the

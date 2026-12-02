@@ -71,7 +71,11 @@ The server runtime exports:
   attribute is written at all, and what a `@{..spread}` puts on a tag;
   `Bindings` carries a component tag's `{…}` props;
 - `compression`: the Brotli/gzip layer the generated router applies over
-  every response;
+  every response, which also keeps the compressed copy of each public file;
+- `middleware` (internal): the form the framework's own request layers take —
+  observability, security headers, the rate limiter, CSRF, the session guard
+  and the application request pipeline — each a service that calls the rest
+  of the router directly;
 - `document` (internal): the framework's own markup — root-layout identity,
   module preloads, managed metadata, loading regions, the development client —
   decided against a rendered document and written into its buffer together;
@@ -488,7 +492,13 @@ The current implementation covers:
 - response compression in the generated router: Brotli or gzip by
   `Accept-Encoding` over pages, RPC and API answers, the client registry and
   public files, leaving event streams, small bodies and already-compressed
-  media untouched;
+  media untouched. A body in memory is compressed in one call, and a public
+  file once per process, after which it is answered from memory at the
+  highest compression level;
+- one layer stack per router: the generated router applies the framework's
+  layers in a single `layer` call, written outermost first, and each route
+  group's session guard and request pipeline in another, so a request passes
+  them without the router copying its remaining layers at each one;
 - versioned asset URLs: `rahti::asset(path)` puts a hash of the public
   directory and the client registry in a file's URL, served `immutable` for a
   year under the current version and `no-cache` under any other, with plain

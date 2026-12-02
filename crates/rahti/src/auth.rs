@@ -82,12 +82,13 @@
 //! [`crate::authorization`] and require them inside the handler. Rahti does
 //! not infer roles from a session payload.
 
+use std::convert::Infallible;
+use std::future::Future;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::extract::Request;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
-use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
@@ -96,6 +97,9 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use sha2::Sha256;
+use tower::Service;
+
+use crate::middleware::{Answer, Around, AroundLayer, answered};
 
 mod store;
 
@@ -790,28 +794,77 @@ pub fn require() -> Result<Session, Response> {
 /// An app that never calls [`configure`] gets the default policy, under which
 /// no route is private: the layer then costs one absent-cookie lookup and
 /// changes nothing.
-pub async fn guard(req: Request, next: Next) -> Response {
-    let settings = settings();
-    let path = req.uri().path().to_string();
-    let policy_path = crate::i18n::policy_path(&path);
-    let is_rpc = req.headers().get(FUNCTION_HEADER).is_some();
+pub fn layer() -> AroundLayer<Guard> {
+    AroundLayer(Guard)
+}
 
-    let carried = read_cookie(req.headers(), &settings.cookie)
-        .and_then(|raw| decode(&raw, &settings.secret))
-        .filter(|session| !session.expired());
-    let session = match (&settings.sessions, carried) {
-        (Some(store), Some(session)) => recorded(store.as_ref(), session).await,
-        (_, carried) => carried,
-    };
-    let arrived = session.as_ref().and_then(|session| session.id.clone());
+/// The step behind [`layer`].
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug)]
+pub struct Guard;
+
+impl Around for Guard {
+    fn around<S>(&self, req: Request, inner: &mut S) -> Answer
+    where
+        S: Service<Request, Response = Response, Error = Infallible>
+            + Clone
+            + Send
+            + Sync
+            + 'static,
+        S::Future: Send + 'static,
+    {
+        let settings = settings();
+        let carried = read_cookie(req.headers(), &settings.cookie)
+            .and_then(|raw| decode(raw, &settings.secret))
+            .filter(|session| !session.expired());
+
+        // A recorded session is the store's to confirm before the route may
+        // run, so the route is called from inside the answer and a copy of
+        // it goes along. Every other request is decided here and now.
+        if let (Some(store), Some(session)) = (settings.sessions.clone(), carried.clone()) {
+            let mut inner = inner.clone();
+            return Box::pin(async move {
+                let session = recorded(store.as_ref(), session).await;
+                match admit(&settings, &req, session) {
+                    Ok(admitted) => finish(settings, admitted, inner.call(req)).await,
+                    Err(refusal) => Ok(refusal),
+                }
+            });
+        }
+
+        match admit(&settings, &req, carried) {
+            Ok(admitted) => Box::pin(finish(settings, admitted, inner.call(req))),
+            Err(refusal) => answered(refusal),
+        }
+    }
+}
+
+/// A request the policy lets through: what its handler reads the session
+/// from, and the id the session arrived under.
+struct Admitted {
+    context: Arc<Context>,
+    arrived: Option<String>,
+}
+
+/// Apply the route policy to a request and the session it carries. The
+/// refusal is the response to send.
+#[allow(clippy::result_large_err)]
+fn admit(
+    settings: &AuthSettings,
+    req: &Request,
+    session: Option<Session>,
+) -> Result<Admitted, Response> {
+    let path = req.uri().path();
+    let policy_path = crate::i18n::policy_path(path);
+    let is_rpc = req.headers().get(FUNCTION_HEADER).is_some();
 
     // A call from `pp.rpc` is read by `fetch`, which follows a redirect and
     // hands the page's HTML to a caller expecting JSON. Say what happened
     // instead. The rpc's own `#[rpc(auth)]` is the finer check; this is the
     // one that covers a page-wide policy.
     if is_rpc {
-        if session.is_none() && settings.is_private_route(&policy_path) {
-            return super::rpc::json_error(
+        if session.is_none() && settings.is_private_route(policy_path) {
+            return Err(super::rpc::json_error(
                 StatusCode::UNAUTHORIZED,
                 format!(
                     "rahti: `{path}` is a private route and this call carried no \
@@ -819,40 +872,56 @@ pub async fn guard(req: Request, next: Next) -> Response {
                      Sign in first — the rpc is reached from a page the visitor \
                      cannot currently load."
                 ),
-            );
+            ));
         }
-    } else if session.is_some() && settings.is_auth_route(&policy_path) {
+    } else if session.is_some() && settings.is_auth_route(policy_path) {
         // Already signed in, and asking for the sign-in page. `next=` is
         // honoured here so a visitor who was bounced to `/signin`, and turns
         // out to have a session already, still lands where they were going.
         let target = query_param(req.uri().query(), "next")
             .map(|next| safe_target(&next, &settings.after_signin))
             .unwrap_or_else(|| safe_target(&settings.after_signin, "/"));
-        return redirect(&crate::i18n::scoped_path(&target));
-    } else if session.is_none() && settings.is_private_route(&policy_path) {
+        return Err(redirect(&crate::i18n::scoped_path(&target)));
+    } else if session.is_none() && settings.is_private_route(policy_path) {
         let signin = crate::i18n::scoped_path(&safe_target(&settings.signin, "/"));
-        let wanted = next_target(&path, req.uri().query());
-        return redirect(&format!("{signin}?next={}", encode_query(&wanted)));
+        let wanted = next_target(path, req.uri().query());
+        return Err(redirect(&format!(
+            "{signin}?next={}",
+            encode_query(&wanted)
+        )));
     }
 
-    let context = Arc::new(Context {
-        session: Mutex::new(session.clone()),
-        pending: Mutex::new(None),
-    });
+    let arrived = session.as_ref().and_then(|session| session.id.clone());
 
     // A sliding session is re-issued before the handler runs rather than
     // after, so a handler that signs out still wins: `sign_out` overwrites the
     // pending slot.
-    if let Some(refreshed) = refreshed_session(session.as_ref(), &settings) {
-        if let Ok(mut slot) = context.session.lock() {
-            *slot = Some(refreshed.clone());
-        }
-        if let Ok(mut slot) = context.pending.lock() {
-            *slot = Some(Pending::Set(refreshed));
-        }
-    }
+    let refreshed = refreshed_session(session.as_ref(), settings);
+    let context = Arc::new(match refreshed {
+        Some(refreshed) => Context {
+            session: Mutex::new(Some(refreshed.clone())),
+            pending: Mutex::new(Some(Pending::Set(refreshed))),
+        },
+        None => Context {
+            session: Mutex::new(session),
+            pending: Mutex::new(None),
+        },
+    });
+    Ok(Admitted { context, arrived })
+}
 
-    let mut res = CONTEXT.scope(context.clone(), next.run(req)).await;
+/// Run the route with the session in reach, then write the cookie its
+/// handler asked for.
+async fn finish<F>(
+    settings: Arc<AuthSettings>,
+    admitted: Admitted,
+    route: F,
+) -> Result<Response, Infallible>
+where
+    F: Future<Output = Result<Response, Infallible>>,
+{
+    let Admitted { context, arrived } = admitted;
+    let mut res = CONTEXT.scope(context.clone(), route).await?;
 
     let pending = context.pending.lock().ok().and_then(|slot| slot.clone());
     match pending {
@@ -879,7 +948,7 @@ pub async fn guard(req: Request, next: Next) -> Response {
         None => {}
     }
 
-    res
+    Ok(res)
 }
 
 /// The carried session, if the store still holds it.
@@ -1026,12 +1095,12 @@ fn redirect(target: &str) -> Response {
 // ------------------------------------------------------------------ cookie
 
 /// One cookie out of the `Cookie` header, by name.
-fn read_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
+fn read_cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     let raw = headers.get(header::COOKIE)?.to_str().ok()?;
     raw.split(';')
         .filter_map(|pair| pair.trim().split_once('='))
         .find(|(key, _)| *key == name)
-        .map(|(_, value)| value.to_string())
+        .map(|(_, value)| value)
         .filter(|value| !value.is_empty() && value.len() <= MAX_COOKIE)
 }
 

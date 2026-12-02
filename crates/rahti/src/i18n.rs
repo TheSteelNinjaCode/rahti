@@ -315,22 +315,23 @@ pub fn locale() -> CurrentLocale {
 
 /// Remove the active locale prefix before application route-policy matching.
 #[doc(hidden)]
-pub fn policy_path(path: &str) -> String {
+pub fn policy_path(path: &str) -> &str {
     CURRENT
         .try_with(|context| {
             if !context.explicit {
-                return path.to_string();
+                return path;
             }
-            let prefix = format!("/{}", context.locale);
-            if path == prefix {
-                "/".to_string()
-            } else if path.starts_with(&format!("{prefix}/")) {
-                path[prefix.len()..].to_string()
-            } else {
-                path.to_string()
+            // `/<locale>` alone, or `/<locale>/…`: the rest is the route.
+            match path
+                .strip_prefix('/')
+                .and_then(|rest| rest.strip_prefix(context.locale.as_str()))
+            {
+                Some("") => "/",
+                Some(rest) if rest.starts_with('/') => rest,
+                _ => path,
             }
         })
-        .unwrap_or_else(|_| path.to_string())
+        .unwrap_or(path)
 }
 
 /// Localize a configured application target when an i18n request is active.

@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use axum::response::{IntoResponse, Response};
 
-use crate::document::{Insertion, open_tag_end};
+use crate::document::{Insertion, find, open_tag_end};
 use crate::html::PageBody;
 
 /// Metadata managed by Rahti in a root document's `<head>`.
@@ -288,7 +288,7 @@ pub(crate) fn plan(html: &str, tags: String, out: &mut Vec<Insertion>) {
 
     // In the head the document has; in one written for it when it has none.
     if !tags.is_empty() {
-        out.push(if let Some(at) = html.find("</head>") {
+        out.push(if let Some(at) = find(html, "</head>") {
             Insertion::before(at, tags)
         } else {
             let at = open_tag_end(html, "<html").unwrap_or(0);
@@ -297,7 +297,7 @@ pub(crate) fn plan(html: &str, tags: String, out: &mut Vec<Insertion>) {
     }
 
     out.push(Insertion::before(
-        html.find("</body>").unwrap_or(html.len()),
+        find(html, "</body>").unwrap_or(html.len()),
         template,
     ));
 }

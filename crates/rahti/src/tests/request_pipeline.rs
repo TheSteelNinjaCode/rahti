@@ -4,18 +4,17 @@ use std::sync::{Arc, Mutex};
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use axum::middleware::from_fn_with_state;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use http_body_util::BodyExt;
 use tower::ServiceExt;
 
-use super::{RequestPipeline, configure, middleware, state};
+use super::{RequestPipeline, configure, layer, state};
 
 fn app(pipeline: RequestPipeline) -> Router {
     Router::new()
         .route("/", get(|| async { "handler" }))
-        .layer(from_fn_with_state(pipeline, middleware))
+        .layer(layer(pipeline))
 }
 
 #[tokio::test]
@@ -78,7 +77,7 @@ async fn a_step_can_short_circuit_before_the_handler() {
                 }
             }),
         )
-        .layer(from_fn_with_state(pipeline, middleware));
+        .layer(layer(pipeline));
 
     let response = app
         .oneshot(Request::get("/").body(Body::empty()).unwrap())
@@ -112,7 +111,7 @@ async fn request_extensions_flow_in_and_response_headers_flow_out() {
                     .to_string()
             }),
         )
-        .layer(from_fn_with_state(pipeline, middleware));
+        .layer(layer(pipeline));
 
     let response = app
         .oneshot(Request::get("/").body(Body::empty()).unwrap())

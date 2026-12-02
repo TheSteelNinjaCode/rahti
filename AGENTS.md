@@ -397,8 +397,9 @@ preserve them, and documentation or scaffold changes must teach them.
 
 47. The generated router compresses every response once with
     `rahti::compression()` (Brotli or gzip, never an event stream, a tiny
-    body, or already-compressed media). Do not add a second compression
-    layer. See "Response compression" in
+    body, or already-compressed media). A public file is compressed once per
+    process and then answered from memory. Do not add a second compression
+    layer or commit `.br`/`.gz` copies. See "Response compression" in
     `docs/conventions/configuration-and-tooling.md`.
 
 48. A template links a file that ships in `public/` through

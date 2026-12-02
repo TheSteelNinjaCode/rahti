@@ -1,31 +1,34 @@
 //! Production request correlation, structured lifecycle logs, health probes,
 //! and bounded-cardinality process metrics.
 
+use std::cell::Cell;
 use std::fmt;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::mpsc;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::Json;
 use axum::Router;
 use axum::extract::{Request, State};
-use axum::http::{HeaderValue, Method, StatusCode};
-use axum::middleware::Next;
+use axum::http::{HeaderName, HeaderValue, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use futures_util::future::join_all;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
+use tower::{Layer, Service};
 
 #[cfg(test)]
 #[path = "tests/observability.rs"]
 mod tests;
 
 const REQUEST_ID_HEADER: &str = "x-request-id";
+const REQUEST_ID: HeaderName = HeaderName::from_static(REQUEST_ID_HEADER);
 const HEALTH_PATH: &str = "/health";
 const READY_PATH: &str = "/ready";
 const MAX_REQUEST_ID_LEN: usize = 128;
@@ -202,8 +205,11 @@ pub fn configure(policy: Observability) {
 
 /// A validated correlation identifier available in request extensions and
 /// through [`request_id`].
+///
+/// Shared rather than copied: one request hands it to the request's
+/// extensions, the task-local scope and the log record.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct RequestId(String);
+pub struct RequestId(Arc<str>);
 
 impl RequestId {
     pub fn as_str(&self) -> &str {
@@ -227,10 +233,25 @@ pub fn request_id() -> Option<RequestId> {
     CURRENT_REQUEST_ID.try_with(Clone::clone).ok()
 }
 
-#[derive(Clone, Debug)]
-pub struct ObservabilityState {
+/// What the request layer reads, fixed when the router is built.
+#[derive(Debug)]
+struct Snapshot {
     policy: Observability,
     public_dir: PathBuf,
+}
+
+/// The policy a router was built with.
+///
+/// A router serves for the life of its process, so the snapshot is never
+/// freed, and handing it to each request copies a pointer: no allocation and
+/// no shared counter on the request path.
+#[derive(Clone, Copy, Debug)]
+pub struct ObservabilityState(&'static Snapshot);
+
+impl ObservabilityState {
+    fn new(policy: Observability, public_dir: PathBuf) -> Self {
+        Self(Box::leak(Box::new(Snapshot { policy, public_dir })))
+    }
 }
 
 /// Snapshot startup configuration for the generated router.
@@ -244,10 +265,10 @@ pub fn state(default_service_name: &str, public_dir: PathBuf) -> ObservabilitySt
     if policy.service_name.trim().is_empty() {
         policy.service_name = default_service_name.to_string();
     }
-    ObservabilityState {
+    ObservabilityState::new(
         policy,
-        public_dir: std::fs::canonicalize(&public_dir).unwrap_or(public_dir),
-    }
+        std::fs::canonicalize(&public_dir).unwrap_or(public_dir),
+    )
 }
 
 /// Framework-owned liveness and readiness endpoints.
@@ -262,14 +283,14 @@ pub fn routes(state: ObservabilityState) -> Router {
 async fn health(State(state): State<ObservabilityState>) -> Response {
     probe_response(
         StatusCode::OK,
-        json!({ "status": "ok", "service": state.policy.service_name }),
+        json!({ "status": "ok", "service": state.0.policy.service_name }),
     )
 }
 
 async fn ready(State(state): State<ObservabilityState>) -> Response {
-    let timeout = state.policy.readiness_timeout;
-    let mut checks = state
-        .policy
+    let policy = &state.0.policy;
+    let timeout = policy.readiness_timeout;
+    let mut checks = policy
         .checks
         .iter()
         .map(|check| (check.name.clone(), (check.run)()))
@@ -317,7 +338,7 @@ async fn ready(State(state): State<ObservabilityState>) -> Response {
         status,
         json!({
             "status": if healthy { "ready" } else { "not_ready" },
-            "service": state.policy.service_name,
+            "service": policy.service_name,
             "checks": checks,
         }),
     )
@@ -332,63 +353,112 @@ fn probe_response(status: StatusCode, body: Value) -> Response {
     response
 }
 
-/// Generated outer request lifecycle middleware.
+/// The generated router's outermost layer: correlation, lifecycle timing and
+/// the request record.
 #[doc(hidden)]
-pub async fn middleware(
-    State(state): State<ObservabilityState>,
-    mut request: Request,
-    next: Next,
-) -> Response {
-    if !state.policy.enabled {
-        return next.run(request).await;
-    }
-
-    let request_id = choose_request_id(request.headers().get(REQUEST_ID_HEADER), &state.policy);
-    let header = HeaderValue::from_str(request_id.as_str()).expect("a validated request id");
-    request
-        .headers_mut()
-        .insert(REQUEST_ID_HEADER, header.clone());
-    request.extensions_mut().insert(request_id.clone());
-
-    let method = request.method().clone();
-    let path = request.uri().path().to_string();
-    let observed = should_observe(&state, &mut request);
-    let started = Instant::now();
-    let _active = observed.then(ActiveRequest::start);
-    let mut response = CURRENT_REQUEST_ID
-        .scope(request_id.clone(), next.run(request))
-        .await;
-    let elapsed = started.elapsed();
-    response.headers_mut().insert(REQUEST_ID_HEADER, header);
-
-    if observed {
-        METRICS.finish(response.status(), elapsed, state.policy.slow_request);
-        if state.policy.request_logs {
-            request_record(
-                &state.policy,
-                &request_id,
-                &method,
-                &path,
-                response.status(),
-                elapsed,
-            );
-        }
-    }
-    response
+pub fn layer(state: ObservabilityState) -> ObservabilityLayer {
+    ObservabilityLayer(state)
 }
 
-fn should_observe(state: &ObservabilityState, request: &mut Request) -> bool {
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug)]
+pub struct ObservabilityLayer(ObservabilityState);
+
+impl<S> Layer<S> for ObservabilityLayer {
+    type Service = ObservabilityService<S>;
+
+    fn layer(&self, inner: S) -> Self::Service {
+        ObservabilityService {
+            inner,
+            state: self.0,
+        }
+    }
+}
+
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug)]
+pub struct ObservabilityService<S> {
+    inner: S,
+    state: ObservabilityState,
+}
+
+impl<S, B> Service<Request> for ObservabilityService<S>
+where
+    S: Service<Request, Response = Response<B>>,
+    S::Future: Send + 'static,
+{
+    type Response = Response<B>;
+    type Error = S::Error;
+    type Future = Pin<Box<dyn Future<Output = Result<Response<B>, S::Error>> + Send>>;
+
+    fn poll_ready(&mut self, context: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(context)
+    }
+
+    fn call(&mut self, mut request: Request) -> Self::Future {
+        let state = self.state;
+        let policy = &state.0.policy;
+        if !policy.enabled {
+            return Box::pin(self.inner.call(request));
+        }
+
+        let request_id = choose_request_id(request.headers().get(REQUEST_ID), policy);
+        let header = HeaderValue::from_str(request_id.as_str()).expect("a validated request id");
+        request.headers_mut().insert(REQUEST_ID, header.clone());
+        request.extensions_mut().insert(request_id.clone());
+
+        let observed = should_observe(state, &mut request);
+        // The record names the request, which the inner service consumes.
+        // A method and a URI are small or reference-counted, so keeping them
+        // copies no text.
+        let named = (observed && policy.request_logs)
+            .then(|| (request.method().clone(), request.uri().clone()));
+        let started = Instant::now();
+        let active = observed.then(ActiveRequest::start);
+        let response = self.inner.call(request);
+
+        Box::pin(async move {
+            let _active = active;
+            let mut response = CURRENT_REQUEST_ID
+                .scope(request_id.clone(), response)
+                .await?;
+            let elapsed = started.elapsed();
+            response.headers_mut().insert(REQUEST_ID, header);
+
+            if observed {
+                METRICS.finish(response.status(), elapsed, policy.slow_request);
+            }
+            if let Some((method, uri)) = named {
+                request_record(
+                    policy,
+                    &request_id,
+                    &method,
+                    &uri,
+                    response.status(),
+                    elapsed,
+                );
+            }
+            Ok(response)
+        })
+    }
+}
+
+fn should_observe(state: ObservabilityState, request: &mut Request) -> bool {
     let path = request.uri().path();
-    if !state.policy.log_health_checks && matches!(path, HEALTH_PATH | READY_PATH) {
+    if !state.0.policy.log_health_checks && matches!(path, HEALTH_PATH | READY_PATH) {
         return false;
     }
     if !matches!(request.method(), &Method::GET | &Method::HEAD) {
         return true;
     }
-    // At most one file-system lookup per request, and none for a routed
-    // path: the rate limiter inside this layer needs the same answer and
-    // reads it from the request.
-    let public = crate::rate_limit::request_for_public_file(&state.public_dir, request);
+    // A route answers a routed path, so it is never a public file, and the
+    // rate limiter inside this layer can tell that as cheaply as this did.
+    if crate::rate_limit::routed(request) {
+        return true;
+    }
+    // Otherwise the file system is asked, once: the rate limiter needs the
+    // same answer and reads it from the request.
+    let public = crate::rate_limit::public_file(&state.0.public_dir, path);
     request
         .extensions_mut()
         .insert(crate::rate_limit::PublicFile(public));
@@ -401,9 +471,9 @@ fn choose_request_id(value: Option<&HeaderValue>, policy: &Observability) -> Req
             .and_then(|value| value.to_str().ok())
             .filter(|value| valid_request_id(value))
     {
-        return RequestId(value.to_string());
+        return RequestId(value.into());
     }
-    RequestId(generated_request_id())
+    RequestId(generated_request_id().into())
 }
 
 fn valid_request_id(value: &str) -> bool {
@@ -480,8 +550,12 @@ impl MetricCounters {
         }
         let micros = elapsed.as_micros().min(u64::MAX as u128) as u64;
         self.duration_micros.fetch_add(micros, Ordering::Relaxed);
-        self.max_duration_micros
-            .fetch_max(micros, Ordering::Relaxed);
+        // Almost no request is the slowest so far, and a read leaves the
+        // counter's cache line shared between the worker threads.
+        if micros > self.max_duration_micros.load(Ordering::Relaxed) {
+            self.max_duration_micros
+                .fetch_max(micros, Ordering::Relaxed);
+        }
     }
 }
 
@@ -510,11 +584,28 @@ pub fn metrics() -> MetricsSnapshot {
     }
 }
 
+/// One request record. The fields are declared in the order they are
+/// written, which is alphabetical: the order every other record's keys take.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RequestRecord<'a> {
+    duration_ms: f64,
+    kind: &'static str,
+    level: &'static str,
+    method: &'a str,
+    path: &'a str,
+    request_id: &'a str,
+    service: &'a str,
+    slow: bool,
+    status: u16,
+    timestamp_ms: u64,
+}
+
 fn request_record(
     policy: &Observability,
     request_id: &RequestId,
     method: &Method,
-    path: &str,
+    uri: &Uri,
     status: StatusCode,
     elapsed: Duration,
 ) {
@@ -531,18 +622,18 @@ fn request_record(
     let urgent = status.is_server_error();
     write_record(
         urgent,
-        json!({
-            "kind": "request",
-            "timestampMs": now_ms(),
-            "level": level,
-            "service": policy.service_name,
-            "requestId": request_id.as_str(),
-            "method": method.as_str(),
-            "path": path,
-            "status": status.as_u16(),
-            "durationMs": elapsed.as_secs_f64() * 1000.0,
-            "slow": slow,
-        }),
+        &RequestRecord {
+            duration_ms: elapsed.as_secs_f64() * 1000.0,
+            kind: "request",
+            level,
+            method: method.as_str(),
+            path: uri.path(),
+            request_id: request_id.as_str(),
+            service: &policy.service_name,
+            slow,
+            status: status.as_u16(),
+            timestamp_ms: now_ms(),
+        },
     );
 }
 
@@ -577,12 +668,12 @@ pub fn record_with(level: &str, target: &str, message: &str, fields: Value) {
     record.insert("target".into(), Value::String(limit(target)));
     record.insert("message".into(), Value::String(limit(message)));
     if let Some(request_id) = request_id() {
-        record.insert("requestId".into(), Value::String(request_id.0));
+        record.insert("requestId".into(), Value::String(request_id.to_string()));
     }
     if !fields.is_null() {
         record.insert("fields".into(), fields);
     }
-    write_record(level == "error", Value::Object(record));
+    write_record(level == "error", &Value::Object(record));
 }
 
 pub(crate) fn enabled() -> bool {
@@ -603,88 +694,182 @@ fn limit(value: &str) -> String {
     format!("{}…", &value[..end])
 }
 
-/// One record as one complete JSONL line, newline included.
+/// Write one record as one complete JSONL line, newline included, onto the
+/// end of `line`.
 ///
-/// Serialized up front because stderr is unbuffered: formatting a `Value`
-/// straight into it (`eprintln!("{record}")`) issues one `write` per JSON
-/// token, and a log collector reading the pipe between those writes splits
-/// the record across several lines it can no longer parse.
-fn encode_record(record: &Value) -> Vec<u8> {
-    let mut line = serde_json::to_vec(record).unwrap_or_else(|_| b"{}".to_vec());
+/// Serialized up front because stderr is unbuffered: formatting a record
+/// straight into it issues one `write` per JSON token, and a log collector
+/// reading the pipe between those writes splits the record across several
+/// lines it can no longer parse.
+fn encode_record<T: Serialize + ?Sized>(record: &T, line: &mut Vec<u8>) {
+    let start = line.len();
+    if serde_json::to_writer(&mut *line, record).is_err() {
+        line.truncate(start);
+        line.extend_from_slice(b"{}");
+    }
     line.push(b'\n');
-    line
-}
-
-/// What the writer thread is handed.
-enum Line {
-    /// One encoded record.
-    Record(Vec<u8>),
-    /// Answer once everything handed over before this has reached stderr.
-    Flush(mpsc::Sender<()>),
 }
 
 /// Records waiting for the writer before a request has to wait with them.
 const QUEUED_LINES: usize = 8192;
 
-/// The most records written to stderr in one call.
-const BATCH_LINES: usize = 256;
+/// The records that make the writer write at once instead of gathering more.
+const BATCH_LINES: usize = 1024;
+
+/// How long the writer lets records gather before it writes them.
+const GATHER: Duration = Duration::from_millis(2);
 
 /// How long a flush waits for a stderr that has stopped accepting writes.
 const FLUSH_WAIT: Duration = Duration::from_secs(5);
 
-/// The writer thread's queue, or `None` when the thread could not start and
-/// every record is written by its caller.
-fn writer() -> Option<&'static SyncSender<Line>> {
-    static WRITER: OnceLock<Option<SyncSender<Line>>> = OnceLock::new();
-    WRITER
-        .get_or_init(|| {
-            let (sender, receiver) = mpsc::sync_channel(QUEUED_LINES);
-            std::thread::Builder::new()
-                .name("rahti-log".to_string())
-                .spawn(move || write_lines(receiver, std::io::stderr()))
-                .ok()
-                .map(|_| sender)
-        })
-        .as_ref()
+/// The records on their way to stderr.
+///
+/// A request appends its record to one buffer and goes on. Only the first
+/// record of a batch wakes the writer, which then waits [`GATHER`] for the
+/// records behind it and writes them all in one call: a busy server makes a
+/// few hundred wake-ups and writes a second instead of one of each per
+/// request, and each record still reaches stderr whole.
+struct LogQueue {
+    pending: Mutex<Pending>,
+    /// The writer waits here for a record, a full batch or a flush.
+    ready: Condvar,
+    /// A request waits here while [`QUEUED_LINES`] records are unwritten.
+    room: Condvar,
 }
 
-/// The writer thread: everything that is waiting goes out in one write, so a
-/// busy server makes one system call for many records instead of one each,
-/// and each record still reaches stderr whole.
-fn write_lines(receiver: Receiver<Line>, mut out: impl std::io::Write) {
-    let mut batch = Vec::new();
-    let mut waiting = Vec::new();
-    while let Ok(first) = receiver.recv() {
-        let mut next = Some(first);
-        let mut lines = 0;
-        while let Some(line) = next {
-            match line {
-                Line::Record(record) => {
-                    batch.extend_from_slice(&record);
-                    lines += 1;
-                }
-                // Everything before the flush is in the batch already; stop
-                // here so its answer does not wait on later records.
-                Line::Flush(done) => {
-                    waiting.push(done);
-                    break;
-                }
-            }
-            next = (lines < BATCH_LINES)
-                .then(|| receiver.try_recv().ok())
-                .flatten();
-        }
+struct Pending {
+    /// Whole records, end to end.
+    batch: Vec<u8>,
+    lines: usize,
+    /// Answered once everything queued ahead of them has reached stderr.
+    flushes: Vec<mpsc::Sender<()>>,
+    /// Ends the writer once it has written what is queued.
+    closed: bool,
+}
 
-        if !batch.is_empty() {
-            // One `write_all` on stderr holds its lock for the whole batch.
-            let _ = out.write_all(&batch);
-            let _ = out.flush();
-            batch.clear();
-        }
-        for done in waiting.drain(..) {
-            let _ = done.send(());
+impl Pending {
+    /// Whether the writer should wait for more records before it writes. A
+    /// flush is somebody waiting, and a full batch is enough to write.
+    fn gathering(&self) -> bool {
+        self.flushes.is_empty() && self.lines < BATCH_LINES && !self.closed
+    }
+}
+
+impl LogQueue {
+    const fn new() -> Self {
+        Self {
+            pending: Mutex::new(Pending {
+                batch: Vec::new(),
+                lines: 0,
+                flushes: Vec::new(),
+                closed: false,
+            }),
+            ready: Condvar::new(),
+            room: Condvar::new(),
         }
     }
+
+    fn pending(&self) -> MutexGuard<'_, Pending> {
+        self.pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Queue one encoded record. When the queue is full the caller waits for
+    /// room, which is the backpressure a direct write had.
+    fn push(&self, line: &[u8]) {
+        let mut pending = self.pending();
+        while pending.lines >= QUEUED_LINES && !pending.closed {
+            pending = self
+                .room
+                .wait(pending)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+        pending.batch.extend_from_slice(line);
+        pending.lines += 1;
+        let wake = pending.lines == 1 || pending.lines == BATCH_LINES;
+        drop(pending);
+        if wake {
+            self.ready.notify_one();
+        }
+    }
+
+    /// Ask to be told once everything queued so far has reached stderr.
+    fn flush(&self) -> mpsc::Receiver<()> {
+        let (done, finished) = mpsc::channel();
+        self.pending().flushes.push(done);
+        self.ready.notify_one();
+        finished
+    }
+
+    #[cfg(test)]
+    fn close(&self) {
+        self.pending().closed = true;
+        self.ready.notify_one();
+    }
+
+    /// The writer thread.
+    fn write_to(&self, mut out: impl std::io::Write) {
+        let mut batch = Vec::new();
+        loop {
+            let mut pending = self.pending();
+            while pending.lines == 0 && pending.flushes.is_empty() {
+                if pending.closed {
+                    return;
+                }
+                pending = self
+                    .ready
+                    .wait(pending)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+            if pending.gathering() {
+                pending = self
+                    .ready
+                    .wait_timeout_while(pending, GATHER, |pending| pending.gathering())
+                    .map(|(pending, _)| pending)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner().0);
+            }
+
+            // The emptied buffer goes back in place of the full one, so
+            // neither is allocated again.
+            std::mem::swap(&mut batch, &mut pending.batch);
+            pending.lines = 0;
+            let flushes = std::mem::take(&mut pending.flushes);
+            drop(pending);
+            self.room.notify_all();
+
+            if !batch.is_empty() {
+                // One `write_all` on stderr holds its lock for the whole batch.
+                let _ = out.write_all(&batch);
+                let _ = out.flush();
+                batch.clear();
+            }
+            for done in flushes {
+                let _ = done.send(());
+            }
+        }
+    }
+}
+
+/// The writer thread's queue, or `None` when the thread could not start and
+/// every record is written by its caller.
+fn writer() -> Option<&'static LogQueue> {
+    static QUEUE: LogQueue = LogQueue::new();
+    static STARTED: OnceLock<bool> = OnceLock::new();
+    STARTED
+        .get_or_init(|| {
+            std::thread::Builder::new()
+                .name("rahti-log".to_string())
+                .spawn(|| QUEUE.write_to(std::io::stderr()))
+                .is_ok()
+        })
+        .then_some(&QUEUE)
+}
+
+thread_local! {
+    /// The buffer a record is encoded in before it is queued, kept so that
+    /// writing a record allocates nothing.
+    static LINE: Cell<Vec<u8>> = const { Cell::new(Vec::new()) };
 }
 
 /// Write one record.
@@ -692,25 +877,21 @@ fn write_lines(receiver: Receiver<Line>, mut out: impl std::io::Write) {
 /// An `urgent` record has reached stderr when this returns, in order behind
 /// everything recorded before it: it is the record that explains a failure,
 /// and the process may not live to write it later. Any other record is
-/// queued for the writer thread; when the queue is full the caller waits for
-/// room, which is the backpressure a direct write had.
-fn write_record(urgent: bool, record: Value) {
-    let line = encode_record(&record);
-    let Some(writer) = writer() else {
-        return write_now(&line);
-    };
-    let sent = match writer.try_send(Line::Record(line)) {
-        Ok(()) => Ok(()),
-        Err(TrySendError::Full(line)) => writer.send(line).map_err(|refused| refused.0),
-        Err(TrySendError::Disconnected(line)) => Err(line),
-    };
-    match sent {
-        Ok(()) if urgent => flush(),
-        Ok(()) => {}
-        // The writer is gone; the record still has to be written.
-        Err(Line::Record(line)) => write_now(&line),
-        Err(Line::Flush(_)) => {}
+/// queued for the writer thread.
+fn write_record<T: Serialize + ?Sized>(urgent: bool, record: &T) {
+    let mut line = LINE.take();
+    line.clear();
+    encode_record(record, &mut line);
+    match writer() {
+        Some(queue) => {
+            queue.push(&line);
+            if urgent {
+                flush();
+            }
+        }
+        None => write_now(&line),
     }
+    LINE.set(line);
 }
 
 fn write_now(line: &[u8]) {
@@ -727,12 +908,8 @@ fn write_now(line: &[u8]) {
 /// before the process ends — `rahti::jobs::finish_shutdown()` does — so the
 /// last requests served are in the log.
 pub fn flush() {
-    let Some(writer) = writer() else {
-        return;
-    };
-    let (done, finished) = mpsc::channel();
-    if writer.send(Line::Flush(done)).is_ok() {
-        let _ = finished.recv_timeout(FLUSH_WAIT);
+    if let Some(queue) = writer() {
+        let _ = queue.flush().recv_timeout(FLUSH_WAIT);
     }
 }
 

@@ -94,7 +94,10 @@ pub(crate) fn insertion(html: &str) -> Option<Insertion> {
 /// A layout is free to render a document without a `<body>`; the parser puts
 /// the container in one either way, and `getElementById` finds it there.
 pub(crate) fn placement(html: &str, block: &'static str) -> Insertion {
-    Insertion::before(html.rfind("</body>").unwrap_or(html.len()), block)
+    Insertion::before(
+        crate::document::rfind(html, "</body>").unwrap_or(html.len()),
+        block,
+    )
 }
 
 /// The container written into a document, the way a root layout does it.

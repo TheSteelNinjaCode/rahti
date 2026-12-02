@@ -93,12 +93,34 @@ pub(crate) fn assemble(mut html: String, insertions: Vec<Insertion>) -> String {
     html
 }
 
+/// Where `needle` first starts in `html`.
+///
+/// Every piece asks the whole document a question or two — is the identity
+/// there already, where does the body end — and most of the answers are "no"
+/// or "at the very end", so each is a pass over all of it. This search reads
+/// the document a vector at a time, which `str::find` does not for a needle
+/// longer than a byte, and that made these questions most of the cost of
+/// wrapping a page.
+pub(crate) fn find(html: &str, needle: &str) -> Option<usize> {
+    memchr::memmem::find(html.as_bytes(), needle.as_bytes())
+}
+
+/// Where `needle` last starts in `html`.
+pub(crate) fn rfind(html: &str, needle: &str) -> Option<usize> {
+    memchr::memmem::rfind(html.as_bytes(), needle.as_bytes())
+}
+
+/// Whether `html` holds `needle` anywhere.
+pub(crate) fn contains(html: &str, needle: &str) -> bool {
+    find(html, needle).is_some()
+}
+
 /// The index just past the `>` of the first `name` tag, if the document has
 /// one.
 pub(crate) fn open_tag_end(html: &str, name: &str) -> Option<usize> {
     // `<header>` starts with `<head`, so the character after the name has to
     // be one an open tag may continue with: whitespace, `>` or `/`.
-    html.match_indices(name).find_map(|(at, _)| {
+    memchr::memmem::find_iter(html.as_bytes(), name.as_bytes()).find_map(|at| {
         let rest = &html[at + name.len()..];
         let next = rest.chars().next()?;
         if !(next.is_whitespace() || next == '>' || next == '/') {

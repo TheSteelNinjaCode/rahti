@@ -19,6 +19,8 @@
 use std::path::Path;
 use std::sync::OnceLock;
 
+use crate::document::contains;
+
 #[cfg(test)]
 #[path = "tests/preload.rs"]
 mod tests;
@@ -81,7 +83,7 @@ pub(crate) fn links_for(html: &str) -> Option<&'static str> {
         return None;
     }
     match &links.versioned {
-        Some((entry, versioned)) if html.contains(entry.as_str()) => Some(versioned),
+        Some((entry, versioned)) if contains(html, entry) => Some(versioned),
         _ => Some(&links.plain),
     }
 }
@@ -89,7 +91,7 @@ pub(crate) fn links_for(html: &str) -> Option<&'static str> {
 /// A document gets the links when it loads the entry and has not written
 /// preloads of its own.
 fn wanted(html: &str) -> bool {
-    html.contains(ENTRY_URL) && !html.contains(AUTHORED)
+    contains(html, ENTRY_URL) && !contains(html, AUTHORED)
 }
 
 /// One import of the entry, as the URL path it loads.

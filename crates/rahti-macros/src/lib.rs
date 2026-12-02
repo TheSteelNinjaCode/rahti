@@ -548,6 +548,7 @@ fn emit(ops: Vec<Op>) -> TokenStream {
     let mut body = TokenStream::new();
     let mut pending = String::new();
     let mut statics = 0usize;
+    let mut values = 0usize;
 
     for op in ops {
         if let Op::Static(s) = &op {
@@ -555,6 +556,7 @@ fn emit(ops: Vec<Op>) -> TokenStream {
             continue;
         }
         statics += flush(&mut pending, &mut body);
+        values += 1;
         match op {
             Op::Static(_) => unreachable!("handled above"),
             Op::Text(expr) => body.extend(quote! {
@@ -698,8 +700,13 @@ fn emit(ops: Vec<Op>) -> TokenStream {
     }
     statics += flush(&mut pending, &mut body);
 
-    // Every byte of static markup is known here; skip the regrowth.
-    let hint = statics;
+    // Every byte of static markup is known here, and each value written
+    // between them is given the room a number or a short string takes: a
+    // list row then fills the buffer it was given, where room for the markup
+    // alone had it grow and be copied once per row. A value that is a whole
+    // page of children outgrows any guess and grows the buffer once.
+    const VALUE_ROOM: usize = 24;
+    let hint = statics + values * VALUE_ROOM;
     quote! {{
         let mut __rahti = ::std::string::String::with_capacity(#hint);
         #body

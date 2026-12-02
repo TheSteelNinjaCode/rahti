@@ -99,3 +99,35 @@ fn only_an_explicit_locale_is_safe_for_page_caching() {
         .insert(LocaleSelection { explicit: true });
     assert!(request_cache_safe(&request));
 }
+
+/// Route policies are written without a locale, so the prefix a localized
+/// request carries is taken off before they are matched — and only a whole
+/// first segment is a prefix.
+#[tokio::test]
+async fn the_policy_path_is_the_route_without_its_locale() {
+    let state = state("en", &["en", "es"], FALLBACKS, RESOURCES);
+    let scoped = |locale: &str, explicit: bool| Context {
+        state: state.clone(),
+        locale: locale.to_string(),
+        explicit,
+    };
+
+    CURRENT
+        .scope(scoped("es", true), async {
+            assert_eq!(policy_path("/es"), "/");
+            assert_eq!(policy_path("/es/account"), "/account");
+            assert_eq!(policy_path("/es/"), "/");
+            assert_eq!(policy_path("/escape"), "/escape");
+            assert_eq!(policy_path("/account"), "/account");
+            assert_eq!(policy_path("/"), "/");
+        })
+        .await;
+    // A negotiated locale is not in the URL, so there is nothing to take off.
+    CURRENT
+        .scope(scoped("es", false), async {
+            assert_eq!(policy_path("/es/account"), "/es/account");
+        })
+        .await;
+    // Outside a localized request the path is the route.
+    assert_eq!(policy_path("/es/account"), "/es/account");
+}

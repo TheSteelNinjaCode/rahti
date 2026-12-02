@@ -250,15 +250,72 @@ fn component_dispatcher(rpcs: &[Rpc], page_rpcs: &[String]) -> String {
     out
 }
 
-/// The auth layer, as one line.
+/// Several layers as one `.layer((…))` call, outermost first.
 ///
-/// Always emitted, unlike the CSRF layer: an app that never calls
-/// `rahti::auth::configure` gets the default policy, under which no route is
-/// private and the layer does nothing but look for a cookie that is not there.
-/// Making it conditional would mean a project could not call `auth::sign_in`
-/// until it had first configured a policy it did not need.
-fn auth_layer() -> String {
-    "        .layer(axum::middleware::from_fn(::rahti::auth_guard))\n".to_string()
+/// One call rather than one per layer: axum boxes a router's routes again
+/// for every `layer` call, and each box copies the chain inside it on every
+/// request. A tuple of layers is one layer, so the stack is boxed once.
+fn layer_stack(layers: &[String]) -> String {
+    match layers {
+        [] => String::new(),
+        [only] => format!("        .layer({only})\n"),
+        _ => format!("        .layer({})\n", layer_tuple(layers, 3)),
+    }
+}
+
+/// `layers` as a tuple expression. A tuple is a layer up to sixteen members,
+/// so a longer stack continues in a tuple that is its sixteenth.
+fn layer_tuple(layers: &[String], depth: usize) -> String {
+    const MEMBERS: usize = 16;
+    let indent = "    ".repeat(depth);
+    let (head, rest) = if layers.len() > MEMBERS {
+        layers.split_at(MEMBERS - 1)
+    } else {
+        (layers, &[] as &[String])
+    };
+    let mut out = String::from("(\n");
+    for layer in head {
+        out.push_str(&format!("{indent}{layer},\n"));
+    }
+    if !rest.is_empty() {
+        out.push_str(&format!("{indent}{},\n", layer_tuple(rest, depth + 1)));
+    }
+    out.push_str(&format!("{})", "    ".repeat(depth - 1)));
+    out
+}
+
+/// The layers every dynamic-route group and the rpc router carry outside
+/// their own, outermost first.
+///
+/// The auth layer is always there, unlike the CSRF layer: an app that never
+/// calls `rahti::auth::configure` gets the default policy, under which no
+/// route is private and the layer does nothing but look for a cookie that is
+/// not there. Making it conditional would mean a project could not call
+/// `auth::sign_in` until it had first configured a policy it did not need.
+fn request_layers(config: &Config) -> Vec<String> {
+    let mut layers = Vec::new();
+    if config.i18n.is_some() {
+        layers.push(
+            "axum::middleware::from_fn_with_state(i18n.clone(), ::rahti::i18n::middleware)"
+                .to_string(),
+        );
+    }
+    // Outermost of a group's own layers, so a route the policy refuses is a
+    // redirect rather than a redirect wrapped in a document — and so the
+    // session is decoded before the layouts that may want to render the
+    // visitor's name.
+    //
+    // Here rather than over the whole router because `public/` is served by
+    // the fallback below it: a stylesheet needs no session, and an
+    // all-private app whose stylesheet redirected to the sign-in page would
+    // render that page unstyled.
+    layers.push("::rahti::auth_guard()".to_string());
+    // Application middleware sees matched dynamic requests only. Keep it
+    // immediately inside auth: a user step may stop dispatch, but it may
+    // never answer a protected route before the framework checks the
+    // session. Its response remains outside layouts and page caching.
+    layers.push("::rahti::request_pipeline::layer(::rahti::request_pipeline::state())".to_string());
+    layers
 }
 
 /// Routes that share the same wrapping, and so the same sub-router.
@@ -736,44 +793,19 @@ pub fn routes_rs(
             }
         }
 
-        // Outside page rendering, metadata, boundaries and layouts so the
-        // cached value is the complete document. Inside auth so the request
-        // session is available and authenticated renders always bypass it.
+        // The group's request layers, as one stack. The page cache is its
+        // innermost member: outside page rendering, metadata, boundaries and
+        // layouts so the cached value is the complete document, and inside
+        // auth so the request session is available and authenticated renders
+        // always bypass it.
+        let mut layers = request_layers(config);
         if let Some(cache) = group.cache {
-            out.push_str(&format!(
-                "        .layer(axum::middleware::from_fn_with_state(\
-                 {}::cache(), ::rahti::cache::page_middleware))\n",
+            layers.push(format!(
+                "axum::middleware::from_fn_with_state({}::cache(), ::rahti::cache::page_middleware)",
                 cache.module
             ));
         }
-
-        // Application middleware sees matched dynamic requests only. Keep it
-        // immediately inside auth: a user step may stop dispatch, but it may
-        // never answer a protected route before the framework checks the
-        // session. Its response remains outside layouts and page caching.
-        out.push_str(
-            "        .layer(axum::middleware::from_fn_with_state(\n            \
-             ::rahti::request_pipeline::state(),\n            \
-             ::rahti::request_pipeline::middleware,\n        ))\n",
-        );
-
-        // Outermost of the group's layers, so a route the policy refuses is a
-        // redirect rather than a redirect wrapped in a document — and so the
-        // session is decoded before the layouts that may want to render the
-        // visitor's name.
-        //
-        // Here rather than over the whole router because `public/` is served
-        // by the fallback below it: a stylesheet needs no session, and an
-        // all-private app whose stylesheet redirected to the sign-in page
-        // would render that page unstyled.
-        out.push_str(&auth_layer());
-        if config.i18n.is_some() {
-            out.push_str(
-                "        .layer(axum::middleware::from_fn_with_state(\n            \
-                 i18n.clone(),\n            \
-                 ::rahti::i18n::middleware,\n        ))\n",
-            );
-        }
+        out.push_str(&layer_stack(&layers));
         out.push_str("        ;\n\n");
     }
 
@@ -809,33 +841,21 @@ pub fn routes_rs(
             "        .layer(tower_http::catch_panic::CatchPanicLayer::custom(\
              ::rahti::rpc_panic_response))\n",
         );
-        // An upload is larger than axum's default body limit, and the limit
-        // has to be raised where the body arrives rather than where it is
-        // read. Called rather than a constant because it is configurable:
-        // the deployment, not the framework, knows how large an upload it is
-        // willing to take.
-        out.push_str(
-            "        .layer(axum::extract::DefaultBodyLimit::max(::rahti::max_upload()))\n",
-        );
-        // The same application chain handles RPC POSTs, after authentication
-        // but before body parsing and dispatch.
-        out.push_str(
-            "        .layer(axum::middleware::from_fn_with_state(\n            \
-             ::rahti::request_pipeline::state(),\n            \
-             ::rahti::request_pipeline::middleware,\n        ))\n",
-        );
-        // The rpcs need the session too, and for two reasons: `#[rpc(auth)]`
-        // is a check against it, and `auth::sign_in` is called from the rpc
-        // that verifies a password — the cookie it asks for is written by
-        // this layer on the way back out.
-        out.push_str(&auth_layer());
-        if config.i18n.is_some() {
-            out.push_str(
-                "        .layer(axum::middleware::from_fn_with_state(\n            \
-                 i18n.clone(),\n            \
-                 ::rahti::i18n::middleware,\n        ))\n",
-            );
-        }
+        // The same stack as a page group: the rpcs need the session too, and
+        // for two reasons — `#[rpc(auth)]` is a check against it, and
+        // `auth::sign_in` is called from the rpc that verifies a password,
+        // whose cookie the auth layer writes on the way back out. The
+        // application chain handles RPC POSTs after authentication but
+        // before body parsing and dispatch.
+        //
+        // Innermost of the stack is the body limit. An upload is larger than
+        // axum's default, and the limit has to be raised where the body
+        // arrives rather than where it is read. Called rather than a
+        // constant because it is configurable: the deployment, not the
+        // framework, knows how large an upload it is willing to take.
+        let mut layers = request_layers(config);
+        layers.push("axum::extract::DefaultBodyLimit::max(::rahti::max_upload())".to_string());
+        out.push_str(&layer_stack(&layers));
         out.push_str("        ;\n\n");
     }
 
@@ -870,7 +890,7 @@ pub fn routes_rs(
 
     // Framework-owned probes are deliberately outside application route
     // groups, sessions, and the application request pipeline.
-    out.push_str("        .merge(::rahti::observability::routes(observability.clone()))\n");
+    out.push_str("        .merge(::rahti::observability::routes(observability))\n");
 
     // The client registry: every binding, handler and component script the
     // templates compiled. The browser runtime runs nothing else.
@@ -892,42 +912,39 @@ pub fn routes_rs(
     }
     out.push_str("        )\n");
 
+    // The framework's own layers over the whole router, as one stack,
+    // outermost first.
+    let mut layers = vec![
+        // Correlation and lifecycle timing cover early security refusals,
+        // missing routes, probes, and public files. The layer suppresses
+        // probe/public-file noise by policy while still issuing ids.
+        "::rahti::observability::layer(observability)".to_string(),
+        // Every response, including probes, needs the same browser security
+        // policy.
+        "::rahti::security_headers()".to_string(),
+        // Brotli or gzip, by `Accept-Encoding`, over pages, rpc answers, the
+        // client registry and public files alike. Outside the page cache,
+        // which stores a document uncompressed and refuses one that is
+        // already encoded.
+        "::rahti::compression()".to_string(),
+        // Outside application work and CSRF, but inside the security-header
+        // layer so a 429 carries the same browser policy as every other
+        // response. The public root lets the limiter exempt only files that
+        // actually exist.
+        "::rahti::rate_limit(::rahti::rate_limit_state(::rahti::public_dir(PUBLIC_DIR)))"
+            .to_string(),
+    ];
+    // Outside every route, so the token is on its way to the browser before
+    // any rpc can need it — and absent entirely from an app that has no rpc
+    // to protect.
+    if !posting.is_empty() {
+        layers.push("::rahti::csrf()".to_string());
+    }
     // Over the static files too, which is the point: without it a rebuilt
     // stylesheet loses to the browser's own heuristic cache. A no-op outside
     // dev mode.
-    out.push_str("        .layer(axum::middleware::from_fn(::rahti::revalidate))\n");
-
-    // Outermost, so the token is on its way to the browser before any rpc can
-    // need it — and absent entirely from an app that has no rpc to protect.
-    if !posting.is_empty() {
-        out.push_str("        .layer(axum::middleware::from_fn(::rahti::csrf))\n");
-    }
-
-    // Outside application work and CSRF, but inside the final security-header
-    // layer so a 429 carries the same browser policy as every other response.
-    // The public root lets the limiter exempt only files that actually exist.
-    out.push_str(
-        "        .layer(axum::middleware::from_fn_with_state(\n            \
-         ::rahti::rate_limit_state(::rahti::public_dir(PUBLIC_DIR)),\n            \
-         ::rahti::rate_limit,\n        ))\n",
-    );
-
-    // Brotli or gzip, by `Accept-Encoding`, over pages, rpc answers, the
-    // client registry and public files alike. Outside the page cache, which
-    // stores a document uncompressed and refuses one that is already encoded.
-    out.push_str("        .layer(::rahti::compression())\n");
-
-    // Every response, including probes, needs the same browser security policy.
-    out.push_str("        .layer(axum::middleware::from_fn(::rahti::security_headers))\n");
-
-    // Outermost: correlation and lifecycle timing cover early security
-    // refusals, missing routes, probes, and public files. The middleware
-    // suppresses probe/public-file noise by policy while still issuing ids.
-    out.push_str(
-        "        .layer(axum::middleware::from_fn_with_state(\n            \
-         observability,\n            \
-         ::rahti::observability::middleware,\n        ))\n",
-    );
+    layers.push("::rahti::revalidate()".to_string());
+    out.push_str(&layer_stack(&layers));
 
     out.push_str("}\n");
     // The shape of each struct the application renders, for `html!` to check

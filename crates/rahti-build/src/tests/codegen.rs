@@ -503,7 +503,9 @@ fn a_cached_page_gets_its_own_complete_document_layer() {
     let root = cached.find("apply_root_layout").unwrap();
     let cache = cached.find("p_news::cache()").unwrap();
     let auth = cached.find("auth_guard").unwrap();
-    assert!(root < cache && cache < auth, "{cached}");
+    // The layouts are layered first, so they are inside the stack; the
+    // stack is written outermost first, so auth encloses the cache.
+    assert!(root < auth && auth < cache, "{cached}");
     assert!(
         cached.contains("::rahti::cache::page_middleware"),
         "{cached}"
@@ -1094,10 +1096,7 @@ fn an_app_with_rpcs_issues_csrf_tokens() {
         &[],
         &config(),
     );
-    assert!(
-        out.contains(".layer(axum::middleware::from_fn(::rahti::csrf))"),
-        "{out}"
-    );
+    assert!(out.contains("            ::rahti::csrf(),\n"), "{out}");
 }
 
 #[test]
@@ -1108,10 +1107,10 @@ fn security_headers_wrap_the_complete_router() {
         &config(),
     );
     let without_rpc = gen_routes(&app(), &[], &config());
-    let security = ".layer(axum::middleware::from_fn(::rahti::security_headers))";
+    let security = "::rahti::security_headers(),";
     let rate = "::rahti::rate_limit_state(::rahti::public_dir(PUBLIC_DIR))";
-    let observability = "::rahti::observability::middleware";
-    let probes = "::rahti::observability::routes(observability.clone())";
+    let observability = "::rahti::observability::layer(observability),";
+    let probes = "::rahti::observability::routes(observability)";
 
     for out in [&with_rpc, &without_rpc] {
         assert_eq!(out.matches(security).count(), 1, "{out}");
@@ -1120,15 +1119,59 @@ fn security_headers_wrap_the_complete_router() {
         assert_eq!(out.matches(probes).count(), 1, "{out}");
     }
 
+    // One stack, written outermost first.
     let csrf = with_rpc.rfind("::rahti::csrf").unwrap();
-    let rate = with_rpc.rfind("::rahti::rate_limit,").unwrap();
-    let compression = with_rpc.rfind(".layer(::rahti::compression())").unwrap();
+    let rate = with_rpc.rfind("::rahti::rate_limit(").unwrap();
+    let compression = with_rpc.rfind("::rahti::compression(),").unwrap();
     let security = with_rpc.rfind("::rahti::security_headers").unwrap();
     let observability = with_rpc.rfind(observability).unwrap();
     assert!(
-        csrf < rate && rate < compression && compression < security && security < observability,
+        observability < security && security < compression && compression < rate && rate < csrf,
         "{with_rpc}"
     );
+}
+
+/// The framework's layers go on in one `layer` call. Axum boxes a router's
+/// routes again for every call, and each box copies the chain inside it on
+/// every request.
+#[test]
+fn the_framework_layers_are_one_stack() {
+    let out = gen_routes(
+        &with_rpcs(app(), "src/app/users/page.rs", &["greet"]),
+        &[],
+        &config(),
+    );
+    let complete_router = out.split("    Router::new()\n").last().unwrap();
+    assert_eq!(complete_router.matches(".layer(").count(), 1, "{out}");
+    assert!(
+        complete_router.contains(
+            "        .layer((\n            ::rahti::observability::layer(observability),\n"
+        ),
+        "{out}"
+    );
+    assert!(
+        complete_router.contains("            ::rahti::revalidate(),\n        ))\n}"),
+        "{out}"
+    );
+}
+
+/// A tuple is a layer up to sixteen members, so a longer stack continues in
+/// a tuple that is its sixteenth.
+#[test]
+fn a_long_stack_continues_in_a_nested_tuple() {
+    let layers: Vec<String> = (0..18).map(|n| format!("layer_{n}()")).collect();
+    let out = layer_stack(&layers);
+
+    let (head, nested) = out.split_once("            (\n").expect("a nested tuple");
+    assert_eq!(head.matches("layer_").count(), 15, "{out}");
+    assert_eq!(nested.matches("layer_").count(), 3, "{out}");
+    assert!(
+        nested.contains("                layer_17(),\n            ),\n        ))\n"),
+        "{out}"
+    );
+
+    assert_eq!(layer_stack(&[]), "");
+    assert_eq!(layer_stack(&layers[..1]), "        .layer(layer_0())\n");
 }
 
 /// Compression is one layer over the whole router, outside every route group
@@ -1136,7 +1179,7 @@ fn security_headers_wrap_the_complete_router() {
 #[test]
 fn compression_wraps_the_complete_router_once() {
     let out = gen_routes(&app(), &[], &config());
-    let compression = ".layer(::rahti::compression())";
+    let compression = "::rahti::compression(),";
 
     assert_eq!(out.matches(compression).count(), 1, "{out}");
     assert!(
@@ -1172,19 +1215,27 @@ fn every_group_and_the_rpc_router_carry_the_auth_layer() {
         &config(),
     );
 
-    let layer = ".layer(axum::middleware::from_fn(::rahti::auth_guard))";
+    let layer = "::rahti::auth_guard(),";
     let groups = out.matches("let group_").count();
     // One per group, plus the rpc router.
     assert_eq!(out.matches(layer).count(), groups + 1, "{out}");
 
     // Outermost of a group's layers, so a redirect is not wrapped in the
-    // document the page would have rendered in.
+    // document the page would have rendered in: the group's last `layer`
+    // call is its stack, and the stack is written outermost first.
     let group = out
         .split("let group_0 = Router::new()")
         .nth(1)
         .and_then(|rest| rest.split(";").next())
         .unwrap_or_else(|| panic!("{out}"));
-    assert!(group.trim_end().ends_with(layer.trim()), "{group}");
+    let stack = group.rsplit(".layer(").next().unwrap();
+    assert!(
+        stack
+            .trim_start_matches('(')
+            .trim_start()
+            .starts_with(layer),
+        "{group}"
+    );
 }
 
 #[test]
@@ -1194,7 +1245,7 @@ fn every_dynamic_router_carries_the_application_pipeline_inside_auth() {
         &[],
         &config(),
     );
-    let pipeline = "::rahti::request_pipeline::middleware";
+    let pipeline = "::rahti::request_pipeline::layer(";
     let auth = "::rahti::auth_guard";
     let groups = out.matches("let group_").count();
 
@@ -1212,9 +1263,9 @@ fn every_dynamic_router_carries_the_application_pipeline_inside_auth() {
             .find(pipeline)
             .unwrap_or_else(|| panic!("{dynamic}"));
         let auth_at = dynamic.find(auth).unwrap_or_else(|| panic!("{dynamic}"));
-        // Later Axum layers run first on the request, so source order here
-        // means auth encloses and cannot be bypassed by the application chain.
-        assert!(pipeline_at < auth_at, "{dynamic}");
+        // A stack is written outermost first, so source order here means
+        // auth encloses and cannot be bypassed by the application chain.
+        assert!(auth_at < pipeline_at, "{dynamic}");
     }
 
     // Framework fallbacks and endpoints are merged outside the dynamic groups.
@@ -1227,10 +1278,7 @@ fn every_dynamic_router_carries_the_application_pipeline_inside_auth() {
 #[test]
 fn an_app_without_rpcs_still_carries_the_auth_layer() {
     let out = gen_routes(&app(), &[], &config());
-    assert!(
-        out.contains(".layer(axum::middleware::from_fn(::rahti::auth_guard))"),
-        "{out}"
-    );
+    assert!(out.contains("::rahti::auth_guard(),"), "{out}");
 }
 
 /// Nothing to protect, nothing to pay: an app without an `#[rpc]` gets no
@@ -1292,7 +1340,7 @@ fn the_rpc_router_accepts_an_upload_sized_body() {
         &config(),
     );
     assert!(
-        out.contains(".layer(axum::extract::DefaultBodyLimit::max(::rahti::max_upload()))"),
+        out.contains("axum::extract::DefaultBodyLimit::max(::rahti::max_upload()),"),
         "{out}"
     );
 }
@@ -1445,10 +1493,7 @@ fn a_component_rpc_alone_still_issues_csrf_tokens() {
         &component_rpcs(&[("like_button", "like")]),
         &config(),
     );
-    assert!(
-        out.contains(".layer(axum::middleware::from_fn(::rahti::csrf))"),
-        "{out}"
-    );
+    assert!(out.contains("            ::rahti::csrf(),\n"), "{out}");
     assert!(out.contains("::rahti::rpc_panic_response"), "{out}");
 }
 

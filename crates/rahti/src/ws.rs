@@ -181,7 +181,7 @@ pub fn routes() -> Router {
     check_socket_names();
     Router::new()
         .route(WS_PATH, get(upgrade))
-        .layer(axum::middleware::from_fn(super::auth::guard))
+        .layer(super::auth::layer())
 }
 
 /// The handshake: who is calling, whether they may, and then the upgrade.

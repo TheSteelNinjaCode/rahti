@@ -169,7 +169,7 @@ async fn forged(req: Request<Body>) -> (StatusCode, String) {
 
     let res = Router::new()
         .route("/greeter", post(|| async { panic!("a forged call ran") }))
-        .layer(axum::middleware::from_fn(csrf))
+        .layer(csrf())
         .oneshot(req)
         .await
         .expect("the router answered");
@@ -334,7 +334,7 @@ async fn through_csrf(request: Request<Body>, answer: fn() -> Response) -> Respo
 
     Router::new()
         .route("/", get(move || async move { answer() }))
-        .layer(axum::middleware::from_fn(csrf))
+        .layer(csrf())
         .oneshot(request)
         .await
         .expect("the router answered")
@@ -375,7 +375,7 @@ async fn a_forged_call_never_reaches_what_the_layer_wraps() {
                     "ran"
                 }),
             )
-            .layer(axum::middleware::from_fn(csrf))
+            .layer(csrf())
     };
     let call = |token: Option<&str>| {
         let mut req = Request::builder()

@@ -435,3 +435,59 @@ fn deferred_children_skip_raw_text_elements() {
     );
     assert_eq!(deferred("<script>&#123;"), "<script>&#123;");
 }
+
+/// Tags are read only as far as a reference makes it necessary, and in
+/// order: a reference between two scripts is outside both, and one in the
+/// second script is inside it.
+#[test]
+fn deferred_children_tell_a_reference_between_scripts_from_one_inside() {
+    let markup = "<script>a</script><b>&#123;</b><span>x</span><script>\"&#125;\"</script>&rbrace;";
+    assert_eq!(
+        deferred(markup),
+        "<script>a</script><b>&amp;#123;</b><span>x</span><script>\"&#125;\"</script>&amp;rbrace;"
+    );
+    // A `<script` inside a script's own text opens nothing.
+    assert_eq!(
+        deferred("<script>'<script>'</script>&#123;<style>&#123;</style>"),
+        "<script>'<script>'</script>&amp;#123;<style>&#123;</style>"
+    );
+}
+
+/// Integers write their own digits, the sign and both ends of the range
+/// included.
+#[test]
+fn integers_render_their_digits() {
+    assert_eq!(text(&0_u8), "0");
+    assert_eq!(text(&7_usize), "7");
+    assert_eq!(text(&100_u32), "100");
+    assert_eq!(text(&-1_i8), "-1");
+    assert_eq!(text(&i8::MIN), "-128");
+    assert_eq!(text(&i64::MIN), i64::MIN.to_string());
+    assert_eq!(text(&u64::MAX), u64::MAX.to_string());
+    assert_eq!(text(&isize::MAX), isize::MAX.to_string());
+    assert_eq!(text(&u128::MAX), u128::MAX.to_string());
+    assert_eq!(text(&i128::MIN), i128::MIN.to_string());
+    assert_eq!(attr(&-42_i32), "-42");
+}
+
+/// Text is copied in runs between the characters it escapes, and a run may
+/// hold characters of any width.
+#[test]
+fn escaping_copies_the_runs_between_what_it_escapes() {
+    assert_eq!(text(&"é<ñ>&日本{}"), "é&lt;ñ&gt;&amp;日本&#123;&#125;");
+    assert_eq!(text(&"<"), "&lt;");
+    assert_eq!(text(&"a<"), "a&lt;");
+    assert_eq!(text(&"<a"), "&lt;a");
+    assert_eq!(attr(&"\"é'"), "&quot;é&#39;");
+    assert_eq!(text(&""), "");
+}
+
+/// The first piece's buffer is the one a list grows into.
+#[test]
+fn concat_of_many_rows_holds_every_row() {
+    let rows = (0..50).map(|n| Html::from_raw(format!("<li>{n}</li>")));
+    let joined = Html::concat(rows);
+    assert!(joined.as_str().starts_with("<li>0</li><li>1</li>"));
+    assert!(joined.as_str().ends_with("<li>49</li>"));
+    assert_eq!(joined.as_str().matches("<li>").count(), 50);
+}

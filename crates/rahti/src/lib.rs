@@ -29,6 +29,7 @@ mod layout;
 mod listen;
 mod loading;
 mod metadata;
+mod middleware;
 pub mod observability;
 mod preload;
 pub mod rate_limit;
@@ -67,7 +68,7 @@ pub use assets::{asset, install as install_assets, routes as asset_routes};
 /// `@{..spread}` brings. `AttrList` and `attribute` are what `html!` expands
 /// into; `Attrs` and `Attributes` are what an application writes.
 pub use attrs::{AttrList, Attributes, Attrs, Bindings, Presence, attribute};
-pub use auth::guard as auth_guard;
+pub use auth::layer as auth_guard;
 /// Brotli or gzip over every response the generated router sends.
 pub use compression::layer as compression;
 pub use dev::{DEV_ENV, revalidate, routes as dev_routes};
@@ -100,13 +101,13 @@ pub use metadata::{Metadata, Page, Robots, apply_metadata, merge_metadata};
 #[cfg(feature = "ws")]
 pub use rahti_macros::socket;
 pub use rahti_macros::{component, html, job, rpc, shapes};
-pub use rate_limit::{middleware as rate_limit, state as rate_limit_state};
+pub use rate_limit::{layer as rate_limit, state as rate_limit_state};
 pub use registry::{RpcEntry, RpcHandler, check_rpc_names, dispatch as dispatch_registered};
 pub use rpc::{
     RpcBody, RpcCall, RpcResponse, RpcSender, RpcStream, csrf, rpc_failed, rpc_name, rpc_ok,
     rpc_panic_response, rpc_stream, rpc_unknown,
 };
-pub use security::middleware as security_headers;
+pub use security::layer as security_headers;
 pub use shutdown::{
     Shutdown, begin as begin_shutdown, signal as shutdown_signal, watch as watch_shutdown,
 };

@@ -1,16 +1,20 @@
 //! Baseline browser security headers for every HTTP response.
 //!
-//! The generated router installs [`middleware`] once, outside pages, RPCs,
+//! The generated router installs [`layer`] once, outside pages, RPCs,
 //! development routes, and public files. Applications get safe defaults and
 //! may replace them during startup with [`configure`]. A response's own header
 //! always wins, which permits a route to apply a stricter policy.
 
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::atomic::{AtomicPtr, Ordering};
+use std::task::{Context, Poll};
 
 use axum::extract::Request;
+use axum::http::header::Entry;
 use axum::http::{HeaderMap, HeaderName, HeaderValue};
-use axum::middleware::Next;
 use axum::response::Response;
+use futures_util::FutureExt;
+use futures_util::future::Map;
+use tower::{Layer, Service};
 
 #[cfg(test)]
 #[path = "tests/security.rs"]
@@ -81,15 +85,20 @@ fn baseline(production: bool) -> SecurityHeaders {
     }
 }
 
-#[derive(Clone, Debug)]
+/// A policy as the response layer writes it: each header parsed once.
+///
+/// The values are static text, so writing one into a response copies a
+/// pointer rather than taking a share of a counted buffer every worker
+/// thread would then contend for.
+#[derive(Debug)]
 struct Installed {
-    always: HeaderMap,
-    production: HeaderMap,
+    always: Vec<(HeaderName, HeaderValue)>,
+    production: Vec<(HeaderName, HeaderValue)>,
 }
 
 impl Installed {
     fn compile(settings: SecurityHeaders) -> Self {
-        let mut always = HeaderMap::new();
+        let mut always = Vec::new();
         optional_header(
             &mut always,
             CONTENT_SECURITY_POLICY,
@@ -104,7 +113,7 @@ impl Installed {
         );
         optional_header(&mut always, X_FRAME_OPTIONS, settings.x_frame_options);
 
-        let mut production = HeaderMap::new();
+        let mut production = Vec::new();
         optional_header(
             &mut production,
             STRICT_TRANSPORT_SECURITY,
@@ -114,18 +123,30 @@ impl Installed {
     }
 }
 
-fn optional_header(headers: &mut HeaderMap, name: &'static str, value: Option<String>) {
+fn optional_header(
+    headers: &mut Vec<(HeaderName, HeaderValue)>,
+    name: &'static str,
+    value: Option<String>,
+) {
     let Some(value) = value else {
         return;
     };
-    let value = HeaderValue::from_str(&value)
-        .unwrap_or_else(|error| panic!("rahti: security header `{name}` is invalid: {error}"));
-    headers.insert(HeaderName::from_static(name), value);
+    if let Err(error) = HeaderValue::from_str(&value) {
+        panic!("rahti: security header `{name}` is invalid: {error}");
+    }
+    // A policy is installed at startup and read by every response until the
+    // process ends, so its text is kept for that long.
+    let value = HeaderValue::from_static(Box::leak(value.into_boxed_str()));
+    headers.push((HeaderName::from_static(name), value));
 }
 
-fn configured() -> &'static RwLock<Arc<Installed>> {
-    static CONFIGURED: OnceLock<RwLock<Arc<Installed>>> = OnceLock::new();
-    CONFIGURED.get_or_init(|| RwLock::new(Arc::new(Installed::compile(SecurityHeaders::default()))))
+/// The installed policy. Null until the first response or [`configure`].
+static CONFIGURED: AtomicPtr<Installed> = AtomicPtr::new(std::ptr::null_mut());
+
+fn install(settings: SecurityHeaders) -> &'static Installed {
+    let installed: &'static mut Installed = Box::leak(Box::new(Installed::compile(settings)));
+    CONFIGURED.store(installed, Ordering::Release);
+    installed
 }
 
 /// Replace the complete application security-header policy.
@@ -133,38 +154,83 @@ fn configured() -> &'static RwLock<Arc<Installed>> {
 /// Call during application initialization before building the router. Later
 /// calls replace it so in-process integration tests can install their policy.
 pub fn configure(settings: SecurityHeaders) {
-    let settings = Arc::new(Installed::compile(settings));
-    match configured().write() {
-        Ok(mut installed) => *installed = settings,
-        Err(poisoned) => *poisoned.into_inner() = settings,
+    install(settings);
+}
+
+/// The policy in force: one read of a pointer that changes only when an
+/// application configures a policy.
+fn installed() -> &'static Installed {
+    let current = CONFIGURED.load(Ordering::Acquire);
+    // SAFETY: the pointer is null or came from `Box::leak` in `install`, and
+    // a policy that was installed is never freed or written again.
+    match unsafe { current.as_ref() } {
+        Some(installed) => installed,
+        None => install(SecurityHeaders::default()),
     }
 }
 
-fn installed() -> Arc<Installed> {
-    configured()
-        .read()
-        .map(|settings| settings.clone())
-        .unwrap_or_else(|poisoned| poisoned.into_inner().clone())
+/// The generated router's response layer. Existing response headers win.
+pub fn layer() -> SecurityHeadersLayer {
+    SecurityHeadersLayer
 }
 
-/// Generated outer response middleware. Existing response headers win.
-pub async fn middleware(request: Request, next: Next) -> Response {
-    let mut response = next.run(request).await;
-    apply(response.headers_mut(), &installed(), !crate::dev::enabled());
-    response
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug)]
+pub struct SecurityHeadersLayer;
+
+impl<S> Layer<S> for SecurityHeadersLayer {
+    type Service = SecurityHeadersService<S>;
+
+    fn layer(&self, inner: S) -> Self::Service {
+        SecurityHeadersService { inner }
+    }
+}
+
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug)]
+pub struct SecurityHeadersService<S> {
+    inner: S,
+}
+
+/// What the inner service answers with, on its way out through [`secure`].
+type Answer<B, E> = Result<Response<B>, E>;
+
+impl<S, B> Service<Request> for SecurityHeadersService<S>
+where
+    S: Service<Request, Response = Response<B>>,
+{
+    type Response = Response<B>;
+    type Error = S::Error;
+    type Future = Map<S::Future, fn(Answer<B, S::Error>) -> Answer<B, S::Error>>;
+
+    fn poll_ready(&mut self, context: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(context)
+    }
+
+    fn call(&mut self, request: Request) -> Self::Future {
+        self.inner.call(request).map(secure)
+    }
+}
+
+fn secure<B, E>(answer: Answer<B, E>) -> Answer<B, E> {
+    answer.map(|mut response| {
+        apply(response.headers_mut(), installed(), !crate::dev::enabled());
+        response
+    })
 }
 
 fn apply(headers: &mut HeaderMap, settings: &Installed, production: bool) {
+    headers.reserve(settings.always.len() + settings.production.len());
     insert_missing(headers, &settings.always);
     if production {
         insert_missing(headers, &settings.production);
     }
 }
 
-fn insert_missing(target: &mut HeaderMap, source: &HeaderMap) {
+fn insert_missing(target: &mut HeaderMap, source: &[(HeaderName, HeaderValue)]) {
     for (name, value) in source {
-        if !target.contains_key(name) {
-            target.insert(name.clone(), value.clone());
+        if let Entry::Vacant(slot) = target.entry(name) {
+            slot.insert(value.clone());
         }
     }
 }

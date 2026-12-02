@@ -71,3 +71,175 @@ async fn streams_small_bodies_and_compressed_media_are_left_alone() {
         assert_eq!(encoding, None, "{path}");
     }
 }
+
+fn accepts(value: &str) -> Option<Encoding> {
+    let mut headers = HeaderMap::new();
+    headers.insert(ACCEPT_ENCODING, HeaderValue::from_str(value).unwrap());
+    Encoding::accepted(&headers)
+}
+
+/// The highest weight wins, Brotli wins a tie, and a request that prefers
+/// its answer as it is gets it that way.
+#[test]
+fn the_preferred_encoding_follows_the_weights() {
+    assert_eq!(accepts("gzip, deflate, br"), Some(Encoding::Brotli));
+    assert_eq!(accepts("gzip"), Some(Encoding::Gzip));
+    assert_eq!(accepts("x-gzip"), Some(Encoding::Gzip));
+    assert_eq!(accepts("BR;q=0.5, gzip;q=0.9"), Some(Encoding::Gzip));
+    assert_eq!(accepts("br;q=0, gzip"), Some(Encoding::Gzip));
+    assert_eq!(accepts("br;q=0, gzip;q=0"), None);
+    assert_eq!(accepts("identity"), None);
+    assert_eq!(accepts("identity, gzip;q=0.5"), None);
+    assert_eq!(accepts("identity;q=0.5, gzip;q=0.5"), Some(Encoding::Gzip));
+    assert_eq!(accepts("deflate, zstd"), None);
+    assert_eq!(accepts("br;q=nonsense, gzip"), Some(Encoding::Gzip));
+    assert_eq!(Encoding::accepted(&HeaderMap::new()), None);
+}
+
+/// The window is the smallest that holds the whole body, within the range
+/// the format allows for it.
+#[test]
+fn the_window_is_fitted_to_the_body() {
+    assert_eq!(window_bits(0), 14);
+    assert_eq!(window_bits(13_286), 15);
+    assert_eq!(window_bits(16_384), 16);
+    assert_eq!(window_bits(230_591), 19);
+    assert_eq!(window_bits(usize::MAX), 22);
+    for len in [1_usize, 4_000, 16_368, 16_369, 100_000, 1 << 20] {
+        let bits = window_bits(len);
+        assert!(
+            bits == 22 || (1_usize << bits) - 16 >= len,
+            "{len} in {bits}"
+        );
+    }
+}
+
+/// Both encoders give back what they were given.
+#[test]
+fn a_whole_body_decodes_to_itself() {
+    use std::io::Read;
+
+    let body = "<li class=\"row\">row &lt;&amp;&gt;</li>".repeat(300);
+    for kept in [false, true] {
+        let brotli = Encoding::Brotli.compress(body.as_bytes(), kept).unwrap();
+        let mut decoded = Vec::new();
+        brotli::Decompressor::new(&brotli[..], 4096)
+            .read_to_end(&mut decoded)
+            .unwrap();
+        assert_eq!(decoded, body.as_bytes());
+        assert!(brotli.len() < body.len() / 10);
+
+        let gzip = Encoding::Gzip.compress(body.as_bytes(), kept).unwrap();
+        let mut decoded = Vec::new();
+        flate2::read::GzDecoder::new(&gzip[..])
+            .read_to_end(&mut decoded)
+            .unwrap();
+        assert_eq!(decoded, body.as_bytes());
+    }
+}
+
+/// A compressed page says how long it is and that the answer depends on the
+/// request's `Accept-Encoding`, once.
+#[tokio::test]
+async fn a_compressed_page_carries_its_length_and_one_vary() {
+    let response = app()
+        .oneshot(
+            Request::builder()
+                .uri("/page")
+                .header(header::ACCEPT_ENCODING, "br")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let varies: Vec<_> = response.headers().get_all(header::VARY).iter().collect();
+    assert_eq!(varies, ["accept-encoding"]);
+    assert!(!response.headers().contains_key(header::ACCEPT_RANGES));
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let mut decoded = Vec::new();
+    std::io::Read::read_to_end(
+        &mut brotli::Decompressor::new(&body[..], 4096),
+        &mut decoded,
+    )
+    .unwrap();
+    assert_eq!(decoded, "<p>compressible markup</p>".repeat(200).as_bytes());
+}
+
+/// The answer to a `HEAD` carries a file's length and no body: there is
+/// nothing to compress, and the length it reports stays the file's.
+#[tokio::test]
+async fn a_head_request_is_not_compressed() {
+    let app = Router::new()
+        .route(
+            "/file.js",
+            get(|| async {
+                let mut response = Body::empty().into_response();
+                response
+                    .headers_mut()
+                    .insert(header::CONTENT_LENGTH, HeaderValue::from_static("5000"));
+                response
+            }),
+        )
+        .layer(layer());
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("HEAD")
+                .uri("/file.js")
+                .header(header::ACCEPT_ENCODING, "br")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(!response.headers().contains_key(header::CONTENT_ENCODING));
+}
+
+fn name(version: &str) -> Kept {
+    Kept {
+        path: "/js/app.js".to_string(),
+        version: version.to_string(),
+        len: 4096,
+        encoding: Encoding::Brotli,
+    }
+}
+
+/// A file is compressed by whoever claims it first, answered from the copy
+/// once that is settled, and replaced when the file changes.
+#[test]
+fn a_kept_copy_is_claimed_once_and_replaced_by_a_newer_version() {
+    let copies = Copies::default();
+    let first = name("\"v1\"");
+
+    assert!(copies.get(&first).is_none());
+    assert!(copies.claim(&first));
+    // Claimed and not yet compressed: nobody else starts, and nothing is
+    // served from it.
+    assert!(!copies.claim(&first));
+    assert!(copies.get(&first).is_none());
+
+    copies.settle(first.clone(), Some(Bytes::from_static(b"compressed v1")));
+    assert_eq!(copies.get(&first).unwrap(), "compressed v1");
+
+    let second = name("\"v2\"");
+    assert!(copies.claim(&second));
+    copies.settle(second.clone(), Some(Bytes::from_static(b"v2")));
+    assert_eq!(copies.get(&second).unwrap(), "v2");
+    assert!(copies.get(&first).is_none(), "the older version is dropped");
+    let held = copies.held.read().unwrap();
+    assert_eq!(held.bytes, 2);
+    assert_eq!(held.copies.len(), 1);
+}
+
+/// A claim whose compression failed is given up, so the file can be tried
+/// again.
+#[test]
+fn a_failed_copy_gives_its_claim_up() {
+    let copies = Copies::default();
+    let file = name("\"v1\"");
+    assert!(copies.claim(&file));
+    copies.settle(file.clone(), None);
+    assert!(copies.claim(&file));
+}

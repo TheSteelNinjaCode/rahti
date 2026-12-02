@@ -14,7 +14,7 @@ gate described in `authorization.md`.
 | Piece | Owner |
 | --- | --- |
 | Session cookie, encode/decode, expiry | `rahti::auth` |
-| Route guard and redirects | `rahti::auth::guard`, installed by generated code |
+| Route guard and redirects | `rahti::auth_guard()`, installed by generated code |
 | `#[rpc(auth)]` | `rahti-macros` |
 | Which routes are private | the application, in `src/auth.rs` |
 | Users, hashing, sign-up rules | the application |
@@ -236,7 +236,7 @@ A trailing slash is not a different route.
 
 ## The guard
 
-`rahti::auth_guard` is installed by generated code as the outermost layer of
+`rahti::auth_guard()` is installed by generated code as the outermost layer of
 every page group, every `route.rs` group, and the rpc router — inside only
 locale resolution, when the project configures `i18n`. The WebSocket router
 carries the same guard itself. It is not
@@ -395,7 +395,7 @@ Verified round trip, signed out:
 
 ```text
 SPA click /account#billing
-  -> 303 Location: /signin?next=/account        (rahti::auth::guard)
+  -> 303 Location: /signin?next=/account        (rahti::auth_guard)
   -> /signin?next=%2Faccount%23billing          (the runtime adds the fragment)
   -> sign in
   -> /account#billing

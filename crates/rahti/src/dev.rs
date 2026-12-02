@@ -275,14 +275,61 @@ async fn shutdown(headers: HeaderMap) -> Response {
 ///
 /// Dev only: a production build wants those heuristics. An explicit response
 /// policy such as a probe's `no-store` is stricter and remains authoritative.
-pub async fn revalidate(request: axum::extract::Request, next: axum::middleware::Next) -> Response {
-    let mut response = next.run(request).await;
-    if enabled() && !response.headers().contains_key(header::CACHE_CONTROL) {
-        response
-            .headers_mut()
-            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+pub fn revalidate() -> RevalidateLayer {
+    RevalidateLayer
+}
+
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug)]
+pub struct RevalidateLayer;
+
+impl<S> tower::Layer<S> for RevalidateLayer {
+    type Service = RevalidateService<S>;
+
+    fn layer(&self, inner: S) -> Self::Service {
+        RevalidateService { inner }
     }
-    response
+}
+
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug)]
+pub struct RevalidateService<S> {
+    inner: S,
+}
+
+/// What the inner service answers with, on its way out through [`ask_first`].
+type Answer<B, E> = Result<Response<B>, E>;
+
+impl<S, B> tower::Service<axum::extract::Request> for RevalidateService<S>
+where
+    S: tower::Service<axum::extract::Request, Response = Response<B>>,
+{
+    type Response = Response<B>;
+    type Error = S::Error;
+    type Future =
+        futures_util::future::Map<S::Future, fn(Answer<B, S::Error>) -> Answer<B, S::Error>>;
+
+    fn poll_ready(
+        &mut self,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(context)
+    }
+
+    fn call(&mut self, request: axum::extract::Request) -> Self::Future {
+        futures_util::FutureExt::map(self.inner.call(request), ask_first)
+    }
+}
+
+fn ask_first<B, E>(answer: Answer<B, E>) -> Answer<B, E> {
+    answer.map(|mut response| {
+        if enabled() && !response.headers().contains_key(header::CACHE_CONTROL) {
+            response
+                .headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        }
+        response
+    })
 }
 
 /// The client, for a document that does not have it yet.
@@ -290,7 +337,7 @@ pub async fn revalidate(request: axum::extract::Request, next: axum::middleware:
 /// Asked on every layout in the chain; the marker keeps the second and later
 /// passes from stacking another copy.
 pub(crate) fn insertion(html: &str) -> Option<Insertion> {
-    (enabled() && !html.contains(MARKER)).then(|| client_insertion(html))
+    (enabled() && !crate::document::contains(html, MARKER)).then(|| client_insertion(html))
 }
 
 /// Where the client goes in a document.

@@ -81,6 +81,9 @@ unic-langid = "0.9"
 # crate axum's own multipart is built on, so this adds nothing to the tree —
 # hands out an owned one. See `RpcUpload` in src/upload.rs.
 multer = "3.1"
+# Substring search over a finished document — see src/document.rs. Already in
+# the tree beneath axum, so naming it adds no crate.
+memchr = "2.7"
 # Live reload watches `public/` at runtime — see src/dev.rs. Optional because
 # a packaged native application has no source tree to watch; see the
 # `dev-watch` feature.
@@ -116,6 +119,11 @@ tower = { version = "0.5", features = ["util"] }
 # Brotli and gzip only: both are pure Rust, so a native package builds them
 # without a C toolchain.
 tower-http = { version = "0.7", features = ["compression-br", "compression-gzip", "fs"] }
+# The two encoders themselves, for a body that is compressed in one call —
+# see src/compression.rs. Both are already in the tree beneath tower-http's
+# streaming compression, so naming them adds no crate.
+brotli = "9"
+flate2 = "1"
 inventory = "0.3.24"
 # The DevTools-protocol connection behind the `browser-test` feature.
 tokio-tungstenite = { version = "0.30", optional = true }

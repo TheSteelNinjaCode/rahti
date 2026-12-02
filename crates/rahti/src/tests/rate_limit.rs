@@ -3,6 +3,7 @@ use std::net::{IpAddr, Ipv4Addr};
 
 use axum::Router;
 use axum::body::to_bytes;
+use axum::middleware::Next;
 use axum::routing::get;
 use tower::ServiceExt;
 
@@ -162,7 +163,7 @@ async fn the_middleware_stops_an_exhausted_client_before_the_handler() {
     let state = state(std::env::temp_dir().join("rahti-no-public-files-here"));
     let app = Router::new()
         .route("/", get(|| async { "reached" }))
-        .layer(axum::middleware::from_fn_with_state(state, middleware));
+        .layer(layer(state));
 
     let first = app
         .clone()
@@ -309,9 +310,7 @@ async fn a_routed_path_is_never_a_public_file() {
 /// answer is read from the request rather than asked for again.
 #[test]
 fn a_public_file_answer_already_on_the_request_is_used() {
-    let state = RateLimitState {
-        public_dir: PathBuf::from("a-public-directory-that-does-not-exist"),
-    };
+    let state = state(PathBuf::from("a-public-directory-that-does-not-exist"));
     let policy = RateLimit::default();
     let request = |known: Option<bool>| {
         let mut request = Request::builder()

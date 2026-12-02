@@ -4,7 +4,6 @@ use std::time::Duration;
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use axum::middleware::from_fn_with_state;
 use axum::routing::get;
 use http_body_util::BodyExt;
 use tower::ServiceExt;
@@ -14,13 +13,13 @@ use super::*;
 static TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn test_state(policy: Observability) -> ObservabilityState {
-    ObservabilityState {
-        policy: Observability {
+    ObservabilityState::new(
+        Observability {
             service_name: "test-service".into(),
             ..policy
         },
-        public_dir: PathBuf::from("a-public-directory-that-does-not-exist"),
-    }
+        PathBuf::from("a-public-directory-that-does-not-exist"),
+    )
 }
 
 fn app(policy: Observability) -> Router {
@@ -33,7 +32,7 @@ fn app(policy: Observability) -> Router {
                 format!("{}:{}", scoped, metrics().active_requests)
             }),
         )
-        .layer(from_fn_with_state(state, middleware))
+        .layer(layer(state))
 }
 
 #[tokio::test]
@@ -98,7 +97,7 @@ async fn metrics_classify_status_and_slow_responses_without_route_labels() {
             "/failed",
             get(|| async { StatusCode::INTERNAL_SERVER_ERROR }),
         )
-        .layer(from_fn_with_state(state, middleware));
+        .layer(layer(state));
 
     for path in ["/bad", "/failed"] {
         app.clone()
@@ -172,7 +171,8 @@ fn a_record_is_encoded_as_one_complete_line() {
         "message": "line one\nline two",
         "fields": { "attempt": 1 },
     });
-    let line = encode_record(&record);
+    let mut line = Vec::new();
+    encode_record(&record, &mut line);
     assert_eq!(line.last(), Some(&b'\n'));
     let body = &line[..line.len() - 1];
     assert!(!body.contains(&b'\n'), "{}", String::from_utf8_lossy(&line));
@@ -197,17 +197,16 @@ impl std::io::Write for Written {
 
 #[test]
 fn the_writer_keeps_records_whole_and_in_order_and_answers_a_flush() {
-    let (sender, receiver) = mpsc::sync_channel(16);
+    let queue: &'static LogQueue = Box::leak(Box::new(LogQueue::new()));
     let written = Written::default();
     let sink = written.clone();
-    let thread = std::thread::spawn(move || write_lines(receiver, sink));
+    let thread = std::thread::spawn(move || queue.write_to(sink));
 
     for line in ["{\"n\":1}\n", "{\"n\":2}\n", "{\"n\":3}\n"] {
-        sender.send(Line::Record(line.as_bytes().to_vec())).unwrap();
+        queue.push(line.as_bytes());
     }
-    let (done, finished) = mpsc::channel();
-    sender.send(Line::Flush(done)).unwrap();
-    finished
+    queue
+        .flush()
         .recv_timeout(Duration::from_secs(5))
         .expect("the flush is answered once the records are out");
 
@@ -227,12 +226,80 @@ fn the_writer_keeps_records_whole_and_in_order_and_answers_a_flush() {
             .all(|write| write.ends_with(b"\n"))
     );
 
-    // A record after the flush is written too, and the thread ends with the
-    // channel.
-    sender.send(Line::Record(b"{\"n\":4}\n".to_vec())).unwrap();
-    drop(sender);
+    // A record after the flush is written too, with no flush to ask for it,
+    // and the thread ends once the queue is closed.
+    queue.push(b"{\"n\":4}\n");
+    queue.close();
     thread.join().unwrap();
     assert!(written.0.lock().unwrap().concat().ends_with(b"{\"n\":4}\n"));
+}
+
+/// Records that arrive together leave together: the writer is woken by the
+/// first and writes the batch in one call.
+#[test]
+fn records_that_arrive_together_are_written_in_one_call() {
+    let queue: &'static LogQueue = Box::leak(Box::new(LogQueue::new()));
+    for n in 0..50 {
+        queue.push(format!("{{\"n\":{n}}}\n").as_bytes());
+    }
+    let written = Written::default();
+    let sink = written.clone();
+    let thread = std::thread::spawn(move || queue.write_to(sink));
+    queue
+        .flush()
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the flush is answered");
+    queue.close();
+    thread.join().unwrap();
+
+    let writes = written.0.lock().unwrap();
+    assert_eq!(writes.len(), 1, "{} writes", writes.len());
+    assert_eq!(writes[0].iter().filter(|byte| **byte == b'\n').count(), 50);
+}
+
+/// The request record is written from a struct, so its keys are held to the
+/// order and the names every other record's keys take.
+#[test]
+fn a_request_record_is_one_line_with_its_keys_in_order() {
+    let mut line = Vec::new();
+    encode_record(
+        &RequestRecord {
+            duration_ms: 1.5,
+            kind: "request",
+            level: "info",
+            method: "GET",
+            path: "/a \"quoted\" path",
+            request_id: "edge-123",
+            service: "test-service",
+            slow: false,
+            status: 200,
+            timestamp_ms: 7,
+        },
+        &mut line,
+    );
+    let text = String::from_utf8(line).unwrap();
+    assert!(text.ends_with('\n'));
+    let keys = [
+        "durationMs",
+        "kind",
+        "level",
+        "method",
+        "path",
+        "requestId",
+        "service",
+        "slow",
+        "status",
+        "timestampMs",
+    ];
+    let places: Vec<usize> = keys
+        .iter()
+        .map(|key| text.find(&format!("\"{key}\":")).expect(key))
+        .collect();
+    assert!(places.is_sorted(), "{text}");
+    let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(parsed["path"], "/a \"quoted\" path");
+    assert_eq!(parsed["status"], 200);
+    assert_eq!(parsed["durationMs"], 1.5);
 }
 
 #[test]

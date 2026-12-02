@@ -150,10 +150,7 @@ fn reads_one_cookie_out_of_several() {
         header::COOKIE,
         HeaderValue::from_static("pp_csrf=abc; rahti_session=xyz; other=1"),
     );
-    assert_eq!(
-        read_cookie(&headers, "rahti_session").as_deref(),
-        Some("xyz")
-    );
+    assert_eq!(read_cookie(&headers, "rahti_session"), Some("xyz"));
     assert_eq!(read_cookie(&headers, "absent"), None);
 }
 

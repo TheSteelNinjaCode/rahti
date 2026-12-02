@@ -17,9 +17,46 @@
 //! - a response that already carries `Content-Encoding` or `Content-Range`.
 //!
 //! Every compressed response carries `Vary: Accept-Encoding`.
+//!
+//! # Three ways a body is compressed
+//!
+//! A body that is whole in memory and no larger than [`WHOLE_BODY`] — a
+//! rendered page, an rpc answer — is compressed in one call, with the
+//! encoder's window fitted to it. That is the same output as compressing it
+//! as a stream, for about a third less work: an encoder sized for a stream of
+//! unknown length prepares four megabytes of window for a 13 KB page.
+//!
+//! A public file is compressed once. Its response names the version of the
+//! file it carries — `Last-Modified` or `ETag` — so the compressed bytes are
+//! kept under that name and every later request for the file is answered
+//! from memory. The first request is answered as a page is, at
+//! [`QUALITY`], while the file is compressed again in the background at the
+//! highest quality; requests after that get the smaller copy. Development
+//! mode keeps nothing, because there the files change under the server.
+//!
+//! Everything else — a body of unknown length, or one too large to hold —
+//! is compressed as it streams.
 
+use std::collections::HashMap;
+use std::convert::Infallible;
+use std::io::Write;
+use std::sync::{OnceLock, RwLock};
+
+use axum::body::{Body, Bytes, HttpBody, to_bytes};
+use axum::extract::Request;
+use axum::http::header::{
+    ACCEPT_ENCODING, ACCEPT_RANGES, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE,
+    ETAG, LAST_MODIFIED, VARY,
+};
+use axum::http::response::Parts;
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri};
+use axum::response::{IntoResponse, Response};
+use percent_encoding::percent_decode_str;
+use tower::Service;
 use tower_http::compression::predicate::{DefaultPredicate, NotForContentType, Predicate};
 use tower_http::compression::{CompressionLayer, CompressionLevel};
+
+use crate::middleware::{Answer, Around, AroundLayer};
 
 #[cfg(test)]
 #[path = "tests/compression.rs"]
@@ -34,23 +71,401 @@ const COMPRESSED_MEDIA: [&str; 5] = [
     "application/gzip",
 ];
 
-/// Level 4 for both encodings, because every response is compressed as it is
-/// served. Level 4 is the last Brotli level before the hash-chain search,
+/// Level 4 for both encodings, for every response that is compressed as it
+/// is served. Level 4 is the last Brotli level before the hash-chain search,
 /// whose larger tables are set up again for each response: at level 5 a 13 KB
 /// page is 6% smaller but serves about six times fewer requests per second,
 /// and the 230 KB runtime bundle is 7% smaller at about two thirds the
 /// throughput. Gzip output barely shrinks past level 4.
-const QUALITY: CompressionLevel = CompressionLevel::Precise(4);
+const QUALITY: u8 = 4;
+
+/// The quality a public file is compressed at in the background, once.
+const KEPT_BROTLI_QUALITY: u8 = 11;
+const KEPT_GZIP_LEVEL: u8 = 9;
+
+/// The Brotli encoder's own working buffer.
+const ENCODER_BUFFER: usize = 4096;
+
+/// The smallest body worth compressing.
+const SMALLEST: u64 = 32;
+
+/// The largest body compressed in one call, on the thread that serves it.
+const WHOLE_BODY: u64 = 256 * 1024;
+
+/// The largest public file whose compressed copy is kept.
+const KEPT_FILE: u64 = 1024 * 1024;
+
+/// How much compressed data is kept, across every file and encoding.
+const KEPT_BYTES: usize = 64 * 1024 * 1024;
+
+/// How many files have a compressed copy kept.
+const KEPT_FILES: usize = 4096;
 
 /// The generated router's compression layer.
-pub fn layer() -> CompressionLayer<impl Predicate + Send + Sync + 'static> {
+///
+/// Two layers, outermost first. The inner one compresses a body that is in
+/// memory and answers for a public file it has kept; a response it leaves
+/// alone reaches the outer one, which compresses a stream.
+pub fn layer() -> (
+    CompressionLayer<impl Predicate + Send + Sync + 'static>,
+    AroundLayer<Whole>,
+) {
     let [audio, video, woff, zip, gzip] = COMPRESSED_MEDIA.map(NotForContentType::const_new);
-    CompressionLayer::new().quality(QUALITY).compress_when(
-        DefaultPredicate::new()
-            .and(audio)
-            .and(video)
-            .and(woff)
-            .and(zip)
-            .and(gzip),
-    )
+    let streamed = CompressionLayer::new()
+        .quality(CompressionLevel::Precise(i32::from(QUALITY)))
+        .compress_when(
+            DefaultPredicate::new()
+                .and(audio)
+                .and(video)
+                .and(woff)
+                .and(zip)
+                .and(gzip),
+        );
+    (streamed, AroundLayer(Whole))
+}
+
+/// The step that compresses a whole body. See the module documentation.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug)]
+pub struct Whole;
+
+impl Around for Whole {
+    fn around<S>(&self, request: Request, inner: &mut S) -> Answer
+    where
+        S: Service<Request, Response = Response, Error = Infallible>
+            + Clone
+            + Send
+            + Sync
+            + 'static,
+        S::Future: Send + 'static,
+    {
+        let Some(encoding) = Encoding::accepted(request.headers()) else {
+            return Box::pin(inner.call(request));
+        };
+        let get = request.method() == Method::GET;
+        // A kept copy answers a `GET` for a file as it is now. A URI is a
+        // counted reference, so nothing is copied to remember it.
+        let file = (get && !crate::dev::enabled()).then(|| request.uri().clone());
+        let response = inner.call(request);
+        Box::pin(async move { Ok(compress(response.await?, encoding, get, file).await) })
+    }
+}
+
+/// An encoding this layer writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum Encoding {
+    Gzip,
+    Brotli,
+}
+
+impl Encoding {
+    /// The encoding a request prefers, of the two written here.
+    ///
+    /// The highest `q` wins and Brotli wins a tie, which is the choice the
+    /// streaming layer makes. `None` when the request accepts neither, or
+    /// prefers its answer as it is.
+    fn accepted(headers: &HeaderMap) -> Option<Self> {
+        // `(q, encoding)`, where `None` is `identity`: an encoding ranks
+        // above `identity` at the same `q`, and Brotli above gzip.
+        let mut best: Option<(u16, Option<Encoding>)> = None;
+        for value in headers.get_all(ACCEPT_ENCODING) {
+            let Ok(value) = value.to_str() else {
+                continue;
+            };
+            for offer in value.split(',') {
+                let mut parts = offer.split(';');
+                let name = parts.next().unwrap_or_default().trim();
+                let encoding = if name.eq_ignore_ascii_case("br") {
+                    Some(Encoding::Brotli)
+                } else if name.eq_ignore_ascii_case("gzip") || name.eq_ignore_ascii_case("x-gzip") {
+                    Some(Encoding::Gzip)
+                } else if name.eq_ignore_ascii_case("identity") {
+                    None
+                } else {
+                    continue;
+                };
+                let Some(q) = quality(parts.next()) else {
+                    continue;
+                };
+                if q > 0 && best.is_none_or(|held| (q, encoding) > held) {
+                    best = Some((q, encoding));
+                }
+            }
+        }
+        best.and_then(|(_, encoding)| encoding)
+    }
+
+    fn header(self) -> HeaderValue {
+        HeaderValue::from_static(match self {
+            Encoding::Gzip => "gzip",
+            Encoding::Brotli => "br",
+        })
+    }
+
+    /// `input`, compressed. `None` when the encoder refuses it.
+    fn compress(self, input: &[u8], kept: bool) -> Option<Vec<u8>> {
+        let mut out = Vec::with_capacity(input.len() / 4 + 64);
+        match self {
+            Encoding::Brotli => {
+                let quality = u32::from(if kept { KEPT_BROTLI_QUALITY } else { QUALITY });
+                // The encoder's writer rather than its one-call entry point,
+                // which measured half again slower on a 13 KB page and fell
+                // further behind with every thread compressing beside it.
+                let mut encoder = brotli::CompressorWriter::new(
+                    out,
+                    ENCODER_BUFFER,
+                    quality,
+                    window_bits(input.len()),
+                );
+                encoder.write_all(input).ok()?;
+                encoder.flush().ok()?;
+                out = encoder.into_inner();
+            }
+            Encoding::Gzip => {
+                let level = u32::from(if kept { KEPT_GZIP_LEVEL } else { QUALITY });
+                let mut encoder =
+                    flate2::write::GzEncoder::new(out, flate2::Compression::new(level));
+                encoder.write_all(input).ok()?;
+                out = encoder.finish().ok()?;
+            }
+        }
+        Some(out)
+    }
+}
+
+/// The `q` of one `Accept-Encoding` offer, in thousandths: 1000 when it
+/// names none, and `None` when what it names is not a weight.
+fn quality(parameter: Option<&str>) -> Option<u16> {
+    let Some(parameter) = parameter else {
+        return Some(1000);
+    };
+    let weight = parameter.trim().strip_prefix("q=")?.trim();
+    let weight: f32 = weight.parse().ok()?;
+    (0.0..=1.0)
+        .contains(&weight)
+        .then(|| (weight * 1000.0).round() as u16)
+}
+
+/// The Brotli window for a body of `len` bytes: the smallest that holds all
+/// of it, so every earlier byte stays in reach of a match and no larger
+/// window is prepared than the body can use.
+fn window_bits(len: usize) -> u32 {
+    const SMALLEST_WINDOW: u32 = 14;
+    const LARGEST_WINDOW: u32 = 22;
+    let bits = usize::BITS - len.leading_zeros();
+    // One more than the length's own bits: a window holds 16 bytes fewer
+    // than its size.
+    (bits + 1).clamp(SMALLEST_WINDOW, LARGEST_WINDOW)
+}
+
+/// Compress `response` when its whole body can be held, and answer from the
+/// kept copy when it is a public file this process has compressed before.
+async fn compress(
+    response: Response,
+    encoding: Encoding,
+    get: bool,
+    file: Option<Uri>,
+) -> Response {
+    let Some(len) = whole_body(&response, get) else {
+        return response;
+    };
+    // A public file says which version of itself it is; a rendered page says
+    // nothing of the kind and is compressed each time.
+    let version = file
+        .as_ref()
+        .filter(|_| response.status() == StatusCode::OK && len <= KEPT_FILE)
+        .and_then(|_| version(response.headers()));
+    if version.is_none() && len > WHOLE_BODY {
+        return response;
+    }
+
+    let (parts, body) = response.into_parts();
+    let name = file.as_ref().zip(version).map(|(uri, version)| {
+        let path = crate::assets::unversioned(uri.path()).unwrap_or(uri.path());
+        Kept {
+            // Decoded, so one file has one name however its URL was spelled.
+            path: percent_decode_str(path).decode_utf8_lossy().into_owned(),
+            version,
+            len,
+            encoding,
+        }
+    });
+    if let Some(name) = &name
+        && let Some(copy) = kept().get(name)
+    {
+        return encoded(parts, copy, encoding);
+    }
+
+    let Ok(bytes) = to_bytes(body, len as usize).await else {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "rahti: a response body could not be read to compress it",
+        )
+            .into_response();
+    };
+    if let Some(name) = name
+        && kept().claim(&name)
+    {
+        let bytes = bytes.clone();
+        tokio::task::spawn_blocking(move || {
+            let copy = encoding.compress(&bytes, true).map(Bytes::from);
+            kept().settle(name, copy);
+        });
+    }
+    if len > WHOLE_BODY {
+        // Too large to compress on this thread: as it is, for the streaming
+        // layer outside this one.
+        return Response::from_parts(parts, Body::from(bytes));
+    }
+    match encoding.compress(&bytes, false) {
+        Some(compressed) => encoded(parts, Bytes::from(compressed), encoding),
+        None => Response::from_parts(parts, Body::from(bytes)),
+    }
+}
+
+/// The length of a body this layer compresses, when `response` has one: a
+/// body of known length, large enough to be worth it, of a kind that is not
+/// compressed already, and not encoded or partial.
+fn whole_body(response: &Response, get: bool) -> Option<u64> {
+    let headers = response.headers();
+    if headers.contains_key(CONTENT_ENCODING) || headers.contains_key(CONTENT_RANGE) {
+        return None;
+    }
+    // A body in memory knows its length. A file read from disk does not, and
+    // says it in `Content-Length` — which the answer to a `HEAD` carries too,
+    // for a body it does not have.
+    let len = response.body().size_hint().exact().or_else(|| {
+        get.then(|| headers.get(CONTENT_LENGTH)?.to_str().ok()?.parse().ok())
+            .flatten()
+    })?;
+    if len < SMALLEST {
+        return None;
+    }
+    let kind = headers
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    let compressed = kind.starts_with("application/grpc")
+        || kind.starts_with("text/event-stream")
+        || (kind.starts_with("image/") && !kind.starts_with("image/svg+xml"))
+        || COMPRESSED_MEDIA.iter().any(|media| kind.starts_with(media));
+    (!compressed).then_some(len)
+}
+
+/// What a response says about which version of a file it carries.
+fn version(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get(ETAG)
+        .or_else(|| headers.get(LAST_MODIFIED))
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string)
+}
+
+/// `parts` with `body` as its compressed body.
+fn encoded(mut parts: Parts, body: Bytes, encoding: Encoding) -> Response {
+    parts.headers.remove(CONTENT_LENGTH);
+    // A range of the encoded bytes is not a range of the file.
+    parts.headers.remove(ACCEPT_RANGES);
+    parts.headers.insert(CONTENT_ENCODING, encoding.header());
+    let varies = parts
+        .headers
+        .get_all(VARY)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .any(|name| name.trim().eq_ignore_ascii_case("accept-encoding"));
+    if !varies {
+        parts
+            .headers
+            .append(VARY, HeaderValue::from_static("accept-encoding"));
+    }
+    Response::from_parts(parts, Body::from(body))
+}
+
+/// The name a public file's compressed copy is kept under.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct Kept {
+    path: String,
+    /// The file's `ETag` or `Last-Modified`: a changed file is another copy.
+    version: String,
+    len: u64,
+    encoding: Encoding,
+}
+
+/// The compressed copies of this process's public files.
+#[derive(Default)]
+struct Copies {
+    held: RwLock<Held>,
+}
+
+#[derive(Default)]
+struct Held {
+    /// `None` while a copy is being compressed, so it is compressed once.
+    copies: HashMap<Kept, Option<Bytes>>,
+    bytes: usize,
+}
+
+fn kept() -> &'static Copies {
+    static KEPT: OnceLock<Copies> = OnceLock::new();
+    KEPT.get_or_init(Copies::default)
+}
+
+impl Copies {
+    fn get(&self, name: &Kept) -> Option<Bytes> {
+        let held = self
+            .held
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        held.copies.get(name).cloned().flatten()
+    }
+
+    /// Whether the caller is the one to compress `name`: nobody has, and
+    /// there is room to keep it.
+    fn claim(&self, name: &Kept) -> bool {
+        let mut held = self
+            .held
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if held.copies.contains_key(name)
+            || held.copies.len() >= KEPT_FILES
+            || held.bytes >= KEPT_BYTES
+        {
+            return false;
+        }
+        held.copies.insert(name.clone(), None);
+        true
+    }
+
+    /// Keep the copy a claim produced, or give the claim up.
+    fn settle(&self, name: Kept, copy: Option<Bytes>) {
+        let mut held = self
+            .held
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match copy {
+            Some(copy) => {
+                // An older version of the same file is never asked for again.
+                let stale: Vec<Kept> = held
+                    .copies
+                    .keys()
+                    .filter(|other| {
+                        other.path == name.path
+                            && other.encoding == name.encoding
+                            && other.version != name.version
+                    })
+                    .cloned()
+                    .collect();
+                for other in stale {
+                    if let Some(Some(old)) = held.copies.remove(&other) {
+                        held.bytes -= old.len();
+                    }
+                }
+                held.bytes += copy.len();
+                held.copies.insert(name, Some(copy));
+            }
+            None => {
+                held.copies.remove(&name);
+            }
+        }
+    }
 }

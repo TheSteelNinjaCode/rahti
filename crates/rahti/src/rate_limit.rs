@@ -1,22 +1,26 @@
 //! Application-wide per-client request rate limiting.
 //!
-//! The generated router installs [`middleware`] outside all application work
+//! The generated router installs [`layer`] outside all application work
 //! and inside the security-header layer. Real public files, health checks,
 //! development tooling, and CORS preflight requests do not consume the
 //! dynamic-request budget.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::convert::Infallible;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use axum::body::Body;
-use axum::extract::{ConnectInfo, MatchedPath, Request, State};
+use axum::extract::{ConnectInfo, MatchedPath, Request};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
-use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use percent_encoding::percent_decode_str;
+use tower::Service;
+
+use crate::middleware::{Answer, Around, AroundLayer, answered};
 
 #[cfg(test)]
 #[path = "tests/rate_limit.rs"]
@@ -267,9 +271,15 @@ fn configured() -> &'static RwLock<Arc<Limiter>> {
     CONFIGURED.get_or_init(|| RwLock::new(Arc::new(Limiter::new(RateLimit::default()))))
 }
 
+/// Whether the installed policy limits anything. Read first by every
+/// request, so an application that turned the limiter off pays one load of
+/// a flag nothing writes.
+static LIMITING: AtomicBool = AtomicBool::new(true);
+
 /// Install the complete policy and reset all process-local buckets.
 pub fn configure(policy: RateLimit) {
     let limiter = Arc::new(Limiter::new(policy));
+    LIMITING.store(limiter.policy.requests != 0, Ordering::Relaxed);
     match configured().write() {
         Ok(mut installed) => *installed = limiter,
         Err(poisoned) => *poisoned.into_inner() = limiter,
@@ -284,43 +294,62 @@ fn limiter() -> Arc<Limiter> {
 }
 
 /// State generated beside the public-file fallback.
-#[derive(Clone, Debug)]
+///
+/// The public root is kept for the life of the process, as the router that
+/// reads it is, so a request copies a pointer to it rather than the path.
+#[derive(Clone, Copy, Debug)]
 pub struct RateLimitState {
-    public_dir: PathBuf,
+    public_dir: &'static Path,
 }
 
 pub fn state(public_dir: PathBuf) -> RateLimitState {
+    let public_dir = std::fs::canonicalize(&public_dir).unwrap_or(public_dir);
     RateLimitState {
-        public_dir: std::fs::canonicalize(&public_dir).unwrap_or(public_dir),
+        public_dir: Box::leak(public_dir.into_boxed_path()),
     }
 }
 
-/// Generated request middleware.
-pub async fn middleware(
-    State(state): State<RateLimitState>,
-    request: Request,
-    next: Next,
-) -> Response {
-    let limiter = limiter();
-    if limiter.policy.requests == 0 || exempt(&limiter.policy, &state, &request) {
-        return next.run(request).await;
+/// The generated router's request-budget layer.
+pub fn layer(state: RateLimitState) -> AroundLayer<RateLimitState> {
+    AroundLayer(state)
+}
+
+impl Around for RateLimitState {
+    fn around<S>(&self, request: Request, inner: &mut S) -> Answer
+    where
+        S: Service<Request, Response = Response, Error = Infallible>
+            + Clone
+            + Send
+            + Sync
+            + 'static,
+        S::Future: Send + 'static,
+    {
+        if !LIMITING.load(Ordering::Relaxed) {
+            return Box::pin(inner.call(request));
+        }
+        let limiter = limiter();
+        if limiter.policy.requests == 0 || exempt(&limiter.policy, self, &request) {
+            return Box::pin(inner.call(request));
+        }
+
+        let rpc = request.headers().contains_key(RPC_HEADER);
+        let Some(client) = client_ip(&request, limiter.policy.trust_forwarded_headers) else {
+            // In-process router tests and custom hosts may have no transport
+            // peer. The scaffolded server always supplies ConnectInfo.
+            return Box::pin(inner.call(request));
+        };
+        let outcome = limiter.check(client, Instant::now());
+        if !outcome.allowed {
+            return answered(rejected(outcome, rpc));
+        }
+
+        let response = inner.call(request);
+        Box::pin(async move {
+            let mut response = response.await?;
+            apply_headers(response.headers_mut(), outcome);
+            Ok(response)
+        })
     }
-
-    let rpc = request.headers().contains_key(RPC_HEADER);
-    let Some(client) = client_ip(&request, limiter.policy.trust_forwarded_headers) else {
-        // In-process router tests and custom hosts may have no transport peer.
-        // The scaffolded server always supplies ConnectInfo.
-        return next.run(request).await;
-    };
-    let outcome = limiter.check(client, Instant::now());
-
-    if !outcome.allowed {
-        return rejected(outcome, rpc);
-    }
-
-    let mut response = next.run(request).await;
-    apply_headers(response.headers_mut(), outcome);
-    response
 }
 
 fn exempt(policy: &RateLimit, state: &RateLimitState, request: &Request) -> bool {
@@ -348,7 +377,7 @@ fn exempt(policy: &RateLimit, state: &RateLimitState, request: &Request) -> bool
             // Observability sits outside this layer and has usually asked
             // already; the answer costs a file-system lookup, so it is kept.
             .map_or_else(
-                || request_for_public_file(&state.public_dir, request),
+                || request_for_public_file(state.public_dir, request),
                 |known| known.0,
             )
 }
@@ -378,14 +407,15 @@ pub(crate) struct PublicFile(pub(crate) bool);
 /// which serves that directory under a prefix. Asking costs a `canonicalize`,
 /// which on a busy server was the most expensive step of a whole request.
 pub(crate) fn request_for_public_file(root: &Path, request: &Request) -> bool {
-    let path = request.uri().path();
-    if let Some(matched) = request.extensions().get::<MatchedPath>()
-        && !crate::assets::is_client_registry(path)
-        && !matched.as_str().starts_with(crate::assets::PREFIX)
-    {
-        return false;
-    }
-    public_file(root, path)
+    !routed(request) && public_file(root, request.uri().path())
+}
+
+/// Whether a route other than the versioned-asset route claimed `request`.
+pub(crate) fn routed(request: &Request) -> bool {
+    request
+        .extensions()
+        .get::<MatchedPath>()
+        .is_some_and(|matched| !matched.as_str().starts_with(crate::assets::PREFIX))
 }
 
 pub(crate) fn public_file(root: &Path, uri_path: &str) -> bool {

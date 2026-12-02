@@ -306,11 +306,22 @@ and a reverse proxy in front of the application may leave compression off.
 
 - The encoding is Brotli or gzip, chosen from the request's
   `Accept-Encoding`. A request that names neither is answered uncompressed.
-- Both encode at level 4. Each response is compressed as it is served, and
+- A response that is compressed as it is served is encoded at level 4.
   Brotli's higher levels cost several times the CPU per response for a few
   percent fewer bytes.
+- A body that is whole in memory and at most 256 KB — a rendered page, an
+  RPC answer — is compressed in one call and keeps a `Content-Length`. A
+  larger body, or one whose length is not known in advance, is compressed as
+  it streams and has none.
+- A public file is compressed once per process. Its first request is
+  answered at level 4 while the file is compressed again in the background
+  at the highest level, Brotli 11 or gzip 9; every later request is answered
+  from that copy in memory. A copy is kept for a file of up to 1 MB, 64 MB in
+  all, under the file's `Last-Modified` or `ETag`, so a file that is replaced
+  is compressed again. The versioned URL and the plain path of one file share
+  a copy. Development mode keeps none.
 - A compressed response carries `Content-Encoding` and
-  `Vary: Accept-Encoding`, and has no `Content-Length`.
+  `Vary: Accept-Encoding`.
 - Left uncompressed: a body under 32 bytes; `text/event-stream`, so a
   streamed RPC still delivers each chunk as it is written; images other than
   SVG, audio, video, WOFF fonts, and zip or gzip archives; and any response
@@ -319,8 +330,8 @@ and a reverse proxy in front of the application may leave compression off.
   identity` on its response.
 - The page cache sits inside this layer and stores a document uncompressed;
   it is compressed again for each reader.
-- Files are compressed as they are served. Do not commit `.br` or `.gz`
-  copies beside files in the public directory.
+- Do not commit `.br` or `.gz` copies beside files in the public directory:
+  the copy a file is served from is made by the running application.
 
 ## PulsePoint Assets
 
