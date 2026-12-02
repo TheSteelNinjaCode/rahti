@@ -1204,6 +1204,10 @@ pub fn Picker(bindings: Bindings) -> Html {
 
 - A prop is read under the name `pp.props` gives it: `online-now` is
   `onlineNow`.
+- A `{…}` prop keeps its JavaScript type, in a `pp-for` row as anywhere
+  else: `count={line.count}` is a number, `active={line.active}` a boolean
+  (`false` is falsy), `note={line.note}` may be `null`, and `pp.props.key`
+  has the type of the row's key.
 - Declaring a prop in `Props` does not replace reading it: `html!` still
   refuses a `{…}` prop the component's file never reads as `pp.props.name`
   (`RAHTI_PROP_NOT_READ`).

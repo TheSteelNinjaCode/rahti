@@ -185,8 +185,18 @@ long list costs about what those rows cost. A row participates when:
 
 A component in a row takes part: its props are on its tag, so an identical
 row means identical props, and children handed to it are part of the row.
-A row that only moved — reordered, or shifted by an inserted or removed
-row — renders the same markup and is reused too.
+A changed row that holds a component is patched by the component's tag
+alone, since its body is the component's own: a new prop value costs the
+attribute, not the component's markup. A row that only moved — reordered, or
+shifted by an inserted or removed row — renders the same markup and is
+reused too. Two lists in one component may share key values (ids from two
+tables, index keys); each list's rows are matched to their own loop.
+
+Rows belong to their loop. If other code removes one, the runtime logs
+`[PP-WARN] Loop row patching was abandoned…` (or `Loop row reuse…`), renders
+that update in full, and resumes after the repaint. A second miss pauses row
+reuse for 32 renders; a third ends it for the rest of the component's life. Change
+the state the list comes from rather than removing its rows.
 
 A keyed list of simple rows that closes and reopens (an accordion, a filter
 that matched nothing) revives the same rows — same nodes, same identities —
@@ -204,9 +214,10 @@ parent re-emits only the child's root — the attributes that carry its
 props — with an empty body, so a parent render does not re-serialize subtrees
 it would ignore. The first render of a boundary emits its full markup, as
 does a boundary whose content the parent owns (slot content, a provider, a
-parent-owned ref inside it). A bound prop is written to the child's root only
-when its value changes, and a child whose props did not change is not
-re-walked. If the runtime ever finds a reused boundary unmounted it logs
+parent-owned ref inside it). A bound prop is evaluated once per parent
+render, for the child's root and its `pp.props` alike, is written to the
+child's root only when its value changes, and a child whose props did not
+change is not re-walked. If the runtime ever finds a reused boundary unmounted it logs
 `[PP-WARN] Nested boundary content reuse was abandoned…` and renders from
 full markup — report that warning rather than working around it.
 
