@@ -951,6 +951,10 @@ fn the_guide_teaches_the_native_agent_surface() {
         "cargo rahti native icon <image>",
         "cargo rahti native build --target android --debug --device <serial>",
         "native/.rahti/build.json",
+        "not a web page",
+        "public/css/android.css",
+        "Make it feel native",
+        "/android?rahti-native=android",
     ] {
         assert!(guide.contains(surface), "{surface} is missing:\n{guide}");
     }

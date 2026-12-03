@@ -63,6 +63,7 @@ application, which is the perspective every rule below serves.
 | Application test suites (the application guide) | `docs/conventions/testing.md` |
 | Optional Windows/Android packaging, packaged paths, the loopback server | `docs/conventions/native-packaging.md` |
 | Building a package's screens in a browser (`?rahti-native=android`), and what needs the emulator | `docs/conventions/native-packaging.md` ("Build in a browser, prove on a device") |
+| A screen under `src/app/android/` or `src/app/desktop/`: native look, feel and behaviour, never a web page | `docs/conventions/native-packaging.md` ("Make it feel native") |
 
 When documentation and code disagree, verify the behavior in source and tests,
 fix the documentation in the same change, and call out the mismatch.

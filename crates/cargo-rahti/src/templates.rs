@@ -1832,6 +1832,17 @@ pub fn agents_md(name: &str, db: bool, ws: bool, a2a: bool) -> String {
          asks for a package, and once before reporting a native feature done.\n\
          \"Build in a browser, prove on a device\" in\n\
          `docs/conventions/native-packaging.md` has the full list.\n\n\
+         A package is an Android or a Windows application, not a web page, and\n\
+         every page under `src/app/android/` and `src/app/desktop/` looks, feels\n\
+         and behaves like that platform: no website header or footer, no text\n\
+         that selects under a press, press feedback (`active:`) rather than\n\
+         hover on Android, the arrow pointer, keyboard shortcuts and its own\n\
+         `ContextMenu` on Windows, the system's dialogs and notifications\n\
+         through `window.rahtiNative`. The bridge turns the WebView's browser\n\
+         behaviour off, the tree's `public/css/android.css` or `desktop.css`\n\
+         sets the platform's look, and \"Make it feel native\" in\n\
+         `docs/conventions/native-packaging.md` is the checklist each screen is\n\
+         built to.\n\n\
          Each package has its own route tree, and the website keeps the rest:\n\
          a screen for the Android app goes under `src/app/android/` (`/android`),\n\
          one for the Windows app under `src/app/desktop/` (`/desktop`), and\n\

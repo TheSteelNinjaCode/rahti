@@ -459,13 +459,15 @@ pub(crate) fn civil_date(seconds: i64) -> (i64, u32, u32) {
 
 // ---------------------------------------------------------- native routes
 
-/// One platform's route tree: the folder, what it is called, and what its
-/// pages are for.
+/// One platform's route tree: the folder, what it is called, what its pages
+/// are for, and the stylesheet that makes them look and feel like the
+/// platform rather than like a web page.
 struct NativeTree {
     folder: &'static str,
     package: &'static str,
     title: &'static str,
     brief: &'static str,
+    stylesheet: &'static str,
 }
 
 /// The trees a native package opens on, by the names `cargo rahti native`
@@ -476,16 +478,23 @@ const NATIVE_TREES: [NativeTree; 2] = [
         folder: "android",
         package: "Android",
         title: "Android",
-        brief: "/// Everything under this folder is written for a phone in a hand: one job per\n\
-                /// screen, bottom navigation, sheets rather than dialogs, large touch targets,\n\
-                /// the system Back button, pull to refresh on lists.",
+        brief: "/// Everything under this folder is an Android application, not a web page:\n\
+                /// it looks, feels and behaves like one. One job per screen, bottom navigation,\n\
+                /// sheets rather than dialogs, large touch targets, press feedback rather than\n\
+                /// hover, the system Back button, pull to refresh on lists. Its native defaults\n\
+                /// are in /css/android.css, linked below.",
+        stylesheet: ANDROID_CSS,
     },
     NativeTree {
         folder: "desktop",
         package: "Windows",
         title: "Desktop",
-        brief: "/// Everything under this folder is written for a desk: dense tables, several\n\
-                /// panes, a sidebar or a menu bar, context menus, keyboard shortcuts.",
+        brief: "/// Everything under this folder is a Windows application, not a web page: it\n\
+                /// looks, feels and behaves like one. Dense tables, several panes, a sidebar or\n\
+                /// a menu bar, context menus of its own, keyboard shortcuts, the pointer rather\n\
+                /// than the hand over controls. Its native defaults are in /css/desktop.css,\n\
+                /// linked below.",
+        stylesheet: DESKTOP_CSS,
     },
 ];
 
@@ -495,6 +504,92 @@ const DEFAULT_HEAD: &str = r#"<meta charset="UTF-8" />
 <link rel="icon" href="/favicon.ico" type="image/x-icon" />
 <link href=@{rahti::asset("/css/styles.css")} rel="stylesheet" />
 <script type="module" src=@{rahti::asset("/js/main.js")}></script>"#;
+
+/// The Android tree's look and feel, written once to `public/css/android.css`.
+const ANDROID_CSS: &str = r#"/* The Android package's native look and feel, for every page under /android.
+ * Its root layout links this after the project's own stylesheet. It is yours:
+ * `cargo rahti generate native-routes` writes it once and never again.
+ * See "Make it feel native" in docs/conventions/native-packaging.md.
+ */
+
+:root {
+  /* The system's light or dark, for the page and for the WebView's own
+     controls: form fields, scrollbars, pickers. */
+  color-scheme: light dark;
+  /* The platform's typeface, not the website's. */
+  font-family: system-ui, sans-serif;
+  /* No grey flash on every tap. A pressed control answers with :active. */
+  -webkit-tap-highlight-color: transparent;
+}
+
+body {
+  /* Labels, buttons, bars and lists are not text to select: a long press on
+     them selects nothing. Content a reader may copy opts back in with
+     `user-select: text` (Tailwind: `select-text`). */
+  -webkit-user-select: none;
+  user-select: none;
+  /* A tap is a tap, with no wait for a double tap. */
+  touch-action: manipulation;
+}
+
+input,
+textarea,
+select,
+[contenteditable] {
+  -webkit-user-select: text;
+  user-select: text;
+}
+
+/* A long press does not pick up a link or an image. */
+a,
+img {
+  -webkit-user-drag: none;
+}
+
+/* A finger has no hover. Tailwind's `hover:` already applies only where a
+   pointer can hover; a hover rule written here goes inside
+   `@media (hover: hover) { … }`, and a tap answers with `:active`. */
+"#;
+
+/// The desktop tree's look and feel, written once to `public/css/desktop.css`.
+const DESKTOP_CSS: &str = r#"/* The Windows package's native look and feel, for every page under /desktop.
+ * Its root layout links this after the project's own stylesheet. It is yours:
+ * `cargo rahti generate native-routes` writes it once and never again.
+ * See "Make it feel native" in docs/conventions/native-packaging.md.
+ */
+
+:root {
+  /* The system's light or dark, for the page and for the WebView's own
+     controls: form fields, scrollbars, pickers. */
+  color-scheme: light dark;
+  /* The platform's typeface (Segoe UI on Windows), not the website's. */
+  font-family: system-ui, sans-serif;
+}
+
+body {
+  /* Labels, buttons, toolbars and lists are not text to select, and the
+     pointer over them is the arrow, not the text cursor. Content a reader
+     may copy opts back in with `user-select: text` (Tailwind:
+     `select-text`). */
+  -webkit-user-select: none;
+  user-select: none;
+  cursor: default;
+}
+
+input,
+textarea,
+select,
+[contenteditable] {
+  -webkit-user-select: text;
+  user-select: text;
+}
+
+/* A drag does not pick up a link or an image. */
+a,
+img {
+  -webkit-user-drag: none;
+}
+"#;
 
 const NATIVE_LAYOUT: &str = r#"use crate::rahti::{Html, html};
 
@@ -564,6 +659,11 @@ fn native_routes(root: &Path) -> Result<(), String> {
         .unwrap_or("src/app")
         .trim_end_matches('/');
     let tailwind = config.pointer("/css/engine").and_then(Value::as_str) == Some("tailwind");
+    let public = config
+        .pointer("/app/public")
+        .and_then(Value::as_str)
+        .unwrap_or("public")
+        .trim_end_matches('/');
 
     // The stylesheet and the runtime entry are the project's, so they are
     // taken from the layout that already loads them.
@@ -603,6 +703,12 @@ fn native_routes(root: &Path) -> Result<(), String> {
         }
         fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
 
+        // The tree's own stylesheet comes last, so its platform defaults
+        // stand over the website's.
+        let stylesheet = format!("/css/{}.css", tree.folder);
+        let head = format!(
+            "{head}\n                <link href=@{{rahti::asset(\"{stylesheet}\")}} rel=\"stylesheet\" />"
+        );
         let fill = |template: &str| {
             template
                 .replace("__HEAD__", &head)
@@ -618,6 +724,16 @@ fn native_routes(root: &Path) -> Result<(), String> {
         for (file, template) in [("layout.rs", NATIVE_LAYOUT), ("page.rs", NATIVE_PAGE)] {
             fs::write(dir.join(file), fill(template)).map_err(|error| error.to_string())?;
             println!("wrote {folder}/{file}");
+        }
+        let css = root.join(public).join(stylesheet.trim_start_matches('/'));
+        let css_path = format!("{public}{stylesheet}");
+        if css.is_file() {
+            println!("kept {css_path}: it is there already");
+        } else {
+            fs::create_dir_all(css.parent().expect("a css directory"))
+                .map_err(|error| error.to_string())?;
+            fs::write(&css, tree.stylesheet).map_err(|error| error.to_string())?;
+            println!("wrote {css_path}");
         }
         wrote += 1;
     }

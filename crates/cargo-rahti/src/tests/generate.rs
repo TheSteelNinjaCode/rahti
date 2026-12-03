@@ -331,8 +331,10 @@ fn each_native_package_gets_a_route_tree_of_its_own() {
         // The project's own stylesheet, at the template's indentation.
         assert!(
             layout.contains(
-                "            <head>\n                <meta charset=\"UTF-8\" />\n                \
-                 <link href=@{rahti::asset(\"/css/app.css\")} rel=\"stylesheet\" />\n            </head>"
+                &"            <head>\n                <meta charset=\"UTF-8\" />\n                \
+                 <link href=@{rahti::asset(\"/css/app.css\")} rel=\"stylesheet\" />\n                \
+                 <link href=@{rahti::asset(\"/css/{folder}.css\")} rel=\"stylesheet\" />\n            </head>"
+                    .replace("{folder}", folder)
             ),
             "{layout}"
         );
@@ -346,7 +348,38 @@ fn each_native_package_gets_a_route_tree_of_its_own() {
         );
         assert!(page.contains("class=\"page\""), "{page}");
         assert!(!page.contains("__"), "{page}");
+
+        // Its look and feel: the platform's, not a web page's.
+        let css = fs::read_to_string(root.join(format!("public/css/{folder}.css"))).unwrap();
+        for rule in [
+            "color-scheme: light dark;",
+            "font-family: system-ui, sans-serif;",
+            "user-select: none;",
+            "-webkit-user-drag: none;",
+        ] {
+            assert!(css.contains(rule), "{folder}: {rule}");
+        }
     }
+    let android = fs::read_to_string(root.join("public/css/android.css")).unwrap();
+    assert!(android.contains("-webkit-tap-highlight-color: transparent;"));
+    assert!(android.contains("touch-action: manipulation;"));
+    let desktop = fs::read_to_string(root.join("public/css/desktop.css")).unwrap();
+    assert!(desktop.contains("cursor: default;"));
+}
+
+/// A stylesheet that is there is somebody's, like a tree that is.
+#[test]
+fn a_native_stylesheet_that_is_there_is_kept() {
+    let root = app("native-routes-css", r#"{"app":{"public":"static"}}"#);
+    fs::create_dir_all(root.join("static/css")).unwrap();
+    fs::write(root.join("static/css/android.css"), "/* mine */\n").unwrap();
+
+    native_routes(&root).unwrap();
+    assert_eq!(
+        fs::read_to_string(root.join("static/css/android.css")).unwrap(),
+        "/* mine */\n"
+    );
+    assert!(root.join("static/css/desktop.css").is_file());
 }
 
 #[test]
