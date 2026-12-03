@@ -98,6 +98,7 @@ USAGE:
     cargo rahti generate job <name> [--params name:Type,...]
     cargo rahti generate job-store
     cargo rahti generate session-store
+    cargo rahti generate native-routes
 
 NEW:
     A flag adds a feature. Leaving it out is how you say no.
@@ -164,6 +165,11 @@ GENERATE:
                        start the workers. Types default to String.
     job-store          Keep jobs in the application's database: an adapter, a
                        table and a migration. Needs a project with a database.
+    native-routes      Add a route tree for each native package beside the
+                       website's: src/app/android/ and src/app/desktop/, each
+                       with a root layout of its own. A tree that is already
+                       there is left alone. `cargo rahti native init` then
+                       opens each package on its tree.
 
 UPGRADE:
     -n, --dry-run      Print what would change, and change nothing.

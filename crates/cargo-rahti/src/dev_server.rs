@@ -359,6 +359,16 @@ pub(crate) fn describe(report: &Value) -> String {
             );
         }
     }
+    for call in browser["native"].as_array().into_iter().flatten() {
+        line(
+            &mut out,
+            format!(
+                "  native (simulated) on {}: {}",
+                text(call, "route"),
+                text(call, "message")
+            ),
+        );
+    }
 
     let jobs = &report["jobs"];
     if jobs.is_object() {

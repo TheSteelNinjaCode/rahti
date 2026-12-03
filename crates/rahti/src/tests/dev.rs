@@ -210,3 +210,47 @@ fn a_component_stack_frame_resolves_to_its_file() {
     assert_eq!(source_file(&unknown, &files), None);
     assert!(files_from_manifest("not json").is_empty());
 }
+
+// ------------------------------------------------------ simulated bridge
+
+/// The simulated bridge is part of the dev client, so it is served exactly
+/// when the client is and never in a release build.
+#[test]
+fn the_client_carries_the_native_command_list() {
+    let script = client_script();
+    assert!(!script.contains(NATIVE_COMMANDS_SLOT), "the slot is filled");
+    for (name, capability, _) in NATIVE_COMMANDS {
+        assert!(script.contains(&format!("\"name\":\"{name}\"")), "{name}");
+        assert!(
+            script.contains(&format!("\"capability\":\"{capability}\"")),
+            "{capability}"
+        );
+    }
+    assert!(script.contains("\"only\":\"android\""));
+    assert!(script.contains("\"only\":null"));
+}
+
+/// A package under `cargo rahti native dev` runs this client too, beside the
+/// real bridge, which must win.
+#[test]
+fn the_simulated_bridge_never_replaces_a_real_one() {
+    let script = client_script();
+    let guard = script
+        .find("if (window.rahtiNative) return;")
+        .expect("a guard on an existing bridge");
+    let publish = script
+        .find("window.rahtiNative = api;")
+        .expect("the bridge is published");
+    assert!(guard < publish);
+}
+
+/// Command names are underscores and capabilities hyphens, as the real
+/// bridge's `invoke` and `has` take them.
+#[test]
+fn the_native_command_list_is_spelled_like_the_bridge() {
+    for (name, capability, only) in NATIVE_COMMANDS {
+        assert!(!name.contains('-'), "{name}");
+        assert_eq!(capability.replace('-', "_"), *name);
+        assert!(only.is_none_or(|only| ["android", "windows"].contains(&only)));
+    }
+}

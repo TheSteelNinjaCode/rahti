@@ -137,7 +137,11 @@ Fields:
 - `level`: `warn`, `error`, `uncaught`, `unhandledrejection`,
   `resource-error`, or `load` — one `load` record, message `page loaded`, per
   full page load, which is evidence for `cargo rahti status` and not a
-  problem. A route reached by clicking a link writes none; open it by URL;
+  problem. A route reached by clicking a link writes none; open it by URL.
+  `native` is a call a page made through the simulated native bridge
+  (`?rahti-native=android`, see `native-packaging.md`): its message is the
+  command and its payload. `cargo rahti status` and MCP `browser_status` list
+  those calls under `native` and count none of them as a problem;
 - `message`: safely serialized console arguments or error reason;
 - `stack`: browser stack when available;
 - `url`: document URL;

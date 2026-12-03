@@ -41,10 +41,12 @@ pub fn run(args: &[&str]) -> Result<(), String> {
         ["job", name, rest @ ..] => job(&root, name, rest),
         ["job-store"] => job_store(&root),
         ["session-store"] => session_store(&root),
+        ["native-routes"] => native_routes(&root),
         _ => Err(
             "usage: cargo rahti generate job <name> [--params name:Type,…]\n       \
              cargo rahti generate job-store\n       \
-             cargo rahti generate session-store"
+             cargo rahti generate session-store\n       \
+             cargo rahti generate native-routes"
                 .to_string(),
         ),
     }
@@ -453,6 +455,207 @@ pub(crate) fn civil_date(seconds: i64) -> (i64, u32, u32) {
     } as u32;
     let year = year_of_era + era * 400 + i64::from(month <= 2);
     (year, month, day)
+}
+
+// ---------------------------------------------------------- native routes
+
+/// One platform's route tree: the folder, what it is called, and what its
+/// pages are for.
+struct NativeTree {
+    folder: &'static str,
+    package: &'static str,
+    title: &'static str,
+    brief: &'static str,
+}
+
+/// The trees a native package opens on, by the names `cargo rahti native`
+/// looks for: `start.android` is `/android` and `start.windows` is
+/// `/desktop`.
+const NATIVE_TREES: [NativeTree; 2] = [
+    NativeTree {
+        folder: "android",
+        package: "Android",
+        title: "Android",
+        brief: "/// Everything under this folder is written for a phone in a hand: one job per\n\
+                /// screen, bottom navigation, sheets rather than dialogs, large touch targets,\n\
+                /// the system Back button, pull to refresh on lists.",
+    },
+    NativeTree {
+        folder: "desktop",
+        package: "Windows",
+        title: "Desktop",
+        brief: "/// Everything under this folder is written for a desk: dense tables, several\n\
+                /// panes, a sidebar or a menu bar, context menus, keyboard shortcuts.",
+    },
+];
+
+/// What a root layout's `<head>` holds when the project's own cannot be read.
+const DEFAULT_HEAD: &str = r#"<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<link rel="icon" href="/favicon.ico" type="image/x-icon" />
+<link href=@{rahti::asset("/css/styles.css")} rel="stylesheet" />
+<script type="module" src=@{rahti::asset("/js/main.js")}></script>"#;
+
+const NATIVE_LAYOUT: &str = r#"use crate::rahti::{Html, html};
+
+/// The root layout of the __PACKAGE__ package's own pages.
+///
+/// The package opens on `/__FOLDER__` — `start` in rahti.native.json, set by
+/// `cargo rahti native init` once this tree has a page.
+__BRIEF__
+/// The website is the rest of the app directory, and is not this.
+///
+/// The marker ends layout inheritance here, so the website's root layout, with
+/// its header and footer, is not wrapped around these pages. Navigating between
+/// this tree and another is a full page load; inside it, it is not.
+///
+/// Pages and layouts live here. Logic does not: RPCs, queries and validation
+/// are written once, where every tree can import them. See
+/// docs/conventions/native-packaging.md.
+pub const ROOT_LAYOUT: bool = true;
+
+pub fn layout(children: Html) -> Html {
+    html! {
+        <!DOCTYPE html>
+        <html lang="en">
+            <head>
+__HEAD__
+            </head>
+            <body>
+                <slot />
+            </body>
+        </html>
+    }
+}
+"#;
+
+const NATIVE_PAGE: &str = r#"use crate::rahti::{Html, html};
+
+/// The first screen of the __PACKAGE__ package: `/__FOLDER__`.
+///
+/// A screen for this platform goes in this folder and nowhere else, and links
+/// stay under `/__FOLDER__`. The same router answers a browser here too, so
+/// what somebody may see is decided by the session, not by the path.
+pub async fn page() -> Html {
+    html! {
+        <section class="__SECTION__">
+            <h1 class="__HEADING__">"__TITLE__"</h1>
+            <p class="__LEDE__">"Edit __PATH__ and reload."</p>
+        </section>
+    }
+}
+"#;
+
+/// `cargo rahti generate native-routes`: a route tree for each native
+/// package, beside the website's.
+///
+/// A phone and a desktop are different products of one application, and one
+/// page tree that reshapes itself for both serves neither. So each gets a
+/// folder with a root layout of its own. Only a tree that is not there is
+/// written: one with a page or a layout already is somebody's.
+fn native_routes(root: &Path) -> Result<(), String> {
+    let config: Value = fs::read_to_string(root.join("rahti.config.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or(Value::Null);
+    let app = config
+        .pointer("/app/dir")
+        .and_then(Value::as_str)
+        .unwrap_or("src/app")
+        .trim_end_matches('/');
+    let tailwind = config.pointer("/css/engine").and_then(Value::as_str) == Some("tailwind");
+
+    // The stylesheet and the runtime entry are the project's, so they are
+    // taken from the layout that already loads them.
+    let head = fs::read_to_string(root.join(app).join("layout.rs"))
+        .ok()
+        .and_then(|layout| document_head(&layout))
+        .unwrap_or_else(|| DEFAULT_HEAD.to_string());
+    let head = head
+        .lines()
+        .map(|line| {
+            if line.trim().is_empty() {
+                String::new()
+            } else {
+                format!("                {line}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let (section, heading, lede) = if tailwind {
+        (
+            "mx-auto w-full max-w-2xl px-6 py-16",
+            "text-3xl font-bold tracking-tight text-gray-900 dark:text-gray-50",
+            "mt-3 text-sm text-gray-600 dark:text-gray-400",
+        )
+    } else {
+        ("page", "title", "lede")
+    };
+
+    let mut wrote = 0;
+    for tree in &NATIVE_TREES {
+        let folder = format!("{app}/{}", tree.folder);
+        let dir = root.join(&folder);
+        if dir.join("page.rs").is_file() || dir.join("layout.rs").is_file() {
+            println!("kept {folder}/: it already has a page or a layout");
+            continue;
+        }
+        fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+
+        let fill = |template: &str| {
+            template
+                .replace("__HEAD__", &head)
+                .replace("__BRIEF__", tree.brief)
+                .replace("__PACKAGE__", tree.package)
+                .replace("__FOLDER__", tree.folder)
+                .replace("__TITLE__", tree.title)
+                .replace("__SECTION__", section)
+                .replace("__HEADING__", heading)
+                .replace("__LEDE__", lede)
+                .replace("__PATH__", &format!("{folder}/page.rs"))
+        };
+        for (file, template) in [("layout.rs", NATIVE_LAYOUT), ("page.rs", NATIVE_PAGE)] {
+            fs::write(dir.join(file), fill(template)).map_err(|error| error.to_string())?;
+            println!("wrote {folder}/{file}");
+        }
+        wrote += 1;
+    }
+
+    if wrote == 0 {
+        return Err(format!(
+            "{app}/android/ and {app}/desktop/ are both there already, and a generator \
+             does not overwrite"
+        ));
+    }
+
+    println!("Run `cargo check`, then `cargo rahti native init`, which points each package");
+    println!("at its tree. See docs/conventions/native-packaging.md.");
+    Ok(())
+}
+
+/// The lines between `<head>` and `</head>` of a root layout, without their
+/// indentation.
+fn document_head(layout: &str) -> Option<String> {
+    let lines: Vec<&str> = layout.lines().collect();
+    let open = lines.iter().position(|line| line.trim() == "<head>")?;
+    let close = open
+        + lines[open..]
+            .iter()
+            .position(|line| line.trim() == "</head>")?;
+    let inner = &lines[open + 1..close];
+    let indent = inner
+        .iter()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| line.len() - line.trim_start().len())
+        .min()?;
+    Some(
+        inner
+            .iter()
+            .map(|line| line.get(indent..).unwrap_or(""))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
 }
 
 #[cfg(test)]

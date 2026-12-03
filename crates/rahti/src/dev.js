@@ -133,6 +133,138 @@
   // no errors because nothing ran, and only this tells the two cases apart.
   enqueue({ level: "load", message: "page loaded" });
 
+  // A simulated native bridge, so a package's screens are built and checked
+  // in a browser at the package's size instead of on an emulator.
+  //
+  // `?rahti-native=android` or `?rahti-native=windows` turns it on for this
+  // tab, and it stays on across reloads and navigation until
+  // `?rahti-native=off`. It publishes `window.rahtiNative` with that platform
+  // and that platform's allowlist, so `has(...)` answers as the package would
+  // and anything that reads `platform` (a bottom bar, an icon rail) renders.
+  // Each `invoke` is written to `.rahti/dev.log` as a `native` entry with its
+  // payload, then does what the page's web fallback would. It proves the
+  // page's half of a native call; what the operating system does with it —
+  // the dialog, the notification, the Back button, the status bar, push —
+  // is seen on a device.
+  //
+  // This script runs before the deferred module scripts, so the bridge
+  // exists before any component reads it. A real bridge, which a package
+  // under `cargo rahti native dev` already has, is never replaced.
+  (() => {
+    const key = "rahti-native";
+    let platform = new URLSearchParams(location.search).get(key);
+    try {
+      if (platform === null) platform = sessionStorage.getItem(key);
+      else if (platform === "off" || platform === "") sessionStorage.removeItem(key);
+      else sessionStorage.setItem(key, platform);
+    } catch {
+      // No storage (a private window, blocked site data): the query alone.
+    }
+    if (!platform || platform === "off") return;
+    if (window.rahtiNative) return;
+    if (platform !== "android" && platform !== "windows") {
+      console.warn(`?${key}=${platform}: the simulated bridge is android or windows.`);
+      try {
+        sessionStorage.removeItem(key);
+      } catch {}
+      return;
+    }
+
+    const commands = [/* rahti:native-commands */];
+    const offered = commands.filter((command) => !command.only || command.only === platform);
+    const report = (message) => {
+      enqueue({ level: "native", message });
+      console.info(`[rahtiNative, simulated ${platform}] ${message}`);
+    };
+    const text = (value) => (value === undefined || value === null ? "" : String(value));
+    const external = (value) => {
+      try {
+        const url = new URL(text(value).trim());
+        if (url.protocol === "mailto:") return true;
+        return (url.protocol === "http:" || url.protocol === "https:") && url.host !== "";
+      } catch {
+        return false;
+      }
+    };
+    const permission = async (request) => {
+      if (typeof Notification === "undefined") return "denied";
+      let state = Notification.permission;
+      if (state === "default" && request) state = await Notification.requestPermission();
+      return state === "default" ? "prompt" : state;
+    };
+
+    // What each command does here: the web fallback the documentation names.
+    const run = {
+      platform: () => platform,
+      app_version: () => "simulated",
+      app_data_dir: () => "(simulated: a package keeps its data in the platform's application-data directory)",
+      open_external: ({ url }) => {
+        if (!external(url)) throw new Error("rahtiNative: only http, https and mailto URLs are opened.");
+        window.open(text(url).trim(), "_blank", "noopener");
+      },
+      choose_file: ({ extensions }) => new Promise((resolve) => {
+        const input = document.createElement("input");
+        input.type = "file";
+        if (Array.isArray(extensions)) input.accept = extensions.map((e) => `.${e}`).join(",");
+        input.addEventListener("change", () => resolve(input.files?.[0]?.name ?? null));
+        input.addEventListener("cancel", () => resolve(null));
+        input.click();
+      }),
+      alert: ({ message }) => {
+        window.alert(text(message));
+      },
+      confirm: ({ message }) => window.confirm(text(message)),
+      notification_permission: ({ request }) => permission(Boolean(request)),
+      notify: async ({ title, body }) => {
+        if ((await permission(true)) !== "granted") return false;
+        new Notification(text(title), { body: text(body) });
+        return true;
+      },
+      haptic: () => {
+        navigator.vibrate?.(10);
+      },
+      toast: ({ message }) => {
+        if (typeof window.toast?.add === "function") window.toast.add({ title: text(message) });
+      },
+      share: async ({ text: words, url, title }) => {
+        if (!text(words).trim() && !text(url).trim()) {
+          throw new Error("rahtiNative: share needs text or a url.");
+        }
+        if (text(url).trim() && !external(url)) {
+          throw new Error("rahtiNative: only http, https and mailto URLs are shared.");
+        }
+        if (typeof navigator.share === "function") {
+          await navigator.share({ text: words, url, title }).catch(() => {});
+        }
+      },
+    };
+
+    const api = Object.freeze({
+      available: true,
+      platform,
+      version: "simulated",
+      has: (capability) => offered.some((command) => command.capability === capability),
+      invoke: (name, payload) => {
+        if (!offered.some((command) => command.name === name)) {
+          return Promise.reject(
+            new Error(`rahtiNative: \`${name}\` is not a native command this application exposes.`),
+          );
+        }
+        report(`invoke ${name} ${describe(payload ?? {})}`);
+        const command = run[name];
+        if (!command) {
+          return Promise.reject(
+            new Error(`rahtiNative: \`${name}\` has no browser stand-in; check it on a device.`),
+          );
+        }
+        return Promise.resolve().then(() => command(payload || {}));
+      },
+    });
+
+    window.rahtiNative = api;
+    report(`simulated ${platform} bridge on: ${offered.map((c) => c.capability).join(", ")}`);
+  })();
+
   const source = new EventSource("/__rahti/dev");
   let boot = null;
 

@@ -164,6 +164,11 @@ The server runtime exports:
   coordination — `shutdown_signal` for Ctrl+C or a request from inside the process, and
   `begin_shutdown` for a host that says when instead of waiting to be told,
   which is every native package;
+- in the development client, a simulated native bridge: `?rahti-native=android`
+  or `?rahti-native=windows` publishes `window.rahtiNative` with that
+  platform's allowlist in a browser tab, records each `invoke` in
+  `.rahti/dev.log` as a `native` entry, and runs the web fallback. It never
+  replaces a real bridge and does not exist outside development mode;
 - behind the default `dev-watch` cargo feature: the `public/` filesystem
   watcher. A Windows native debug run serves the checkout and uses the same
   fast asset reload as the web host. Android cannot read the host directory,

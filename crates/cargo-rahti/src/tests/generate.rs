@@ -298,3 +298,93 @@ fn migration_dates_are_the_utc_calendar() {
     assert_eq!(civil_date(951_782_400), (2000, 2, 29));
     assert_eq!(civil_date(1_793_318_400), (2026, 10, 30));
 }
+
+// ---------------------------------------------------------- native routes
+
+const WEB_LAYOUT: &str = "pub fn layout(children: Html) -> Html {\n    html! {\n        <!DOCTYPE html>\n        <html lang=\"en\">\n            <head>\n                <meta charset=\"UTF-8\" />\n                <link href=@{rahti::asset(\"/css/app.css\")} rel=\"stylesheet\" />\n            </head>\n            <body>\n                <header>\"Site\"</header>\n                <slot />\n            </body>\n        </html>\n    }\n}\n";
+
+fn app(name: &str, config: &str) -> std::path::PathBuf {
+    let root = project(name, config);
+    fs::create_dir_all(root.join("src/app")).unwrap();
+    fs::write(root.join("src/app/layout.rs"), WEB_LAYOUT).unwrap();
+    root
+}
+
+#[test]
+fn each_native_package_gets_a_route_tree_of_its_own() {
+    let root = app("native-routes", "{}");
+    native_routes(&root).unwrap();
+
+    for (folder, package) in [("android", "Android"), ("desktop", "Windows")] {
+        let layout = fs::read_to_string(root.join(format!("src/app/{folder}/layout.rs"))).unwrap();
+        // A document of its own, so the website's header is not around it.
+        assert!(
+            layout.contains("\npub const ROOT_LAYOUT: bool = true;\n"),
+            "{layout}"
+        );
+        assert!(layout.contains("<slot />"), "{layout}");
+        assert!(!layout.contains("<header>"), "{layout}");
+        assert!(
+            layout.contains(&format!("the {package} package")),
+            "{layout}"
+        );
+        // The project's own stylesheet, at the template's indentation.
+        assert!(
+            layout.contains(
+                "            <head>\n                <meta charset=\"UTF-8\" />\n                \
+                 <link href=@{rahti::asset(\"/css/app.css\")} rel=\"stylesheet\" />\n            </head>"
+            ),
+            "{layout}"
+        );
+        assert!(!layout.contains("__"), "{layout}");
+
+        let page = fs::read_to_string(root.join(format!("src/app/{folder}/page.rs"))).unwrap();
+        assert!(page.contains("pub async fn page() -> Html"), "{page}");
+        assert!(
+            page.contains(&format!("Edit src/app/{folder}/page.rs")),
+            "{page}"
+        );
+        assert!(page.contains("class=\"page\""), "{page}");
+        assert!(!page.contains("__"), "{page}");
+    }
+}
+
+#[test]
+fn a_tree_that_is_there_is_somebodys() {
+    let root = app("native-routes-kept", "{}");
+    fs::create_dir_all(root.join("src/app/android")).unwrap();
+    fs::write(root.join("src/app/android/page.rs"), "// mine\n").unwrap();
+
+    native_routes(&root).unwrap();
+    assert_eq!(
+        fs::read_to_string(root.join("src/app/android/page.rs")).unwrap(),
+        "// mine\n"
+    );
+    assert!(!root.join("src/app/android/layout.rs").exists());
+    assert!(root.join("src/app/desktop/page.rs").is_file());
+
+    // Nothing left to write is said, not passed over.
+    let message = native_routes(&root).unwrap_err();
+    assert!(message.contains("does not overwrite"), "{message}");
+}
+
+#[test]
+fn the_trees_follow_the_projects_app_directory_and_css_engine() {
+    let root = project(
+        "native-routes-config",
+        r#"{"app":{"dir":"app"},"css":{"engine":"tailwind"}}"#,
+    );
+    native_routes(&root).unwrap();
+
+    let page = fs::read_to_string(root.join("app/android/page.rs")).unwrap();
+    assert!(page.contains("max-w-2xl"), "{page}");
+    assert!(page.contains("Edit app/android/page.rs"), "{page}");
+
+    // No root layout to read the head from: the scaffold's own.
+    let layout = fs::read_to_string(root.join("app/desktop/layout.rs")).unwrap();
+    assert!(
+        layout.contains("rahti::asset(\"/css/styles.css\")"),
+        "{layout}"
+    );
+    assert!(layout.contains("rahti::asset(\"/js/main.js\")"), "{layout}");
+}

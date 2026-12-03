@@ -99,7 +99,7 @@ impl RahtiMcp {
     }
 
     #[tool(
-        description = "What browsers reported to the current server boot: routes that really loaded, with error and warning counts. A route not listed was never opened, which proves nothing"
+        description = "What browsers reported to the current server boot: routes that really loaded, with error and warning counts, and the calls a page made through a simulated native bridge (`?rahti-native=android`). A route not listed was never opened, which proves nothing"
     )]
     fn browser_status(&self) -> Result<Json<Value>, ErrorData> {
         Ok(Json(self.project.browser_status()))

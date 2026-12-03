@@ -31,6 +31,8 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_RESPONSE: u64 = 1024 * 1024;
 const MAX_CHANGED_FILES: usize = 20;
 const MAX_BROWSER_PROBLEMS: usize = 20;
+/// The most recent calls a simulated native bridge recorded, kept.
+const MAX_NATIVE_CALLS: usize = 20;
 
 /// What a dev server wrote about itself. The token never leaves this type.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -169,6 +171,7 @@ pub fn browser_report(root: &Path, boot: Option<&str>) -> Value {
 
     let mut routes: BTreeMap<String, (u64, u64, u64, u64)> = BTreeMap::new();
     let mut problems = Vec::new();
+    let mut native = Vec::new();
     for line in text.lines() {
         let Ok(entry) = serde_json::from_str::<Value>(line) else {
             continue;
@@ -187,6 +190,16 @@ pub fn browser_report(root: &Path, boot: Option<&str>) -> Value {
             .get("receivedAtMs")
             .and_then(Value::as_u64)
             .unwrap_or(0);
+        // What a page asked a simulated native bridge for: evidence, like a
+        // load, and never a problem.
+        if level == "native" {
+            native.push(json!({
+                "route": route_of(url),
+                "message": entry.get("message"),
+                "atMs": at,
+            }));
+            continue;
+        }
         let route = routes.entry(route_of(url).to_string()).or_default();
         match level {
             "load" => {
@@ -225,6 +238,7 @@ pub fn browser_report(root: &Path, boot: Option<&str>) -> Value {
         "errors": errors,
         "warnings": warnings,
         "problems": problems.split_off(skipped),
+        "native": native.split_off(native.len().saturating_sub(MAX_NATIVE_CALLS)),
         "note": "A route that is not listed was never opened under this boot: no errors there proves nothing.",
     })
 }

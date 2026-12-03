@@ -1820,7 +1820,40 @@ pub fn agents_md(name: &str, db: bool, ws: bool, a2a: bool) -> String {
          `cargo rahti native build --target android --debug --device <serial>`\n\
          builds for that device, installs the application and starts it.\n\
          `native/.rahti/build.json` records what the last build produced and its\n\
-         warnings. See `docs/conventions/native-packaging.md`.\n\n",
+         warnings. See `docs/conventions/native-packaging.md`.\n\n\
+         Build and check a package's screens in the browser first: open\n\
+         `/android?rahti-native=android` at phone size, or\n\
+         `/desktop?rahti-native=windows`, and the dev client simulates\n\
+         `window.rahtiNative` for that platform and records each `invoke` and\n\
+         its payload as a `native` entry in `cargo rahti status`. Build for the\n\
+         emulator when the change touches what the operating system owns (the\n\
+         dialog or notification itself, the Back button, the status bar, pull\n\
+         to refresh, push, downloads, storage across a restart), when the user\n\
+         asks for a package, and once before reporting a native feature done.\n\
+         \"Build in a browser, prove on a device\" in\n\
+         `docs/conventions/native-packaging.md` has the full list.\n\n\
+         Each package has its own route tree, and the website keeps the rest:\n\
+         a screen for the Android app goes under `src/app/android/` (`/android`),\n\
+         one for the Windows app under `src/app/desktop/` (`/desktop`), and\n\
+         neither goes anywhere else. Build Android screens for a phone (one job\n\
+         per screen, bottom navigation, sheets) and desktop screens for a desk\n\
+         (tables, panes, a sidebar, shortcuts). RPCs, queries and validation are\n\
+         written once, outside the trees. `cargo rahti generate native-routes`\n\
+         writes both trees when they are missing, and `cargo rahti native init`\n\
+         then opens each package on its own.\n\n\
+         A package shows dialogs and notifications the operating system's way,\n\
+         with nothing to install or configure: `window.rahtiNative.invoke` with\n\
+         `alert`, `confirm`, `notify`, `notification_permission` and, on Android,\n\
+         `haptic`, `toast` and `share`. Guard each with\n\
+         `window.rahtiNative?.has(\"confirm\")` and keep\n\
+         the web fallback (`window.confirm`, `Notification`), because the same\n\
+         page is served to a browser. `notify` asks for the permission itself.\n\
+         Push on Android turns on when the Firebase console's file is at\n\
+         `native/google-services.json`, and nothing else is configured: the page\n\
+         then calls `invoke(\"push_token\")` and an RPC saves the token. Ask the\n\
+         user for that file rather than inventing one; sending the message is\n\
+         the server's job and is not built in. The payloads are in\n\
+         `native/README.md` and `docs/conventions/native-packaging.md`.\n\n",
     );
 
     out.push_str("## Required Reading\n\n| Work area | Document |\n| --- | --- |\n");

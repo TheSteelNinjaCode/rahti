@@ -62,6 +62,7 @@ application, which is the perspective every rule below serves.
 | Workspace test placement and verification | `docs/conventions/workspace-testing.md` |
 | Application test suites (the application guide) | `docs/conventions/testing.md` |
 | Optional Windows/Android packaging, packaged paths, the loopback server | `docs/conventions/native-packaging.md` |
+| Building a package's screens in a browser (`?rahti-native=android`), and what needs the emulator | `docs/conventions/native-packaging.md` ("Build in a browser, prove on a device") |
 
 When documentation and code disagree, verify the behavior in source and tests,
 fix the documentation in the same change, and call out the mismatch.

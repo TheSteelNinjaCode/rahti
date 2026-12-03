@@ -372,8 +372,49 @@ fn inject(html: String) -> String {
     crate::document::assemble(html, plan)
 }
 
+/// The native bridge's allowlist, as the simulated bridge offers it:
+/// `(command, capability, the one platform that has it)`.
+///
+/// A copy of `rahti_native::capabilities::commands()`, which is the
+/// authority: `rahti` does not depend on the packaging crate, because a
+/// project that never packages must not compile it. A command added there is
+/// added here in the same release, or the simulator answers `has(...)` with
+/// `false` for it and a page takes its web fallback in the browser.
+const NATIVE_COMMANDS: &[(&str, &str, Option<&str>)] = &[
+    ("platform", "platform", None),
+    ("app_version", "app-version", None),
+    ("app_data_dir", "app-data-dir", None),
+    ("open_external", "open-external", None),
+    ("choose_file", "choose-file", None),
+    ("alert", "alert", None),
+    ("confirm", "confirm", None),
+    ("notification_permission", "notification-permission", None),
+    ("notify", "notify", None),
+    ("haptic", "haptic", Some("android")),
+    ("toast", "toast", Some("android")),
+    ("share", "share", Some("android")),
+    ("push_token", "push-token", Some("android")),
+];
+
+/// Where `dev.js` takes the command list.
+const NATIVE_COMMANDS_SLOT: &str = "[/* rahti:native-commands */]";
+
+/// The dev client, with the native command list written into it.
+fn client_script() -> &'static str {
+    static SCRIPT: OnceLock<String> = OnceLock::new();
+    SCRIPT.get_or_init(|| {
+        let commands: Vec<Value> = NATIVE_COMMANDS
+            .iter()
+            .map(|(name, capability, only)| {
+                json!({ "name": name, "capability": capability, "only": only })
+            })
+            .collect();
+        include_str!("dev.js").replace(NATIVE_COMMANDS_SLOT, &Value::Array(commands).to_string())
+    })
+}
+
 async fn script() -> Response {
-    let mut res = include_str!("dev.js").into_response();
+    let mut res = client_script().into_response();
     res.headers_mut().insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("text/javascript; charset=utf-8"),

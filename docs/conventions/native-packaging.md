@@ -30,6 +30,52 @@ no warning.
 markup. What the user sees is a WebView, and the controls in it are the
 browser's, not the platform's.
 
+## Already done: what not to build
+
+For whoever adds a feature, an agent most of all. Every row is something a
+package does by default. Work on a packaged application is pages, RPCs and
+rules; nothing below is rebuilt, wrapped or configured per application.
+
+| Need | It is already | What you write |
+| --- | --- | --- |
+| A phone screen, a desktop screen | A route tree per package, opened through `start` | A page under `src/app/android/` or `src/app/desktop/` |
+| Room for the status bar, the cutout and the keyboard | Padded by every Android build | Nothing. No safe-area CSS for the top of the page. |
+| A launch screen | Installed by every Android build | Its two colours, if the defaults are wrong |
+| The Back button | The WebView's history; the rahti-ui `Dialog`, `AlertDialog`, `Sheet` and `Drawer` close on it | Nothing for those. An overlay of your own owns a history entry while open. |
+| Downloads | Saved to the device's Downloads | `<a download>` or an attachment response |
+| Links to other sites, `target="_blank"` | Opened in the user's browser | A plain `<a>` |
+| Pull to refresh | In the bridge | `data-rahti-pull-to-refresh` on the element that scrolls |
+| Dialogs, notifications, vibration, toast, share | Native commands, on with no key | `window.rahtiNative.invoke(...)` behind `has(...)`, with the web fallback |
+| Push on Android | Wired by the build | `native/google-services.json`, which the user supplies |
+| `AUTH_SECRET` | Generated on the device | Nothing. Never set, bundle or commit one. |
+| Where the database, uploads and logs go | Resolved outside the installation | Nothing. Never write beside the executable. |
+| `public/` in the package | Compiled in and staged | Nothing |
+| The Content-Security-Policy | The web deployment's, with Trusted Types | Nothing. Never add `'unsafe-inline'` or `'unsafe-eval'` to `script-src`. |
+| Signing a test build | The machine's own key | Nothing |
+| An icon at every size | `cargo rahti native icon <image>` | One square image |
+| Seeing a package's screens while you build them | A browser at the package's size, with `?rahti-native=android` or `?rahti-native=windows` | Nothing: see "Build in a browser, prove on a device" |
+| Knowing a change works on a device | `build --target android --debug --device emulator`, then `native/.rahti/build.json` | Nothing |
+| "Can't connect" for a hosted application | The bundled start page | Its words, if they should differ |
+
+One thing a package changes that a page has to know: **the origin is new on
+every launch**, because the embedded server's port is assigned by the operating
+system. `localStorage`, `sessionStorage` and IndexedDB therefore start empty
+each time. Keep what should survive a restart in a cookie, which ignores the
+port, or on the server.
+
+### Rahti UI in a package
+
+Rahti UI components are HTML and behave in a package as they do on the web.
+What is specific to one:
+
+| Component | In a package |
+| --- | --- |
+| `NativeNavigation` | Built for it: a bottom bar on Android, an icon rail on Windows, absent in a browser. Put it in a tree's root layout. It reads `window.rahtiNative.platform`, so it appears on an `android.remote` hosted page too. |
+| `Dialog`, `AlertDialog`, `Sheet`, `Drawer` | Close on the Back button, and stay on the page. |
+| `Toast` (`window.toast`) | An HTML toast, and the fallback for `invoke("toast")`. The two are independent. |
+| `Resizable` | Remembers its layout across launches, in a cookie. |
+| `Popover`, `Tooltip`, `HoverCard`, `DropdownMenu`, `ContextMenu`, `Menubar` | Need the Popover API in the device's WebView; the bridge says so on screen when it is missing. |
+
 ## Prerequisites
 
 Packaging is a separate install, which is what makes it optional:
@@ -53,7 +99,7 @@ targets. `cargo rahti native doctor` names each missing one and the command
 that supplies it. It installs nothing itself.
 
 The JDK has to start and has to be one the generated project's Gradle can run:
-Java 17 to 24 on Gradle 8.14, which is what Tauri generates. Android
+Java 17 to 24 on Gradle 8.14, which is what Tauri generates today. Android
 Studio's bundled `jbr` can be newer than that. A `JAVA_HOME` that fits is always
 used. One that does not is passed over, for the build's process only, in favour
 of a suitable JDK already on the machine, and the build prints which.
@@ -73,14 +119,19 @@ cargo rahti native build --target windows
 cargo rahti native build --target android --format apk
 cargo rahti native build --target android --format aab
 cargo rahti native build --target android --debug --device emulator-5554
+cargo rahti native build --target android --debug --device emulator
+cargo rahti native status --wait
+cargo rahti native devices
+cargo rahti native emulator Medium_Phone
 ```
 
 `cargo rahti-native …` reaches the same tool directly, through cargo's own
 subcommand dispatch. If the helper is not installed, `cargo rahti native`
 prints the one line that installs it and does nothing else.
 
-`build` prints the absolute path of every artifact this run produced, and
-nothing an earlier build left in the output directories.
+`build` copies every package this run produced into
+`native/packages/<windows|android>/<release|debug>/` and prints those paths,
+and nothing an earlier build left behind (see [Build outputs](#build-outputs)).
 
 ### From an agent
 
@@ -90,16 +141,112 @@ scraping a terminal:
 | Question | Answer |
 | --- | --- |
 | Can this project build? | `doctor --json`: `ready`, and each finding's `name`, `state` and `advice`. Add `--release` for what a release needs. It exits non-zero when `ready` is false. |
-| What did the build produce, and what should be said about it? | `native/.rahti/build.json`: `target`, `profile`, `abi`, `device`, `installed`, `artifacts` and `warnings`. |
-| Does the change work on a device? | `build --target android --debug --device <serial>` builds an APK for that device's ABI, installs it, starts the application and exits. `dev` does the same and stays running. |
+| Is a build running, and how far has it got? | `status --json`: `state` (`running`, `succeeded`, `failed`, `interrupted`), `pid`, `phase`, and `phases` with seconds each. The same file is `native/.rahti/build.json`, written when the build starts. |
+| Wait for it, then tell me | `status --wait` (or `--timeout <seconds>`). Exits zero only for a build that succeeded. |
+| What did the build produce, and what should be said about it? | `native/.rahti/build.json`: `target`, `profile`, `abi`, `device`, `installed`, `artifacts` (the files in `native/packages/`), `packages` (their directory), `warnings`, `seconds`, and `error` on failure. |
+| What went wrong? | `native/.rahti/build.log` has the whole output without colour codes, and a failed build prints its last 25 lines again at the very end. |
+| Which devices can I use? | `devices --json`: attached devices with `ready`, `model` and `abi`, and the AVDs this machine can start. |
+| Does the change work on a device? | `build --target android --debug --device <serial\|avd\|emulator>` builds an APK for that device's ABI, installs it, starts the application and exits. An AVD that is not running is booted first. `dev --device` stays running instead, and passes the name to Tauri as it is: only `build` and `emulator` understand AVD names and `emulator`. |
+| Where is the package? | `native/packages/<target>/<profile>/`, and `artifacts` in `build.json`. |
 
-`--device` takes a serial from `adb devices`, and is refused before anything
-compiles if that device is not attached. `--abi` builds one ABI without a
-device. Prefer either to a universal debug package, which carries four debug
-libraries and can be too large for an emulator to install.
+`--device` takes a serial from `adb devices`, the name of an AVD, or
+`emulator` — the running emulator, or with none running the only AVD. A serial
+that is not attached is refused before anything compiles. `emulator [<avd>]`
+boots one on its own, detached, waits until it can take an install and prints
+its serial. `--abi` builds one ABI without a device. Prefer either to a
+universal package, which compiles the application four times.
+
+A build's last line is how long it took and where: `Finished in 1m12s
+(prepare 1s, rust 40s, gradle 21s, install 10s).` While one build of a project
+runs, a second is refused with the first one's process and age, because it
+would only wait on the first one's Cargo lock and look hung.
+
+The build does not hold the caller's output open after it ends. Gradle starts
+a daemon that lives for hours, and on Windows a daemon started under an
+inherited pipe kept that pipe open, so an agent's background task never saw
+the build finish. The tooling's output is piped through the build and copied
+to the log instead, and the build exits when the work does.
+
+A debug Android library is built with line tables only
+(`CARGO_PROFILE_DEV_DEBUG=line-tables-only`, for the build's own process):
+backtraces keep their files and lines, and the library is a fraction of the
+half-gigabyte that full debug info makes it — which an emulator could not
+reinstall, because a reinstall holds both copies. Set the variable yourself to
+choose another level.
+
+Everything the tool records is in `native/.rahti/`, which `native/.gitignore`
+excludes:
+
+| File | Written by | Holds |
+| --- | --- | --- |
+| `build.json` | `build`, from the moment it starts | The current or last build: `state`, `pid`, `command`, `started`, `phase`, `phases`, `seconds`, `artifacts`, `packages`, `warnings`, `signing`, `error`. |
+| `build.log` | `build` | That build's whole output, without colour codes. Replaced by the next build. |
+| `emulator.log` | `emulator`, `build --device <avd>` | The output of the last emulator this tool started. |
+| `dev.log` | the application under `dev` | Development diagnostics, which carry rendered values and URLs. |
 
 A debug package carries the values `development.env` names, and the build says
 which. Keep it on your own devices.
+
+## Build in a browser, prove on a device
+
+A package runs the same router and the same pages as the website, so most of
+the work on one is done in a browser, where a change is a restart and a
+reload instead of a build and an install. The emulator and the Windows build
+are for the part the operating system owns, and for the last check.
+
+Open the package's tree in a browser at the package's size — about 400 by 850
+for a phone, a desktop window for Windows — with the simulated bridge on:
+
+```text
+http://localhost:3000/android?rahti-native=android
+http://localhost:3000/desktop?rahti-native=windows
+```
+
+In development mode the dev client then publishes `window.rahtiNative` in
+that tab, with that `platform` and that platform's allowlist, so `has(...)`
+answers as the package would and a component that reads `platform` (Rahti
+UI's `NativeNavigation`) renders its bottom bar or icon rail. It stays on for
+the tab across reloads and navigation; `?rahti-native=off` turns it off.
+
+Each `invoke` is recorded in `.rahti/dev.log` as a `native` entry with the
+command and its payload, listed by `cargo rahti status` and MCP
+`browser_status`, and then does what the page's own web fallback does:
+`alert` and `confirm` are the browser's dialogs, `notify` is a browser
+`Notification`, `open_external` a new tab, `choose_file` a file input that
+answers with the file's name, `toast` the application's `window.toast`, `share`
+`navigator.share`. A command outside the allowlist and an `open_external` or
+`share` with a link that is not `http`, `https` or `mailto` are refused as
+the package refuses them. `push_token` has no stand-in and rejects.
+
+What the simulator proves is the page's half: the screen, its layout at that
+size, and that a button calls `notify` with the right payload. It does not
+exist outside development mode, a release build and a static export never
+contain it, and it never replaces a real bridge, so a package under `native
+dev` keeps its own. `version` reads `simulated`.
+
+Where each kind of change is checked:
+
+| The change touches | Check it in | Why |
+| --- | --- | --- |
+| Layout, styling, components, a screen at phone or desktop size | The browser, at that size | Same HTML and CSS as the WebView |
+| RPCs, validation, the database, auth, jobs | The browser and the test suite | The same router answers in a package |
+| Forms, lists, state, navigation inside a tree | The browser | PulsePoint behaves the same in the WebView |
+| `NativeNavigation`, anything that reads `platform` or `has(...)` | The browser with `?rahti-native=…` | The simulated bridge answers as the package's would |
+| What a native call is given | The browser with `?rahti-native=…`, then `native` entries in `cargo rahti status` | The call and its payload are recorded |
+| The dialog, notification, haptic, toast or share sheet itself | A device or the emulator | Drawn by the operating system |
+| The Back button, the status bar, the cutout, the keyboard, the launch screen | The emulator | Done by the Android activity, not the page |
+| Pull to refresh | The emulator; a `rahti:refresh` handler can be dispatched in a browser | The gesture is the bridge's |
+| Push | A device or an emulator with Google Play, and `native/google-services.json` | It travels through Firebase |
+| Downloads, links to other sites | The emulator | Handed to the operating system |
+| Storage that has to survive a restart | The emulator | A package's origin is new on every launch; a browser keeps its storage |
+| Popover-based components on an old device | The emulator, `native doctor` | The device's WebView decides |
+| The Windows window: size, title, icon | `native dev --target windows` | The shell owns the window |
+
+For a coding agent, this is the order of work: build and check in the browser
+first, and build a package — `cargo rahti native build --target android
+--debug --device emulator` — when the change touches a row that names the
+emulator or a device, or when someone asks for a package, and once before
+reporting a native feature finished.
 
 ## Development reload
 
@@ -121,7 +268,7 @@ the package boundary, so the automatic loop takes as long as an incremental
 Android build and deployment.
 
 The application is outside `native/`'s deliberately separate Cargo workspace.
-Observing it needs the additional watch folders of Tauri CLI 2.8 or later;
+Tauri CLI 2.8 introduced the additional watch folders needed to observe it;
 `doctor` refuses an older CLI and prints the upgrade command.
 
 ## Your application has to expose its startup
@@ -141,8 +288,9 @@ framework's — which migrations run and when is a decision your `src/lib.rs`
 makes.
 
 The split exists because Android has no `main`: the operating system loads a
-library and calls into it. Startup written inside `fn main()` cannot be
-packaged, and `doctor` says so with the command that fixes it.
+library and calls into it. A project whose startup is still inside
+`fn main()` cannot be packaged, and `doctor` says so with the command that
+fixes it.
 
 **Startup returns its errors rather than exiting on them.** A packaged process
 that calls `std::process::exit` during startup is, from the user's side, a
@@ -184,6 +332,81 @@ and not stored.
 
 Editing this file and re-running `init` is how the shell learns a new window
 size, version or target.
+
+## One application, three route trees
+
+A phone and a desktop are different products of the same application. The
+phone is the few things somebody does standing up; the desktop is the detailed
+version, with room for it; the website is the website. One page tree that
+reshapes itself for all three ends up serving none of them well, so each
+package opens on a tree of its own:
+
+| Tree | URL | For | Build it as |
+| --- | --- | --- | --- |
+| `src/app/` (everything else) | `/…` | Browsers | The website, responsive if it should work in a phone's browser. |
+| `src/app/android/` | `/android/…` | The Android package | One job per screen, bottom navigation, sheets rather than dialogs, large touch targets, the system Back button, pull to refresh on lists. |
+| `src/app/desktop/` | `/desktop/…` | The Windows package | Dense tables, several panes, a sidebar or menu bar, context menus, keyboard shortcuts. |
+
+One command writes both trees, each with a first page and a root layout that
+loads the same stylesheet and runtime entry as `src/app/layout.rs`:
+
+```text
+cargo rahti generate native-routes
+cargo rahti native init
+```
+
+The second line is what points each package at its tree, by recording it as
+`start` in `rahti.native.json`:
+
+```json
+"start": { "windows": "/desktop", "android": "/android" }
+```
+
+You do not usually write it. `init` sets an entry when its tree has a page and
+the entry is not there. A target with no entry opens on
+`/`, and `"android": "/"` says so on purpose and is left alone. `doctor`
+reports where each package opens, and warns when that page is not there: the
+package would build, install and open on a 404.
+
+Each tree has its own root layout, so the website's header is not wrapped
+around a phone screen:
+
+```rust
+// src/app/android/layout.rs
+pub const ROOT_LAYOUT: bool = true;
+
+pub fn layout(children: Html) -> Html {
+    html! {
+        <!DOCTYPE html>
+        <html lang="en">
+            <head>
+                // the same stylesheet and runtime entry as src/app/layout.rs
+            </head>
+            <body><slot /></body>
+        </html>
+    }
+}
+```
+
+The rules, for whoever adds a screen:
+
+- **A screen for one platform goes in that platform's tree and nowhere else.**
+  "Add orders to the Android app" is `src/app/android/orders/page.rs`, and
+  cannot break the website or the desktop package.
+- **Logic is written once.** RPCs, queries and validation live in a private
+  `_lib` folder or a module the trees import. A tree holds pages and layouts,
+  not rules.
+- **Links stay inside the tree.** A page under `/android` links to
+  `/android/…`.
+- **A tree is not a permission.** The same router answers all three, so
+  `/android` answers a browser too. What somebody may see is decided by the
+  session, as everywhere else.
+
+It is a path, and not something the server works out from the request,
+because a path is true everywhere: with `android.remote` the pages come from
+your deployment, which cannot trust a header saying what is asking. There the
+Android package opens the hosted address at `start.android`:
+`https://app.example.com/android`.
 
 ## `native/` is yours
 
@@ -301,11 +524,74 @@ project. The page gets exactly the area it can use, and a form field the
 keyboard would cover scrolls into view as it does in a browser. An activity
 the tool does not recognise is reported with the code to add, not edited.
 
-The launcher icon has the same kind of trap: Android shows only the middle of
-the adaptive icon's 108dp layer through the launcher's mask. The default icons
-and everything `cargo rahti native icon` writes keep the whole image inside
-the 66dp circle every mask keeps, so even a round launcher neither crops nor
-shifts it.
+The window shows behind those bars, in the launch screen's colour (below), and
+the clock and battery icons are drawn dark or light to be readable on it.
+
+### Android and the launch screen
+
+Android draws a window the moment the launcher is tapped, long before a WebView
+has a page to show. Left alone that window is white, then the WebView is blank,
+then the page arrives. So every Android build installs a launch screen: the
+application's icon on a plain colour, kept on top until the first page has
+painted, then faded once.
+
+It is on without being asked for. The colours are the only thing to set:
+
+```json
+"android": {
+  "minSdk": 24,
+  "splash": { "background": "#0a2540", "backgroundDark": "#06121f" }
+}
+```
+
+`background` is `#ffffff` and `backgroundDark` is `#121212` unless you say
+otherwise; each is six hex digits. The icon is your launcher artwork, drawn
+large as `native/icons/android/drawable-nodpi/rahti_launch_icon.png`, so
+`cargo rahti native icon` changes the launcher and the launch screen together.
+
+The launch screen never waits more than ten seconds, whatever the page does.
+
+`"splash": { "enabled": false }` turns it off, and the next build takes it out.
+A launcher activity that already names a theme of its own is reported, not
+edited.
+
+### Android and the Back button
+
+The system Back button and the Back gesture walk the WebView's history, the
+same history the browser's Back button walks: each press goes to the previous
+entry, and a press with nothing left to go back to leaves the application.
+The package adds nothing on top.
+
+So a part of a page that Back should close — a drawer, a sheet, a menu — has
+to own a history entry while it is open. It pushes one on the page's own URL
+when it opens, closes when a `popstate` takes the page back off it, and takes
+its entry back off when it is closed any other way. PulsePoint does not fetch
+the page again for an entry of the document already on screen, so the page
+stays mounted. The rahti-ui `Dialog`, `AlertDialog`, `Sheet` and `Drawer`
+work this way.
+
+### Android and downloads
+
+An Android WebView drops a download unless the application gives it somewhere
+to go, and Tauri's generated one does not. So a link with `download` on it, or
+a response sent as an attachment, worked in a browser and in the Windows
+package and did nothing on a phone.
+
+Every Android build therefore wires downloads up. The file is fetched from the
+application's own server, with the WebView's cookies, and saved to the device's
+Downloads; a short message says so. Before Android 10 it is saved to the
+application's own Downloads folder, which needs no storage permission.
+
+Three limits follow from how a WebView reports a download:
+
+- It is fetched again with a `GET`. A file produced by a `POST` needs a link
+  the server can answer twice.
+- Only the application's own origin is fetched. A link to anywhere else opens
+  in the user's browser, which downloads it.
+- A `blob:` or `data:` URL made in the page is not saved. Serve the file from
+  a route instead.
+
+It is not a native command: a page cannot say where a file goes.
 
 ### The database
 
@@ -352,14 +638,58 @@ full access for everyone who downloads it. So a `remote` release starts with no
 database at all, and `doctor --release` says so. Its backend has to be hosted on
 a public address.
 
+### A hosted application on Android
+
+Once the backend is hosted, the Android package can simply open it:
+
+```json
+"android": { "minSdk": 24, "remote": "https://app.example.com" }
+```
+
+With `remote` set, an Android build runs no embedded server. It opens the
+hosted application in the WebView, which is the same pages, the same sessions
+and the real database. The address is `https` and nothing else: Android refuses
+cleartext to everything but the loopback server, and a session over `http` is
+one anybody on the network can read.
+
+**It starts on a page that can say "can't connect".** A phone is offline more
+often than a desktop, and a WebView pointed at an address that does not answer
+shows its own error page. So the window opens on the bundled `native/dist/`
+start page, which asks the address whether it answers:
+
+- it answers: the page goes there, and Back from the application leaves it;
+- it does not: the page says so, with a **Try again** button, and tries again by
+  itself when the network returns and every ten seconds until it does.
+
+The launch screen stays up across the start page, so a launch with a
+connection is the splash and then the application, not a spinner in between.
+
+The start page is yours, like the rest of `native/`: its words are in
+`dist/index.html` and its look in `dist/start.css`.
+
+What this does not cover is a page that fails to load *later*, once the
+application is open. The WebView shows its own error page for that, and a
+service worker in the application is the way to replace it.
+
+**The hosted pages get no native command.** They are served by a deployment,
+not by this package, so the capability file grants that origin nothing and
+`window.rahtiNative.has(...)` answers `false` for everything: a page takes its
+web fallback. Links to other sites still open in the phone's browser, downloads
+are still saved, and pull to refresh still works where a page asks for it.
+
+Windows is unaffected and keeps running the application inside the package.
+
+With `start.android` set, the address opened is `remote` followed by it, so the
+hosted application shows the phone its own tree as the embedded one would.
+
 ## The session key
 
 `rahti::auth` signs its session cookie with `AUTH_SECRET`. A packaged
 application has no `.env` to read one from, and must not have one: a key
 shipped inside an installer is a key every installation can forge every other
-installation's sessions with. Going without is not an option either — in a
-release build `rahti::auth` refuses to start without one, and in development
-mode it invents one per process, so everyone is signed out at every restart.
+installation's sessions with. Going without is not an option either —
+`rahti::auth` invents one per process, so everyone is signed out at every
+restart.
 
 So the key is generated **on the device at first launch** and kept in
 application storage, per installation.
@@ -408,25 +738,37 @@ is the value; the copy in `tauri.conf.json` covers the shell's own placeholder
 document.
 
 The default permits no external source of anything, no `'unsafe-eval'` and no
-inline script, and requires Trusted Types with the single `pulsepoint` policy
+inline script (`style-src` allows inline styles, which a `style` attribute
+needs and which run nothing), and requires Trusted Types with the single
+`pulsepoint` policy
 — the same policy a web deployment sends. PulsePoint runs only the client
 registry the application compiled, served from this origin, so injected markup
 cannot run script and cannot load an attacker's file. An XSS here would reach
-the native bridge, which is why the policy stays this strict.
+the native bridge, which is why the policy stays this strict: a `security.csp`
+whose `script-src` has `'unsafe-eval'` or `'unsafe-inline'` is refused when the
+configuration is read.
 
 ### The native command bridge
 
 In a browser, an XSS is a stolen session. In a native shell it is a stolen
 session **and** whatever the page can reach through the bridge. So the bridge
-is an allowlist, and it is five entries:
+is an allowlist, and this is all of it:
 
-| Command | What it does |
-| --- | --- |
-| `platform` | Which operating system. |
-| `app_version` | The installed version. |
-| `app_data_dir` | Where this installation keeps its data, for showing the user. |
-| `open_external` | Hands an `http`, `https` or `mailto` URL to the user's own browser. |
-| `choose_file` | Opens the platform picker and returns what the user chose. |
+| `invoke(...)` | `has(...)` | What it does |
+| --- | --- | --- |
+| `platform` | `platform` | Which operating system. |
+| `app_version` | `app-version` | The installed version. |
+| `app_data_dir` | `app-data-dir` | Where this installation keeps its data, for showing the user. |
+| `open_external` | `open-external` | Hands an `http`, `https` or `mailto` URL to the user's own browser. |
+| `choose_file` | `choose-file` | Opens the platform picker and returns what the user chose. |
+| `alert` | `alert` | Shows a message in the operating system's own dialog. |
+| `confirm` | `confirm` | Asks OK or Cancel in the operating system's own dialog, and returns which. |
+| `notification_permission` | `notification-permission` | Whether notifications are allowed: `granted`, `denied` or `prompt`. Asks the user when told to. |
+| `notify` | `notify` | Posts a notification, asking for the permission the first time. |
+| `haptic` | `haptic` | A short vibration that answers a touch. Android only. |
+| `toast` | `toast` | A line of text over the application that goes away by itself. Android only. |
+| `share` | `share` | Opens the system share sheet with text, a link, or both. Android only. |
+| `push_token` | `push-token` | This installation's push token, for the application's server to send to. Android only, and needs `native/google-services.json`. |
 
 Nothing runs a program. Nothing reads a path the page names — `choose_file`
 returns what a *human* selected, and that difference is the security model.
@@ -475,9 +817,172 @@ html! {
 in a browser, and a page that assumed otherwise is a page your web deployment
 breaks on. Every use is a capability check with a web fallback.
 
+What the object has, and nothing else:
+
+| Member | |
+| --- | --- |
+| `available` | `true`. The object exists only in a package. |
+| `platform` | `"windows"` or `"android"`. |
+| `version` | The installed application's version. |
+| `has(capability)` | Whether this package offers it. Capability names use hyphens: `open-external`. Always `false` on an `android.remote` hosted page. |
+| `invoke(command, payload)` | A promise. Command names use underscores: `open_external`. A name not on the allowlist is rejected before it reaches the shell. |
+
+### What the user is shown natively
+
+A WebView's own `alert` is a browser's, and a notification drawn in HTML is
+gone when the window is. So the things an application shows a person the
+operating system's way are part of every package: on without being asked for,
+with no key, no account and nothing to install.
+
+| Call | Payload | Returns | In a browser, fall back to |
+| --- | --- | --- | --- |
+| `invoke("alert", …)` | `{ message, title? }` | nothing, once it is dismissed | `window.alert(message)` |
+| `invoke("confirm", …)` | `{ message, title? }` | `true` for OK | `window.confirm(message)` |
+| `invoke("notification_permission", …)` | `{ request? }` | `"granted"`, `"denied"` or `"prompt"` | `Notification.permission` |
+| `invoke("notify", …)` | `{ title, body? }` | `true` when it was posted, `false` when the user has not allowed it | `new Notification(title, { body })` |
+| `invoke("haptic", …)` | `{ kind? }`: `light`, `medium`, `heavy`, `success`, `warning`, `error`, `selection` | nothing | `navigator.vibrate(10)` |
+| `invoke("toast", …)` | `{ message, long? }` | nothing | the application's own toast component |
+| `invoke("share", …)` | `{ text?, url?, title? }`, at least one of `text` and `url` | nothing: where it went is the person's business | `navigator.share({ text, url })` |
+
+```javascript
+const native = window.rahtiNative;
+
+async function removeOrder(id) {
+  const message = "Delete this order? This cannot be undone.";
+  const sure = native && native.has("confirm")
+    ? await native.invoke("confirm", { message, title: "Delete order" })
+    : window.confirm(message);
+  if (sure) await pp.rpc("delete_order", { id });
+}
+
+async function orderReady(order) {
+  if (native && native.has("notify")) {
+    await native.invoke("notify", { title: "Order ready", body: order.summary });
+  }
+}
+```
+
+- **A dialog's title defaults to the application's name**, and `message` and
+  `title` are cut to a readable length before they are shown.
+- **`notify` asks for the permission itself**, the first time it is called, so
+  one call is the whole of it. Call it when there is something to say, not at
+  launch: an application that asks before it has shown why is refused, and
+  Android stops asking once it has been. `notification_permission` with `request: true`
+  asks at a moment the page chooses instead, such as when somebody turns
+  reminders on.
+- **`haptic`, `toast` and `share` are offered on Android only.** `has(...)`
+  is `false` for each in a Windows package, and the page takes its fallback.
+- **`share` takes a link `open_external` would take**: `http`, `https` or
+  `mailto`. Anything else is refused, and the page is never told which
+  application the person chose.
+- **A notification's small icon is a bell.** Android draws that icon as a
+  silhouette, so the launcher icon would come out as a filled square. Put your
+  own at `native/icons/android/drawable/rahti_notification.xml` (a vector) or
+  `.png` (white on transparent) and the bell is not written.
+- **These are posted by the device while the application runs.** A message
+  from a server to an application that is closed is push: see "Push
+  notifications on Android".
+
+They are safe for a page that has been compromised in the way the rest of the
+allowlist is: the text is the page's and may mislead, so nothing acts on what
+a dialog said and the page learns one boolean. The plugins behind them are
+called from the shell's Rust, and `capabilities/default.json` grants a page
+none of their own commands.
+
+What is deliberately not here, because a web page already has it: copying to the clipboard (`navigator.clipboard.writeText`),
+whether the device is online (`navigator.onLine`), and choosing a file to
+upload (`<input type="file">`).
+
+### Push notifications on Android
+
+Push is the one thing here that needs an account, because a message to a
+closed application travels through Google's service. So it is off until the
+project has the one file that account gives it, and on from the build after:
+
+1. In the Firebase console, add an Android application whose package name is
+   the `identifier` in `rahti.native.json`, and download its
+   `google-services.json`.
+2. Put it at `native/google-services.json`.
+3. Build. Nothing else is configured, and nothing is installed by hand.
+
+The build then adds the Google services Gradle plugin and Firebase Messaging
+to the generated project, and takes them out again when the file is removed.
+`cargo rahti native doctor` reports `android push` as on or off, and names a
+file whose package name is not this application's before Gradle does.
+
+```javascript
+const native = window.rahtiNative;
+
+async function turnRemindersOn() {
+  if (!native || !native.has("push-token")) return;
+  const allowed = await native.invoke("notification_permission", { request: true });
+  if (allowed !== "granted") return;
+  const token = await native.invoke("push_token");
+  await pp.rpc("save_push_token", { token });
+}
+```
+
+- **`push_token` returns this installation's token**, a string the
+  application's server keeps beside the user and sends to. It changes when
+  the application is reinstalled or its data is cleared, so save it on each
+  sign-in rather than once.
+- **Without the file it is an error that says so**, not a missing command, so
+  a page that calls it catches the rejection.
+- **A message with a `notification` part is shown by Android itself** while
+  the application is closed or in the background, under the bell above, and
+  tapping it opens the application.
+- **While the application is open, a pushed message shows nothing.** That is
+  Firebase's behaviour, and the person is already looking at the
+  application: tell the page over its own socket and call `notify` or `toast`
+  there.
+  Sending is the server's half: it is a request to Firebase Cloud Messaging's
+  HTTP API with a service-account credential, which belongs in the server's
+  environment and never in `native/`.
+- **`google-services.json` identifies the Firebase project and is not a
+  signing secret.** It is your file, this tool never writes it, and whether
+  it is committed is your decision.
+- **It is not offered to an `android.remote` hosted page**, which is granted
+  no command at all.
+
+### Pull to refresh
+
+A WebView has no pull-to-refresh of its own, and a package does not turn one on
+everywhere: a pull on a half-filled form would throw the form away. A page that
+is a list, a feed or a dashboard asks for it, by marking the element that
+scrolls:
+
+```rust
+html! {
+    <main class="overflow-auto" data-rahti-pull-to-refresh>
+        // the list
+    </main>
+}
+```
+
+Put it on `<body>` when the document itself scrolls. Pulling down from the top
+shows the indicator, and letting go past it reloads the page. A drag that
+starts inside a scrolled inner list is left to that list.
+
+A page that would rather fetch its data again than reload handles the event:
+
+```javascript
+main.addEventListener("rahti:refresh", (event) => {
+  event.preventDefault();                    // no reload
+  event.detail.waitUntil(refreshView());     // the indicator spins until this settles
+});
+```
+
+The attribute does nothing in a browser, where pull-to-refresh is the browser's
+own. Add `overscroll-behavior-y: contain` to the element if the web deployment
+should not have that either.
+
+Pinch-zoom needs nothing: an Android WebView does not zoom a page unless the
+application turns zoom controls on, and the shell does not.
+
 ### Why a global and not `pp.native`
 
-Because a reactive block cannot see `pp.native`.
+Because a reactive block cannot see `pp.native`, and that was measured rather
+than assumed.
 
 A component script runs as the function the client registry compiled for it,
 and PulsePoint supplies the `pp` visible inside it. That `pp` is not
@@ -487,17 +992,39 @@ and PulsePoint supplies the `pp` visible inside it. That `pp` is not
 
 Making `pp.native` work would mean changing the runtime bundle, which Rahti
 does not do. `window` *is* reachable from inside a component script, so the
-bridge is a global.
+bridge is a global, and it is the only one: there is no `pp.native`.
 
 The bridge is a framework-owned script the shell injects before any page script
 runs. PulsePoint's bundle is not edited, patched or wrapped.
 
 ## Build outputs
 
-A successful native build prints the executable and installer paths. Windows
-output discovery uses Cargo's resolved target directory, including
-`CARGO_TARGET_DIR` and `.cargo/config.toml` overrides. Android packages are
-reported from `native/gen/android/app/build/outputs`.
+Every package a build produces is copied into one directory, and that is the
+path the build prints, records and installs from:
+
+```text
+native/packages/
+  windows/
+    release/  myapp-1.2.0-x64-setup.exe     NSIS installer
+              myapp-1.2.0-x64-en-US.msi     WiX installer
+    debug/    myapp-1.2.0-x64-setup-debug.exe
+  android/
+    release/  myapp-1.2.0-universal.apk     every ABI, installs anywhere
+              myapp-1.2.0-universal.aab     what Google Play takes
+              myapp-1.2.0-arm64.apk         one ABI (`--abi`, `--device`)
+    debug/    myapp-1.2.0-x86_64-debug.apk
+```
+
+Names are `<product>-<version>-<variant>[-debug].<ext>`: the product name
+lowercased, the `version` from `rahti.native.json`, and the variant the
+bundler built. A release Gradle could not sign keeps `-unsigned` in its name.
+A rebuild of the same version replaces its file; an older version's stays
+until you delete it. The directory ignores itself with its own `.gitignore`.
+
+The bundlers' own directories are left as they are, because the next build
+compares against them: Windows under Cargo's target directory (including a
+`CARGO_TARGET_DIR` or `.cargo/config.toml` override), Android under
+`native/gen/android/app/build/outputs`. Nothing needs to read them.
 
 ## Signing
 
@@ -587,8 +1114,11 @@ destroy the process without giving anything a chance to run.
 
 ## What native packaging does not give you
 
-Background services, exact alarms, home-screen widgets, biometrics, push
-notifications, system tray, global shortcuts, registry access and Windows Hello
-are **not** included and are not automatic. Each needs an optional Tauri plugin
+Dialogs and notifications posted by the device are included: see "What the
+user is shown natively". Background services, exact alarms, home-screen
+widgets, biometrics, sending a push message (receiving one is in "Push
+notifications on Android"), system tray, global
+shortcuts, registry access and Windows Hello are **not** included and are not
+automatic. Each needs an optional Tauri plugin
 or platform code, added to `native/` — which is yours — and each is a native
 capability to be designed with the allowlist rules above in mind.

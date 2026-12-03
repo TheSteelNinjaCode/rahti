@@ -81,6 +81,14 @@ cargo rahti generate job-store
 The first adds a typed `#[job]` to `src/jobs.rs`. The second keeps jobs in the
 application's database. See `docs/conventions/background-jobs.md`.
 
+```bash
+cargo rahti generate native-routes
+```
+
+Adds a route tree for each native package beside the website's:
+`src/app/android/` and `src/app/desktop/`, each with a root layout of its own.
+See `docs/conventions/native-packaging.md`.
+
 ## `cargo rahti fmt`
 
 ```bash

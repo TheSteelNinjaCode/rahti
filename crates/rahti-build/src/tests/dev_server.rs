@@ -134,6 +134,31 @@ fn the_browser_report_counts_this_boot_only() {
     assert!(!report.to_string().contains("stale"));
 }
 
+/// A call through the simulated native bridge is evidence of what a page
+/// asked for, not a failure.
+#[test]
+fn simulated_native_calls_are_listed_and_not_counted_as_errors() {
+    let root = project("native");
+    let lines = [
+        json!({"kind":"browser","boot":"new","level":"load","url":"http://x/android","receivedAtMs":1}),
+        json!({"kind":"browser","boot":"new","level":"native","url":"http://x/android?rahti-native=android","message":"invoke notify {\"title\":\"Ready\"}","receivedAtMs":2}),
+        json!({"kind":"browser","boot":"old","level":"native","url":"http://x/android","message":"stale"}),
+    ];
+    let log = lines.map(|line| line.to_string()).join(
+        "
+",
+    );
+    fs::write(root.join(LOG_PATH), log).unwrap();
+
+    let report = browser_report(&root, Some("new"));
+    assert_eq!(report["errors"], 0);
+    assert_eq!(report["problems"].as_array().unwrap().len(), 0);
+    let native = report["native"].as_array().unwrap();
+    assert_eq!(native.len(), 1);
+    assert_eq!(native[0]["route"], "/android");
+    assert_eq!(native[0]["message"], "invoke notify {\"title\":\"Ready\"}");
+}
+
 #[test]
 fn an_empty_project_reports_no_routes_rather_than_failing() {
     let root = project("empty");
