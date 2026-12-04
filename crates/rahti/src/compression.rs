@@ -37,6 +37,7 @@
 //! Everything else — a body of unknown length, or one too large to hold —
 //! is compressed as it streams.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::io::Write;
@@ -51,6 +52,7 @@ use axum::http::header::{
 use axum::http::response::Parts;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
+use brotli::enc::{Allocator, BrotliAlloc, SliceWrapper, SliceWrapperMut, StandardAlloc};
 use percent_encoding::percent_decode_str;
 use tower::Service;
 use tower_http::compression::predicate::{DefaultPredicate, NotForContentType, Predicate};
@@ -85,6 +87,14 @@ const KEPT_GZIP_LEVEL: u8 = 9;
 
 /// The Brotli encoder's own working buffer.
 const ENCODER_BUFFER: usize = 4096;
+
+/// The smallest piece of encoder memory worth keeping, and the largest, in
+/// bytes. See [`Scratch`].
+const SMALLEST_KEPT_CELL: usize = 16 * 1024;
+const LARGEST_KEPT_CELL: usize = 1024 * 1024;
+
+/// How many pieces of each kind one thread keeps.
+const KEPT_CELLS: usize = 4;
 
 /// The smallest body worth compressing.
 const SMALLEST: u64 = 32;
@@ -211,15 +221,25 @@ impl Encoding {
                 // The encoder's writer rather than its one-call entry point,
                 // which measured half again slower on a 13 KB page and fell
                 // further behind with every thread compressing beside it.
-                let mut encoder = brotli::CompressorWriter::new(
-                    out,
-                    ENCODER_BUFFER,
-                    quality,
-                    window_bits(input.len()),
-                );
-                encoder.write_all(input).ok()?;
-                encoder.flush().ok()?;
-                out = encoder.into_inner();
+                let window = window_bits(input.len());
+                if kept {
+                    // Once per file, on a blocking thread, with tables far
+                    // larger than a page's: nothing here is worth keeping.
+                    let mut encoder =
+                        brotli::CompressorWriter::new(out, ENCODER_BUFFER, quality, window);
+                    encoder.write_all(input).ok()?;
+                    encoder.flush().ok()?;
+                    out = encoder.into_inner();
+                } else {
+                    let buffer =
+                        <Scratch as Allocator<u8>>::alloc_cell(&mut Scratch, ENCODER_BUFFER);
+                    let mut encoder = brotli::enc::writer::CompressorWriterCustomAlloc::new(
+                        out, buffer, Scratch, quality, window,
+                    );
+                    encoder.write_all(input).ok()?;
+                    encoder.flush().ok()?;
+                    out = encoder.into_inner();
+                }
             }
             Encoding::Gzip => {
                 let level = u32::from(if kept { KEPT_GZIP_LEVEL } else { QUALITY });
@@ -232,6 +252,107 @@ impl Encoding {
         Some(out)
     }
 }
+
+/// The Brotli encoder's working memory for a response compressed as it is
+/// served, kept by the thread that used it.
+///
+/// One page at [`QUALITY`] takes about 700 KB of it — a 512 KB hash table
+/// and two buffers — whatever the page's size. Asked of the system allocator
+/// for every response, that is memory mapped, cleared and unmapped each
+/// time, which threads do one at a time: 24 threads compressed 93,000 pages
+/// a second that way and 350,000 with the memory kept. A kept piece is
+/// cleared before it is used again, so the output is the same.
+///
+/// A thread keeps at most [`KEPT_CELLS`] pieces of bytes and as many of
+/// words, each between [`SMALLEST_KEPT_CELL`] and [`LARGEST_KEPT_CELL`], and
+/// the newest replaces the oldest, so what is kept follows the sizes being
+/// served.
+#[derive(Clone, Copy, Debug, Default)]
+struct Scratch;
+
+type Cell<T> = <StandardAlloc as Allocator<T>>::AllocatedMemory;
+
+thread_local! {
+    static BYTES: RefCell<Vec<Cell<u8>>> = const { RefCell::new(Vec::new()) };
+    static WORDS: RefCell<Vec<Cell<u32>>> = const { RefCell::new(Vec::new()) };
+}
+
+macro_rules! kept_cells {
+    ($type:ty, $kept:ident) => {
+        impl Allocator<$type> for Scratch {
+            type AllocatedMemory = Cell<$type>;
+
+            fn alloc_cell(&mut self, len: usize) -> Cell<$type> {
+                if worth_keeping(len * size_of::<$type>()) {
+                    let cell = $kept.with_borrow_mut(|kept| {
+                        let at = kept.iter().position(|cell| cell.slice().len() == len)?;
+                        Some(kept.remove(at))
+                    });
+                    if let Some(mut cell) = cell {
+                        cell.slice_mut().fill(0);
+                        return cell;
+                    }
+                }
+                StandardAlloc::default().alloc_cell(len)
+            }
+
+            fn free_cell(&mut self, cell: Cell<$type>) {
+                if worth_keeping(cell.slice().len() * size_of::<$type>()) {
+                    $kept.with_borrow_mut(|kept| {
+                        if kept.len() == KEPT_CELLS {
+                            kept.remove(0);
+                        }
+                        kept.push(cell);
+                    });
+                }
+            }
+        }
+    };
+}
+
+kept_cells!(u8, BYTES);
+kept_cells!(u32, WORDS);
+
+fn worth_keeping(bytes: usize) -> bool {
+    (SMALLEST_KEPT_CELL..=LARGEST_KEPT_CELL).contains(&bytes)
+}
+
+/// Every other kind of memory the encoder asks for is small at [`QUALITY`]
+/// and comes from the system allocator.
+macro_rules! system_cells {
+    ($($type:ty),* $(,)?) => {$(
+        impl Allocator<$type> for Scratch {
+            type AllocatedMemory = Cell<$type>;
+
+            fn alloc_cell(&mut self, len: usize) -> Cell<$type> {
+                StandardAlloc::default().alloc_cell(len)
+            }
+
+            fn free_cell(&mut self, _cell: Cell<$type>) {}
+        }
+    )*};
+}
+
+system_cells!(
+    u16,
+    i32,
+    u64,
+    brotli::enc::command::Command,
+    brotli::enc::floatX,
+    brotli::enc::v8,
+    brotli::enc::s16,
+    brotli::enc::PDF,
+    brotli::enc::StaticCommand,
+    brotli::enc::histogram::HistogramLiteral,
+    brotli::enc::histogram::HistogramCommand,
+    brotli::enc::histogram::HistogramDistance,
+    brotli::enc::cluster::HistogramPair,
+    brotli::enc::histogram::ContextType,
+    brotli::enc::entropy_encode::HuffmanTree,
+    brotli::enc::ZopfliNode,
+);
+
+impl BrotliAlloc for Scratch {}
 
 /// The `q` of one `Accept-Encoding` offer, in thousandths: 1000 when it
 /// names none, and `None` when what it names is not a weight.

@@ -114,6 +114,39 @@ fn the_window_is_fitted_to_the_body() {
     }
 }
 
+/// Memory the encoder is handed a second time changes nothing it writes:
+/// the bytes are those of an encoder that asked the system for everything,
+/// for one body after another and for bodies of different sizes in between.
+#[test]
+fn kept_encoder_memory_writes_the_same_bytes() {
+    use std::io::Write;
+
+    let fresh = |body: &[u8]| {
+        let mut encoder = brotli::CompressorWriter::new(
+            Vec::new(),
+            ENCODER_BUFFER,
+            u32::from(QUALITY),
+            window_bits(body.len()),
+        );
+        encoder.write_all(body).unwrap();
+        encoder.flush().unwrap();
+        encoder.into_inner()
+    };
+    let bodies: Vec<String> = [300, 7, 300, 4_000, 1, 300]
+        .into_iter()
+        .enumerate()
+        .map(|(at, rows)| format!("<li class=\"row\">row {at} &lt;&amp;&gt;</li>").repeat(rows))
+        .collect();
+    for body in &bodies {
+        let kept = Encoding::Brotli.compress(body.as_bytes(), false).unwrap();
+        assert_eq!(kept, fresh(body.as_bytes()), "{} bytes", body.len());
+    }
+    // The thread now holds what those encoders gave back, within its bounds.
+    let (bytes, words) = (BYTES.with_borrow(Vec::len), WORDS.with_borrow(Vec::len));
+    assert!((1..=KEPT_CELLS).contains(&bytes), "{bytes} byte cells");
+    assert!((1..=KEPT_CELLS).contains(&words), "{words} word cells");
+}
+
 /// Both encoders give back what they were given.
 #[test]
 fn a_whole_body_decodes_to_itself() {
