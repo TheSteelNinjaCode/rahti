@@ -53,7 +53,13 @@ Rules:
   is an error frame, then the close, and the handler does not run. In a
   template's script the name and arguments of `pp.socket("name", { … })` are
   type-checked against the `#[socket]` by `cargo rahti restart` (see "Typed
-  Scripts" in `pulsepoint.md`).
+  Scripts" in `pulsepoint.md`), and so are its frames: the script's `send`
+  takes the types the handler reads with `socket.recv::<T>()`, and its
+  `receive` callback gets the types the handler writes with
+  `socket.send(&…)` — a struct written out, a variable declared with its
+  type, or a string. A direction the handler reads with `text()` or an
+  untyped `recv()`, or that it hands the socket or its sender to other code
+  for, is open.
 - Return nothing, or `rahti::Result<()>`. A socket answers through its
   frames, so a returned value would have nowhere to go — the macro refuses
   one. An `Err` reaches the browser as an error frame, then the close. It is
@@ -71,8 +77,9 @@ layouts, errors, or `route.rs`.
 Unlike page rpcs, **socket names are application-wide** wherever they are
 written. Every connection arrives on one endpoint and is dispatched by name
 alone, so a page's socket and a component's share one namespace. Two files
-claiming one name is a build error, and the whole linked set is checked again
-at startup, the way component rpc names are.
+claiming one name is a compile error in the generated router, naming both
+files, and the whole linked set is checked again at startup, the way
+component rpc names are.
 
 ## The Socket
 
@@ -169,9 +176,36 @@ expected refusal should end the attempt immediately. The options
 `maxReconnectAttempts` (unlimited), `heartbeatInterval` (25000 ms; `0`
 disables it), and `heartbeatTimeout` (20000 ms) tune the behavior.
 
+Every frame reaches `onMessage` as it arrives, and the state those calls
+set renders once per animation frame: a socket sending 60 frames a second
+costs one render per frame however many arrive between two. A handler that
+needs every frame — a log, a chart's series — accumulates them in a
+`pp.ref` and publishes the buffer to state; one that shows the latest value
+just sets it. The browser gives a WebSocket no backpressure: frames
+the page has not handled yet queue in its memory, and the server cannot tell
+a slow page from a fast one. A producer faster than the page needs sends
+deltas or samples — the newest position at a fixed rate, not every change —
+rather than relying on the page to keep up.
+
 Messages sent by the server during a disconnect are not replayed. A page
 that must recover missed state should fetch it in `onOpen` when
 `reconnected` is true; the socket transport does not persist messages.
+
+### Exercising a reconnect in development
+
+A development server's restart reloads every open page — the injected client
+sees a new server and loads the page again — so `cargo rahti restart` opens
+a fresh socket rather than reconnecting one. Two ways to watch the reconnect
+path itself:
+
+- In the browser's developer tools, set the Network panel to **Offline**,
+  wait for `onClose` and `onReconnecting`, then set it back **Online**: the
+  `online` event skips the pending delay and `onOpen` runs with
+  `reconnected: true`.
+- Run the server with live reload off, `RAHTI_DEV=0 cargo run`, stop it with
+  Ctrl+C and start it again. With no development client on the page nothing
+  reloads it, and the socket reconnects to the new process. Development
+  diagnostics are off in this mode too.
 
 ## The Wire
 

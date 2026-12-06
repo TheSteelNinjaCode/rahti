@@ -43,6 +43,75 @@ fn discovery_keeps_page_scopes_urls_and_component_ownership() {
     assert_eq!(save["line"], 2);
 }
 
+/// Every rpc is listed with the file that declares it, which is what lets
+/// `html!` name that file when a template elsewhere calls it.
+#[test]
+fn each_rpc_is_listed_with_its_file() {
+    let tree = crate::tree::Tree::new("rpc-owners");
+    tree.file(
+        "app/page.rs",
+        "#[rpc]\npub fn load(id: u32) -> String { todo!() }",
+    );
+    tree.file(
+        "components/card.rs",
+        "#[rpc]\npub fn save(name: String) -> bool { todo!() }",
+    );
+    let pages = crate::scanner::scan(&tree.path().join("app"));
+    let components = crate::components::scan(&tree.path().join("components"));
+    let shapes = inventory(
+        &pages.entries,
+        &components.rpcs,
+        "nowhere/routes.rs",
+        &components.files,
+    )
+    .shapes;
+    let owners: Vec<&str> = shapes.lines().filter(|l| l.starts_with("P\t")).collect();
+    assert_eq!(owners.len(), 2, "{shapes}");
+    assert!(
+        owners
+            .iter()
+            .any(|l| l.starts_with("P\t*\tload\t") && l.ends_with("app/page.rs")),
+        "{shapes}"
+    );
+    assert!(
+        owners
+            .iter()
+            .any(|l| l.starts_with("P\t*\tsave\t") && l.ends_with("components/card.rs")),
+        "{shapes}"
+    );
+}
+
+/// A file with a syntax error is rustc's to report, on the line the mistake
+/// is on: the build leaves its contracts out rather than failing without one.
+#[test]
+fn a_file_that_does_not_parse_is_left_to_the_compiler() {
+    let tree = crate::tree::Tree::new("rpc-syntax");
+    tree.file(
+        "app/page.rs",
+        "#[rpc]\npub fn load(id: u32) -> String { let x = ; todo!() }",
+    );
+    tree.file(
+        "app/fine/page.rs",
+        "#[rpc]\npub fn save(id: u32) -> String { todo!() }",
+    );
+    let pages = crate::scanner::scan(&tree.path().join("app"));
+    let inventory = inventory(&pages.entries, &[], "nowhere/routes.rs", &[]);
+    let names: Vec<&Value> = inventory
+        .contracts
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| &c["name"])
+        .collect();
+    assert_eq!(names, [&json!("save")]);
+    // Its rpc is still known by name.
+    assert!(
+        inventory.shapes.contains("P\t*\tload\t"),
+        "{}",
+        inventory.shapes
+    );
+}
+
 #[test]
 fn contracts_describe_auth_files_and_success_without_inventing_a_schema() {
     let f: syn::ItemFn = syn::parse_str(r#"
@@ -237,8 +306,37 @@ fn a_crate_without_a_routes_module_lists_nothing() {
 
 // ----- the props a component reads ------------------------------------------
 
+/// What the one component of `source` reads.
 fn read(source: &str) -> Option<Vec<String>> {
-    props_read(source).map(|names| names.into_iter().collect())
+    let components = component_props(source);
+    let [(_, props)] = Vec::from_iter(components)
+        .try_into()
+        .unwrap_or_else(|all: Vec<_>| {
+            panic!("one component expected, found {}: {source}", all.len())
+        });
+    props.read.map(|names| names.into_iter().collect())
+}
+
+/// What the one component of `source` requires.
+fn props_required(source: &str) -> Option<Vec<String>> {
+    let components = component_props(source);
+    let [(_, props)] = Vec::from_iter(components)
+        .try_into()
+        .unwrap_or_else(|all: Vec<_>| {
+            panic!("one component expected, found {}: {source}", all.len())
+        });
+    props.required
+}
+
+/// A component `Card` whose root takes the caller's `bindings` and whose
+/// script is `script`.
+fn card(script: &str) -> String {
+    format!(
+        "#[component]
+        pub fn Card(bindings: Bindings) -> Html {{
+            html! {{ <div @{{..bindings}}><script>r##\"{script}\"##</script></div> }}
+        }}"
+    )
 }
 
 #[test]
@@ -268,25 +366,111 @@ fn the_props_a_component_file_reads_are_its_pp_props_names() {
 
 #[test]
 fn a_component_that_may_read_a_prop_unseen_reads_any() {
-    for source in [
+    for script in [
         // `pp.props` used whole.
-        "const { open } = pp.props;",
+        "const { open, ...rest } = pp.props;",
         "show(pp.props)",
         "pp.props[key]",
+    ] {
+        assert_eq!(read(&card(script)), None, "{script}");
+    }
+    for source in [
         // The bindings forwarded to another component, which reads them.
-        "fn Outer(bindings: Bindings) -> Html { html! { <Inner @{..bindings} /> } }",
+        "#[component] fn Outer(bindings: Bindings) -> Html { html! { <Inner @{..bindings} /> } }",
         // Or handed on, or built into something else.
-        "fn Outer(bindings: Bindings) -> Html { inner(bindings) }",
-        "fn Outer(bindings: Bindings) -> Html { let all = bindings.merge(more); html! { <div @{..all}></div> } }",
+        "#[component] fn Outer(bindings: Bindings) -> Html { inner(bindings) }",
+        "#[component] fn Outer(bindings: Bindings) -> Html { let all = bindings.merge(more); html! { <div @{..all}></div> } }",
     ] {
         assert_eq!(read(source), None, "{source}");
     }
     // A spread on a plain element, however the tag is laid out.
     assert_eq!(
         read(
-            "fn Card(bindings: rahti::Bindings) -> Html { html! { <div\n class=\"card\"\n @{ ..bindings }>{pp.props.open}</div> } }"
+            "#[component] fn Card(bindings: rahti::Bindings) -> Html { html! { <div\n class=\"card\"\n @{ ..bindings }>{pp.props.open}</div> } }"
         ),
         Some(vec!["open".into()])
+    );
+}
+
+/// A destructured `pp.props` names what it reads.
+#[test]
+fn a_destructured_read_names_its_props() {
+    assert_eq!(
+        read(&card("const { min, max: top = 10 } = pp.props;")),
+        Some(vec!["max".into(), "min".into()])
+    );
+}
+
+/// A comment or a string is not code: neither the word `bindings` nor
+/// `pp.props` written in one reads a prop.
+#[test]
+fn comments_and_strings_read_nothing() {
+    let source = "
+        // The caller's bindings go on the root.
+        /// Forwards nothing: `bindings` is spread below.
+        #[component]
+        pub fn Card(bindings: Bindings) -> Html {
+            /* bindings */
+            let note = \"bindings and pp.props.hidden\";
+            html! {
+                <div @{..bindings}>
+                    <b>{pp.props.open}</b>
+                    <script>r##\"
+                        // pp.props.commented, and bindings
+                        const label = \"pp.props.quoted\";
+                    \"##</script>
+                </div>
+            }
+        }";
+    assert_eq!(read(source), Some(vec!["open".into()]));
+}
+
+/// Each component of a file is read on its own: one that reads any prop
+/// leaves the others checked, and each lists only what it reads.
+#[test]
+fn each_component_of_a_file_reads_its_own_props() {
+    let source = "
+        #[component]
+        pub fn PriceTag(bindings: Bindings) -> Html {
+            html! { <span @{..bindings}><script>r##\"const all = pp.props; show(all);\"##</script></span> }
+        }
+        #[component]
+        pub fn Pager(bindings: Bindings) -> Html {
+            html! { <nav @{..bindings}>{pp.props.pages}</nav> }
+        }
+        #[component]
+        pub fn ProductCard(bindings: Bindings) -> Html {
+            html! { <article @{..bindings}>{pp.props.product.name}</article> }
+        }
+        fn badge() -> Html { html! { <i>{pp.props.badge}</i> } }";
+    let components = component_props(source);
+    let read = |name: &str| {
+        components[name]
+            .read
+            .clone()
+            .map(|names| names.into_iter().collect::<Vec<_>>())
+    };
+    assert_eq!(read("PriceTag"), None);
+    // A helper's markup may render in either, so its reads are both's.
+    assert_eq!(read("Pager"), Some(vec!["badge".into(), "pages".into()]));
+    assert_eq!(
+        read("ProductCard"),
+        Some(vec!["badge".into(), "product".into()])
+    );
+}
+
+/// The parameters a tag's value is coerced to: `&str` and `&[T]`, and no
+/// other borrow.
+#[test]
+fn a_components_str_and_slice_parameters_are_listed() {
+    let components = component_props(
+        "#[component]
+         pub fn Table(title: &str, rows: &[Row], r#type: &'static str, count: u32,
+                      owned: String, cells: &mut [u8], row: &Row, children: Html) -> Html { todo!() }",
+    );
+    assert_eq!(
+        components["Table"].coerced,
+        ["title:str", "rows:slice", "type:str"]
     );
 }
 
@@ -416,10 +600,20 @@ fn what_a_component_requires_is_said_only_when_it_is_certain() {
         )),
         None
     );
-    // Two components in one file: whose type it is is not written.
+}
+
+/// In a file of several components, each `Props` type is its own
+/// component's.
+#[test]
+fn each_component_of_a_file_requires_its_own_props() {
     let two = format!(
         "{}\n#[component]\npub fn Other() -> Html {{ html! {{ <i>\"x\"</i> }} }}",
         component("<div @{..bindings}>", "</div>", "{ value: string }")
     );
-    assert_eq!(props_required(&two), None);
+    let components = component_props(&two);
+    assert_eq!(
+        components["Picker"].required,
+        Some(vec!["value".to_string()])
+    );
+    assert_eq!(components["Other"].required, None);
 }

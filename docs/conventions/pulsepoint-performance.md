@@ -72,7 +72,7 @@ html! {
             async function search(mine) {
                 const found = await pp.rpc('search_products', { query: query.current }, { abortPrevious: true });
                 // Replaced by a newer search: the call resolves `{ cancelled: true }`.
-                if ("cancelled" in found || mine !== generation.current) return;
+                if (found?.cancelled || mine !== generation.current) return;
                 setRows(found);
             }
 
@@ -106,8 +106,8 @@ re-renders all of its markup whenever any of it changes. Split it the way the
 state splits:
 
 - **Presentational pieces** that show the page's state go between component
-  tags; a `{…}` binding there reads the page's scope (see "Children and
-  Slots" in `rendering-and-components.md`).
+  tags; a `{…}` binding there reads the page's scope (see "Children" in
+  `rendering-and-components.md`).
 - **State several components share** lives in a small store module, loaded
   before the runtime mounts, and each component reads the slice it shows with
   `pp.syncExternalStore`. A change re-renders the components whose slice
@@ -148,7 +148,10 @@ page's working state, not a cache of authority.
 - Handlers always read committed state: a blur, and every handler other than
   the control's own value events (`input`, `change`, `blur`, a checkbox or
   radio `click`), commits pending edits before it runs, so a `submit`,
-  `click` or `keydown` right after typing sees the typed value.
+  `click` or `keydown` right after typing sees the typed value. That holds
+  inside one task too — a script or test that dispatches `input` and then
+  `submit` with no `await` between: renders still waiting for a microtask
+  run before the discrete handler does.
 - On `date`, `datetime-local`, `time`, `month` and `week` inputs, an
   `oninput` handler runs on `change` and `blur`, so a half-typed date is
   never written back.
@@ -167,19 +170,25 @@ Every setter that changes a value requests a render.
   and visible metadata in state.
 - `pp.memo` is for genuinely expensive derivations and for identities that
   matter. It does not make an unnecessary render free.
+- Socket messages and rpc stream events render once per animation frame,
+  however many arrive in it: every `onMessage` and `onStream` call runs, and
+  the state they set is drawn together. A handler that needs every event
+  accumulates into a `pp.ref` and publishes the buffer to state.
 
 ## Keyed Rows Are Reconciled Per Row
 
 A render rebuilds the component's markup and reconciles it against the live
 DOM, but keyed rows are remembered: a row that renders byte-identically again
 is not re-parsed or re-diffed — its node, attributes, text and handlers are
-kept, and runs of unchanged rows collapse together. Changing a few rows of a
-long list costs about what those rows cost. A row participates when:
+kept, and runs of unchanged rows collapse together. The render still builds
+every row's markup to compare it, so a render of the list costs a string per
+row; what a few changed rows add on top is what those rows cost in the DOM.
+A row participates when:
 
 - the loop body renders **exactly one root element** per row;
 - that element has a non-empty, unique `key`;
 - the loop is not nested inside another `pp-for`;
-- the row contains no context provider and renders no slot content;
+- the row contains no context provider and places no children;
 - a row that holds a component has, outside that component, no ref and no
   managed form control.
 
@@ -204,8 +213,52 @@ instead of rebuilding them. Derive row output from data, never from side
 effects that expect a re-run.
 
 So: always key rows; keep the row body single-rooted (wrap two siblings in
-one element); keep values feeding a row stable — an identical row is free, a
-row that differs by one character is full work.
+one element); keep values feeding a row stable — an identical row costs its
+markup string and nothing in the DOM, a row that differs by one character is
+full work.
+
+## Long Lists Render a Window
+
+Because every render builds every row's markup, a list's cost grows with its
+length whatever changed. A few thousand simple rows stay well inside a frame;
+around ten thousand, a filter keystroke or a sort takes tens to hundreds of
+milliseconds, and a row holding a form control outside a component costs
+more, since that row does not take part in row reuse. Past a few thousand
+rows, render the rows the reader can see:
+
+```rust
+html! {
+    <div class="grid" style="height: 600px; overflow-y: auto" onscroll={setTop(event.currentTarget.scrollTop)}>
+        <div style={"height: " + rows.length * ROW + "px; position: relative"}>
+            <template pp-for="row in visible">
+                <div key={row.id} class="row" style={"position: absolute; top: " + row.at * ROW + "px"}>
+                    {row.label}
+                </div>
+            </template>
+        </div>
+        <script>r##"
+            const ROW = 32;
+            const rows = @{Json(&rows)};
+            const [top, setTop] = pp.state(0);
+            const visible = pp.memo(() => {
+                const first = Math.max(0, Math.floor(top / ROW) - 10);
+                return rows.slice(first, first + 40).map((row, i) => ({ ...row, at: first + i }));
+            }, [top]);
+        "##</script>
+    </div>
+}
+```
+
+The scroll handler sets one number; the rows rendered stay about forty
+whatever the list's length, and filtering or sorting the full array is plain
+JavaScript over data rather than markup. Keep the filtered and sorted array
+in `pp.memo` keyed on its inputs, and window over that.
+
+When many rows change at a high rate — a live table updated from a socket —
+the cost is one render of the list per change. Give each row its own
+component reading its slice through `pp.syncExternalStore` (see "Splitting a
+Large Page" above): a tick then re-renders only the rows whose values
+changed.
 
 ## A Mounted Child Is Reconciled by Its Attributes
 
@@ -213,11 +266,14 @@ A child component's internals belong to the child. Once it is mounted, the
 parent re-emits only the child's root — the attributes that carry its
 props — with an empty body, so a parent render does not re-serialize subtrees
 it would ignore. The first render of a boundary emits its full markup, as
-does a boundary whose content the parent owns (slot content, a provider, a
+does a boundary whose content the parent owns (children, a provider, a
 parent-owned ref inside it). A bound prop is evaluated once per parent
 render, for the child's root and its `pp.props` alike, is written to the
 child's root only when its value changes, and a child whose props did not
-change is not re-walked. If the runtime ever finds a reused boundary unmounted it logs
+change is not re-walked — nor is anything below it, unless children written
+by a component above it are placed somewhere inside. A child that places
+children its caller wrote re-renders when they would render differently
+against the caller's new state, and not otherwise. If the runtime ever finds a reused boundary unmounted it logs
 `[PP-WARN] Nested boundary content reuse was abandoned…` and renders from
 full markup — report that warning rather than working around it.
 

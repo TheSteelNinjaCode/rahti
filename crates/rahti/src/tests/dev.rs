@@ -112,6 +112,24 @@ fn the_dev_routes_build() {
 
 // ------------------------------------------------------------ diagnostics
 
+/// A process that has not announced itself as the project's server — a test
+/// binary driving the router — writes nothing into `.rahti/dev.log`, so a test
+/// run leaves a running server's diagnostics alone.
+#[tokio::test]
+async fn a_process_that_never_announced_does_not_write_the_log() {
+    let _ = routes(PathBuf::from("public"));
+    let marker = format!("not for the server's log {}", std::process::id());
+    let body = serde_json::to_vec(&json!([{ "level": "warn", "message": marker }])).unwrap();
+    assert_eq!(
+        browser_log(Bytes::from(body)).await.status(),
+        StatusCode::NO_CONTENT
+    );
+    record_server("warn", "test", &marker);
+
+    let log = std::fs::read_to_string(LOG_PATH).unwrap_or_default();
+    assert!(!log.contains(&marker), "{log}");
+}
+
 #[test]
 fn browser_diagnostics_are_bounded_and_given_server_context() {
     let oversized = "x".repeat(MAX_LOG_FIELD + 10);
@@ -209,6 +227,18 @@ fn a_component_stack_frame_resolves_to_its_file() {
     )]);
     assert_eq!(source_file(&unknown, &files), None);
     assert!(files_from_manifest("not json").is_empty());
+}
+
+/// `status` lists the routes a browser opened, and a client navigation opens
+/// one as surely as a page load does: both are recorded as `load`.
+#[test]
+fn the_client_records_navigations_as_well_as_loads() {
+    let script = client_script();
+    assert!(script.contains(r#"{ level: "load", message: "page loaded" }"#));
+    assert!(script.contains(r#"{ level: "load", message: "page navigated" }"#));
+    for hook in ["\"pushState\"", "\"replaceState\"", "\"popstate\""] {
+        assert!(script.contains(hook), "{hook}");
+    }
 }
 
 // ------------------------------------------------------ simulated bridge

@@ -12,6 +12,15 @@ fn project(name: &str, config: &str) -> std::path::PathBuf {
     root
 }
 
+/// Asking for help is not an error, and needs no project to answer in.
+#[test]
+fn help_is_an_answer_not_an_error() {
+    for args in [&["--help"][..], &["-h"], &["help"], &[]] {
+        assert_eq!(run(args), Ok(()), "{args:?}");
+    }
+    assert!(USAGE.contains("job-store") && USAGE.contains("native-routes"));
+}
+
 #[test]
 fn a_first_job_creates_the_module_and_starts_the_workers() {
     let root = project("first", "{}");
@@ -301,7 +310,7 @@ fn migration_dates_are_the_utc_calendar() {
 
 // ---------------------------------------------------------- native routes
 
-const WEB_LAYOUT: &str = "pub fn layout(children: Html) -> Html {\n    html! {\n        <!DOCTYPE html>\n        <html lang=\"en\">\n            <head>\n                <meta charset=\"UTF-8\" />\n                <link href=@{rahti::asset(\"/css/app.css\")} rel=\"stylesheet\" />\n            </head>\n            <body>\n                <header>\"Site\"</header>\n                <slot />\n            </body>\n        </html>\n    }\n}\n";
+const WEB_LAYOUT: &str = "pub fn layout(children: Html) -> Html {\n    html! {\n        <!DOCTYPE html>\n        <html lang=\"en\">\n            <head>\n                <meta charset=\"UTF-8\" />\n                <link href=@{rahti::asset(\"/css/app.css\")} rel=\"stylesheet\" />\n            </head>\n            <body>\n                <header>\"Site\"</header>\n                @{children}\n            </body>\n        </html>\n    }\n}\n";
 
 fn app(name: &str, config: &str) -> std::path::PathBuf {
     let root = project(name, config);
@@ -322,7 +331,7 @@ fn each_native_package_gets_a_route_tree_of_its_own() {
             layout.contains("\npub const ROOT_LAYOUT: bool = true;\n"),
             "{layout}"
         );
-        assert!(layout.contains("<slot />"), "{layout}");
+        assert!(layout.contains("@{children}"), "{layout}");
         assert!(!layout.contains("<header>"), "{layout}");
         assert!(
             layout.contains(&format!("the {package} package")),

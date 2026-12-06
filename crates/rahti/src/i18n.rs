@@ -34,6 +34,9 @@ struct Inner {
     locales: Vec<String>,
     fallbacks: HashMap<String, Vec<String>>,
     bundles: HashMap<String, Bundle>,
+    /// What answers a path no route claims: public files, then the 404 page.
+    /// A first segment that is not a locale is such a path.
+    fallback: OnceLock<axum::Router>,
 }
 
 /// Immutable localization state cloned into generated router layers.
@@ -165,6 +168,7 @@ pub fn state(
         locales: locale_order,
         fallbacks: fallback_map,
         bundles,
+        fallback: OnceLock::new(),
     }));
     match installed().write() {
         Ok(mut current) => *current = Some(state.clone()),
@@ -246,6 +250,21 @@ fn negotiate(state: &I18nState, request: &Request) -> Option<String> {
     Some(state.0.default.clone())
 }
 
+impl I18nState {
+    /// Hand the router's own fallback to the locale routes.
+    ///
+    /// A root `[locale]` segment matches every one-segment path, so
+    /// `/favicon.ico`, `/robots.txt` and a mistyped `/nope` reach the locale
+    /// routes before the router's fallback can serve a public file or render
+    /// `not-found.rs`. A first segment that is not a supported locale is not
+    /// one of their URLs, so it goes where an unclaimed path goes. The
+    /// generated router passes the same service its own fallback is.
+    #[doc(hidden)]
+    pub fn fall_through_to(&self, fallback: axum::Router) {
+        let _ = self.0.fallback.set(fallback);
+    }
+}
+
 /// Generated localization layer for pages, APIs, and page RPCs.
 #[doc(hidden)]
 pub async fn middleware(
@@ -255,7 +274,16 @@ pub async fn middleware(
 ) -> Response {
     let explicit = locale_route(&request);
     let Some(locale) = negotiate(&state, &request) else {
-        return StatusCode::NOT_FOUND.into_response();
+        return match state.0.fallback.get() {
+            Some(fallback) => {
+                use tower::ServiceExt as _;
+                match fallback.clone().oneshot(request).await {
+                    Ok(response) => response,
+                    Err(never) => match never {},
+                }
+            }
+            None => StatusCode::NOT_FOUND.into_response(),
+        };
     };
     request
         .extensions_mut()

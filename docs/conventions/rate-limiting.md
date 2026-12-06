@@ -55,6 +55,39 @@ reset duration. An RPC receives
 the normal JSON error shape (`{"error":"…"}`), so `pp.rpc` rejects normally;
 other requests receive a small HTML response.
 
+## Choosing the budget
+
+The default is a safety net sized for one person on one page. Everything a
+browser asks for counts — the document, every `pp.rpc`, each WebSocket
+handshake — and every client behind one address shares one bucket. Three
+shapes outgrow it, and each is answered by configuration, not by an
+environment variable:
+
+- **A page that polls.** A dashboard calling `pp.rpc` every 2 seconds spends
+  30 requests a minute per open tab, before anything else on the page. Prefer
+  a push: a `#[socket]` is one handshake for as long as it stays open, and a
+  streaming rpc is one request however long it runs. When polling is the right
+  tool, poll no faster than the data changes, stop while the tab is hidden,
+  and raise the budget to cover the tabs a person keeps open.
+- **Several tabs.** Each open tab spends from the same bucket.
+- **An office, a school, or a mobile carrier.** Many people arrive from one
+  public address, and behind a trusted proxy from one forwarded address.
+  Budget for the busiest address you expect, not for one person.
+
+Raise it at startup, in `initialize_application`:
+
+```rust
+use rahti::rate_limit::{self, RateLimit};
+
+// 1,000 dynamic requests per address per minute.
+rate_limit::configure(RateLimit::per_minute(1_000));
+```
+
+The router-wide limit is coarse on purpose. It cannot tell a page view from a
+sign-in attempt, and an attacker who rotates addresses is a new client on every
+request. Protect a sign-in, a password reset, or a costly action with a
+[per-key budget](#per-key-budgets) as well.
+
 ## Configuration
 
 Install a complete policy during `initialize_application`, before building the
@@ -107,6 +140,48 @@ Calling `configure` replaces the policy and clears all existing buckets. This
 is useful for deterministic integration-test setup, but production startup
 should call it at most once.
 
+## Per-key budgets
+
+`rahti::rate_limit::Budget` is a budget a handler spends by a key it chooses —
+the account a sign-in names, the address a reset is sent to — so the limit
+follows the thing being attacked rather than the address attacking it. It is
+a `static` beside the handler; `Budget::new` is `const`, so there is no
+startup call:
+
+```rust
+use std::time::Duration;
+use rahti::rate_limit::Budget;
+use rahti::rpc;
+
+/// Five sign-in attempts per account per fifteen minutes, from anywhere.
+static SIGN_IN: Budget = Budget::new(5, Duration::from_secs(15 * 60));
+
+#[rpc]
+pub async fn sign_in(email: String, password: String) -> rahti::Result<Signed> {
+    let account = email.trim().to_lowercase();
+    SIGN_IN.spend(&account)?;
+    let user = crate::auth::check_password(&account, &password).await?;
+    SIGN_IN.forgive(&account);
+    rahti::auth::sign_in(&user);
+    Ok(Signed { next: "/account".into() })
+}
+```
+
+`spend(key)` counts one request, or returns HTTP 429 with the public message
+"Too many attempts. Please wait and try again." and the seconds until the key
+may try again in its details, `retryAfter` — on the rpc wire,
+`failure.body.retryAfter`. The message names no key, so it does not confirm
+that an account exists. A refused request is not counted, so waiting is always
+enough. `forgive(key)` clears a key after a success, and `remaining(key)`
+reads what is left.
+
+Spend before the expensive or sensitive work: a password hash checked before
+the budget is a CPU cost the attacker still controls. Normalize the key the way
+the application compares it (trimmed, lower-cased email), or a variant spelling
+is a fresh budget. A budget holds at most `Budget::MAX_KEYS` (10,000) keys and
+evicts one to admit another, and it is process-local like the router-wide
+limit: a restart forgets it and two processes keep two budgets.
+
 ## Client identity and proxies
 
 The scaffolded server uses `into_make_service_with_connect_info`, so each
@@ -142,10 +217,10 @@ under address churn. This makes memory and admission work predictable, but
 sustained address churn can weaken the local limit. Multiple Rahti processes
 also have independent budgets.
 
-Use this middleware as the application-instance safety net. A deployment that
-needs a durable, globally coordinated, account-based, credential-based, or
-DDoS-grade limit must additionally enforce it at the reverse proxy, gateway,
-or shared rate-limit service. Do not store authoritative rate-limit state in
+Use this middleware as the application-instance safety net, and a `Budget`
+for per-account limits within one process. A deployment that needs a durable,
+globally coordinated, or DDoS-grade limit must additionally enforce it at the
+reverse proxy, gateway, or shared rate-limit service. Do not store authoritative rate-limit state in
 Rahti's ordinary cache: cache eviction must not change what a caller is
 allowed to do.
 

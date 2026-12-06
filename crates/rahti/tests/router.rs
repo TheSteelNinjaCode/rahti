@@ -29,7 +29,7 @@ fn layout(children: Html) -> Html {
     html! {
         <html lang="en">
             <body class="app">
-                <slot />
+                @{children}
             </body>
         </html>
     }
@@ -39,7 +39,7 @@ fn layout(children: Html) -> Html {
 fn section_layout(children: Html) -> Html {
     html! {
         <main class="section">
-            <slot />
+            @{children}
         </main>
     }
 }
@@ -57,7 +57,7 @@ fn boundary(error: ErrorInfo) -> Html {
 /// A component taking its tag's `{…}` props, as `Bindings`.
 #[component]
 fn Button(bindings: Bindings, children: Html) -> Html {
-    html! { <button class="btn" @{..bindings}><slot /></button> }
+    html! { <button class="btn" @{..bindings}>@{children}</button> }
 }
 
 async fn users() -> Html {
@@ -95,7 +95,9 @@ fn app() -> Router {
     // Pages under the root layout.
     let pages = Router::new()
         .route("/users", get(users))
-        .layer(map_response(|res| rahti::apply_layout(layout, res)));
+        .layer(map_response(|res| {
+            rahti::apply_root_layout(layout, "layout_root", res)
+        }));
 
     // Pages under a nested layout and an error boundary at the root. The
     // panic layer sits closest to the handler; the nested layout belongs to
@@ -108,7 +110,9 @@ fn app() -> Router {
         ))
         .layer(map_response(|res| rahti::apply_layout(section_layout, res)))
         .layer(map_response(|res| rahti::apply_error(boundary, res)))
-        .layer(map_response(|res| rahti::apply_layout(layout, res)));
+        .layer(map_response(|res| {
+            rahti::apply_root_layout(layout, "layout_root", res)
+        }));
 
     // A route handler inherits neither.
     let api = Router::new().route("/api/health", get(health));
@@ -190,7 +194,7 @@ async fn interpolated_values_are_escaped() {
 }
 
 /// A value's braces are references, never a client expression, and inside
-/// the root layout's slot they ride one encoding layer up so the browser's
+/// the root layout's `@{children}` they ride one encoding layer up so the browser's
 /// parse of the deferred template leaves the reference for the runtime.
 #[tokio::test]
 async fn a_value_cannot_open_a_client_expression() {
@@ -231,6 +235,47 @@ fn a_dollar_sign_never_touches_the_binding_after_it() {
     assert_eq!(
         html! { <p>"$&#123;price&#125;"</p> }.as_str(),
         "<p>$&amp;#123;price&amp;#125;</p>"
+    );
+}
+
+/// Static options, as a component returns them for a `<select>`.
+#[component]
+fn Sizes() -> Html {
+    html! {
+        <>
+            <option value="s">"Small"</option>
+            <option value="l">"Large"</option>
+        </>
+    }
+}
+
+/// Cells with state of their own, as a component returns them for a `<tr>`.
+#[component]
+fn Cells() -> Html {
+    html! {
+        <>
+            <td>{count}</td>
+            <script>r##"const [count] = pp.state(0);"##</script>
+        </>
+    }
+}
+
+/// Through the real macro: a fragment with client code is named, so the
+/// runtime mounts it as a component; one with none ships unnamed, so it is
+/// plain grouping even under a `<select>`, where the runtime refuses a named
+/// fragment because no wrapper element can live there.
+#[test]
+fn only_a_fragment_with_client_code_is_named() {
+    let select = html! { <select><Sizes /></select> };
+    assert_eq!(
+        select.as_str(),
+        "<select><!--pp:--><option value=\"s\">Small</option><option value=\"l\">Large</option><!--/pp--></select>"
+    );
+    let row = html! { <tr><Cells /></tr> };
+    assert!(
+        row.as_str().starts_with("<tr><!--pp:cells_"),
+        "{}",
+        row.as_str()
     );
 }
 
@@ -317,8 +362,8 @@ async fn a_panicking_page_is_caught_and_rendered() {
 
 // ----------------------------------------------------------- live reload
 
-/// Injection happens on every layout in the chain, and the marker is what
-/// keeps the second pass from stacking another copy.
+/// The root layout injects the client, once, where it closes `</body>`; a
+/// nested layout's output is the root's children and gets none.
 #[tokio::test]
 async fn the_dev_client_is_injected_once() {
     let (_, body, _) = get_url("/customers").await;

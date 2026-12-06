@@ -328,3 +328,53 @@ fn a_public_file_answer_already_on_the_request_is_used() {
     // Nothing recorded: this layer asks, and the file is not there.
     assert!(!exempt(&policy, &state, &request(None)));
 }
+
+// ------------------------------------------------------------------ budgets
+
+/// A keyed budget refuses one key with a public 429 and leaves every other
+/// key alone — the sign-in shape: five tries per account, whatever address
+/// they come from.
+#[test]
+fn a_budget_refuses_one_key_and_not_another() {
+    static SIGN_IN: Budget = Budget::new(2, Duration::from_secs(60));
+    let now = Instant::now();
+
+    SIGN_IN.spend_at("ada@example.com", now).unwrap();
+    SIGN_IN.spend_at("ada@example.com", now).unwrap();
+    let refused = SIGN_IN.spend_at("ada@example.com", now).unwrap_err();
+    assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(refused.client_message(false), BUDGET_SPENT);
+    assert!(!refused.message().contains("ada@example.com"));
+    assert_eq!(refused.details().unwrap()["retryAfter"], 60);
+
+    SIGN_IN.spend_at("grace@example.com", now).unwrap();
+}
+
+/// The window slides, a refusal is not counted, and `forgive` clears a key.
+#[test]
+fn a_budget_slides_and_can_be_forgiven() {
+    let budget = Budget::new(1, Duration::from_secs(10));
+    let now = Instant::now();
+
+    budget.spend_at("key", now).unwrap();
+    for _ in 0..3 {
+        assert!(budget.spend_at("key", now).is_err());
+    }
+    budget
+        .spend_at("key", now + Duration::from_secs(10))
+        .expect("the first request left the window");
+
+    assert_eq!(budget.remaining("key"), 0);
+    budget.forgive("key");
+    assert_eq!(budget.remaining("key"), 1);
+}
+
+#[test]
+fn a_budget_holds_a_bounded_number_of_keys() {
+    let budget = Budget::new(1, Duration::from_secs(60));
+    let now = Instant::now();
+    for key in 0..=Budget::MAX_KEYS {
+        budget.spend_at(&key.to_string(), now).unwrap();
+    }
+    assert_eq!(budget.store().keys.len(), Budget::MAX_KEYS);
+}

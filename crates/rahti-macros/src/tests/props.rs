@@ -157,6 +157,26 @@ fn a_tag_that_leaves_out_a_required_prop_is_refused() {
     );
 }
 
+/// A required client prop written as a literal or `@{…}` is on the tag, but
+/// fills a Rust parameter: the refusal says so, on that prop, and names the
+/// client form.
+#[test]
+fn a_required_prop_written_as_a_rust_prop_is_named_as_one() {
+    for markup in [
+        "<div><Picker value=\"first\" update={setChosen} /></div>",
+        "<div><Picker value=@{first} update={setChosen} /></div>",
+    ] {
+        let message = passed(markup).expect("a refusal");
+        assert!(message.contains("RAHTI_PROP_MISSING"), "{message}");
+        assert!(
+            message.contains("`<Picker>` is given `value` as a Rust prop"),
+            "{message}"
+        );
+        assert!(message.contains("`value={\"…\"}`"), "{message}");
+        assert!(!message.contains("is not passed"), "{message}");
+    }
+}
+
 #[test]
 fn a_tag_that_passes_what_is_required_is_left_alone() {
     assert_eq!(
@@ -238,11 +258,29 @@ fn a_root_that_takes_a_spread_can_be_given_any_prop() {
     );
 }
 
+/// A destructured read names its props, and each is held to the root like
+/// `pp.props.name`.
+#[test]
+fn a_destructured_prop_is_held_to_the_root() {
+    let message = read(
+        "<form user-name=@{name}><script>r##\"const { userName, userNmae } = pp.props;\"##</script></form>",
+    )
+    .expect("a refusal");
+    assert!(message.contains("RAHTI_PROP_NEVER_GIVEN"), "{message}");
+    assert!(message.contains("`pp.props.userNmae`"), "{message}");
+    assert_eq!(
+        read(
+            "<form user-name=@{name}><script>r##\"const { userName: shown = \"\" } = pp.props;\"##</script></form>"
+        ),
+        None
+    );
+}
+
 #[test]
 fn props_used_whole_or_read_in_another_scope_are_left_alone() {
-    // Destructured: which props are read is not written here.
+    // Destructured with a rest: which props are read is not written here.
     assert_eq!(
-        read("<form><script>r##\"const { anything } = pp.props;\"##</script></form>"),
+        read("<form><script>r##\"const { ...anything } = pp.props;\"##</script></form>"),
         None
     );
     // Fragment children between another component's tags read that

@@ -10,6 +10,85 @@
 
 const NOT_JSX: &str = "See \"PulsePoint Is Not JSX\" in docs/conventions/pulsepoint.md.";
 
+/// The events an element fires, by the name an `on…` attribute is written
+/// with after `on`: what a camelCase `onClick` on a component tag most likely
+/// meant to handle, where `onMove` meant a callback prop.
+const DOM_EVENTS: &[&str] = &[
+    "abort",
+    "animationend",
+    "animationiteration",
+    "animationstart",
+    "auxclick",
+    "beforeinput",
+    "beforetoggle",
+    "blur",
+    "cancel",
+    "change",
+    "click",
+    "close",
+    "compositionend",
+    "compositionstart",
+    "compositionupdate",
+    "contextmenu",
+    "copy",
+    "cut",
+    "dblclick",
+    "drag",
+    "dragend",
+    "dragenter",
+    "dragleave",
+    "dragover",
+    "dragstart",
+    "drop",
+    "ended",
+    "error",
+    "focus",
+    "focusin",
+    "focusout",
+    "gotpointercapture",
+    "input",
+    "invalid",
+    "keydown",
+    "keypress",
+    "keyup",
+    "load",
+    "lostpointercapture",
+    "mousedown",
+    "mouseenter",
+    "mouseleave",
+    "mousemove",
+    "mouseout",
+    "mouseover",
+    "mouseup",
+    "paste",
+    "pause",
+    "play",
+    "pointercancel",
+    "pointerdown",
+    "pointerenter",
+    "pointerleave",
+    "pointermove",
+    "pointerout",
+    "pointerover",
+    "pointerup",
+    "reset",
+    "resize",
+    "scroll",
+    "scrollend",
+    "select",
+    "submit",
+    "timeupdate",
+    "toggle",
+    "touchcancel",
+    "touchend",
+    "touchmove",
+    "touchstart",
+    "transitionend",
+    "transitionstart",
+    "volumechange",
+    "wheel",
+];
+
 /// An attribute name on a native element that comes from JSX, or a
 /// directive PulsePoint does not have.
 pub fn attribute_mistake(tag: &str, name: &str) -> Option<String> {
@@ -55,7 +134,9 @@ pub fn attribute_mistake(tag: &str, name: &str) -> Option<String> {
     {
         let lowercase = name.to_ascii_lowercase();
         // On a component tag the name may be a callback prop, which is
-        // kebab-case: `onRowPick` is `on-row-pick`.
+        // kebab-case: `onRowPick` is `on-row-pick`. The headline names the
+        // form that works: the native handler for a DOM event, the callback
+        // prop for any other name.
         if tag.starts_with(|c: char| c.is_ascii_uppercase()) {
             let mut callback = String::from("on");
             for c in event.chars() {
@@ -64,11 +145,22 @@ pub fn attribute_mistake(tag: &str, name: &str) -> Option<String> {
                 }
                 callback.push(c.to_ascii_lowercase());
             }
+            if DOM_EVENTS.contains(&event.to_ascii_lowercase().as_str()) {
+                return rename(
+                    &lowercase,
+                    &format!(
+                        "Event attributes are the native lowercase DOM names, and `{lowercase}` \
+                         handles the DOM event on `{tag}`'s root. A callback prop of `{tag}` is \
+                         kebab-case instead: `{callback}={{…}}`, read as `pp.props.{name}`."
+                    ),
+                );
+            }
             return rename(
-                &lowercase,
+                &format!("{callback}={{…}}"),
                 &format!(
-                    "Event attributes are the native lowercase DOM names, and a callback prop \
-                     of `{tag}` is kebab-case: `{callback}={{…}}`, read as `pp.props.{name}`."
+                    "A callback prop of `{tag}` is kebab-case on the tag and read as \
+                     `pp.props.{name}`. `{lowercase}` is no DOM event: written that way it is \
+                     a handler on the root that never fires, and no prop."
                 ),
             );
         }
@@ -332,6 +424,21 @@ pub fn prop_missing(component: &str, missing: &[&str]) -> String {
     )
 }
 
+/// `<Tooltip tip="Saved" />` when `Tooltip`'s `Props` requires `tip`: a
+/// literal or `@{…}` on a component tag fills a parameter of the Rust
+/// function, and only a `{…}` prop reaches `pp.props`.
+pub fn prop_written_for_rust(component: &str, prop: &str) -> String {
+    format!(
+        "rahti[RAHTI_PROP_MISSING]: `<{component}>` is given `{prop}` as a Rust prop, and \
+         `{component}`'s `Props` type requires it as a client prop.\n  A quoted or `@{{…}}` \
+         value on a component tag fills the parameter `{prop}` of the Rust function; it never \
+         reaches `pp.props`. A client prop is a `{{…}}` binding: write `{prop}={{\"…\"}}` for \
+         a literal, or `{prop}={{value}}`.\n  To keep it a Rust value, have the component write \
+         its parameter on its root, `<div {prop}=@{{{prop}}}>`: a prop the root is written \
+         with is not the caller's to pass."
+    )
+}
+
 /// `pp.props.userNmae` in a component whose root element takes no spread and
 /// is not written with that attribute.
 pub fn prop_never_given(prop: &str, props: &[String], line: &str) -> String {
@@ -355,6 +462,26 @@ pub fn prop_never_given(prop: &str, props: &[String], line: &str) -> String {
          element, in camelCase.\n  Write the value on the root, `<div {attribute}=@{{value}}>`; \
          or take `bindings: Bindings` and spread it on the root, `<div @{{..bindings}}>`, for \
          the caller to pass `{attribute}={{…}}`."
+    )
+}
+
+/// `pp.rpc("move_card", …)` in a file that declares no `move_card`, when
+/// `files` do. A template calls the `#[rpc]`s of its own file: a page's rpc
+/// answers on that page's URL, and a component's is checked where it is
+/// declared.
+pub fn rpc_in_another_file(rpc: &str, files: &[&str]) -> String {
+    let declared = files
+        .iter()
+        .map(|file| format!("`{file}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "rahti[RAHTI_RPC_OTHER_FILE]: `pp.rpc(\"{rpc}\", …)` calls an `#[rpc]` declared in \
+         {declared}, and a template calls only the `#[rpc]`s of its own file.\n  Move the call \
+         into a template of that file and pass what it needs down as props, or declare the \
+         `#[rpc]` here. A component's rpc goes in the component's file, where every page that \
+         renders the component can reach it. See \"Compile-Time Call Checking\" in \
+         docs/conventions/rpc-and-uploads.md."
     )
 }
 

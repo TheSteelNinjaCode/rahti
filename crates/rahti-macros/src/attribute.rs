@@ -15,7 +15,7 @@
 //!     html! {
 //!         <article class="user-card">
 //!             <h2>@{name}</h2>
-//!             <slot />
+//!             @{children}
 //!         </article>
 //!     }
 //! }

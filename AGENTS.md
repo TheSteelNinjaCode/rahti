@@ -132,7 +132,8 @@ preserve them, and documentation or scaffold changes must teach them.
    `<Input type="number" />`, `<Label for="email" />`; the raw identifier
    (`r#type: &str`, `@{r#type}`) belongs only in the component's declaration
    and body; `html!` refuses it on the tag.
-9. Children are an explicit `Html` argument rendered with `<slot />`. An
+9. Children are an explicit `Html` argument placed with `@{children}`, the
+   only form that places them (`html!` refuses `<slot />`, `RAHTI_SLOT`). An
    empty tag pair passes `Html::empty()`, a self-closing tag passes no
    `children` at all. `Html::concat(...)` joins a list built in Rust.
 10. A reactive block and its `<script>` must be self-contained, and a block
@@ -141,22 +142,24 @@ preserve them, and documentation or scaffold changes must teach them.
     written between component tags are the exception: a `{…}` binding there
     reads the writing block's state — `html!` ships such children as an
     owner-scoped `<template pp-owner="…">`, the React children semantics —
-    and keeps that owner when a component hands them on with `@{children}`.
-    Fragment-rooted (`<>…</>`) children and `Html` built in Rust read the
-    component's scope instead. Children that carry their own `<script>` are
+    and keeps that owner when a component hands them on by writing
+    `@{children}` between another component's tags. Fragment-rooted
+    (`<>…</>`) children and `Html` built in Rust read the scope of the
+    component that finally places them, and follow its state. Children that carry their own `<script>` are
     a block of their own: one parent element (or a `<>…</>` fragment) with
     the `<script>` inside it. `html!` refuses the `<script>` beside that
     element or as the only child (`RAHTI_LOOSE_CHILD_SCRIPT`): there it would
     land loose in the receiving component's boundary, and the runtime would
     take it for that component's script. `pp.props` works in a component's script,
     markup, and inline handlers alike. Read a component's props in the file
-    that declares it: `html!` refuses a `{…}` prop that file never reads
+    that declares it: `html!` refuses a `{…}` prop that component never
+    reads — in its own templates or a non-component helper of its file
     (`RAHTI_PROP_NOT_READ`), and a `pp.props.name` the component's root can
     never be given (`RAHTI_PROP_NEVER_GIVEN`), and a tag that leaves out a
     prop the component's `Props` type requires (`RAHTI_PROP_MISSING`). A
     client `{…}` a component writes on
     its own root is a compile error (root attributes are evaluated in the
-    caller's scope; handlers excepted). A script-less component whose own
+    caller's scope; handlers and `pp-ref` excepted). A script-less component whose own
     markup binds a client value gets an empty `<script></script>` from
     `html!`, so that markup reads its own scope. A name client code reads
     comes from the block's own script, an enclosing `pp-for`, `pp`, a
@@ -172,11 +175,14 @@ preserve them, and documentation or scaffold changes must teach them.
 11. A page-owned `#[rpc]` sits beside its caller in that `page.rs`; a
     component-owned `#[rpc]` sits in the component file. Component RPC names
     are application-wide; the same page RPC name may exist on different page
-    URLs.
+    URLs. `html!` checks each `pp.rpc("name", { … })` against the `#[rpc]` of
+    that name in its own module, so the caller and the rpc share a file, and
+    refuses a call to an rpc another file declares (`RAHTI_RPC_OTHER_FILE`).
 12. RPC parameters are owned, deserializable types (`String`, not `&str`).
     RPC return values must serialize. Failures go through `rahti::Result<T>`.
 13. PulsePoint's runtime-managed DOM attributes (`data-pp-*`, `pp-owner`,
-    `pp-ref-owner`, `pp-event-owner`, the root-layout markers) are never written by hand —
+    `pp-ref-owner`, `pp-event-owner`, `pp-props-owner`, the root-layout
+    markers) are never written by hand —
     not in applications, not in scaffold templates, not in documentation
     examples.
 14. PulsePoint is a shipped binary asset. Its canonical copy in this
@@ -195,8 +201,9 @@ preserve them, and documentation or scaffold changes must teach them.
     complete document. `src/app/layout.rs` is a root without saying so, and
     so is the outermost layout of each route group when no
     `src/app/layout.rs` exists. Every root layout places the page with
-    `<slot />`; the build refuses one that has none. Rahti derives that layout's identity from its path and
-    puts it in three places: the `<template>` injected around its `<slot />`,
+    `@{children}`; the build refuses one that has none. Rahti derives that
+    layout's identity from its path and puts it in three places: the
+    `<template>` injected around its `@{children}`,
     the `X-PP-Root-Layout` header, and a `pp-root-layout` meta tag.
 16. A `loading.rs` is not a layer and inherits nothing. It takes no
     arguments, is rendered once at startup, and ships in every document; the

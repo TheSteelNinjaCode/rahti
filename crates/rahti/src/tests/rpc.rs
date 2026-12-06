@@ -96,9 +96,39 @@ async fn argument_contract_errors_are_structured_and_do_not_echo_input() {
         assert_eq!(body["code"], code);
         assert_eq!(body["rpc"], "update");
         assert_eq!(body["argument"], argument);
-        assert_eq!(body["expectedRustType"], "u32");
+        assert_eq!(body["expectedType"], "number");
+        assert!(!body["error"].as_str().unwrap().contains("::"), "{body}");
         assert_eq!(body["receivedType"], received);
     }
+}
+
+/// The expected type is told in JSON's words, never as a compiler path.
+#[test]
+fn an_expected_type_is_named_without_rust_paths() {
+    for (rust, expected) in [
+        (std::any::type_name::<String>(), "string"),
+        (std::any::type_name::<&str>(), "string"),
+        (std::any::type_name::<u32>(), "number"),
+        (std::any::type_name::<f64>(), "number"),
+        (std::any::type_name::<bool>(), "boolean"),
+        (std::any::type_name::<Vec<String>>(), "array"),
+        (
+            std::any::type_name::<std::collections::HashMap<String, u8>>(),
+            "object",
+        ),
+        (std::any::type_name::<Option<String>>(), "string or null"),
+        (std::any::type_name::<Box<u8>>(), "number"),
+        (std::any::type_name::<serde_json::Value>(), "any JSON value"),
+        ("my_app::app::orders::Row", "Row"),
+        ("core::option::Option<my_app::Row>", "Row or null"),
+    ] {
+        assert_eq!(expected_type(rust), expected, "{rust}");
+    }
+    assert_eq!(with_article("string"), "a string");
+    assert_eq!(with_article("array"), "an array");
+    assert_eq!(with_article("number or null"), "a number or null");
+    assert_eq!(with_article("Row"), "a `Row`");
+    assert_eq!(with_article("Row or null"), "`Row` or null");
 }
 
 #[tokio::test]

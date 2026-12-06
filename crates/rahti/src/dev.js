@@ -133,6 +133,26 @@
   // no errors because nothing ran, and only this tells the two cases apart.
   enqueue({ level: "load", message: "page loaded" });
 
+  // A client navigation opens a route too, without a page load: record each
+  // new path the history moves to, whether the runtime pushed it or Back and
+  // Forward returned to it. A state change that keeps the path — scroll
+  // positions, a query the page rewrites — is not a new route.
+  let shownPath = location.pathname;
+  const navigated = () => {
+    if (location.pathname === shownPath) return;
+    shownPath = location.pathname;
+    enqueue({ level: "load", message: "page navigated" });
+  };
+  for (const method of ["pushState", "replaceState"]) {
+    const original = history[method].bind(history);
+    history[method] = (...args) => {
+      const result = original(...args);
+      navigated();
+      return result;
+    };
+  }
+  addEventListener("popstate", navigated);
+
   // A simulated native bridge, so a package's screens are built and checked
   // in a browser at the package's size instead of on an emulator.
   //

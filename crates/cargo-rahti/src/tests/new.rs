@@ -272,11 +272,32 @@ fn a_tailwind_project_carries_the_helper_and_the_directives() {
     );
 }
 
+/// The compiler a Tailwind project downloads on its first build is verified
+/// against a pinned hash for every platform Tailwind publishes, not run on
+/// trust with its hash printed afterwards.
+#[test]
+fn a_tailwind_project_pins_the_compiler_it_downloads() {
+    let tree = Tree::new("tw-pinned");
+    scaffold(&tree, true);
+    let config: serde_json::Value =
+        serde_json::from_str(&tree.read("rahti.config.json")).expect("valid JSON");
+    let css = &config["css"];
+    assert_eq!(css["version"], t::TAILWIND_VERSION);
+    for (platform, hash) in t::TAILWIND_SHA256 {
+        assert_eq!(css["sha256"][platform], hash, "{platform}");
+        assert_eq!(hash.len(), 64);
+    }
+
+    let plain = Tree::new("plain-unpinned");
+    scaffold(&plain, false);
+    assert!(!plain.read("rahti.config.json").contains("sha256"));
+}
+
 /// The layout's single parent element is `<html>`, which is no place for a
 /// `pp-component`: the client runtime would treat the whole document as a
 /// component and re-render it, taking `<head>` and `<body>` with it — a blank
 /// page from a freshly scaffolded project. `html!` handles that itself by
-/// naming the `<template>` it injects around the slot, so the scaffolded file
+/// naming the `<template>` it injects around `@{children}`, so the scaffolded file
 /// writes neither.
 #[test]
 fn the_layout_leaves_the_component_marker_to_the_macro() {
@@ -295,8 +316,8 @@ fn the_layout_leaves_the_component_marker_to_the_macro() {
         "the marker is injected, not written:\n{layout}"
     );
     assert!(
-        markup.contains("<slot />"),
-        "the slot is where it goes:\n{layout}"
+        markup.contains("@{children}"),
+        "`@{{children}}` is where it goes:\n{layout}"
     );
 }
 
@@ -325,6 +346,8 @@ fn the_engines_differ_only_where_they_must() {
     let differ = [
         "src/app/globals.css",
         "src/app/page.rs",
+        "src/app/error.rs",
+        "src/app/not-found.rs",
         "public/js/main.js",
     ];
     for path in a.keys().filter(|p| b.contains_key(*p)) {
@@ -798,10 +821,9 @@ fn every_project_starts_with_a_test_suite() {
     assert!(collector.contains("mod rpc;"), "{collector}");
 
     let support = tree.read("src/tests/support.rs");
-    assert!(support.contains("oneshot"), "{support}");
     assert!(
-        support.contains("x-pp-function"),
-        "the browser's rpc flow: {support}"
+        support.contains("rahti::testing::Client"),
+        "a browser that keeps cookies and the CSRF token: {support}"
     );
     assert!(
         support.contains("rahti::auth::configure"),
@@ -1101,4 +1123,79 @@ fn a2a_and_mcp_are_independent_scaffold_choices() {
     let disabled = Tree::new("a2a-disabled");
     scaffold(&disabled, false);
     assert!(!disabled.read(".env").contains("RAHTI_A2A_TOKEN="));
+}
+
+/// Every Rust file the scaffold writes is already what `cargo fmt` would
+/// write, so the first `cargo fmt --check` in a new project passes and the
+/// first `cargo fmt` changes nothing the author did not touch.
+#[test]
+fn every_scaffolded_rust_file_is_rustfmt_clean() {
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+
+    if Command::new("rustfmt").arg("--version").output().is_err() {
+        return;
+    }
+    let mut unformatted = Vec::new();
+    for (tailwind, db, ws, mcp, a2a) in [
+        (false, None, false, false, false),
+        (true, Some(Backend::Sqlite), true, true, true),
+        (false, Some(Backend::Postgres), false, false, false),
+    ] {
+        for (path, contents) in project_files("demo", tailwind, db, ws, mcp, a2a, None) {
+            if !path.ends_with(".rs") {
+                continue;
+            }
+            let mut child = Command::new("rustfmt")
+                .args(["--edition", "2024", "--emit", "stdout"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("rustfmt starts");
+            child
+                .stdin
+                .take()
+                .expect("rustfmt's stdin")
+                .write_all(&contents)
+                .expect("the file reaches rustfmt");
+            let output = child.wait_with_output().expect("rustfmt finishes");
+            assert!(
+                output.status.success(),
+                "{path} does not parse: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let formatted = String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n");
+            let written = String::from_utf8_lossy(&contents).replace("\r\n", "\n");
+            if formatted != written {
+                unformatted.push(format!(
+                    "{path} (tailwind={tailwind}, db={db:?}, ws={ws}, mcp={mcp}, a2a={a2a})\n{}",
+                    first_difference(&written, &formatted)
+                ));
+            }
+        }
+    }
+    assert!(
+        unformatted.is_empty(),
+        "rustfmt would change:\n{}",
+        unformatted.join("\n")
+    );
+}
+
+/// The first line on which two texts part, with the two after it, so a
+/// failure points at the change rather than printing both files.
+fn first_difference(written: &str, formatted: &str) -> String {
+    let written: Vec<&str> = written.lines().collect();
+    let formatted: Vec<&str> = formatted.lines().collect();
+    let at = written
+        .iter()
+        .zip(&formatted)
+        .position(|(a, b)| a != b)
+        .unwrap_or(written.len().min(formatted.len()));
+    format!(
+        "  line {}:\n  written:   {:?}\n  formatted: {:?}",
+        at + 1,
+        &written[at.min(written.len())..(at + 3).min(written.len())],
+        &formatted[at.min(formatted.len())..(at + 3).min(formatted.len())],
+    )
 }

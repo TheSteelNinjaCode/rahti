@@ -38,7 +38,7 @@ fn parse_ok(src: &str) -> Parsed {
 /// The ops of a block, joined the way `emit` would write them.
 ///
 /// Interpolation has no value until runtime, so it is shown as it was
-/// written: `@{expr}` for Rust and `<slot/>` for the children binding.
+/// written: `@{expr}` for Rust and `@{children}` for the children binding.
 fn show(ops: &[Op]) -> String {
     let mut out = String::new();
     for op in ops {
@@ -68,7 +68,9 @@ fn show(ops: &[Op]) -> String {
                 let values: Vec<String> = values.iter().map(|v| format!("@{{{v}}}")).collect();
                 out.push_str(&format!(" pp-data=\"[{}]\"", values.join(",")));
             }
-            Op::Slot | Op::DeferredSlot => out.push_str("<slot/>"),
+            Op::Children | Op::DeferredChildren | Op::DocumentChildren(_) => {
+                out.push_str("@{children}");
+            }
             Op::DollarGuard => out.push_str("@dollar"),
             Op::Component(call) => {
                 out.push('<');
@@ -607,7 +609,7 @@ fn a_binding_after_a_dollar_sign_is_guarded() {
     }
 }
 
-/// What only rendering can tell is guarded too: a value, a slot or a
+/// What only rendering can tell is guarded too: a value, the children or a
 /// component may end in the sign.
 #[test]
 fn a_binding_after_a_rendered_value_is_guarded() {
@@ -616,8 +618,8 @@ fn a_binding_after_a_rendered_value_is_guarded() {
         "<p>@{symbol}@dollar{price}</p>"
     );
     assert_eq!(
-        render("<p><slot />{price}</p>"),
-        "<p><slot/>@dollar{price}</p>"
+        render("<p>@{children}{price}</p>"),
+        "<p>@{children}@dollar{price}</p>"
     );
     assert_eq!(
         render("<p><Tag />{price}</p>"),
@@ -948,31 +950,47 @@ fn scripted_children_in_one_parent_are_accepted() {
     );
 }
 
-// -------------------------------------------------------------------- slot
+// ---------------------------------------------------------------- children
 
 #[test]
-fn slot_becomes_the_children_binding() {
-    let parsed = parse_ok(r#"<main><slot /></main>"#);
-    assert!(parsed.ops.iter().any(|op| matches!(op, Op::Slot)));
-    assert_eq!(show(&parsed.ops), "<main><slot/></main>");
+fn children_are_placed_where_they_are_interpolated() {
+    let parsed = parse_ok(r#"<main>@{children}</main>"#);
+    assert!(parsed.ops.iter().any(|op| matches!(op, Op::Children)));
+    assert_eq!(parsed.children_at, Some(1));
+    assert_eq!(show(&parsed.ops), "<main>@{children}</main>");
 }
 
+/// Any other value is just a value, even one built from the children.
 #[test]
-fn paired_slot_is_accepted() {
+fn only_the_bare_name_places_children() {
+    let parsed = parse_ok(r#"<main>@{children.clone()}</main>"#);
+    assert!(!parsed.ops.iter().any(|op| matches!(op, Op::Children)));
+    assert_eq!(parsed.children_at, None);
+}
+
+/// `<slot />` is the habit of other template languages; the refusal names
+/// the form to write.
+#[test]
+fn a_bare_slot_element_is_refused_with_the_children_form() {
+    for src in [
+        r#"<main><slot /></main>"#,
+        r#"<main><slot></slot></main>"#,
+        r#"<main><slot>"x"</slot></main>"#,
+    ] {
+        let msg = error(src);
+        assert!(msg.contains("RAHTI_SLOT"), "{msg}");
+        assert!(msg.contains("@{children}"), "{msg}");
+    }
+}
+
+/// HTML's own `<slot name="…">`, inside a shadow root's template, is an
+/// ordinary element.
+#[test]
+fn a_named_slot_element_is_html() {
     assert_eq!(
-        render(r#"<main><slot></slot></main>"#),
-        "<main><slot/></main>"
+        render(r#"<div><slot name="a"></slot></div>"#),
+        r#"<div><slot name="a"></slot></div>"#
     );
-}
-
-#[test]
-fn slot_takes_no_children() {
-    assert!(error(r#"<main><slot>"x"</slot></main>"#).contains("takes no children"));
-}
-
-#[test]
-fn slot_takes_no_attributes() {
-    assert!(error(r#"<main><slot name="a" /></main>"#).contains("takes no attributes"));
 }
 
 // -------------------------------------------------------------- components
@@ -1334,8 +1352,8 @@ fn interpolation_outside_the_root_is_rejected() {
 }
 
 #[test]
-fn a_slot_outside_the_root_is_rejected() {
-    assert!(error(r#"<slot /><p>"a"</p>"#).contains("`<slot />`"));
+fn children_outside_the_root_are_rejected() {
+    assert!(error(r#"@{children}<p>"a"</p>"#).contains("`@{children}`"));
 }
 
 #[test]
@@ -1890,9 +1908,18 @@ fn a_jsx_name_on_a_component_tag_is_refused() {
         assert!(msg.contains(write), "{src}: {msg}");
     }
     // A camelCase callback is named with the kebab-case prop to write.
+    // The headline names it too: the form that works.
     let msg = error(r#"<div><Card onRowPick={pick} /></div>"#);
-    assert!(msg.contains("`on-row-pick={…}`"), "{msg}");
+    assert!(msg.contains("write `on-row-pick={…}`"), "{msg}");
     assert!(msg.contains("pp.props.onRowPick"), "{msg}");
+    assert!(!msg.contains("write `onrowpick`"), "{msg}");
+    let msg = error(r#"<div><Card onMove={go} /></div>"#);
+    assert!(msg.contains("write `on-move={…}`"), "{msg}");
+    // A DOM event's camelCase name is its native handler, with the callback
+    // form beside it.
+    let msg = error(r#"<div><Card onClick={go} /></div>"#);
+    assert!(msg.contains("write `onclick`"), "{msg}");
+    assert!(msg.contains("`on-click={…}`"), "{msg}");
     // The names a component tag is written with every day.
     parse_ok(
         r#"<div><Card class="wide" title="x" onclick={save()} on-pick={pick} online-now={on} wide /></div>"#,

@@ -10,17 +10,18 @@
 //! ```text
 //! pp.props.open                 // reads `open`
 //! pp.props?.current ?? ""       // reads `current`
-//! const { name } = pp.props;    // reads the whole object: any prop
+//! const { name } = pp.props;    // reads `name`
+//! const { ...rest } = pp.props; // reads the whole object: any prop
 //! ```
 
 use std::collections::HashSet;
 use std::ops::Range;
 
 use oxc_allocator::Allocator;
-use oxc_ast::ast::{Expression, StaticMemberExpression};
+use oxc_ast::ast::{BindingPattern, Expression, StaticMemberExpression, VariableDeclarator};
 use oxc_ast_visit::{Visit, walk};
 use oxc_parser::Parser;
-use oxc_span::{SourceType, Span};
+use oxc_span::{GetSpan, SourceType, Span};
 
 use crate::Code;
 
@@ -80,18 +81,52 @@ struct Reader {
     found: PropReads,
 }
 
+impl Reader {
+    fn at(&self, position: u32) -> usize {
+        (position as usize)
+            .saturating_sub(self.offset)
+            .min(self.limit)
+    }
+}
+
 impl<'a> Visit<'a> for Reader {
+    /// `const { open, label: text = "" } = pp.props` reads `open` and
+    /// `label`. A rest element or a computed key may read any prop, and is
+    /// left to [`Self::visit_static_member_expression`] to call whole.
+    fn visit_variable_declarator(&mut self, declarator: &VariableDeclarator<'a>) {
+        if let (BindingPattern::ObjectPattern(pattern), Some(init)) =
+            (&declarator.id, &declarator.init)
+            && let Some(props) = is_pp_props(init)
+            && pattern.rest.is_none()
+        {
+            let names: Option<Vec<_>> = pattern
+                .properties
+                .iter()
+                .map(|property| {
+                    let name = (!property.key.is_computed())
+                        .then(|| property.key.static_name())
+                        .flatten()?;
+                    let span = GetSpan::span(&property.key);
+                    Some((
+                        name.display().to_string(),
+                        self.at(span.start)..self.at(span.end),
+                    ))
+                })
+                .collect();
+            if let Some(names) = names {
+                self.read_through.insert(props);
+                self.found.names.extend(names);
+            }
+        }
+        walk::walk_variable_declarator(self, declarator);
+    }
+
     fn visit_static_member_expression(&mut self, member: &StaticMemberExpression<'a>) {
         if let Some(props) = is_pp_props(&member.object) {
-            let at = |position: u32| {
-                (position as usize)
-                    .saturating_sub(self.offset)
-                    .min(self.limit)
-            };
             self.read_through.insert(props);
             self.found.names.push((
                 member.property.name.to_string(),
-                at(member.property.span.start)..at(member.property.span.end),
+                self.at(member.property.span.start)..self.at(member.property.span.end),
             ));
         } else if member.property.name == "props"
             && matches!(&member.object, Expression::Identifier(id) if id.name == "pp")

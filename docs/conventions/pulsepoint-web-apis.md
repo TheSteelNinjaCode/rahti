@@ -138,14 +138,49 @@ pp.effect(() => {
 }, [running]);
 ```
 
-A worker takes data from the server and hands its answer back to state:
+## Workers
+
+A worker's script URL is a Trusted Types sink: under Rahti's default CSP,
+`new Worker("/js/parse-worker.js")` throws `This document requires
+'TrustedScriptURL' assignment`. The application owns a small policy that
+admits only its own worker scripts, published once from a module the root
+layout loads before `/js/main.js`:
+
+```javascript
+// public/js/workers.js — <script type="module" src=@{rahti::asset("/js/workers.js")}></script>
+const policy = globalThis.trustedTypes?.createPolicy("workers", {
+    createScriptURL(url) {
+        const parsed = new URL(url, location.origin);
+        if (parsed.origin !== location.origin || !parsed.pathname.startsWith("/js/workers/")) {
+            throw new TypeError(`not a worker script: ${url}`);
+        }
+        return parsed.href;
+    },
+});
+/** @param {string} url */
+globalThis.workerUrl = (url) => policy ? policy.createScriptURL(url) : url;
+```
+
+```typescript
+// public/js/workers.d.ts
+interface Window {
+    workerUrl(url: string): string | TrustedScriptURL;
+}
+```
+
+Name the policy in the CSP's `trusted-types` directive — `trusted-types
+pulsepoint workers` — through `rahti::security::configure` (see
+`security-middleware.md`); every other directive stays as it is. A browser
+without Trusted Types takes the plain string.
+
+A worker then takes data from the server and hands its answer back to state:
 
 ```javascript
 const worker = pp.ref(null);
 const [result, setResult] = pp.state(null);
 
 pp.effect(() => {
-    const w = new Worker("/js/parse-worker.js", { type: "module" });
+    const w = new Worker(window.workerUrl("/js/workers/parse.js"), { type: "module" });
     w.onmessage = (event) => setResult(event.data);
     worker.current = w;
     return () => w.terminate();
@@ -326,7 +361,8 @@ the ownership contract where a person would notice it breaking:
   `await`. Load a library with `import()` inside an effect, or with its own
   `<script type="module">` in a root layout.
 - Worker scripts, `.wasm` modules, shaders, and model files go in `public/`,
-  which serves them at the URL root.
+  which serves them at the URL root. A worker is constructed from a
+  `TrustedScriptURL` (see "Workers").
 - Rahti's default CSP admits this: `worker-src 'self' blob:`, `script-src
   'self'` (an application that compiles WebAssembly adds `'wasm-unsafe-eval'`), and
   `connect-src` with `https:` and `blob:`. A worker script, a library loaded

@@ -232,7 +232,7 @@ fn concat_leaves_its_pieces_alone() {
     assert_eq!(Html::concat(parts).as_str(), "a &amp; b<b>c</b>");
 }
 
-/// This is what makes `<slot />` and nested components compose: an `Html`
+/// This is what makes `@{children}` and nested components compose: an `Html`
 /// has been escaped already, so escaping it again would show its own tags.
 #[test]
 fn html_passes_through_unescaped() {
@@ -451,6 +451,59 @@ fn deferred_children_tell_a_reference_between_scripts_from_one_inside() {
         deferred("<script>'<script>'</script>&#123;<style>&#123;</style>"),
         "<script>'<script>'</script>&amp;#123;<style>&#123;</style>"
     );
+}
+
+fn document_children(markup: &str) -> String {
+    let mut out = String::new();
+    render_document_children(&Html::from_raw(markup.into()), "layout_x", &mut out);
+    out
+}
+
+/// Children with no client code are served live, inside the layout-invisible
+/// element the runtime would have made of the template, so the page shows
+/// without JavaScript. A `<style>` body's braces are CSS.
+#[test]
+fn static_document_children_are_served_live() {
+    for markup in [
+        "<main pp-component=\"page_x\"><h1>Docs</h1><p>a &amp; b &lt;c&gt;</p></main>",
+        "<main><style>p{color:red}</style><p>styled</p></main>",
+        "<ul><!--pp:list_x--><li>a</li><!--/pp--></ul>",
+        "",
+    ] {
+        assert_eq!(
+            document_children(markup),
+            format!(
+                "<pp-fragment style=\"display:contents\" pp-component=\"layout_x\">{markup}</pp-fragment>"
+            ),
+            "{markup}"
+        );
+    }
+}
+
+/// Anything the runtime evaluates or mounts keeps the deferred template, and
+/// is raised one layer inside it as before: a binding, a script, a loop or
+/// owned children, and a brace reference in either layer — the runtime reads
+/// live markup back as a bare brace.
+#[test]
+fn document_children_with_client_code_stay_deferred() {
+    for markup in [
+        "<p>{count}</p>",
+        "<button onclick=\"{save()}\">s</button>",
+        "<main><script pp-script=\"s1\"></script></main>",
+        "<ul><template pp-for=\"r in rows\"><li>x</li></template></ul>",
+        "<div><TEMPLATE pp-owner=\"page_x\">x</TEMPLATE></div>",
+        "<p>&#123;data&#125;</p>",
+        "<p>&amp;#123;authored&amp;#125;</p>",
+        "<p>&LBrace;</p>",
+        "<p>&amp;#x7B;</p>",
+    ] {
+        let mut deferred_form = String::from("<template pp-component=\"layout_x\">");
+        deferred_form.push_str(&deferred(markup));
+        deferred_form.push_str("</template>");
+        assert_eq!(document_children(markup), deferred_form, "{markup}");
+    }
+    // A closing brace on its own opens nothing.
+    assert!(document_children("<p>a } b</p>").starts_with("<pp-fragment"));
 }
 
 /// Integers write their own digits, the sign and both ends of the range

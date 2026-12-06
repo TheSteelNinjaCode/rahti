@@ -154,7 +154,7 @@ pub fn scan(app_dir: &Path) -> Scan {
                 &file,
                 "layout",
                 "pub fn layout(children: Html) -> Html",
-                "put `<slot />` where the page should render",
+                "put `@{children}` where the page should render",
             ),
             Kind::Error => check_exports(
                 &file,
@@ -186,7 +186,7 @@ pub fn scan(app_dir: &Path) -> Scan {
         // whether or not it says so.
         let root = kind == Kind::Layout && (dirs.is_empty() || declares_root(&file));
         if root {
-            check_root_slot(&file);
+            check_root_children(&file);
         }
 
         entries.push(Entry {
@@ -209,12 +209,12 @@ pub fn scan(app_dir: &Path) -> Scan {
     }
 
     // A group's outermost layout owns a document without saying so when
-    // there is no `app/layout.rs` above it, and needs its `<slot />` as much.
+    // there is no `app/layout.rs` above it, and needs its `@{children}` as much.
     for page in entries.iter().filter(|entry| entry.kind == Kind::Page) {
         if let Some(layout) = root_layout(page, &entries)
             && !layout.root
         {
-            check_root_slot(&layout.file);
+            check_root_children(&layout.file);
         }
     }
 
@@ -719,34 +719,37 @@ pub fn check_static_paths(entries: &[Entry], localized: bool) {
     }
 }
 
-/// A root layout renders its children through `<slot />`, and nothing else.
+/// A root layout places its children with `@{children}`.
 ///
-/// `@{children}` compiles and serves the same markup — but the document's
-/// reactive boundary, the `<template pp-component="…">` the macro injects, is
-/// anchored on `<slot />`. With no slot nothing is injected, the document has
-/// no region for client navigation to swap, and nothing about the served page
-/// looks wrong. The macro cannot catch this — it never sees the function
-/// signature — so the build does, here, where a layout is known to be a root.
+/// The document's reactive boundary, the `pp-component` element the macro
+/// writes around the children, is anchored on `@{children}`. A layout that renders its
+/// children some other way — `@{Html::concat([children])}`, a helper — still
+/// serves the page, but nothing is injected: the document has no region for
+/// client navigation to swap, and nothing about the served page looks wrong.
+/// The macro cannot catch this — it never sees the function signature — so
+/// the build does, here, where a layout is known to be a root.
 ///
 /// Held to files that render markup at all: a pass-through layout
 /// (`{ children }`) has no `html!` block, so there is nothing to anchor and
 /// nothing to check. Text-scanned with comment lines left out, like
-/// [`declared_component`]: a doc comment naming `<slot />` is prose.
-fn check_root_slot(file: &str) {
+/// [`declared_component`]: a doc comment naming `@{children}` is prose.
+fn check_root_children(file: &str) {
     let src = fs::read_to_string(file).unwrap_or_default();
     let code_contains = |needle: &str| {
         src.lines()
             .filter(|line| !line.trim_start().starts_with("//"))
-            .any(|line| line.contains(needle))
+            .any(|line| {
+                let line: String = line.split_whitespace().collect();
+                line.contains(needle)
+            })
     };
-    if code_contains("html!") && !code_contains("<slot") {
+    if code_contains("html!") && !code_contains("@{children}") {
         panic!(
-            "rahti: {file} is a root layout with no `<slot />`.\n  \
-             The `<template pp-component=\"…\">` that owns the document's reactive \
-             region is injected around `<slot />`; interpolating `@{{children}}` \
-             instead renders the page but ships no boundary, and client \
-             navigation breaks silently.\n  \
-             Put `<slot />` where the page should render."
+            "rahti: {file} is a root layout with no `@{{children}}`.\n  \
+             The `pp-component` boundary that owns the document's reactive \
+             region is written around `@{{children}}`; children rendered any \
+             other way ship no boundary, and client navigation breaks silently.\n  \
+             Put `@{{children}}` where the page should render."
         );
     }
 }

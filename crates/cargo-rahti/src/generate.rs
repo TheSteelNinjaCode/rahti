@@ -32,7 +32,25 @@ use rahti::job;
 use rahti::jobs::JobError;
 "#;
 
+/// What `generate` can write, printed by `--help` and by a call it cannot read.
+pub(crate) const USAGE: &str = "\
+cargo rahti generate <what>
+
+    job <name> [--params name:Type,...]
+                       Add a #[job] to src/jobs.rs.
+    job-store          Keep jobs and schedule marks in the application's database.
+    session-store      Record each session as a row, so sessions can be revoked.
+    native-routes      Start a route tree, with its own root layout, for each
+                       native package (src/app/android/, src/app/desktop/).
+
+    -h, --help         Print this message.
+";
+
 pub fn run(args: &[&str]) -> Result<(), String> {
+    if matches!(args, [] | ["help" | "--help" | "-h", ..]) {
+        print!("{USAGE}");
+        return Ok(());
+    }
     let root = std::env::current_dir().map_err(|error| error.to_string())?;
     if !root.join("rahti.config.json").is_file() {
         return Err("this is not a Rahti project: rahti.config.json is missing".to_string());
@@ -42,13 +60,10 @@ pub fn run(args: &[&str]) -> Result<(), String> {
         ["job-store"] => job_store(&root),
         ["session-store"] => session_store(&root),
         ["native-routes"] => native_routes(&root),
-        _ => Err(
-            "usage: cargo rahti generate job <name> [--params name:Type,…]\n       \
-             cargo rahti generate job-store\n       \
-             cargo rahti generate session-store\n       \
-             cargo rahti generate native-routes"
-                .to_string(),
-        ),
+        _ => Err(format!(
+            "`cargo rahti generate {}` is not something generate writes.\n\n{USAGE}",
+            args.join(" ")
+        )),
     }
 }
 
@@ -617,7 +632,7 @@ pub fn layout(children: Html) -> Html {
 __HEAD__
             </head>
             <body>
-                <slot />
+                @{children}
             </body>
         </html>
     }

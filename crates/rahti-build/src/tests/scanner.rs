@@ -332,7 +332,7 @@ fn a_hand_written_name_is_what_gets_reported() {
     let tree = Tree::new("declared");
     tree.file(
         "layout.rs",
-        "pub fn layout(children: Html) -> Html { html! {r##\"<template pp-component=\"rahti_main\"><slot /></template>\"##} }",
+        "pub fn layout(children: Html) -> Html { html! {r##\"<template pp-component=\"rahti_main\">@{children}</template>\"##} }",
     )
     .page("page.rs");
 
@@ -350,8 +350,8 @@ fn a_name_in_a_comment_is_not_a_declaration() {
     let tree = Tree::new("commented");
     tree.file(
         "layout.rs",
-        "/// Rahti injects `<template pp-component=\"…\">` around the slot.\n\
-         pub fn layout(children: Html) -> Html { html! {r##\"<html><body><slot /></body></html>\"##} }",
+        "/// Rahti injects `<template pp-component=\"…\">` around `@{children}`.\n\
+         pub fn layout(children: Html) -> Html { html! {r##\"<html><body>@{children}</body></html>\"##} }",
     )
     .page("page.rs");
 
@@ -415,11 +415,11 @@ fn two_files_cannot_render_one_name() {
     let tree = Tree::new("dupname");
     tree.file(
         "a/layout.rs",
-        "pub fn layout(children: Html) -> Html { html! {r##\"<div pp-component=\"same\"><slot /></div>\"##} }",
+        "pub fn layout(children: Html) -> Html { html! {r##\"<div pp-component=\"same\">@{children}</div>\"##} }",
     )
     .file(
         "b/layout.rs",
-        "pub fn layout(children: Html) -> Html { html! {r##\"<div pp-component=\"same\"><slot /></div>\"##} }",
+        "pub fn layout(children: Html) -> Html { html! {r##\"<div pp-component=\"same\">@{children}</div>\"##} }",
     )
     .page("a/page.rs")
     .page("b/page.rs");
@@ -684,47 +684,47 @@ fn top_level_group_layouts_are_roots_of_their_own() {
     );
 }
 
-/// `@{children}` in a root layout serves the same markup as `<slot />` but
-/// anchors no `<template pp-component>`, so the document ships without its
-/// reactive boundary and nothing looks wrong. Only the build knows the
-/// layout is a root, so only the build can refuse it.
+/// A root layout that renders its children some other way than
+/// `@{children}` anchors no `<template pp-component>`, so the document ships
+/// without its reactive boundary and nothing looks wrong. Only the build
+/// knows the layout is a root, so only the build can refuse it.
 #[test]
-#[should_panic(expected = "root layout with no `<slot />`")]
-fn a_root_layout_interpolating_children_is_refused() {
-    let tree = Tree::new("root-noslot");
+#[should_panic(expected = "root layout with no `@{children}`")]
+fn a_root_layout_without_children_is_refused() {
+    let tree = Tree::new("root-nochildren");
     tree.page("page.rs").file(
         "layout.rs",
         "pub fn layout(children: Html) -> Html {\n\
-         \x20   html! {r##\"<html><body>@{children}</body></html>\"##}\n\
+         \x20   html! {r##\"<html><body>@{Html::concat([children])}</body></html>\"##}\n\
          }\n",
     );
     scan(tree.path());
 }
 
 #[test]
-fn a_root_layout_with_a_slot_is_kept() {
-    let tree = Tree::new("root-slot");
+fn a_root_layout_placing_its_children_is_kept() {
+    let tree = Tree::new("root-children");
     tree.page("page.rs").file(
         "layout.rs",
         "pub fn layout(children: Html) -> Html {\n\
-         \x20   html! {r##\"<html><body><slot /></body></html>\"##}\n\
+         \x20   html! {r##\"<html><body>@{children}</body></html>\"##}\n\
          }\n",
     );
 
     assert!(walk_tree(&tree).entry("layout.rs").root);
 }
 
-/// A `<slot />` named in a comment is prose, not markup — it satisfies
+/// A `@{children}` named in a comment is prose, not markup — it satisfies
 /// nothing.
 #[test]
-#[should_panic(expected = "root layout with no `<slot />`")]
-fn a_slot_in_a_comment_does_not_count() {
-    let tree = Tree::new("root-comment-slot");
+#[should_panic(expected = "root layout with no `@{children}`")]
+fn children_in_a_comment_do_not_count() {
+    let tree = Tree::new("root-comment-children");
     tree.page("page.rs").file(
         "layout.rs",
-        "// The page renders at `<slot />` below.\n\
+        "// The page renders at `@{children}` below.\n\
          pub fn layout(children: Html) -> Html {\n\
-         \x20   html! {r##\"<html><body>@{children}</body></html>\"##}\n\
+         \x20   html! {r##\"<html><body>@{Html::concat([children])}</body></html>\"##}\n\
          }\n",
     );
     scan(tree.path());

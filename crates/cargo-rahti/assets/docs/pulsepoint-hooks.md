@@ -148,6 +148,64 @@ html! {
   a burst, not a sustained rate — so treat it as proof of a loop and look for
   the effect without a dependency list.
 
+## Measuring Before Paint
+
+`pp.layoutEffect` runs after the DOM is updated and refs are bound, before
+any `pp.effect` and before the browser paints. Use it to measure and correct
+a layout so the first frame is already right — a tooltip that flips when it
+would leave the viewport:
+
+```rust
+html! {
+    <div class="tip" pp-ref={tip} data-side={side}>
+        {text}
+        <script>r##"
+            /** @typedef {{ text: string }} Props */
+            const text = pp.props.text;
+            const tip = pp.ref(/** @type {HTMLElement | null} */ (null));
+            const [side, setSide] = pp.state("below");
+            pp.layoutEffect(() => {
+                const box = tip.current?.getBoundingClientRect();
+                if (box && box.bottom > window.innerHeight) setSide("above");
+            }, [text]);
+        "##</script>
+    </div>
+}
+```
+
+Setting state in a layout effect renders again before paint, so the reader
+never sees the flipped-from position. Keep it to measurement: work that can
+wait a frame — fetching, subscribing, logging — belongs in `pp.effect`.
+
+## Callbacks With a Stable Identity
+
+`pp.callback(fn, deps)` returns the same function until a dependency changes.
+Use it where identity is the point: a callback ref, a subscription a store
+compares, or a function passed as a dependency of another hook:
+
+```rust
+html! {
+    <section>
+        <input value={filter} oninput={setFilter(event.target.value)} />
+        <script>r##"
+            const [filter, setFilter] = pp.state("");
+            const matches = pp.callback(
+                /** @param {string} label */
+                (label) => label.toLowerCase().includes(filter.toLowerCase()),
+                [filter],
+            );
+            pp.effect(() => {
+                window.dispatchEvent(new CustomEvent("filter-changed", { detail: matches }));
+            }, [matches]);
+        "##</script>
+    </section>
+}
+```
+
+The effect runs when `filter` changes, not on every render. A function that a
+long-lived listener calls and that must read current state is `pp.event`
+instead (see "Stable Callbacks That Read Current State" above).
+
 ## Diagnostics a Hook Logs
 
 Each of these reaches `.rahti/dev.log`. The line names the component, and
@@ -209,6 +267,10 @@ html! {
     </div>
 }
 ```
+
+The `pp-ref` sits on the component's root, which is where a controller
+usually wants it: a component's own `pp-ref` on its root binds the
+component's ref.
 
 Two rules, and the second is not redundant:
 
@@ -352,6 +414,31 @@ expensive consumer that catches up one commit later. That commit follows in
 the same task, before the browser paints: the value lags, rendering does not
 become asynchronous.
 
+```rust
+html! {
+    <section>
+        <input value={query} oninput={setQuery(event.target.value)} />
+        <p hidden={query === shown}>"Updating…"</p>
+        <template pp-for="row in matches">
+            <article key={row.id}>{row.label}</article>
+        </template>
+        <script>r##"
+            const rows = @{Json(&rows)};
+            const [query, setQuery] = pp.state("");
+            const shown = pp.deferredValue(query);
+            const matches = pp.memo(
+                () => rows.filter((row) => row.label.includes(shown)),
+                [shown],
+            );
+        "##</script>
+    </section>
+}
+```
+
+The input renders the keystroke; the filter reads `shown`, which catches up
+on the following commit. It helps only when the consumer is expensive and
+memoized on the deferred value — otherwise both commits do the same work.
+
 `pp.optimistic(confirmed, reducer?)` shows a guess on top of `confirmed`. A
 guess is dropped when `confirmed` changes — the server answered, so its value
 never double-counts — and, when the guess was added inside a `pp.transition`
@@ -420,6 +507,10 @@ html! {
   call `reset()` to re-arm it.
 - A boundary also catches throws from its own render and effects, since its
   fallback markup lives in the same component.
+- A throw from a `{…}` binding counts as a render failure of the component
+  whose markup it is in: `{row.owner.name}` with `owner` null reaches the
+  nearest boundary instead of only logging. Uncaught, it logs and renders the
+  binding empty.
 - Effect bodies and effect cleanups take the same path as render failures.
 - The boundary holds the error until `reset()`. It absorbs at most five errors
   without a `reset()`, then logs and stops catching.

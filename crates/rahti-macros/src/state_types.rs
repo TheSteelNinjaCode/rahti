@@ -97,10 +97,12 @@ pub fn check_against(
     fields: Option<&BTreeSet<String>>,
 ) -> Result<Vec<SeedProbe>, Error> {
     let mut probes = Vec::new();
-    let script = sources
+    let script_source = sources
         .iter()
-        .find(|source| source.kind == ClientKind::Script && !source.foreign)
-        .map(|script| script.key.clone());
+        .find(|source| source.kind == ClientKind::Script && !source.foreign);
+    let script = script_source.map(|script| script.key.clone());
+    // The server values already said to be unchecked.
+    let mut unchecked = BTreeSet::new();
     for finding in analyze(sources, shapes) {
         if let Finding::ServerRead {
             source,
@@ -113,10 +115,37 @@ pub fn check_against(
             ..
         } = &finding
         {
-            let (Some(script), Some(fields)) = (&script, fields) else {
+            let Some(script) = &script else {
                 continue;
             };
             let locator = crate::rpc_calls::Locator::new(&sources[*source]);
+            if let Some(private) = script_source
+                .filter(|_| proc_macro::is_available())
+                .and_then(|source| shapes.private_struct(source.span.start().line, *index))
+                && unchecked.insert(*index)
+            {
+                let at = path.iter().find_map(|step| match step {
+                    Step::Field { span, .. } => Some(span),
+                    Step::Index => None,
+                });
+                let line = at
+                    .map(|span| locator.line_at(span.start))
+                    .unwrap_or_default();
+                let note = crate::authoring::private_server_value(root, private, &line);
+                let span = at.map_or_else(Span::call_site, |span| locator.span(span));
+                probes.push(SeedProbe {
+                    script: script.clone(),
+                    index: *index,
+                    tokens: quote_spanned! {span=> {
+                        #[deprecated(note = #note)]
+                        fn rahti_unchecked_server_value() {}
+                        rahti_unchecked_server_value();
+                    }},
+                });
+            }
+            let Some(fields) = fields else {
+                continue;
+            };
             probes.push(SeedProbe {
                 script: script.clone(),
                 index: *index,

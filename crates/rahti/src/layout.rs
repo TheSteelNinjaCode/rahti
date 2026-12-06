@@ -103,10 +103,11 @@ pub fn root_document(id: &'static str, html: Html) -> Response {
 /// Assemble a generated fallback document with its inherited metadata.
 pub fn root_document_metadata(id: &'static str, html: Html, metadata: Metadata) -> Response {
     let html = html.into_string();
-    let mut plan = Vec::with_capacity(4);
+    let mut plan = Vec::with_capacity(5);
     plan.extend(head_insertion(&html, id));
     super::metadata::insertions(&html, metadata, &mut plan);
     plan.extend(super::loading::insertion(&html));
+    plan.extend(super::dev::insertion(&html));
     let mut res = Html::from_raw(assemble(html, plan)).into_response();
     set_root_header(&mut res, id);
     res
@@ -157,14 +158,12 @@ async fn wrap(
     // document per piece.
     let mut plan = Vec::with_capacity(5);
 
-    // Every page passes through here, so this is the one place the dev
-    // client can be added without an app having to opt in. Nothing outside
-    // dev mode.
-    plan.extend(super::dev::insertion(&wrapped));
-
     // The root layout owns the document, so it is the one wrap that can carry
-    // the app-wide furniture: the identity the client navigates by, and the
-    // loading regions it reads at the start of a navigation.
+    // the app-wide furniture: the dev client (nothing outside dev mode), the
+    // identity the client navigates by, and the loading regions it reads at
+    // the start of a navigation. A nested layout's output is children of the
+    // root's deferred `<template>`: a script added there would never run, and
+    // would make a page with no client code of its own look like one.
     if let Some(id) = root {
         plan.extend(head_insertion(&wrapped, id));
         let metadata = parts
@@ -174,6 +173,8 @@ async fn wrap(
             .unwrap_or_default();
         super::metadata::insertions(&wrapped, metadata, &mut plan);
         plan.extend(super::loading::insertion(&wrapped));
+        // Last before `</body>`, after anything else placed there.
+        plan.extend(super::dev::insertion(&wrapped));
     }
     let body = assemble(wrapped, plan);
 
@@ -193,9 +194,17 @@ fn set_root_header(res: &mut Response, id: &str) {
     }
 }
 
+/// Lifts the hydration cloak when scripting is off. A root layout hides its
+/// `<body>` until the runtime has mounted it — `opacity: 0`, no pointer
+/// events, no selection, as inline style — and nothing would ever lift it
+/// in a browser that runs no script, so a page served live would still show
+/// nothing. An `!important` declaration outranks the inline one.
+const NO_SCRIPT_REVEAL: &str = "<noscript><style>body{opacity:1!important;\
+     pointer-events:auto!important;user-select:auto!important}</style></noscript>";
+
 /// The document's head furniture: its `<meta name="pp-root-layout">`
-/// identity, and a module preload for each import of the application entry
-/// it loads.
+/// identity, the [`NO_SCRIPT_REVEAL`] style, and a module preload for each
+/// import of the application entry it loads.
 ///
 /// A layout that already carries the meta wrote it by hand; leave it, so an
 /// author who wants to pin the identity themselves can.
@@ -208,10 +217,11 @@ fn head_insertion(html: &str, id: &str) -> Option<Insertion> {
         tags.push_str(&escape(id));
         tags.push_str("\" />");
     }
+    tags.push_str(NO_SCRIPT_REVEAL);
     if let Some(links) = super::preload::links_for(html) {
         tags.push_str(links);
     }
-    (!tags.is_empty()).then(|| head_placement(html, tags))
+    Some(head_placement(html, tags))
 }
 
 /// Where `tags` go at the top of the document's head.

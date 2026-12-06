@@ -44,7 +44,7 @@ use quote::quote;
 ///     <main class="prose">
 ///         <h1>@{title}</h1>
 ///         <p>"Seen "{views}" times — it's that simple."</p>
-///         <slot />
+///         @{children}
 ///     </main>
 /// }
 /// ```
@@ -68,16 +68,17 @@ use quote::quote;
 ///   own, `{"$"}{price}`, because the runtime keeps `${` as literal text.
 /// - `@{expr}` — Rust, rendered here. Any value implementing
 ///   `::rahti::Render`. Escaped in both text and attribute position; an
-///   `Html` value passes through raw.
-/// - `<slot />` — expands to the `children` binding in scope, which is what
-///   makes a `layout.rs` a layout.
+///   `Html` value passes through raw. `@{children}` places the `children:
+///   Html` argument — what sits between a component's tags, or the page a
+///   `layout.rs` wraps.
 /// - `<Card title="…">…</Card>` — a tag starting with a capital letter calls
 ///   the `#[component]` function of that name. Props are its parameters,
 ///   written as literals or `@{expr}`; the children between the tags become
 ///   its `children` argument, and a self-closing tag passes none.
 /// - `<>…</>` — a fragment: several sibling roots for one block, written
 ///   between a comment pair, `<!--pp:name-->…<!--/pp-->`, whose open marker
-///   carries the block's name. No wrapper element is rendered, so the
+///   carries the block's name when the block has client code, and is
+///   `<!--pp:-->` when it has none. No wrapper element is served, so the
 ///   siblings are direct children of their parent. Allowed as a block's root
 ///   and as the root of a component tag's children; inside an element,
 ///   siblings need no wrapper.
@@ -98,7 +99,7 @@ use quote::quote;
 /// with `pp-component="…"` naming the file it came from. A block whose single
 /// parent is `<html>` — a root layout — is named differently: the attribute
 /// would make the document itself a component, so a `<template>` carrying it
-/// is injected around `<slot />` instead. Writing a `pp-component` anywhere in
+/// is injected around `@{children}` instead. Writing a `pp-component` anywhere in
 /// the block turns both off and leaves the marker where the author put it.
 #[proc_macro]
 pub fn html(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
@@ -122,6 +123,7 @@ pub fn html(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
             if let Err(error) = names::check(&sources) {
                 return error.to_compile_error().into();
             }
+            locate_script_values(&mut parsed.ops);
             match state_types::check(&sources) {
                 Ok(probes) => ask_about_seeds(&mut parsed.ops, &probes),
                 Err(error) => return error.to_compile_error().into(),
@@ -175,7 +177,7 @@ pub fn shapes(_input: proc_macro::TokenStream) -> proc_macro::TokenStream {
 ///     html! {
 ///         <article class="user-card">
 ///             <h2>@{name}</h2>
-///             <slot />
+///             @{children}
 ///         </article>
 ///     }
 /// }
@@ -185,7 +187,7 @@ pub fn shapes(_input: proc_macro::TokenStream) -> proc_macro::TokenStream {
 /// parent element `html!` already requires. In markup it is called as a tag —
 /// `<UserCard name="Ada"><Badge text="Rust" /></UserCard>` — where the props
 /// are named attributes and whatever sits between the tags becomes the
-/// `children: Html` argument, rendered by `<slot />`. It is still an ordinary
+/// `children: Html` argument, placed with `@{children}`. It is still an ordinary
 /// function, which is the form expression contexts use:
 /// `@{Html::concat(users.iter().map(|u| UserCard(u, Html::empty())))}`.
 ///
@@ -372,7 +374,7 @@ pub fn job(
 }
 
 /// Write `pp-component="…"` into the root element's open tag — or, for a
-/// document, around its slot.
+/// document, around its `@{children}`.
 fn stamp(mut parsed: Parsed, file: &str) -> Vec<Op> {
     let file_id = component::identifier(file);
     // The scope children between component tags read is the block they were
@@ -387,13 +389,13 @@ fn stamp(mut parsed: Parsed, file: &str) -> Vec<Op> {
     // before any early return.
     stamp_component_children(&mut parsed.ops, file_id.as_deref(), owner_id.as_deref());
 
-    // A document's slot always lands in a deferred `<template pp-component>`
-    // — the one injected below or one the layout wrote itself — so its
-    // children are raised one encoding layer however the block is named.
+    // A document's children always land in a deferred `<template pp-component>`
+    // — the one injected below or one the layout wrote itself — so they
+    // are raised one encoding layer however the block is named.
     if parsed.renders_document {
         for op in &mut parsed.ops {
-            if matches!(op, Op::Slot) {
-                *op = Op::DeferredSlot;
+            if matches!(op, Op::Children) {
+                *op = Op::DeferredChildren;
             }
         }
     }
@@ -412,14 +414,41 @@ fn stamp(mut parsed: Parsed, file: &str) -> Vec<Op> {
     };
 
     if parsed.renders_document {
-        return wrap_slot(parsed.ops, parsed.slot_at, &id);
+        return wrap_children(parsed.ops, parsed.children_at, &id);
     }
 
     let Some(slot) = parsed.component_slot else {
         return parsed.ops;
     };
+    if !names_fragment(slot, parsed.has_client_code) || root_is_template(&parsed.ops, slot) {
+        return parsed.ops;
+    }
     write_name(&mut parsed.ops, slot, &id, parsed.root_owns_events);
     parsed.ops
+}
+
+/// Whether a block's name is written into its slot.
+///
+/// An element root is always named. A fragment root is named only when it
+/// carries client code: a fragment with none is grouping only and ships as
+/// `<!--pp:-->…<!--/pp-->`. That is what lets static siblings land where no
+/// wrapper element can live — `<option>`s in a `<select>`, `<col>`s in a
+/// `<colgroup>` — because the runtime refuses a *named* fragment there (it
+/// cannot mount a component without a wrapper) and logs a `[PP-ERROR]`,
+/// while an unnamed one renders its siblings as written.
+fn names_fragment((_, _, kind): (usize, usize, SlotKind), has_client_code: bool) -> bool {
+    kind == SlotKind::Element || has_client_code
+}
+
+/// Whether a block's root element is a `<template>` — a `pp-for` loop built
+/// in Rust and placed with `@{…}`. It is never named: the client runtime reads
+/// `<template pp-component>` as a deferred boundary and would unwrap the loop
+/// out of its template. Unnamed, the loop is part of whichever block places
+/// it, exactly as if it were written there inline.
+fn root_is_template(ops: &[Op], (index, offset, kind): (usize, usize, SlotKind)) -> bool {
+    kind == SlotKind::Element
+        && offset == "<template".len()
+        && matches!(ops.get(index), Some(Op::Static(markup)) if markup.starts_with("<template"))
 }
 
 /// Write a block's name where its slot says: as a `pp-component` attribute
@@ -452,26 +481,24 @@ fn write_name(
     }
 }
 
-/// Put the block's name on a `<template>` around `<slot />`.
+/// Put the block's name on a boundary around `@{children}`.
 ///
 /// The single parent element of a root layout is `<html>`, and stamping the
 /// document element would tell the client runtime that the whole document is
 /// a component to re-render — `<head>` and all. So a document is named where
-/// the reactive part of it actually starts: the children it wraps. The
-/// `<template>` renders nothing itself, which is what keeps the boundary out
-/// of the page's own layout.
+/// the reactive part of it actually starts: the children it wraps. Which
+/// element carries the name is decided when the page renders, by
+/// `rahti::render_document_children`: a layout-invisible element around
+/// children with no client code, a deferred `<template>` around any other.
+/// Neither takes part in the page's own layout.
 ///
-/// A document with no slot renders no children, so there is nothing to own
+/// A document with no `@{children}` renders no children, so there is nothing to own
 /// and nothing is injected.
-fn wrap_slot(mut ops: Vec<Op>, slot_at: Option<usize>, id: &str) -> Vec<Op> {
-    let Some(at) = slot_at else {
+fn wrap_children(mut ops: Vec<Op>, children_at: Option<usize>, id: &str) -> Vec<Op> {
+    let Some(at) = children_at else {
         return ops;
     };
-    ops.insert(
-        at,
-        Op::Static(format!("<template {COMPONENT_ATTR}=\"{id}\">")),
-    );
-    ops.insert(at + 2, Op::Static("</template>".into()));
+    ops[at] = Op::DocumentChildren(id.to_string());
     ops
 }
 
@@ -500,6 +527,7 @@ fn wrap_slot(mut ops: Vec<Op>, slot_at: Option<usize>, id: &str) -> Vec<Op> {
 /// A fragment-rooted child block is named like any block even when it carries
 /// bindings: its comment markers are what the runtime raises into a
 /// boundary, and that shape has a name slot rather than an element to wrap.
+/// One with no client code at all stays unnamed (see [`names_fragment`]).
 /// An author-written `pp-component` inside the children turns every
 /// injection off, the same override every block has.
 fn stamp_component_children(ops: &mut [Op], file_id: Option<&str>, owner_id: Option<&str>) {
@@ -540,6 +568,9 @@ fn stamp_component_children(ops: &mut [Op], file_id: Option<&str>, owner_id: Opt
         let (Some(id), Some(slot)) = (id, child.component_slot) else {
             continue;
         };
+        if !names_fragment(slot, child.has_client_code) {
+            continue;
+        }
         write_name(&mut child.ops, slot, id, child.root_owns_events);
     }
 }
@@ -618,13 +649,16 @@ fn emit(ops: Vec<Op>) -> TokenStream {
             Op::ScriptText(expr) => body.extend(quote! {
                 ::rahti::RenderJs::render_js_into(&(#expr), &mut __rahti);
             }),
-            // `children` is a plain binding, so a `<slot />` outside a layout
-            // fails with rustc's ordinary "cannot find value" error.
-            Op::Slot => body.extend(quote! {
+            // `children` is a plain binding, so `@{children}` where there is
+            // none fails with rustc's ordinary "cannot find value" error.
+            Op::Children => body.extend(quote! {
                 ::rahti::Render::render_into(&children, &mut __rahti);
             }),
-            Op::DeferredSlot => body.extend(quote! {
+            Op::DeferredChildren => body.extend(quote! {
                 ::rahti::render_deferred_children(&children, &mut __rahti);
+            }),
+            Op::DocumentChildren(id) => body.extend(quote! {
+                ::rahti::render_document_children(&children, #id, &mut __rahti);
             }),
             Op::DollarGuard => body.extend(quote! {
                 ::rahti::guard_binding_dollar(&mut __rahti);
@@ -652,8 +686,10 @@ fn emit(ops: Vec<Op>) -> TokenStream {
             // reports as an unsatisfied trait bound at the tag.
             Op::Component(call) => {
                 let name = call.name;
+                let shapes = rpc_shapes::Shapes::current();
                 let mut fields = TokenStream::new();
                 for (prop, value) in call.props {
+                    let value = coerce_prop(shapes.as_deref(), &name, &prop, value);
                     fields.extend(quote! { #prop: #value, });
                 }
                 // Every `{…}` prop, as source, in one field. A component
@@ -717,6 +753,100 @@ fn emit(ops: Vec<Op>) -> TokenStream {
 /// Writes each question about a server value around that value, where it is
 /// evaluated: `expr` becomes `match expr { seed => { question; seed } }`, so
 /// the value is still produced once and the compiler sees its type.
+/// Every script's `@{…}` values, reported at the first line of the script
+/// they are written in rather than across the whole multi-line string:
+/// `rahti-js` locates them at that string, which a stable macro cannot point
+/// inside.
+fn locate_script_values(ops: &mut [parse::Op]) {
+    for op in ops {
+        match op {
+            parse::Op::Component(call) => {
+                if let Some(children) = &mut call.children {
+                    locate_script_values(&mut children.ops);
+                }
+            }
+            parse::Op::ScriptData(values) => {
+                for value in values {
+                    *value = at_start(std::mem::take(value));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn at_start(value: TokenStream) -> TokenStream {
+    if !proc_macro::is_available() {
+        return value;
+    }
+    value
+        .into_iter()
+        .map(|mut token| {
+            let start: proc_macro2::Span = token.span().unwrap().start().into();
+            if let proc_macro2::TokenTree::Group(group) = &token {
+                let mut inner =
+                    proc_macro2::Group::new(group.delimiter(), at_start(group.stream()));
+                inner.set_span(group.span().located_at(start));
+                token = proc_macro2::TokenTree::Group(inner);
+            } else {
+                token.set_span(token.span().located_at(start));
+            }
+            token
+        })
+        .collect()
+}
+
+/// A tag's value for a component parameter, coerced the way a call to the
+/// function would coerce it when the build found the parameter taken as
+/// `&str` or `&[T]`: `@{&title}` with `title: String` passes its `&str`.
+///
+/// The props struct is generic over every field, so nothing at the field
+/// says what type is wanted, and a `&String` would reach the function as a
+/// `&String`. An argument to `identity::<&str>` is a coercion site; its
+/// temporaries live as long as the literal's would, and a value of another
+/// type is reported there, on the value.
+fn coerce_prop(
+    shapes: Option<&rpc_shapes::Shapes>,
+    component: &proc_macro2::Ident,
+    prop: &proc_macro2::Ident,
+    value: TokenStream,
+) -> TokenStream {
+    use rpc_shapes::Coercion;
+    let name = prop.to_string();
+    let Some(kind) = shapes
+        .and_then(|shapes| shapes.coercion(&component.to_string(), name.trim_start_matches("r#")))
+    else {
+        return value;
+    };
+    // A value arrives parenthesised; an argument needs no parentheses, and
+    // rustc would say so at the author's `@{…}`.
+    let mut trees = value.clone().into_iter();
+    let value = match (trees.next(), trees.next()) {
+        (Some(proc_macro2::TokenTree::Group(group)), None)
+            if group.delimiter() == proc_macro2::Delimiter::Parenthesis
+                && !group.stream().into_iter().any(
+                    |tree| matches!(tree, proc_macro2::TokenTree::Punct(p) if p.as_char() == ','),
+                ) =>
+        {
+            group.stream()
+        }
+        _ => value,
+    };
+    let span = value
+        .clone()
+        .into_iter()
+        .next()
+        .map_or_else(proc_macro2::Span::call_site, |token| token.span());
+    match kind {
+        Coercion::Str => quote::quote_spanned! {span=>
+            ::core::convert::identity::<&str>(#value)
+        },
+        Coercion::Slice => quote::quote_spanned! {span=>
+            ::core::convert::identity::<&[_]>(#value)
+        },
+    }
+}
+
 fn ask_about_seeds(ops: &mut [parse::Op], probes: &[state_types::SeedProbe]) {
     if probes.is_empty() {
         return;

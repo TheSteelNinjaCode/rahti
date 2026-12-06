@@ -59,13 +59,15 @@
 //! Dev mode is [`crate::dev::enabled`]: the build profile, overridden either
 //! way by `RAHTI_DEV`.
 //!
-//! A port can also be half taken. `0.0.0.0` binds IPv4 only, and an operating
-//! system lets a different process hold the same port on IPv6. The bind then
-//! succeeds, but the `http://localhost:…` line points a browser at the other
-//! server, because `localhost` resolves to `::1` first. So a wildcard IPv4
-//! bind counts as busy when another server answers `[::1]` on its port: dev
-//! mode moves on as it would for any busy port, and a release build keeps the
-//! port it was given and says that `localhost` reaches someone else.
+//! ## The address it prints
+//!
+//! The startup line names the loopback of the family that bound —
+//! `http://127.0.0.1:3000` for an IPv4 listener — never `localhost`. A
+//! listener binds one family, and `localhost` resolves to both: a browser on
+//! Windows tries `::1` first and waits out the refusal before falling back,
+//! which is a pause on every new connection, and a different process holding
+//! the same port on IPv6 would answer `localhost` in this server's place. The
+//! address that bound is the one place a request is sure to reach.
 //!
 //! A moved port does not disturb CSRF: the token cookie's name is derived per
 //! request from the browser's own `Host` header, not from the configured port.
@@ -73,7 +75,6 @@
 use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use tokio::net::TcpListener;
 
@@ -88,10 +89,6 @@ pub const PORT_ENV: &str = "PORT";
 /// address says so here; most only need the default `0.0.0.0` a container
 /// image already uses.
 pub const HOST_ENV: &str = "HOST";
-
-/// Whether this process narrowed a configured wildcard to the loopback. Such
-/// a listener is still named `localhost`, as the wildcard it stands for is.
-static NARROWED: AtomicBool = AtomicBool::new(false);
 
 /// Where [`listen`] bound, as [`local_url`] names it.
 static BOUND_URL: OnceLock<String> = OnceLock::new();
@@ -135,7 +132,6 @@ async fn bind(host: &str, port: u16) -> TcpListener {
         Some(host) => host,
         None => match development_host(host, crate::dev::enabled()) {
             Some(loopback) => {
-                NARROWED.store(true, Ordering::Release);
                 println!(
                     "rahti dev: answering on this machine only. Set {HOST_ENV}={host} to \
                      answer on the network."
@@ -152,27 +148,6 @@ async fn bind(host: &str, port: u16) -> TcpListener {
 
     let addr = format!("{host}:{port}");
     match bind_unclaimed(&addr).await {
-        Ok(listener) if shadowed(&listener).await => {
-            if crate::dev::enabled() {
-                drop(listener);
-                if let Some(listener) = next_free(&host, port).await {
-                    let moved = listener.local_addr().map(|a| a.port()).unwrap_or(0);
-                    println!(
-                        "rahti dev: localhost:{port} is answered by another server on IPv6 \
-                         ([::1]:{port}) — using port {moved} instead."
-                    );
-                    return listener;
-                }
-                eprintln!("rahti: no free port after {port}.");
-                std::process::exit(1);
-            }
-            eprintln!(
-                "rahti: warning: another server answers [::1]:{port}, so \
-                 http://localhost:{port} reaches it, not this one. Use \
-                 http://127.0.0.1:{port}, or stop the other server."
-            );
-            listener
-        }
         Ok(listener) => listener,
         Err(e) if e.kind() == ErrorKind::AddrInUse => {
             if crate::dev::enabled()
@@ -243,25 +218,19 @@ fn parse_port(raw: &str) -> u16 {
 
 /// Where to open a browser, for a listener bound anywhere.
 ///
-/// A bind address and a destination are not the same thing, and `0.0.0.0` is
-/// only the first: it means "every interface on this machine", which is a
-/// sentence about listening, not somewhere to send a request. A browser handed
-/// it says so — Chrome refuses `http://0.0.0.0:3000` with
-/// `ERR_ADDRESS_INVALID` — so a startup line that printed the bind address
-/// verbatim gave the developer a URL that cannot be clicked, on exactly the
-/// configuration a deployment needs.
-///
-/// Which is the configuration people end up developing on, because a platform
-/// reaches the process from outside the container and `127.0.0.1` refuses it.
-/// So the wildcard is printed as `localhost`: the same server, named the way
-/// this machine can reach it. Any other address is already a destination and
-/// is printed as it is.
+/// A bind address and a destination are not the same thing: `0.0.0.0` means
+/// "every interface on this machine", which is a sentence about listening,
+/// not somewhere to send a request — Chrome refuses `http://0.0.0.0:3000` with
+/// `ERR_ADDRESS_INVALID`. So a wildcard is printed as the loopback of its own
+/// family, the address on this machine that certainly reaches it:
+/// `127.0.0.1` for `0.0.0.0`, `[::1]` for `[::]`. Not `localhost`, which
+/// names both families when the listener holds one. Any other address is
+/// already a destination and is printed as it is.
 pub fn local_url(listener: &TcpListener) -> String {
     url_of(
         listener
             .local_addr()
             .expect("a bound listener has an address"),
-        NARROWED.load(Ordering::Acquire),
     )
 }
 
@@ -277,21 +246,9 @@ pub(crate) fn local_address(addr: SocketAddr) -> String {
 
 /// The printing half, separated from the socket so it can be tested over the
 /// addresses that matter rather than over whatever this machine will bind.
-fn url_of(addr: SocketAddr, narrowed: bool) -> String {
-    // Both wildcards — `0.0.0.0` and `[::]` — answer on the loopback the
-    // browser is about to use, and so does the loopback development binds in
-    // a wildcard's place.
-    if named_localhost(addr, narrowed) {
-        return format!("http://localhost:{}", addr.port());
-    }
-    // `SocketAddr`'s own formatting brackets IPv6, which is what a URL wants.
-    format!("http://{addr}")
-}
-
-/// Whether a listener on `addr` is printed as `localhost`: a wildcard, or the
-/// loopback that development bound instead of one.
-fn named_localhost(addr: SocketAddr, narrowed: bool) -> bool {
-    addr.ip().is_unspecified() || (narrowed && addr.ip().is_loopback())
+/// `SocketAddr`'s own formatting brackets IPv6, which is what a URL wants.
+fn url_of(addr: SocketAddr) -> String {
+    format!("http://{}", local_address(addr))
 }
 
 /// The first port after `port` that accepts a bind.
@@ -303,9 +260,7 @@ fn named_localhost(addr: SocketAddr, narrowed: bool) -> bool {
 /// configurations.
 async fn next_free(host: &str, port: u16) -> Option<TcpListener> {
     for candidate in port.checked_add(1)?..=u16::MAX {
-        if let Ok(listener) = bind_unclaimed(&format!("{host}:{candidate}")).await
-            && !shadowed(&listener).await
-        {
+        if let Ok(listener) = bind_unclaimed(&format!("{host}:{candidate}")).await {
             return Some(listener);
         }
     }
@@ -322,37 +277,12 @@ async fn bind_unclaimed(addr: &str) -> std::io::Result<TcpListener> {
     if let Ok(target) = addr.parse::<SocketAddr>()
         && target.ip().is_loopback()
         && target.port() != 0
+        && answered(target).await
     {
-        // Asked together with the question `shadowed` asks next, because on
-        // Windows each costs its whole timeout when the answer is no.
-        let (claimed, _) = tokio::join!(answered(target), shadow_probe(target));
-        if claimed {
-            return Err(ErrorKind::AddrInUse.into());
-        }
+        return Err(ErrorKind::AddrInUse.into());
     }
     TcpListener::bind(addr).await
 }
-
-/// What [`shadowed`] is about to ask about a listener on `addr`, asked early
-/// and remembered, so that a start pays for the two probes once.
-async fn shadow_probe(addr: SocketAddr) -> bool {
-    let narrowed = NARROWED.load(Ordering::Acquire);
-    if !(addr.is_ipv4() && named_localhost(addr, narrowed)) {
-        return false;
-    }
-    let taken = answered(SocketAddr::from((
-        std::net::Ipv6Addr::LOCALHOST,
-        addr.port(),
-    )))
-    .await;
-    *SHADOW
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((addr.port(), taken));
-    taken
-}
-
-/// The last answer [`shadow_probe`] got, with the port it asked about.
-static SHADOW: std::sync::Mutex<Option<(u16, bool)>> = std::sync::Mutex::new(None);
 
 /// Whether something accepts a connection on `addr`.
 ///
@@ -370,30 +300,4 @@ async fn answered(addr: SocketAddr) -> bool {
         .await,
         Ok(Ok(_))
     )
-}
-
-/// Whether `localhost` on this listener's port reaches another process: an
-/// IPv4 bind printed as `localhost`, with something else accepting
-/// connections on `[::1]`.
-async fn shadowed(listener: &TcpListener) -> bool {
-    let Ok(addr) = listener.local_addr() else {
-        return false;
-    };
-    if !(addr.is_ipv4() && named_localhost(addr, NARROWED.load(Ordering::Acquire))) {
-        return false;
-    }
-    let remembered = SHADOW
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .take();
-    match remembered {
-        Some((port, taken)) if port == addr.port() => taken,
-        _ => {
-            answered(SocketAddr::from((
-                std::net::Ipv6Addr::LOCALHOST,
-                addr.port(),
-            )))
-            .await
-        }
-    }
 }

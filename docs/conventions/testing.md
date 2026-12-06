@@ -76,32 +76,44 @@ connections, and parallel test execution inside the same binary.
 ## Driving the Router
 
 No server starts and no port binds. `crate::routes::router()` is the same
-`axum::Router` the binary serves, and `oneshot` sends one request through
-it — a request in, the finished page out:
+`axum::Router` the binary serves, and `rahti::testing::Client` sends requests
+through it the way a browser would: it keeps every cookie a response sets,
+drops every cookie a response clears, and sends what it holds with the next
+request. The scaffolded `src/tests/support.rs` gives the suite three helpers
+built on it:
 
 ```rust
-use axum::body::Body;
-use axum::http::{Request, StatusCode};
-use http_body_util::BodyExt;
-use tower::ServiceExt;
+pub(super) use axum::http::StatusCode;
+pub(super) use rahti::testing::Client;
 
-async fn get(url: &str) -> (StatusCode, String) {
+/// A browser over the real router, with nothing in it yet.
+pub(super) async fn browser() -> Client {
     setup().await;
+    Client::new(crate::routes::router())
+}
 
-    let res = crate::routes::router()
-        .oneshot(Request::builder().uri(url).body(Body::empty()).unwrap())
-        .await
-        .expect("the router answered");
+/// GET a URL, as a fresh browser.
+pub(super) async fn get(url: &str) -> (StatusCode, String) {
+    let res = browser().await.get(url).await;
+    (res.status, res.body)
+}
 
-    let status = res.status();
-    let bytes = res.into_body().collect().await.expect("a body").to_bytes();
-    (status, String::from_utf8_lossy(&bytes).into_owned())
+/// Call an `#[rpc]` the way the browser does, as a fresh browser.
+pub(super) async fn rpc(url: &str, name: &str, payload: &str) -> (StatusCode, String) {
+    let res = browser().await.rpc(url, name, payload).await;
+    (res.status, res.body)
 }
 ```
 
-The scaffolded `src/tests/support.rs` carries this helper, and the
-dev-dependencies it needs — `tower` with the `util` feature, and
-`http-body-util` — are already in the scaffolded `Cargo.toml`.
+`get` and `rpc` start from an empty browser each time. A test whose requests
+build on one another — sign in, then load a private page — keeps one
+`browser()` for the whole test. `Client` answers with a
+`rahti::testing::Response`: `status`, `headers`, the `body` as text, and
+`location()` and `json()` to read a redirect and a JSON body. `get(url)`,
+`rpc(url, name, payload)`, and `send(request)` for any other method or header
+are its requests; `cookie(name)`, `set_cookie`, and `remove_cookie` read and
+change what it holds. Every request carries `Host: 127.0.0.1:3000` unless
+`.host(…)` names another.
 
 `setup()` is the suite's one-time installation, guarded by a
 `tokio::sync::OnceCell` so the first request performs it and the rest wait.
@@ -133,9 +145,9 @@ caught as a wrong status rather than a missing page.
 An `#[rpc]` is called on the URL of the page that declares it, and the call
 is CSRF-protected: the page's response hands out a token cookie, and the
 POST must send it back twice — as the cookie, and as the `x-csrf-token`
-header. The scaffolded `rpc` helper performs the browser's flow exactly:
-GET the page, keep the cookie, POST to the same URL with the function's
-name in `x-pp-function`.
+header. `Client::rpc` performs the browser's flow exactly: with no token yet
+it GETs the page and keeps the cookie, then POSTs to the same URL with the
+function's name in `x-pp-function` and the token sent both ways.
 
 ```rust
 #[tokio::test]
@@ -146,6 +158,11 @@ async fn the_rename_rpc_answers() {
     assert!(body.contains("Ada"), "{body}");
 }
 ```
+
+The scaffold's `src/tests/rpc.rs` starts with a test of the starter page's
+`hello` rpc. It is the one scaffolded test about the starter page's content:
+replace it with a test of your own page's rpc when you replace
+`src/app/page.rs`.
 
 Every RPC deserves at least two tests: the success, and a malformed
 payload — a missing field, a wrong type — asserting the call is refused
@@ -186,17 +203,34 @@ async fn a_private_route_redirects_a_signed_out_visitor() {
 ```
 
 An `#[rpc(auth)]` with no session is refused with
-`StatusCode::UNAUTHORIZED`. That redirect carries no CSRF token, so `rpc`
-cannot take one from a private page and panics there. `rpc_from` takes the
-token from a page anyone may load and posts to the private URL, so what is
-refused is the missing session rather than a missing token:
+`StatusCode::UNAUTHORIZED`. A private page answers a signed-out GET with a
+redirect, which hands out no CSRF token, so take the token from a page
+anyone may load first; what is refused is then the missing session rather
+than a missing token:
 
 ```rust
 #[tokio::test]
 async fn an_authed_rpc_is_refused_without_a_session() {
-    let (status, body) = rpc_from("/", "/profile", "rename", r#"{"name":"Ada"}"#).await;
+    let mut browser = browser().await;
+    browser.get("/").await;
+    let res = browser.rpc("/profile", "rename", r#"{"name":"Ada"}"#).await;
 
-    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert_eq!(res.status, StatusCode::UNAUTHORIZED, "{}", res.body);
+}
+```
+
+Signed in, the same browser carries the session to every later request:
+
+```rust
+#[tokio::test]
+async fn a_signed_in_visitor_reaches_their_profile() {
+    let mut browser = browser().await;
+    let credentials = r#"{"email":"ada@example.test","password":"correct horse battery"}"#;
+    let signed_in = browser.rpc("/signin", "sign_in", credentials).await;
+    assert_eq!(signed_in.status, StatusCode::OK, "{}", signed_in.body);
+
+    let profile = browser.get("/profile").await;
+    assert_eq!(profile.status, StatusCode::OK, "{}", profile.body);
 }
 ```
 

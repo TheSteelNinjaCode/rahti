@@ -27,12 +27,17 @@
 //! ```
 //!
 //! An rpc belongs to the file that declares it, which is the only file whose
-//! templates may call it, so rpcs are mapped per file. A socket's name is
-//! application-wide, so `Rahti.Sockets` holds every one.
+//! templates may call it, so rpcs are mapped per file. What one answers is
+//! also named by the rpc alone, `Rahti.Response<"rename">`, for a JSDoc type
+//! in a component the value is handed to. A socket's name is
+//! application-wide, so `Rahti.Sockets` holds every one, each typed with the
+//! frames its handler reads (`send`) and writes (`receive`) where its body
+//! names their types.
 
 use crate::components::Rpc;
 use crate::server_values::open;
 use crate::shapes::{Direction, Scope, Sources};
+use quote::ToTokens;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -120,6 +125,37 @@ pub fn render(contracts: &Value, types: &Value, sockets: &[Rpc], tailwind: bool)
     out.push_str(
         "  /** The rpcs a file's templates may call: none, for a file that declares none. */\n  \
          type RpcsOf<Path extends string> = Path extends keyof Files ? Files[Path][\"Rpcs\"] : {};\n\n",
+    );
+    // By name, for a JSDoc type to name what an rpc answers wherever the value
+    // travels. A name two pages share is either page's.
+    let mut by_name: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    for (path, file) in &files {
+        for name in file.rpcs.keys() {
+            by_name.entry(name).or_default().push(format!(
+                "{}.{}[{}]",
+                namespaces[path],
+                alias("Rpcs", file),
+                Value::String(name.clone())
+            ));
+        }
+    }
+    out.push_str(
+        "  /** Every rpc of the application by name; a name two pages share is either's. */\n",
+    );
+    if by_name.is_empty() {
+        out.push_str("  type AllRpcs = {};\n");
+    } else {
+        out.push_str("  type AllRpcs = {\n");
+        for (name, contracts) in &by_name {
+            out.push_str(&format!("    {name}: {};\n", contracts.join(" | ")));
+        }
+        out.push_str("  };\n");
+    }
+    out.push_str(
+        "  /** What `pp.rpc(\"name\", …)` resolves to: `Rahti.Response<\"name\">`. */\n  \
+         type Response<Name extends keyof AllRpcs> = AllRpcs[Name][\"response\"];\n  \
+         /** What `pp.rpc(\"name\", payload)` posts: `Rahti.Payload<\"name\">`. */\n  \
+         type Payload<Name extends keyof AllRpcs> = AllRpcs[Name][\"payload\"];\n\n",
     );
     out.push_str(
         "  /** Every socket of the application: a socket's name is application-wide. */\n",
@@ -213,8 +249,8 @@ const HANDLERS: &str = "
 ";
 
 const WINDOW: &str =
-    "/** What a file parameter takes: a `File`, or an `<input type=\"file\">`'s `FileList`. */
-type RahtiUpload = File | FileList;
+    "/** What a file parameter takes: a `File`, an `<input type=\"file\">`'s `FileList`, or an array of files. */
+type RahtiUpload = File | FileList | File[];
 
 interface Window {
   /** Present only inside a native package: check it, and keep a web fallback. */
@@ -340,15 +376,182 @@ fn socket_contracts(sockets: &[Rpc], files: &mut BTreeMap<String, File>) {
             } else {
                 format!("{{ {} }}", fields.join("; "))
             };
+            let frames = frames(function);
+            // What the browser sends is what the handler reads, and what it
+            // receives is what the handler writes.
+            let mut union = |types: Option<Vec<Type>>, direction| match types {
+                Some(types) if !types.is_empty() => {
+                    let mut shapes: Vec<String> = types
+                        .iter()
+                        .map(|ty| scope.shape(ty, direction).typescript)
+                        .collect();
+                    shapes.sort();
+                    shapes.dedup();
+                    shapes.join(" | ")
+                }
+                _ => "any".to_string(),
+            };
+            let send = union(frames.read, Direction::Receive);
+            let receive = union(frames.written, Direction::Send);
             found.push((
                 name.to_string(),
-                format!("{{ args: {args}; send: any; receive: any }}"),
+                format!("{{ args: {args}; send: {send}; receive: {receive} }}"),
             ));
         }
         let declared = scope.types.clone();
         let file = files.entry(path.to_string()).or_default();
         file.sockets.extend(found);
         file.types.extend(declared);
+    }
+}
+
+/// The Rust types of the frames one `#[socket]` reads and writes, as its body
+/// says them. `None` when a frame of a type the body does not name may pass:
+/// a `recv()` without a turbofish, a value `send` is given that is not a
+/// struct literal, a string or a variable bound to one with its type, the
+/// raw `text()`, or a `sender()` handed to code elsewhere.
+#[derive(Default)]
+struct Frames {
+    read: Option<Vec<Type>>,
+    written: Option<Vec<Type>>,
+}
+
+fn frames(function: &syn::ItemFn) -> Frames {
+    use syn::visit::Visit;
+
+    // The socket parameter, which the frames are read off and written to.
+    let Some(socket) = function.sig.inputs.iter().find_map(|input| {
+        let FnArg::Typed(input) = input else {
+            return None;
+        };
+        let Pat::Ident(pattern) = &*input.pat else {
+            return None;
+        };
+        (last_segment(&input.ty).as_deref() == Some("Socket")).then(|| pattern.ident.to_string())
+    }) else {
+        return Frames::default();
+    };
+
+    /// Each `let` of the body, by name: the type it is written with or the
+    /// struct literal it is bound to; `None` for anything else, and for a
+    /// name bound twice.
+    #[derive(Default)]
+    struct Lets(BTreeMap<String, Option<Type>>);
+    impl<'a> Visit<'a> for Lets {
+        fn visit_local(&mut self, local: &'a syn::Local) {
+            let (name, ty) = match &local.pat {
+                Pat::Type(typed) => match &*typed.pat {
+                    Pat::Ident(ident) => (ident.ident.to_string(), Some((*typed.ty).clone())),
+                    _ => return syn::visit::visit_local(self, local),
+                },
+                Pat::Ident(ident) => (
+                    ident.ident.to_string(),
+                    local
+                        .init
+                        .as_ref()
+                        .and_then(|init| literal_type(&init.expr)),
+                ),
+                _ => return syn::visit::visit_local(self, local),
+            };
+            let entry = self.0.entry(name).or_insert_with(|| ty.clone());
+            if entry.as_ref().map(|t| t.to_token_stream().to_string())
+                != ty.as_ref().map(|t| t.to_token_stream().to_string())
+            {
+                *entry = None;
+            }
+            syn::visit::visit_local(self, local);
+        }
+    }
+
+    struct Calls<'s> {
+        socket: &'s str,
+        lets: &'s BTreeMap<String, Option<Type>>,
+        frames: Frames,
+        read_any: bool,
+        written_any: bool,
+    }
+    impl<'a> Visit<'a> for Calls<'_> {
+        fn visit_expr_method_call(&mut self, call: &'a syn::ExprMethodCall) {
+            let on_socket = matches!(&*call.receiver, syn::Expr::Path(path)
+                if path.path.is_ident(self.socket));
+            if on_socket {
+                match call.method.to_string().as_str() {
+                    "recv" => {
+                        let turbofish =
+                            call.turbofish.as_ref().and_then(|turbofish| {
+                                match turbofish.args.iter().collect::<Vec<_>>().as_slice() {
+                                    [syn::GenericArgument::Type(ty)] => Some(ty.clone()),
+                                    _ => None,
+                                }
+                            });
+                        match turbofish {
+                            Some(ty) => self.frames.read.get_or_insert_with(Vec::new).push(ty),
+                            None => self.read_any = true,
+                        }
+                    }
+                    "text" => self.read_any = true,
+                    "sender" => self.written_any = true,
+                    "send" => {
+                        let ty = call.args.first().and_then(|arg| {
+                            let value = match arg {
+                                syn::Expr::Reference(reference) => &*reference.expr,
+                                other => other,
+                            };
+                            literal_type(value).or_else(|| match value {
+                                syn::Expr::Path(path) => path
+                                    .path
+                                    .get_ident()
+                                    .and_then(|name| self.lets.get(&name.to_string()).cloned())
+                                    .flatten(),
+                                _ => None,
+                            })
+                        });
+                        match ty {
+                            Some(ty) => self.frames.written.get_or_insert_with(Vec::new).push(ty),
+                            None => self.written_any = true,
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            syn::visit::visit_expr_method_call(self, call);
+        }
+    }
+
+    let mut lets = Lets::default();
+    lets.visit_block(&function.block);
+    let mut calls = Calls {
+        socket: &socket,
+        lets: &lets.0,
+        frames: Frames::default(),
+        read_any: false,
+        written_any: false,
+    };
+    calls.visit_block(&function.block);
+    let mut frames = calls.frames;
+    if calls.read_any {
+        frames.read = None;
+    }
+    if calls.written_any {
+        frames.written = None;
+    }
+    frames
+}
+
+/// The type a value written as a literal has: a struct literal's path, or
+/// `String` for a string literal or a `format!`.
+fn literal_type(expr: &syn::Expr) -> Option<Type> {
+    match expr {
+        syn::Expr::Struct(literal) if literal.qself.is_none() => {
+            let path = &literal.path;
+            Some(syn::parse_quote!(#path))
+        }
+        syn::Expr::Lit(syn::ExprLit {
+            lit: syn::Lit::Str(_),
+            ..
+        }) => Some(syn::parse_quote!(String)),
+        syn::Expr::Macro(mac) if mac.mac.path.is_ident("format") => Some(syn::parse_quote!(String)),
+        _ => None,
     }
 }
 

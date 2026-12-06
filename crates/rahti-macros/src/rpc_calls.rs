@@ -90,6 +90,14 @@ pub fn checks_against(
             });
         }
 
+        // An rpc another file declares: a template calls only its own file's.
+        if let Some(files) = shapes.and_then(|shapes| shapes.declared_elsewhere(name)) {
+            return Err(Error {
+                span: name_span,
+                msg: crate::authoring::rpc_in_another_file(name, &files),
+            });
+        }
+
         let signature = format_ident!("__RAHTI_RPC_CALL_{}", *next);
         *next += 1;
         // Located on the name, so rustc's "cannot find value" lands there and

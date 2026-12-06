@@ -281,14 +281,19 @@ fn signature(name: &Ident, params: &[Param]) -> TokenStream {
         } }
     });
     let upload = params.iter().any(|param| param.source != Source::Payload);
+    // Private: only a template in the rpc's own module may call it, and an
+    // import from another file would let one elsewhere do so. Read by an
+    // unnamed constant, so a module that never calls the rpc leaves no unused
+    // item behind.
     quote! {
         #[doc(hidden)]
         #[allow(non_upper_case_globals)]
-        pub const #marker: ::rahti::rpc_check::Signature = ::rahti::rpc_check::Signature {
+        const #marker: ::rahti::rpc_check::Signature = ::rahti::rpc_check::Signature {
             name: #wire,
             params: &[#(#entries),*],
             upload: #upload,
         };
+        const _: &::rahti::rpc_check::Signature = &#marker;
     }
 }
 

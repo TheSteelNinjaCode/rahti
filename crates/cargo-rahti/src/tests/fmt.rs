@@ -27,6 +27,25 @@ fn formatted_fixture_renders_the_same_html() {
     );
 }
 
+/// A file is reported as it would be typed, never as Windows' verbatim
+/// canonical form.
+#[test]
+fn a_reported_path_has_no_verbatim_prefix() {
+    assert_eq!(without_verbatim(r"\\?\C:\app\src\a.rs"), r"C:\app\src\a.rs");
+    assert_eq!(
+        without_verbatim(r"\\?\UNC\server\share\a.rs"),
+        r"\\server\share\a.rs"
+    );
+    assert_eq!(without_verbatim("src/a.rs"), "src/a.rs");
+
+    let here = fs::canonicalize(std::env::current_dir().unwrap()).unwrap();
+    let file = here.join("src").join("main.rs");
+    assert_eq!(
+        shown(&file),
+        Path::new("src").join("main.rs").display().to_string()
+    );
+}
+
 fn formatted(source: &str) -> String {
     format_source(source).unwrap()
 }
@@ -80,7 +99,7 @@ fn expressions_strings_raw_bodies_and_attribute_order_survive() {
 
 #[test]
 fn comments_fragments_components_doctypes_and_namespaces_survive() {
-    let source = r##"fn f() { html! { <><Card title=@{name}><slot /></Card>// sibling
+    let source = r##"fn f() { html! { <><Card title=@{name}>@{children}</Card>// sibling
 <svg xml:space="preserve"><use xlink:href="#icon" /></svg>/* end */</> }; html! { <!DOCTYPE html><html><body>"Hi"</body></html> }; }"##;
     let out = formatted(source);
     assert!(out.contains("// sibling\n"));
@@ -105,7 +124,7 @@ fn bare_text_and_opening_tag_comments_are_left_intact() {
 
 #[test]
 fn macro_rules_templates_are_left_intact() {
-    let source = "macro_rules! plain { ($el:ident, $label:literal) => { fn f() -> Html { html! { <$el class=\"x\" title=$label><slot /></$el> } } }; }";
+    let source = "macro_rules! plain { ($el:ident, $label:literal) => { fn f() -> Html { html! { <$el class=\"x\" title=$label>@{children}</$el> } } }; }";
     assert_eq!(formatted(source), source);
     let text = "macro_rules! t { ($text:literal) => { html! { <p>$text</p> } }; }";
     assert_eq!(formatted(text), text);

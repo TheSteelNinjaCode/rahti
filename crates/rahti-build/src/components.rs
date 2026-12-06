@@ -165,17 +165,24 @@ fn module_path(parents: &[String], stem: &str) -> String {
 /// one name leaves nothing to pick between them, and a page claiming a name a
 /// component already has would quietly win on that page and nowhere else.
 /// Both are worth a build error over a confusing afternoon.
-pub fn check_rpc_names(rpcs: &[Rpc], entries: &[Entry]) {
+///
+/// Each clash is returned as its message, which the build writes into the
+/// generated router as a `compile_error!`: one error in the compiler's own
+/// report, and a failed build that `cargo rahti restart` keeps the running
+/// server through.
+pub fn check_rpc_names(rpcs: &[Rpc], entries: &[Entry]) -> Vec<String> {
+    let mut refusals = Vec::new();
     let mut seen: Vec<&Rpc> = Vec::new();
     for rpc in rpcs {
         if let Some(other) = seen.iter().find(|s| s.name == rpc.name) {
-            panic!(
+            refusals.push(format!(
                 "rahti: two components declare an rpc named `{}`.\n  \
                  {}\n  {}\n  A component's rpcs are called by name from whatever \
-                 page rendered it, so the names have to differ across \
-                 `{COMPONENTS_DIR}/`.",
+                 page rendered it, so no two components may share one. Rename one \
+                 of them.",
                 rpc.name, other.file, rpc.file
-            );
+            ));
+            continue;
         }
         seen.push(rpc);
     }
@@ -183,16 +190,19 @@ pub fn check_rpc_names(rpcs: &[Rpc], entries: &[Entry]) {
     for entry in entries.iter().filter(|e| e.kind == Kind::Page) {
         for name in &entry.rpcs {
             if let Some(rpc) = rpcs.iter().find(|r| &r.name == name) {
-                panic!(
+                refusals.push(format!(
                     "rahti: `{name}` is declared both as a page rpc and as a \
                      component rpc.\n  \
                      {}\n  {}\n  The page would answer its own and the component's \
-                     would be unreachable there — rename one of them.",
+                     would be unreachable there. Rename one of them: a component rpc's \
+                     name is the application's, while two pages may each declare one \
+                     of the same name.",
                     entry.file, rpc.file
-                );
+                ));
             }
         }
     }
+    refusals
 }
 
 /// Hold every socket name against every other, wherever it was written.
@@ -202,20 +212,25 @@ pub fn check_rpc_names(rpcs: &[Rpc], entries: &[Entry]) {
 /// live in the same one, and two pages cannot reuse a name the way two pages
 /// reuse a page rpc. `all` is the app's full list — pages and components —
 /// with the file each name came from.
-pub fn check_socket_names(all: &[Rpc]) {
+///
+/// Returned as messages, like [`check_rpc_names`].
+pub fn check_socket_names(all: &[Rpc]) -> Vec<String> {
+    let mut refusals = Vec::new();
     let mut seen: Vec<&Rpc> = Vec::new();
     for socket in all {
         if let Some(other) = seen.iter().find(|s| s.name == socket.name) {
-            panic!(
+            refusals.push(format!(
                 "rahti: two sockets are named `{}`.\n  \
                  {}\n  {}\n  Every socket connects to one endpoint and is picked \
                  by name alone, so socket names are application-wide — page and \
                  component alike. Rename one of them.",
                 socket.name, other.file, socket.file
-            );
+            ));
+            continue;
         }
         seen.push(socket);
     }
+    refusals
 }
 
 fn mod_rs(dir: &Path, modules: &[String]) -> String {

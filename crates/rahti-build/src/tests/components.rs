@@ -288,7 +288,6 @@ fn a_socket_is_found_with_the_module_that_holds_it() {
 /// Socket names are one flat namespace wherever they were written — a page's
 /// and a component's answer on the same endpoint.
 #[test]
-#[should_panic(expected = "two sockets are named `feed`")]
 fn two_sockets_cannot_share_a_name() {
     let sockets = vec![
         Rpc {
@@ -304,7 +303,20 @@ fn two_sockets_cannot_share_a_name() {
             auth: false,
         },
     ];
-    check_socket_names(&sockets);
+    let refusals = check_socket_names(&sockets);
+    assert_eq!(refusals.len(), 1, "{refusals:?}");
+    assert!(
+        refusals[0].contains("two sockets are named `feed`"),
+        "{refusals:?}"
+    );
+    assert!(
+        refusals[0].contains("src/components/ticker.rs"),
+        "{refusals:?}"
+    );
+    assert!(
+        refusals[0].contains("src/app/dashboard/page.rs"),
+        "{refusals:?}"
+    );
 }
 
 #[test]
@@ -323,14 +335,13 @@ fn distinct_socket_names_pass() {
             auth: false,
         },
     ];
-    check_socket_names(&sockets);
+    assert!(check_socket_names(&sockets).is_empty());
 }
 
 /// The names are the app's, not one file's: the page hands any name it does
 /// not have to the components, and two of them would leave nothing to pick
 /// between.
 #[test]
-#[should_panic(expected = "two components declare an rpc named `like`")]
 fn two_components_cannot_share_a_name() {
     let rpcs = vec![
         Rpc {
@@ -346,13 +357,21 @@ fn two_components_cannot_share_a_name() {
             auth: false,
         },
     ];
-    check_rpc_names(&rpcs, &[]);
+    let refusals = check_rpc_names(&rpcs, &[]);
+    assert_eq!(refusals.len(), 1, "{refusals:?}");
+    assert!(
+        refusals[0].contains("two components declare an rpc named `like`"),
+        "{refusals:?}"
+    );
+    assert!(
+        refusals[0].contains("src/components/like_button.rs\n  src/components/star.rs"),
+        "{refusals:?}"
+    );
 }
 
 /// The page answers its own names first, so a component sharing one would be
 /// unreachable there and reachable everywhere else.
 #[test]
-#[should_panic(expected = "both as a page rpc and as a component rpc")]
 fn a_component_cannot_take_a_name_a_page_has() {
     let rpcs = vec![Rpc {
         name: "like".to_string(),
@@ -360,18 +379,30 @@ fn a_component_cannot_take_a_name_a_page_has() {
         file: "src/components/like_button.rs".to_string(),
         auth: false,
     }];
-    check_rpc_names(&rpcs, &[page("src/app/widgets/page.rs", &["like"])]);
+    let refusals = check_rpc_names(&rpcs, &[page("src/app/widgets/page.rs", &["like"])]);
+    assert_eq!(refusals.len(), 1, "{refusals:?}");
+    assert!(
+        refusals[0].contains("both as a page rpc and as a component rpc"),
+        "{refusals:?}"
+    );
+    assert!(
+        refusals[0].contains("src/app/widgets/page.rs\n  src/components/like_button.rs"),
+        "{refusals:?}"
+    );
+    // It does not suggest that two pages cannot share a name.
+    assert!(refusals[0].contains("two pages may"), "{refusals:?}");
 }
 
 /// Two pages may each declare `save`, because a page answers on its own URL.
 /// Only a clash with a component is a problem.
 #[test]
 fn two_pages_may_share_a_name() {
-    check_rpc_names(
+    let refusals = check_rpc_names(
         &[],
         &[
             page("src/app/a/page.rs", &["save"]),
             page("src/app/b/page.rs", &["save"]),
         ],
     );
+    assert!(refusals.is_empty(), "{refusals:?}");
 }

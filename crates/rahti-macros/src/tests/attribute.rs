@@ -50,12 +50,15 @@ fn the_markup_is_named_after_the_function() {
 #[test]
 fn the_function_is_otherwise_untouched() {
     let out = expanded(
-        "pub fn UserCard(name: &str, children: Html) -> Html { html! { <article><slot /></article> } }",
+        "pub fn UserCard(name: &str, children: Html) -> Html { html! { <article>@{children}</article> } }",
     );
     assert!(out.contains("pub fn UserCard"), "{out}");
     assert!(out.contains("name : & str"), "{out}");
     assert!(out.contains("children : Html"), "{out}");
-    assert!(out.contains("slot"), "the markup is passed through: {out}");
+    assert!(
+        out.contains("article"),
+        "the markup is passed through: {out}"
+    );
 }
 
 /// PascalCase is the convention and rustc lints against it, so the attribute
@@ -119,7 +122,7 @@ fn a_nested_block_is_not_named_again() {
 #[test]
 fn a_companion_struct_is_generated() {
     let out = expanded(
-        "pub fn UserCard(name: &str, children: Html) -> Html { html! { <article><slot /></article> } }",
+        "pub fn UserCard(name: &str, children: Html) -> Html { html! { <article>@{children}</article> } }",
     );
     assert!(out.contains("pub struct UserCard"), "{out}");
     assert!(out.contains("__rahti_call"), "{out}");

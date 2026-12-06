@@ -68,9 +68,12 @@ src/app/
 ```
 
 On those routes the segment is authoritative. `/es/account` uses `es`;
-an unsupported value such as `/fr/account` answers 404 even though the
-filesystem route is dynamic. That 404 is a bare response with an empty body
-from the localization layer, not the root `not-found.rs` page.
+a first segment that names no configured locale is not that route's: the
+request goes where an unclaimed path goes. A file in `public/` is served, so
+`/favicon.ico`, `/robots.txt` and `/llms.txt` still answer beside a root
+`[locale]/page.rs`, and anything else, such as `/fr/account` or a mistyped
+`/abuot`, renders the root `not-found.rs` page with status 404 (an empty 404
+when the application has no `not-found.rs`).
 
 A route without either segment negotiates `Accept-Language`, then uses the
 configured default. Negotiation honours `q` weights and matches a regional
@@ -152,7 +155,7 @@ pub fn layout(children: Html) -> Html {
         <!DOCTYPE html>
         <html lang=@{locale.as_str()} dir=@{locale.direction()}>
             <head></head>
-            <body><slot /></body>
+            <body>@{children}</body>
         </html>
     }
 }
@@ -216,7 +219,8 @@ control while removing repetition for locale-only pages.
 
 - Invalid configuration, locale identifiers, Fluent syntax, duplicate message
   identifiers, or missing locale directories fail the build.
-- An unsupported locale on a locale-segment route is a 404.
+- A first segment that names no configured locale on a locale-segment route
+  falls through to public files and then the root 404.
 - A missing message walks the configured fallback chain and ultimately
   renders its key.
 - Translation strings are text. Deliberately trusted markup must still use

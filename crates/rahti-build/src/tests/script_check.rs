@@ -125,6 +125,18 @@ fn every_error_is_listed() {
     assert_eq!(result["errors"].as_array().unwrap().len(), 120);
 }
 
+/// The same error at the same place, reported more than once, is listed once.
+#[test]
+fn a_repeated_error_is_listed_once() {
+    let root = project("repeated");
+    let line = "public/js/a.js(3,5): error TS2304: Cannot find name 'x'.\n";
+    let output =
+        format!("{line}{line}public/js/a.js(4,5): error TS2304: Cannot find name 'y'.\n{line}");
+    fake_tsc(&root, &output, 2);
+    let result = run(&root);
+    assert_eq!(result["errorCount"], 2, "{result}");
+}
+
 #[test]
 fn a_project_never_checked_needs_a_check() {
     let root = project("unchecked");

@@ -219,7 +219,7 @@ The same applies to a `route.rs` endpoint, which takes `Query` the same way.
 
 Layouts inherit by directory ancestry, including route groups. The descendant
 page renders first, then its result climbs from the deepest layout to the root.
-`<slot />` places the `children: Html`.
+`@{children}` places the `children: Html`.
 
 Only responses marked as Rahti page bodies are wrapped. JSON, redirects,
 static assets, API routes, and RPC responses remain untouched. A response is
@@ -237,33 +237,53 @@ A page body larger than 8 MiB is not wrapped: the response is a 500 that
 says the body is too large for its layout.
 
 The root layout owns the complete HTML document, stylesheet, runtime entry,
-and the hydration cloak. Write its slot plainly:
+and the hydration cloak. Place the page with `@{children}`:
 
 ```rust
 <body>
-    <slot />
+    @{children}
 </body>
 ```
 
 Rahti supplies the reactive boundary itself. A block whose single parent
 element is `<html>` is a document, and `html!` does not stamp `pp-component`
 on the document element — that would make PulsePoint treat the whole document,
-`<head>` included, as a component to re-render. It injects the marker around
-the slot instead, so the rendered page carries:
+`<head>` included, as a component to re-render. It writes the marker around
+`@{children}` instead, in one of two forms decided as each page renders.
+
+A page with client code — a `<script>`, a `{…}` binding or handler, a
+`pp-for` loop, children another block owns, or a brace reference a value
+wrote — is served inside a deferred template, so the browser never meets a
+`{…}` in a URL, an SVG attribute or a table before PulsePoint renders it:
 
 ```html
 <body><template pp-component="layout_74cbcab0"><!-- the page --></template></body>
 ```
 
+A page with none of these is served as it is, inside the same layout-invisible
+element PulsePoint makes of that template, and reads without JavaScript —
+for a crawler, a reader that runs no script, and the first paint:
+
+```html
+<body><pp-fragment style="display:contents" pp-component="layout_74cbcab0"><!-- the page --></pp-fragment></body>
+```
+
+The hydration cloak on `<body>` is lifted for a browser that runs no script by
+a `<noscript>` style Rahti adds to every document's `<head>`. Braces inside a
+`<style>` body are CSS and leave a page static; a page that shows a brace as
+text is served deferred, because the runtime reads live markup back as a bare
+brace.
+
 The name is the one derived from the layout's path, the same name the manifest
 reports and the `X-PP-Root-Layout` header sends. Nothing is written by hand and
 nothing has to be kept in step.
 
-The injection anchors on `<slot />` and on nothing else. Interpolating
-`@{children}` in a root layout would serve the same markup with no boundary in
-it — the page renders, and client navigation breaks with nothing looking
-wrong — so the build refuses a root layout whose `html!` contains no
-`<slot />`: `app/layout.rs`, a layout declaring `ROOT_LAYOUT`, and the
+The injection anchors on `@{children}` and on nothing else. A root layout
+that renders its children any other way — through a helper, or
+`@{Html::concat([children])}` — would serve the same markup with no boundary
+in it: the page renders, and client navigation breaks with nothing looking
+wrong. So the build refuses a root layout whose `html!` contains no
+`@{children}`: `app/layout.rs`, a layout declaring `ROOT_LAYOUT`, and the
 outermost layout above any page when there is no `app/layout.rs`.
 
 A layout that needs the boundary somewhere else — around its own reactive
@@ -292,7 +312,7 @@ An application may have more than one. Two shapes are supported:
        html! {
            <!DOCTYPE html>
            <html lang="en">
-               <body><slot /></body>
+               <body>@{children}</body>
            </html>
        }
    }
@@ -306,9 +326,8 @@ The marker must be written on a line of its own, exactly as above; the build
 text-scans for it. A layout that declares it must render a complete document.
 
 Each root layout has an identity — the `pp-component` name the build derives
-from its path, or the one written by hand in its markup. Besides the
-`<template>` around the slot, Rahti sends it two ways on every page that
-layout wraps:
+from its path, or the one written by hand in its markup. Besides the boundary
+around `@{children}`, Rahti sends it two ways on every page that layout wraps:
 
 - the `X-PP-Root-Layout` response header;
 - `<meta name="pp-root-layout" content="...">`, injected into the `<head>`.
@@ -390,7 +409,7 @@ pub fn layout(children: Html) -> Html {
             <header>"Dashboard"</header>
             <main>
                 <div pp-loading-content="true">
-                    <slot />
+                    @{children}
                 </div>
             </main>
         </div>
@@ -414,7 +433,7 @@ document, so write the marker in the deepest layout that wraps exactly what
 the swap should replace. In a root layout it replaces the whole page; in a
 section layout it replaces only that layout's content pane, which is how a
 dashboard keeps its chrome during the wait. That firstness is also a trap: a
-root layout that writes the marker around its whole `<slot />` is earlier in
+root layout that writes the marker around its whole `@{children}` is earlier in
 document order and takes the swap away from every layout below it, so leave
 the root layout unmarked when any section scopes its own. Without any marker
 the runtime falls back to swapping the whole `<body>`.
@@ -497,10 +516,10 @@ application convention file resolving to either exact URL is a build error.
 With MCP enabled, `/mcp` and `/.well-known/mcp.json` are reserved the same
 way, and with A2A enabled so are `/a2a` and `/.well-known/agent-card.json`.
 
-It also installs the auth guard around every group and the RPC router, outside
-the application request pipeline — but not over the static fallback, so
-`public/` is served without a session. When localization is configured, the
-locale layer is the outermost layer of each group and sits outside the auth
+It also installs the auth guard around every group, the RPC router and the
+root `not-found.rs`, outside the application request pipeline — but not over
+the static fallback, so `public/` is served without a session. When
+localization is configured, the locale layer is the outermost layer of each group and sits outside the auth
 guard. Which routes that guard protects is not a property of the
 file tree: it is the policy `initialize_application` installs in
 `src/lib.rs`. See

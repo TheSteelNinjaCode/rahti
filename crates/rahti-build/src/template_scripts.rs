@@ -343,7 +343,7 @@ fn normal(path: &Path) -> String {
 
 /// The text between a raw string literal's quotes; `None` for any other
 /// literal, which `html!` refuses as a script body.
-fn body_of(literal: &str) -> Option<String> {
+pub(crate) fn body_of(literal: &str) -> Option<String> {
     let text = literal.replace("\r\n", "\n");
     let hashes = text
         .strip_prefix('r')?
@@ -464,15 +464,15 @@ fn file_stem(file: &str) -> String {
 
 /// A script body as it stands in the source: the literal's text, and where
 /// the literal starts.
-struct Literal {
-    text: String,
-    line: usize,
-    column: usize,
+pub(crate) struct Literal {
+    pub(crate) text: String,
+    pub(crate) line: usize,
+    pub(crate) column: usize,
 }
 
 /// Every string literal written directly after a bare `<script>`, at any
 /// depth — inside `html!`, and inside a macro that expands to one.
-fn literals(tokens: TokenStream, out: &mut Vec<Literal>) {
+pub(crate) fn literals(tokens: TokenStream, out: &mut Vec<Literal>) {
     let trees: Vec<TokenTree> = tokens.into_iter().collect();
     for (at, tree) in trees.iter().enumerate() {
         match tree {
@@ -506,7 +506,7 @@ struct Values<'a, 'b> {
 }
 
 /// The text of each `@{…}` of a script body, in order.
-fn server_values(body: &str) -> Vec<String> {
+pub(crate) fn server_values(body: &str) -> Vec<String> {
     let characters: Vec<char> = body.chars().collect();
     let mut found = Vec::new();
     let mut at = 0;

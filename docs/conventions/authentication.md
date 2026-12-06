@@ -291,9 +291,21 @@ should do, and the guard does it as the response leaves — so they are callable
 from a page, an rpc, or a `route.rs` handler, and the caller returns whatever
 it was going to return.
 
-Outside a request — a unit test, or the root `not-found.rs`, which sits below
-the router's fallback rather than inside it — the session **reads** as `None`
-rather than panicking. **Writing** there is reported as an error to
+A response the guard sends for a request that carried a session, or that
+signs in or out, is marked as that browser's alone: `Cache-Control: private,
+no-cache` unless the handler set a `Cache-Control` of its own, and
+`Vary: Cookie`. A shared cache — a proxy, a CDN — then never hands one
+visitor's page to another. An anonymous response carries neither header, so a
+public page stays cacheable.
+
+The root `not-found.rs` is rendered under the guard too, so a signed-in
+visitor's 404 page reads their session and its layout shows them signed in.
+The route policy applies to it like any other path: an unknown URL beneath a
+private route sends a signed-out visitor to sign in, as the private page it
+might have been would.
+
+Outside a request — a unit test — the session **reads** as `None` rather
+than panicking. **Writing** there is reported as an error to
 `.rahti/dev.log`: with no guard above the caller there is no response for the
 cookie to be written to, so `sign_in` would return normally and leave the
 visitor anonymous. The same applies to a spawned task, which outlives the
@@ -420,6 +432,10 @@ Application-owned, in `src/auth.rs`. What a sound implementation looks like:
   the constraint is what makes it true under a race.
 - A wire type (a `SessionUser`) with no field for the hash, so what may leave the
   server is answered by a type rather than by care.
+- A per-account attempt budget, spent before the hash is checked:
+  `rahti::rate_limit::Budget`, keyed by the normalized email, so guessing one
+  account's password is slow from any number of addresses. See "Per-key
+  budgets" in `rate-limiting.md`.
 
 ## Revocable Sessions
 
@@ -537,8 +553,21 @@ rahti::authorization::configure(crate::auth::authorization());
 Without it a suite exercises private routes that nothing protects. A suite
 that signs in and then calls a protected rpc needs to carry both cookies —
 the session and the CSRF token — from one response to the next request, the
-way a browser would. An rpc sent without the CSRF cookie and its matching
-`X-CSRF-Token` header is refused with `403`, not `401`.
+way a browser would. `rahti::testing::Client` does that: keep one for the
+test, sign in through it, and every later request carries the session.
+
+```rust
+let mut browser = rahti::testing::Client::new(crate::routes::router());
+let credentials = r#"{"email":"ada@example.test","password":"correct horse battery"}"#;
+let signed_in = browser.rpc("/signin", "sign_in", credentials).await;
+assert_eq!(signed_in.status, StatusCode::OK, "{}", signed_in.body);
+
+let account = browser.get("/account").await;
+assert_eq!(account.status, StatusCode::OK);
+```
+
+An rpc sent without the CSRF cookie and its matching `X-CSRF-Token` header is
+refused with `403`, not `401`. See `testing.md`.
 
 ## What is not here
 

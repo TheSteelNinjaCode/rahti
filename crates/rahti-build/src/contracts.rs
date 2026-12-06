@@ -5,7 +5,10 @@ use crate::shapes::{Direction, Scope, Sources, Status};
 use crate::{components::Rpc, route::Kind, scanner::Entry};
 use quote::ToTokens;
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, fs};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+};
 use syn::{FnArg, Item, Pat, ReturnType, Type};
 
 /// Every rpc's contract, the named types those contracts refer to, and the
@@ -18,9 +21,12 @@ pub struct Inventory {
     /// The shapes as the macros read them, one line each:
     /// `R\tfile\trpc\ttype` for a response and `T\tfile\thead\tbody` for a
     /// declaration it names; `C\tfile\tComponent\tprops` for each component a
-    /// file can call, with the props that component reads (see
-    /// [`props_read`]) and, after a `;`, the ones a caller has to pass (see
-    /// [`props_required`]); then, under the file `*`, `G\t*\tpath\ttype` for every
+    /// file can call, with the props that component reads and, after a `;`,
+    /// the ones a caller has to pass (see [`component_props`]), and
+    /// `A\tfile\tComponent\tname:str name:slice` for its `&str` and `&[T]`
+    /// parameters, which a tag's value is coerced to; then, under
+    /// the file `*`, `P\t*\trpc\tfile` for every rpc and the file that
+    /// declares it, and `G\t*\tpath\ttype` for every
     /// struct of the crate a generated module can name, and the `T\t*\t…`
     /// declarations those use.
     pub shapes: String,
@@ -64,18 +70,28 @@ pub fn inventory(
     let mut lines = String::new();
     let mut sources = Sources::default();
     for (file, owners) in files {
-        let source = fs::read_to_string(&file)
-            .unwrap_or_else(|e| panic!("rahti: cannot read RPC contracts from {file}: {e}"));
-        let parsed = syn::parse_file(&source)
-            .unwrap_or_else(|e| panic!("rahti: cannot parse RPC contracts in {file}: {e}"));
+        // Which file declares each rpc, for the refusal of a call written in
+        // another: known from the scan, whether or not the file parses.
+        for (name, ..) in &owners {
+            lines.push_str(&format!("P\t*\t{name}\t{file}\n"));
+        }
+        // A file that does not parse is rustc's to report, with the line the
+        // mistake is on: its contracts are left out until it does.
+        let Some(parsed) = fs::read_to_string(&file)
+            .ok()
+            .and_then(|source| syn::parse_file(&source).ok())
+        else {
+            continue;
+        };
         let mut functions = Vec::new();
         functions_in(&parsed.items, &mut functions);
         let mut shapes = Scope::new(&mut sources, &file);
         for (name, scope, urls, module) in owners {
-            let function = functions
-                .iter()
-                .find(|f| f.sig.ident == name)
-                .unwrap_or_else(|| panic!("rahti: RPC contract `{name}` is missing from {file}"));
+            // Written where the scan saw an `#[rpc]` line but syn sees no
+            // such function, as inside a macro: the compiler says what it is.
+            let Some(function) = functions.iter().find(|f| f.sig.ident == name) else {
+                continue;
+            };
             let mut contract = describe(function, &mut shapes);
             contract["scope"] = json!(scope);
             contract["file"] = json!(file);
@@ -95,36 +111,50 @@ pub fn inventory(
     }
     // Each component a template's file can call, and the props it reads: a
     // `{…}` prop the component never reads is refused at the tag.
-    let mut read_by: BTreeMap<std::path::PathBuf, Option<String>> = BTreeMap::new();
+    let mut read_by: BTreeMap<std::path::PathBuf, BTreeMap<String, ComponentProps>> =
+        BTreeMap::new();
     for file in entries
         .iter()
         .filter(|entry| entry.kind != Kind::Route)
         .map(|entry| &entry.file)
         .chain(templates)
     {
-        let Some(parsed) = fs::read_to_string(file)
-            .ok()
-            .and_then(|source| syn::parse_file(&source).ok())
-        else {
+        let Some((source, parsed)) = fs::read_to_string(file).ok().and_then(|source| {
+            let parsed = syn::parse_file(&source).ok()?;
+            Some((source, parsed))
+        }) else {
             continue;
         };
+        // A server value whose struct is private to the file: its reads are
+        // unchecked, and `html!` says so.
+        if source.contains("<script>") {
+            for (line, index, name) in crate::server_values::private_values(&source) {
+                lines.push_str(&format!("U\t{file}\t{line}\t{index}\t{name}\n"));
+            }
+        }
         let mut scope = Scope::new(&mut sources, file);
         for name in callable(&parsed) {
-            let Some(declared) = scope.component_file(&name) else {
+            let Some((declared, function)) = scope.component(&name) else {
                 continue;
             };
-            let props = read_by.entry(declared.clone()).or_insert_with(|| {
-                let source = fs::read_to_string(&declared).ok()?;
-                // `*`: the component may read any prop.
-                let read = props_read(&source)
-                    .map(|props| props.into_iter().collect::<Vec<_>>().join(" "))
-                    .unwrap_or_else(|| "*".to_string());
-                Some(match props_required(&source) {
-                    Some(required) => format!("{read};{}", required.join(" ")),
-                    None => read,
-                })
+            let components = read_by.entry(declared.clone()).or_insert_with(|| {
+                fs::read_to_string(&declared)
+                    .map(|source| component_props(&source))
+                    .unwrap_or_default()
             });
-            let props = props.as_deref().unwrap_or("*");
+            let props = components.get(&function).cloned().unwrap_or_default();
+            if !props.coerced.is_empty() {
+                lines.push_str(&format!("A\t{file}\t{name}\t{}\n", props.coerced.join(" ")));
+            }
+            // `*`: the component may read any prop.
+            let read = props
+                .read
+                .map(|props| props.into_iter().collect::<Vec<_>>().join(" "))
+                .unwrap_or_else(|| "*".to_string());
+            let props = match props.required {
+                Some(required) => format!("{read};{}", required.join(" ")),
+                None => read,
+            };
             lines.push_str(&format!("C\t{file}\t{name}\t{props}\n"));
         }
     }
@@ -187,91 +217,189 @@ pub(crate) fn callable(file: &syn::File) -> Vec<String> {
     names
 }
 
-/// The props the components of one file read, as `pp.props.name`, or `None`
-/// when a prop could be read some way this cannot see.
-///
-/// The file is read as text, since the reads are in templates and scripts.
-/// It errs towards `None`: `pp.props` used whole, the component's `bindings`
-/// forwarded to another component or used for anything but the declaration
-/// and a spread, all mean a prop may be read somewhere else.
-pub(crate) fn props_read(source: &str) -> Option<std::collections::BTreeSet<String>> {
-    let word = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$';
-    let mut names = std::collections::BTreeSet::new();
+/// What a caller of one component can be held to.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ComponentProps {
+    /// The props it reads, as `pp.props.name`; `None` when it may read one
+    /// some way the build cannot see.
+    pub read: Option<BTreeSet<String>>,
+    /// The props a caller has to pass it as `{…}` bindings; `None` when that
+    /// cannot be said for certain.
+    pub required: Option<Vec<String>>,
+    /// Each Rust parameter taken as `&str` or `&[T]`, as `name:str` or
+    /// `name:slice`: a tag's `@{&owned}` for it is coerced as a call would
+    /// coerce it, `&String` to `&str` and `&Vec<T>` to `&[T]`.
+    pub coerced: Vec<String>,
+}
 
-    let mut rest = source;
-    while let Some(at) = rest.find("pp.props") {
-        // `app.props` and `pp.propsList` are other names.
-        let before = rest[..at].chars().next_back();
-        let after = &rest[at + "pp.props".len()..];
-        rest = after;
-        if before.is_some_and(word) || after.starts_with(word) {
-            continue;
-        }
-        let member = after.strip_prefix("?.").or_else(|| after.strip_prefix('.'));
-        let name: String = member
-            .map(|member| member.chars().take_while(|c| word(*c)).collect())
-            .unwrap_or_default();
-        if name.is_empty() || name.starts_with(|c: char| c.is_ascii_digit()) {
-            return None;
-        }
-        names.insert(name);
-    }
-
-    let mut rest = source;
-    let mut offset = 0;
-    while let Some(at) = rest.find("bindings") {
-        let start = offset + at;
-        let end = start + "bindings".len();
-        offset = end;
-        rest = &source[end..];
-        let before = source[..start].trim_end();
-        let after = source[end..].trim_start();
-        if source[..start].chars().next_back().is_some_and(word) || source[end..].starts_with(word)
-        {
-            continue;
-        }
-        // The parameter's declaration.
-        if after.starts_with(':') && !after.starts_with("::") {
-            continue;
-        }
-        // `@{..bindings}`: a spread, which has to be on a plain element.
-        if before.ends_with("..") && after.starts_with('}') {
-            let tag = source[..start].rfind('<').map(|open| &source[open + 1..]);
-            if tag.is_some_and(|tag| tag.starts_with(|c: char| c.is_ascii_lowercase())) {
-                continue;
+/// `name:str` for each parameter of `function` taken as `&str`, and
+/// `name:slice` for each taken as `&[T]`.
+fn coerced(function: &syn::ItemFn) -> Vec<String> {
+    function
+        .sig
+        .inputs
+        .iter()
+        .filter_map(|input| {
+            let FnArg::Typed(input) = input else {
+                return None;
+            };
+            let Pat::Ident(pattern) = &*input.pat else {
+                return None;
+            };
+            let Type::Reference(reference) = &*input.ty else {
+                return None;
+            };
+            if reference.mutability.is_some() {
+                return None;
             }
-        }
+            let kind = match &*reference.elem {
+                Type::Path(path) if path.qself.is_none() && path.path.is_ident("str") => "str",
+                Type::Slice(_) => "slice",
+                _ => return None,
+            };
+            let name = pattern.ident.to_string();
+            Some(format!("{}:{kind}", name.trim_start_matches("r#")))
+        })
+        .collect()
+}
+
+/// What each `#[component]` a file declares at its top level reads and
+/// requires, by the function's name.
+///
+/// A component's reads are those of the templates in its own function, and
+/// of the templates in every item of the file that is not a component: a
+/// helper's markup may render inside any of them. Comments and strings are
+/// never read, because the file is read as tokens and each template's client
+/// code as JavaScript.
+pub(crate) fn component_props(source: &str) -> BTreeMap<String, ComponentProps> {
+    let Ok(file) = syn::parse_file(source) else {
+        return BTreeMap::new();
+    };
+    let is_component = |item: &Item| {
+        matches!(item, Item::Fn(function)
+            if function.attrs.iter().any(|attr| attr.path().is_ident("component")))
+    };
+    let mut shared = proc_macro2::TokenStream::new();
+    for item in file.items.iter().filter(|item| !is_component(item)) {
+        shared.extend(item.to_token_stream());
+    }
+    let shared = reads_in(shared);
+    file.items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Fn(function) if is_component(item) => Some(function),
+            _ => None,
+        })
+        .map(|function| {
+            let tokens = function.to_token_stream();
+            let read = match (&shared, reads_in(tokens.clone())) {
+                (Some(shared), Some(own)) => Some(own.union(shared).cloned().collect()),
+                _ => None,
+            };
+            let props = ComponentProps {
+                read,
+                required: required_in(tokens),
+                coerced: coerced(function),
+            };
+            (function.sig.ident.to_string(), props)
+        })
+        .collect()
+}
+
+/// The props the templates in `tokens` read, or `None` when a prop could be
+/// read some way this cannot see: `pp.props` used whole, a template that
+/// does not parse, or a `bindings` value forwarded to another component or
+/// used for anything but its declaration and a spread on a plain element.
+fn reads_in(tokens: proc_macro2::TokenStream) -> Option<BTreeSet<String>> {
+    use rahti_js::template::ClientKind;
+
+    if forwards_bindings(tokens.clone()) {
         return None;
+    }
+    let mut templates = Vec::new();
+    crate::markup::find_templates(tokens, &mut templates);
+    let mut names = BTreeSet::new();
+    for template in templates {
+        // A template `html!` refuses is the compiler's to report.
+        let Ok(Ok(parsed)) = std::panic::catch_unwind(|| rahti_js::template::parse(template))
+        else {
+            return None;
+        };
+        for code in &parsed.client_code {
+            let kind = match code.kind {
+                ClientKind::Expression => rahti_js::Code::Expression,
+                ClientKind::Handler => rahti_js::Code::Handler,
+                ClientKind::Script => rahti_js::Code::Script,
+            };
+            let reads = rahti_js::prop_reads(kind, &code.source);
+            if reads.whole {
+                return None;
+            }
+            names.extend(reads.names.into_iter().map(|(name, _)| name));
+        }
     }
     Some(names)
 }
 
-/// The props a caller has to pass the component of one file as `{…}`
-/// bindings: what its `Props` type requires, less what the component writes
-/// on its own root. `None` when that cannot be said for certain.
-///
-/// It is certain for a file with one `#[component]`, one template whose
-/// script declares `Props` as a plain object type, and a root element whose
-/// only spread is the caller's `bindings`: every other way a prop can reach
-/// `pp.props` is then written in that template.
-pub(crate) fn props_required(source: &str) -> Option<Vec<String>> {
-    use rahti_js::template::ClientKind;
-    use std::str::FromStr;
+/// Whether `tokens` use the identifier `bindings` for anything but a
+/// declaration (`bindings: Bindings`) and a spread on a plain element
+/// (`<div @{..bindings}>`).
+fn forwards_bindings(tokens: proc_macro2::TokenStream) -> bool {
+    use proc_macro2::{Delimiter, Spacing, TokenTree};
 
-    let file = syn::parse_file(source).ok()?;
-    let components = file
-        .items
-        .iter()
-        .filter(|item| {
-            matches!(item, Item::Fn(function)
-                if function.attrs.iter().any(|attr| attr.path().is_ident("component")))
-        })
-        .count();
-    if components != 1 {
-        return None;
+    let trees: Vec<TokenTree> = tokens.into_iter().collect();
+    let punct = |tree: Option<&TokenTree>, c: char| matches!(tree, Some(TokenTree::Punct(p)) if p.as_char() == c);
+    for (at, tree) in trees.iter().enumerate() {
+        match tree {
+            TokenTree::Ident(ident) if ident == "bindings" => {
+                let declared = matches!(trees.get(at + 1),
+                    Some(TokenTree::Punct(p)) if p.as_char() == ':' && p.spacing() == Spacing::Alone);
+                if !declared {
+                    return true;
+                }
+            }
+            TokenTree::Group(group) => {
+                let inner: Vec<TokenTree> = group.stream().into_iter().collect();
+                let spread = group.delimiter() == Delimiter::Brace
+                    && at >= 1
+                    && punct(trees.get(at - 1), '@')
+                    && inner.len() == 3
+                    && punct(inner.first(), '.')
+                    && punct(inner.get(1), '.')
+                    && matches!(&inner[2], TokenTree::Ident(ident) if ident == "bindings");
+                if spread {
+                    // The tag the spread is written in: the nearest `<` before it.
+                    let tag = trees[..at - 1]
+                        .iter()
+                        .rposition(|tree| punct(Some(tree), '<'))
+                        .and_then(|open| trees.get(open + 1));
+                    let plain = matches!(tag, Some(TokenTree::Ident(name))
+                        if name.to_string().starts_with(|c: char| c.is_ascii_lowercase()));
+                    if !plain {
+                        return true;
+                    }
+                } else if forwards_bindings(group.stream()) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
     }
+    false
+}
 
-    let tokens = proc_macro2::TokenStream::from_str(source.trim_start_matches('\u{feff}')).ok()?;
+/// The props a caller has to pass the component whose function is `tokens`
+/// as `{…}` bindings: what its `Props` type requires, less what the
+/// component writes on its own root. `None` when that cannot be said for
+/// certain.
+///
+/// It is certain for a component with one template whose script declares
+/// `Props` as a plain object type, and a root element whose only spread is
+/// the caller's `bindings`: every other way a prop can reach `pp.props` is
+/// then written in that template.
+fn required_in(tokens: proc_macro2::TokenStream) -> Option<Vec<String>> {
+    use rahti_js::template::ClientKind;
+
     let mut templates = Vec::new();
     crate::markup::find_templates(tokens, &mut templates);
     let mut declaring = Vec::new();

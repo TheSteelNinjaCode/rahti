@@ -161,6 +161,16 @@ pub fn project_files(
             "src/app/page.rs".into(),
             t::page_rs(name, tailwind).into_bytes(),
         ),
+        // A failing page and an unknown URL are pages too, in the project's
+        // own layout, rather than the framework's bare problem document.
+        (
+            "src/app/error.rs".into(),
+            t::error_rs(tailwind).into_bytes(),
+        ),
+        (
+            "src/app/not-found.rs".into(),
+            t::not_found_rs(tailwind).into_bytes(),
+        ),
         (
             "src/app/globals.css".into(),
             if tailwind {
@@ -333,7 +343,7 @@ pub fn write_config(
     // the process, so a server bound to `127.0.0.1` accepts nothing and fails
     // the health check without logging a refusal — the failure that costs an
     // afternoon because nothing reports it. The wildcard develops equally
-    // well, and `local_url` prints it as `localhost` so the startup line is
+    // well, and `local_url` prints it as `127.0.0.1` so the startup line is
     // still somewhere a browser can go.
     //
     // The cost is that a development server answers on the local network. A
@@ -364,7 +374,18 @@ pub fn write_config(
         // Only the Tailwind engine reads these, and a plain project carrying
         // a pinned compiler version it never runs invites the question of
         // why it is there.
-        out.push_str(",\n    \"version\": \"4.3.3\",\n    \"download\": true");
+        // Pinned per platform, so the first build verifies the compiler it
+        // downloads rather than trusting it and printing a hash to add.
+        out.push_str(&format!(
+            ",\n    \"version\": \"{}\",\n    \"download\": true,\n    \"sha256\": {{\n",
+            t::TAILWIND_VERSION
+        ));
+        let mut pins = t::TAILWIND_SHA256.iter().peekable();
+        while let Some((platform, hash)) = pins.next() {
+            let comma = if pins.peek().is_some() { "," } else { "" };
+            out.push_str(&format!("      \"{platform}\": \"{hash}\"{comma}\n"));
+        }
+        out.push_str("    }");
     }
     out.push_str("\n  },\n\n");
 
@@ -555,7 +576,7 @@ fn report(name: &str, tailwind: bool, db: Option<Backend>, ws: bool, mcp: bool, 
     // Not the bind address: the project binds `0.0.0.0`, which is a sentence
     // about listening rather than a destination. This is the same name
     // `local_url` prints once the server is up.
-    println!("  Then open http://localhost:3000 and edit src/app/page.rs.\n");
+    println!("  Then open http://127.0.0.1:3000 and edit src/app/page.rs.\n");
     println!("  README.md has the project's startup and test instructions.\n");
     println!("  `cargo dev` runs the same server but rebuilds and restarts it on");
     println!("  every edit, and the open tab reloads itself. It needs cargo-watch");

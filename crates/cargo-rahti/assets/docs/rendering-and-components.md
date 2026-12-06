@@ -207,7 +207,7 @@ use crate::rahti::{Bindings, Html, component, html};
 
 #[component]
 pub fn Button(bindings: Bindings, children: Html) -> Html {
-    html! { <button class="btn" @{..bindings}><slot /></button> }
+    html! { <button class="btn" @{..bindings}>@{children}</button> }
 }
 
 // <Button onclick={save()} title={label}>"Save"</Button>
@@ -339,13 +339,13 @@ loop row as literal text, so `html!` writes the sign as a binding of its own,
 `{"$"}{price}`, which compiles into the client registry like any other. To show
 the placeholder itself, write `"$&#123;price&#125;"`.
 
-The root layout's `<slot />` sits inside a deferred `<template
-pp-component>`, and the browser decodes one layer of character references as
-it parses that template. `html!` therefore writes a root layout's children one
-encoding layer higher (`&amp;#123;`), skipping `<script>` and `<style>`
-bodies, so a value's `&#123;` still reaches the runtime as a reference.
-Markup outside the slot, such as `<head>`, is parsed once and shows `&#123;`
-as a brace directly.
+A page that shows a brace as text is served inside the root layout's deferred
+`<template pp-component>` (see "Layouts" in `routing.md`), and the browser
+decodes one layer of character references as it parses that template. Rahti
+therefore writes such a page one encoding layer higher (`&amp;#123;`),
+skipping `<script>` and `<style>` bodies, so a value's `&#123;` still reaches
+the runtime as a reference. Markup outside `@{children}`, such as `<head>`, is
+parsed once and shows `&#123;` as a brace directly.
 
 ## Components
 
@@ -359,7 +359,7 @@ pub fn Card(title: &str, children: Html) -> Html {
     html! {
         <section>
             <h2>@{title}</h2>
-            <slot />
+            @{children}
         </section>
     }
 }
@@ -384,6 +384,11 @@ parameter (see "Client Props"), and is a compile error — no field
 `@{…}` is one literal token, a string or an unsigned number: `wide=false`
 and `offset=-3` are compile errors, written `wide=@{false}` and
 `offset=@{-3}`.
+
+A tag passes a value the way the call would: a `&str` parameter takes
+`@{&title}` where `title` is a `String`, and a `&[T]` parameter takes
+`@{&rows}` where `rows` is a `Vec<T>` or an array. A value of another type is
+reported at that value.
 
 A prop is written on the tag as HTML writes it, also when its name is a Rust
 keyword: `<Input type="number" />`, `<Label for="email" />`. The raw
@@ -439,7 +444,8 @@ Rules:
   Composition below), or a `<>…</>` fragment (see Fragments below);
 - write client `{…}` bindings inside the root, not on it: root attributes
   are evaluated in the caller's scope, so `html!` refuses a component's own
-  `{…}` on its root (handlers excepted — see "Events" in `pulsepoint.md`);
+  `{…}` on its root (handlers and `pp-ref` excepted — see "Events" in
+  `pulsepoint.md`);
 - do not manually stamp `pp-component` unless implementing a deliberate
   framework boundary.
 
@@ -452,8 +458,10 @@ the same way, from its path. A `loading.rs` is static markup shipped in every
 document and is not stamped. The one
 block shaped differently is a document — a root layout, whose single parent
 element is `<html>`. Stamping that element would make the whole document a
-component, so `html!` injects `<template pp-component="...">` around the
-`<slot />` instead. See `routing.md`.
+component, so `html!` writes the name on a boundary around its
+`@{children}` instead: the page as it is when it carries no client code,
+readable without JavaScript, and a `<template pp-component="...">` when it
+does. See "Layouts" in `routing.md`.
 
 ## Composition
 
@@ -496,7 +504,7 @@ pub fn Pair(label: &str, children: Html) -> Html {
     html! {
         <>
             <dt>@{label}</dt>
-            <dd><slot /></dd>
+            <dd>@{children}</dd>
         </>
     }
 }
@@ -510,13 +518,47 @@ The fragment ships as a comment pair carrying the block's name:
 
 Comments are legal in every content context, so the served markup stays
 valid wherever the fragment lands — `<tbody>`, `<ul>`, `<select>` included —
-and a page without JavaScript renders the siblings bare, exactly as written.
-At hydration the browser runtime turns the pair into a live
-layout-invisible boundary: that is where the block's name lands, where its
-`<script>` lives, and where its re-renders happen, so a fragment-rooted
-component keeps its own state like any other. The boundary's box is removed
-from layout — the siblings participate in the parent's flex, grid, or flow
-as direct items.
+and a page served without its deferred template (see "Layouts" in
+`routing.md`) renders the siblings bare, exactly as written.
+At hydration the browser runtime turns the pair into a live wrapper that
+carries the name: that is where the block's `<script>` lives and where its
+re-renders happen, so a fragment-rooted component keeps its own state like
+any other. The wrapper is a layout-invisible element — the siblings take
+part in the parent's flex, grid, or flow as direct items, and cells in a
+`<tr>` stay in the table's columns — and inside `<svg>` it is a `<g>`.
+
+A block with no client code — no binding, handler, `pp-for` or `<script>`,
+its children included — has no scope to own, so its fragment ships unnamed:
+
+```html
+<!--pp:--><option value="s">Small</option><option value="l">Large</option><!--/pp-->
+```
+
+The runtime renders an unnamed fragment's siblings as written, in the
+enclosing scope: it drops the markers and adds no wrapper, so static rows
+are their `<tbody>`'s own (`table.rows`, `tbody > tr` and the accessibility
+tree see them) and static items are their list's.
+
+A fragment of cells or rows is a component in its own right:
+
+```rust
+#[component]
+pub fn Cells(label: &str) -> Html {
+    html! {
+        <>
+            <td>@{label}": "{count}</td>
+            <td>
+                <button type="button" onclick={setCount(count + 1)}>"+"</button>
+            </td>
+            <script>r##"
+                const [count, setCount] = pp.state(0);
+            "##</script>
+        </>
+    }
+}
+
+// <table><tbody><tr><Cells label="Visits" /></tr></tbody></table>
+```
 
 Rules and consequences:
 
@@ -526,21 +568,27 @@ Rules and consequences:
 - fragment-rooted children of a component tag are a single named block, so
   bindings and a script inside them share one scope — the multi-root escape
   from the reactive boundary rule's unstamped shapes;
-- under a table-model or `<select>` parent, the markers stay as served and
-  no boundary is created: the browser's parser polices those content models
-  on every re-render round-trip, so the fragment is grouping only there.
-  Rows render and morph correctly, but keep scripts and bindings out of a
-  fragment in those contexts — they would fall to the enclosing scope;
-- after hydration the boundary is an element in the DOM (outside the strict
-  contexts above), so a CSS child selector (`.parent > *`) sees it rather
-  than the siblings. Prefer class selectors inside fragments;
+- under `<select>`, `<optgroup>` and `<colgroup>` no wrapper element can
+  live, so a fragment there is grouping only. A static one (`<option>`s from
+  a component) is unnamed and renders as written. One with client code is
+  refused at hydration with `[PP-ERROR] Fragment component "…" was not
+  mounted`, and its `<script>` is dropped; give it a single root element or
+  move its state into the component that renders the `<select>`;
+- write the `<tbody>` around a fragment of rows: the browser's parser puts
+  rows written straight into a `<table>` under a `<tbody>` it adds, which
+  splits the fragment's markers, and a named fragment split that way is
+  refused the same way;
+- after hydration the wrapper is an element in the DOM, so a CSS child
+  selector (`.parent > *`, `tr > td`) sees it rather than the siblings.
+  Prefer class selectors inside fragments;
 - a root layout still writes `<html>` literally — a fragment is not a
   document.
 
-## Children and Slots
+## Children
 
 Children are not implicit in the function: declare `children: Html`, then
-place `<slot />`. At the call site they are what sits between the tags —
+write `@{children}` where they render — it is the only form that places
+them; `html!` refuses `<slot />` (`RAHTI_SLOT`) and names this one. At the call site they are what sits between the tags —
 markup, text, other component tags, `@{…}` values, or several
 siblings, joined in order:
 
@@ -571,9 +619,8 @@ let rows = Html::concat(items.iter().map(|item| html! {
 </Card>
 ```
 
-A component that takes `children` and passes it on interpolates it between
-the next component's tags instead of writing `<slot />`, alone or beside
-markup of its own:
+A component that takes `children` and passes them on writes `@{children}`
+between the next component's tags, alone or beside markup of its own:
 
 ```rust
 #[component]
@@ -594,7 +641,7 @@ The children keep the block that wrote them as their owner at every level:
 `{heading}` reads `Section`'s scope, and a page's
 `<Section title="…"><b>{count}</b></Section>` keeps `{count}` the page's,
 updated when the page's state changes. That holds when the receiving
-component renders `<slot />` inside its own `pp-for` (the children render
+component renders `@{children}` inside its own `pp-for` (the children render
 once per row) and when the passing component sits in a page's `pp-for`, with
 the children reading the loop variable.
 
@@ -619,15 +666,31 @@ serialization the children take is decided per child block:
   `html! { … }` child argument is — and its bindings resolve against state
   it declares itself, never the caller's. The script goes inside that root;
   see "One Script, Inside Its Block" below.
-- **Static children** are served inline, visible without JavaScript.
+- **Static children** are served inline. On a page with no client code at
+  all they are visible without JavaScript; see "Layouts" in `routing.md`.
 
-Two shapes stay in the component's scope: children rooted in `<>…</>`
-keep the fragment's own-block stamping even when they carry bindings, and
-`Html` built in Rust and handed over as `@{expr}` is opaque — the macro cannot
-see its bindings, so it renders inside the component's boundary and reads its
-scope, not the caller's. Children a component received between its own tags
-and hands on with `@{children}` are the exception: they are already wrapped
-for their owner, and keep it.
+Two shapes read the scope of the component that places them instead:
+children rooted in `<>…</>` keep the fragment's own-block stamping even when
+they carry bindings, and `Html` built in Rust and handed over as `@{expr}` is
+opaque — the macro cannot see its bindings. Both render inside the boundary
+of the component that places them, read its scope rather than the caller's,
+and re-render with its state. Handed on between another component's tags,
+they travel unwrapped, so the component that finally places them is the last
+one in the chain:
+
+```rust
+// Panel hands its children to PanelBody, which places them.
+<Panel>
+    <>
+        <dt>"Open"</dt>
+        <dd>{open}</dd> // PanelBody's `open`, not Panel's or the page's
+    </>
+</Panel>
+```
+
+To read the writer's state through a handoff, write the children with a
+binding and no fragment: those ship wrapped for their owner and keep it at
+every level.
 
 State, functions, and the script that declares them still belong together: a
 reusable interactive child should be its own `#[component]` or carry its own

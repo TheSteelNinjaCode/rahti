@@ -124,18 +124,21 @@ fn callable(entries: &[Entry]) -> Vec<&Entry> {
 
 /// What one URL answers.
 ///
-/// A page's own `#[rpc]` puts POST on it, and so does any component rpc: the
-/// component may be rendered there, and its call arrives on that page's URL.
-fn methods_of(entry: &Entry, components: bool) -> Vec<String> {
-    if entry.kind == Kind::Route {
-        return entry.methods.iter().map(|m| m.to_uppercase()).collect();
+/// In an app with an rpc anywhere (`rpcs`), every page answers POST: an rpc
+/// call arrives on the URL of the page it is made from, and one that names no
+/// rpc there is answered 404 like any other unknown name, rather than refused
+/// for its method.
+fn methods_of(entry: &Entry, rpcs: bool) -> Vec<String> {
+    match entry.kind {
+        Kind::Route => entry.methods.iter().map(|m| m.to_uppercase()).collect(),
+        Kind::Page if rpcs => vec!["GET".to_string(), "POST".to_string()],
+        _ => vec!["GET".to_string()],
     }
+}
 
-    let mut methods = vec!["GET".to_string()];
-    if !entry.rpcs.is_empty() || (components && entry.kind == Kind::Page) {
-        methods.push("POST".to_string());
-    }
-    methods
+/// Whether any page or component declares an rpc.
+fn any_rpc(entries: &[Entry], component_rpcs: &[Rpc]) -> bool {
+    !component_rpcs.is_empty() || entries.iter().any(|entry| !entry.rpcs.is_empty())
 }
 
 /// Reading who is being called, which every dispatcher starts with.
@@ -237,17 +240,45 @@ fn component_dispatcher(rpcs: &[Rpc], page_rpcs: &[String]) -> String {
     );
     out.push_str("    ::rahti::dispatch_registered(name, PAGE_RPCS, req).await\n");
     out.push_str("}\n\n");
-
-    // A page with no `#[rpc]` of its own still renders components, so its URL
-    // has to answer POST as well — with nothing but the fallback.
-    out.push_str("/// A page with no rpcs of its own, answering for the components it\n");
-    out.push_str("/// renders.\n");
-    out.push_str(
-        "async fn rpc_components(req: axum::extract::Request) -> axum::response::Response {\n",
-    );
-    out.push_str(&read_name());
-    out.push_str("    component_rpc(&name, req).await\n}\n\n");
     out
+}
+
+/// The POST handler of every page with no `#[rpc]` of its own: written only
+/// when such a page exists, so the router never carries one nothing uses.
+///
+/// Every page answers POST, so a call to one is an rpc call however the page
+/// was written: a page that declares none answers for the components it
+/// renders, or, in an app whose components declare none either, that no rpc
+/// of that name exists — the 404 an unknown name gets on any other page.
+fn page_without_rpcs(components: bool) -> String {
+    let mut out = String::new();
+    if components {
+        out.push_str("/// A page with no rpcs of its own, answering for the components it\n");
+        out.push_str("/// renders.\n");
+    } else {
+        out.push_str("/// A page with no rpcs, answering an rpc call as any page answers a\n");
+        out.push_str("/// name it does not have.\n");
+    }
+    out.push_str(&format!(
+        "async fn {}(req: axum::extract::Request) -> axum::response::Response {{\n",
+        no_rpcs_handler(components)
+    ));
+    out.push_str(&read_name());
+    if components {
+        out.push_str("    component_rpc(&name, req).await\n}\n\n");
+    } else {
+        out.push_str("    ::rahti::rpc_unknown(&name)\n}\n\n");
+    }
+    out
+}
+
+/// The name of [`page_without_rpcs`].
+fn no_rpcs_handler(components: bool) -> &'static str {
+    if components {
+        "rpc_components"
+    } else {
+        "rpc_none"
+    }
 }
 
 /// Several layers as one `.layer((…))` call, outermost first.
@@ -281,6 +312,44 @@ fn layer_tuple(layers: &[String], depth: usize) -> String {
         out.push_str(&format!("{indent}{},\n", layer_tuple(rest, depth + 1)));
     }
     out.push_str(&format!("{})", "    ".repeat(depth - 1)));
+    out
+}
+
+/// The service an unclaimed path reaches: a public file, then the
+/// application's `not-found.rs` when it has one, indented `depth` levels.
+/// The 404 runs under the auth guard, so it is rendered for the visitor who
+/// asked: a layout reads the session there as it does on every page.
+///
+/// The 404 renders the root layout, so the components there post their rpcs
+/// to whatever URL the visitor mistyped. When the app has component rpcs, a
+/// POST to an unclaimed path is dispatched as one, through the application
+/// pipeline as on any page; `ServeDir` would otherwise answer it 405. That
+/// service is `ServeDir`'s `fallback`, not its `not_found_service`, which
+/// would force the rpc's answer to 404: `not_found` sets its own status.
+fn fallback_service(has_not_found: bool, components: bool, depth: usize) -> String {
+    let indent = "    ".repeat(depth);
+    let mut out =
+        format!("{indent}tower_http::services::ServeDir::new(::rahti::public_dir(PUBLIC_DIR))\n");
+    if has_not_found && components {
+        out.push_str(&format!(
+            "{indent}    .call_fallback_on_method_not_allowed(true)\n\
+             {indent}    .fallback(\n\
+             {indent}        axum::routing::post_service(\n\
+             {indent}            axum::routing::post(rpc_components).layer(\n\
+             {indent}                ::rahti::request_pipeline::layer(::rahti::request_pipeline::state()),\n\
+             {indent}            ),\n\
+             {indent}        )\n\
+             {indent}        .fallback(not_found)\n\
+             {indent}        .layer(::rahti::auth_guard()),\n\
+             {indent}    )\n"
+        ));
+    } else if has_not_found {
+        out.push_str(&format!(
+            "{indent}    .not_found_service(\n\
+             {indent}        axum::routing::any(not_found).layer(::rahti::auth_guard()),\n\
+             {indent}    )\n"
+        ));
+    }
     out
 }
 
@@ -324,6 +393,27 @@ struct Group<'a> {
     boundary: Option<&'a Entry>,
     cache: Option<&'a Entry>,
     lines: Vec<String>,
+}
+
+/// The generated router with each of `refusals` written into it as a
+/// `compile_error!`, below its header.
+///
+/// A mistake only the build can see — two rpcs under one name — is reported
+/// this way rather than by failing the build script: the compiler prints it
+/// as one error among its own, and a failed compile is what `cargo rahti
+/// restart` keeps the running server through.
+pub fn refused(refusals: &[String], routes: String) -> String {
+    if refusals.is_empty() {
+        return routes;
+    }
+    let errors: String = refusals
+        .iter()
+        .map(|refusal| format!("compile_error!({refusal:?});\n"))
+        .collect();
+    match routes.find("\n\n") {
+        Some(at) => format!("{}\n\n{errors}{}", &routes[..at], &routes[at..]),
+        None => format!("{errors}{routes}"),
+    }
 }
 
 pub fn routes_rs(
@@ -496,15 +586,21 @@ pub fn routes_rs(
         out.push_str(&dispatcher(entry, has_components));
     }
 
-    // Every page answers POST once a component may be rendered on it; only the
-    // pages that declare one otherwise.
-    let posting: Vec<&Entry> = if has_components {
+    // Once the app has an rpc, every page answers POST: a component may be
+    // rendered on it, and a call naming no rpc there is a 404 like any unknown
+    // name. An app with none has no rpc endpoint, and pays for none.
+    let posting: Vec<&Entry> = if has_components || !with_rpcs.is_empty() {
         let mut pages: Vec<&Entry> = entries.iter().filter(|e| e.kind == Kind::Page).collect();
         pages.sort_by_key(|e| e.file.clone());
         pages
     } else {
-        with_rpcs.clone()
+        Vec::new()
     };
+    // The 404 answers component rpcs too (see `fallback_service`).
+    if posting.iter().any(|entry| entry.rpcs.is_empty()) || (has_components && not_found.is_some())
+    {
+        out.push_str(&page_without_rpcs(has_components));
+    }
 
     let mut static_pages: Vec<&Entry> = entries
         .iter()
@@ -563,7 +659,7 @@ pub fn routes_rs(
     out.push_str("/// The application router, built from the file tree.\n");
     out.push_str("///\n");
     for (entry, url) in ordered(entries) {
-        let methods = methods_of(entry, has_components).join(", ");
+        let methods = methods_of(entry, any_rpc(entries, component_rpcs)).join(", ");
         let chain = layout_chain(entry, entries);
         let mut notes = Vec::new();
         if !chain.is_empty() {
@@ -698,7 +794,13 @@ pub fn routes_rs(
                 resource.locale, resource.source
             ));
         }
-        out.push_str("    ]);\n\n");
+        out.push_str("    ]);\n");
+        // A root `[locale]` segment claims every one-segment path. One that
+        // names no locale (`/favicon.ico`, a typo) goes where an unclaimed
+        // path goes: a public file, then the application's 404.
+        out.push_str("    i18n.fall_through_to(axum::Router::new().fallback_service(\n");
+        out.push_str(&fallback_service(not_found.is_some(), has_components, 2));
+        out.push_str("    ));\n\n");
     }
 
     for (i, group) in groups.iter().enumerate() {
@@ -817,15 +919,16 @@ pub fn routes_rs(
     // merges two routers on the same path as long as the methods differ, so
     // the wrapping stays with the page and the rpcs stay out of it.
     //
-    // Once a component declares an rpc, every page is listed here rather than
-    // only the ones with an `#[rpc]` of their own: a component renders wherever
-    // it is called, the client posts to the page it is on, and which pages call
-    // which components is not something the file tree says.
+    // Every page is listed here, not only the ones with an `#[rpc]` of their
+    // own: a component renders wherever it is called, the client posts to the
+    // page it is on, and which pages call which components is not something
+    // the file tree says. A page with none of either answers the 404 any
+    // unknown name gets, never a 405 for its method.
     if !posting.is_empty() {
         out.push_str("    let rpc = Router::new()\n");
         for entry in &posting {
             let handler = if entry.rpcs.is_empty() {
-                "rpc_components".to_string()
+                no_rpcs_handler(has_components).to_string()
             } else {
                 format!("rpc_{}", entry.module)
             };
@@ -903,13 +1006,8 @@ pub fn routes_rs(
     // Empty outside dev mode, so this costs a release build nothing.
     out.push_str("        .merge(::rahti::dev_routes(::rahti::public_dir(PUBLIC_DIR)))\n");
 
-    out.push_str(
-        "        .fallback_service(\n            \
-         tower_http::services::ServeDir::new(::rahti::public_dir(PUBLIC_DIR))\n",
-    );
-    if not_found.is_some() {
-        out.push_str("                .not_found_service(axum::routing::any(not_found))\n");
-    }
+    out.push_str("        .fallback_service(\n");
+    out.push_str(&fallback_service(not_found.is_some(), has_components, 3));
     out.push_str("        )\n");
 
     // The framework's own layers over the whole router, as one stack,
@@ -979,7 +1077,6 @@ pub fn manifest_json(manifest: &Manifest) -> String {
         rpc_types,
     } = *manifest;
     let mut out = String::new();
-    let has_components = !component_rpcs.is_empty();
     out.push_str("{\n");
     out.push_str("  \"generatedBy\": \"rahti-build\",\n");
     out.push_str(&format!("  \"appDir\": \"{}\",\n", config.app_dir));
@@ -987,9 +1084,7 @@ pub fn manifest_json(manifest: &Manifest) -> String {
     out.push_str("  \"routes\": [\n");
     let pairs = ordered(entries);
     for (i, (entry, url)) in pairs.iter().enumerate() {
-        // The rpcs — the page's own, or a component's — are what put POST on
-        // a page's URL.
-        let methods = methods_of(entry, has_components)
+        let methods = methods_of(entry, any_rpc(entries, component_rpcs))
             .iter()
             .map(|m| format!("\"{m}\""))
             .collect::<Vec<_>>()

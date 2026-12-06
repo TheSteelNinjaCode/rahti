@@ -472,6 +472,141 @@ fn insert_number(headers: &mut HeaderMap, name: &'static str, value: u64) {
     }
 }
 
+// ------------------------------------------------------------------ budgets
+
+/// A named budget an application spends by key, from its own handler.
+///
+/// The router-wide limit counts every dynamic request from one address, so it
+/// cannot tell a sign-in attempt from a page view, and it cannot follow an
+/// attacker who rotates addresses against one account. A `Budget` is spent
+/// where the handler decides — once per sign-in attempt, keyed by the account
+/// it names — and refuses with HTTP 429 once that key has spent its requests
+/// in the window:
+///
+/// ```
+/// use std::time::Duration;
+/// use rahti::rate_limit::Budget;
+///
+/// static SIGN_IN: Budget = Budget::new(5, Duration::from_secs(15 * 60));
+///
+/// # fn check(email: &str) -> rahti::Result<()> {
+/// SIGN_IN.spend(&email.trim().to_lowercase())?;
+/// # Ok(())
+/// # }
+/// ```
+///
+/// A `const` constructor, so a budget is a `static` beside the handler that
+/// spends it, with no startup call. Keys are held in process memory, at most
+/// [`Budget::MAX_KEYS`] of them; a restart forgets them, and two processes
+/// keep two budgets.
+#[derive(Debug)]
+pub struct Budget {
+    requests: u32,
+    window: Duration,
+    keys: Mutex<KeyStore>,
+}
+
+#[derive(Debug)]
+struct KeyStore {
+    keys: BTreeMap<String, VecDeque<Instant>>,
+    last_cleanup: Option<Instant>,
+}
+
+/// What [`Budget::spend`] answers when a key has nothing left: HTTP 429, with
+/// a message safe for every client and the seconds until the key may try
+/// again in its details (`retryAfter`).
+const BUDGET_SPENT: &str = "Too many attempts. Please wait and try again.";
+
+impl Budget {
+    /// The most keys one budget remembers. A new key past it evicts another,
+    /// so an attacker who invents keys cannot grow the table, only reset some
+    /// other key's count — the same trade the router-wide limit makes.
+    pub const MAX_KEYS: usize = 10_000;
+
+    /// `requests` per key in any `window`.
+    ///
+    /// # Panics
+    ///
+    /// When `requests` is zero or `window` is zero: a budget that admits
+    /// nothing, or forgets at once, is a mistake to report where it is made.
+    pub const fn new(requests: u32, window: Duration) -> Self {
+        assert!(requests > 0, "rahti: a budget admits at least one request");
+        assert!(
+            !window.is_zero(),
+            "rahti: a budget window is greater than zero"
+        );
+        Self {
+            requests,
+            window,
+            keys: Mutex::new(KeyStore {
+                keys: BTreeMap::new(),
+                last_cleanup: None,
+            }),
+        }
+    }
+
+    /// Count one request against `key`, or refuse it with HTTP 429.
+    ///
+    /// The refusal's message is public and names no key; its details carry
+    /// `retryAfter`, the seconds until `key` has a request again. A refused
+    /// request is not counted, so waiting is always enough.
+    pub fn spend(&self, key: &str) -> crate::Result<()> {
+        self.spend_at(key, Instant::now())
+    }
+
+    /// Forget what `key` has spent — after a successful sign-in, say, so the
+    /// failures before it do not count against the next attempt.
+    pub fn forgive(&self, key: &str) {
+        self.store().keys.remove(key);
+    }
+
+    /// Requests `key` still has in the current window.
+    pub fn remaining(&self, key: &str) -> u32 {
+        let now = Instant::now();
+        let mut store = self.store();
+        let Some(seen) = store.keys.get_mut(key) else {
+            return self.requests;
+        };
+        expire(seen, self.window, now);
+        self.requests.saturating_sub(seen.len() as u32)
+    }
+
+    fn spend_at(&self, key: &str, now: Instant) -> crate::Result<()> {
+        let mut store = self.store();
+        let interval = self.window.min(Duration::from_secs(60));
+        if store
+            .last_cleanup
+            .is_none_or(|last| now.saturating_duration_since(last) >= interval)
+        {
+            store.last_cleanup = Some(now);
+            store.keys.retain(|_, seen| {
+                expire(seen, self.window, now);
+                !seen.is_empty()
+            });
+        }
+        if !store.keys.contains_key(key) && store.keys.len() >= Self::MAX_KEYS {
+            store.keys.pop_first();
+        }
+        let seen = store.keys.entry(key.to_string()).or_default();
+        expire(seen, self.window, now);
+        if seen.len() >= self.requests as usize {
+            let retry_after = reset_after(seen, self.window, now);
+            return Err(
+                crate::Error::new(StatusCode::TOO_MANY_REQUESTS, BUDGET_SPENT)
+                    .with_details(serde_json::json!({ "retryAfter": retry_after })),
+            );
+        }
+        seen.push_back(now);
+        Ok(())
+    }
+
+    fn store(&self) -> std::sync::MutexGuard<'_, KeyStore> {
+        self.keys
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
 fn rejected(outcome: Outcome, rpc: bool) -> Response {
     let mut response = if rpc {
         let body = serde_json::json!({

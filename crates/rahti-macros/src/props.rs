@@ -229,6 +229,21 @@ fn check_required(
     if missing.is_empty() {
         return Ok(());
     }
+    // Written on the tag, but as a Rust prop: a literal or `@{…}` fills a
+    // parameter of the function, and never reaches `pp.props`.
+    let server = call
+        .props
+        .iter()
+        .find(|(given, _)| missing.contains(&given.to_string().trim_start_matches("r#")));
+    if let Some((given, _)) = server {
+        return Err(Error {
+            span: given.span(),
+            msg: crate::authoring::prop_written_for_rust(
+                component,
+                given.to_string().trim_start_matches("r#"),
+            ),
+        });
+    }
     Err(Error {
         span: call.name.span(),
         msg: crate::authoring::prop_missing(component, &missing),

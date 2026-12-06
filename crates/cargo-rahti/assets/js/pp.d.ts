@@ -123,7 +123,10 @@ declare namespace PulsePoint {
       props: Props;
   };
   export type RuntimeRpcOptions = {
+      /** Replace this component's previous call of the same function. */
       abortPrevious?: boolean;
+      /** Stop the call; it then resolves `{ cancelled: true }`. */
+      signal?: AbortSignal;
       url?: string;
       csrfUrl?: string;
       credentials?: RequestCredentials;
@@ -197,9 +200,20 @@ declare namespace PulsePoint {
       receive: unknown;
   };
   export type SocketContracts = Record<string, SocketContract>;
-  /** What a call resolves to when a later `abortPrevious` call replaced it. */
+  /**
+   * What a call made with `abortPrevious` or `signal` resolves to when it was
+   * stopped: replaced by a later `abortPrevious` call, aborted through
+   * `signal`, or cut off because its component was destroyed.
+   */
   export type RpcCancelled = {
-      cancelled: true;
+      readonly cancelled: true;
+  };
+  /**
+   * A cancellable call's response, typed so that `result?.cancelled` is one
+   * guard for every response shape — object, array, string or number.
+   */
+  type RpcAnswer<Response> = unknown extends Response ? Response : Response extends null | undefined ? Response : Response & {
+      readonly cancelled?: undefined;
   };
   /**
    * The error a failed `pp.rpc` rejects with. `message` is the server's error
@@ -219,17 +233,20 @@ declare namespace PulsePoint {
       scripts?: Record<string, (pp: any, server: readonly any[]) => Record<string, any>>;
   };
   /**
-   * A payload is checked against the function's contract unless it is a map
-   * with no known keys — `Object.fromEntries(new FormData(form))`, a value the
-   * script cannot describe — which only the server can check.
+   * A payload is checked against the function's contract unless only the
+   * server can check it: a `FormData`, or a map with no known keys —
+   * `Object.fromEntries(new FormData(form))`, a value the script cannot
+   * describe.
    */
-  type RpcPayload<Data, Payload> = string extends keyof Data ? Data : Payload;
+  type RpcPayload<Data, Payload> = Data extends FormData ? FormData : string extends keyof Data ? Data : Payload;
   type AbortingRpcOptions = true | (RuntimeRpcOptions & {
       abortPrevious: true;
+  }) | (RuntimeRpcOptions & {
+      signal: AbortSignal;
   });
-  type UntypedRpc = <T = any>(functionName: string, data?: Record<string, any>, optionsOrAbort?: boolean | RuntimeRpcOptions) => Promise<T | void>;
+  type UntypedRpc = <T = any>(functionName: string, data?: Record<string, any> | FormData, optionsOrAbort?: boolean | RuntimeRpcOptions) => Promise<T | void>;
   type TypedRpc<Rpcs extends RpcContracts> = {
-      <Name extends keyof Rpcs & string, Data>(functionName: Name, data: RpcPayload<Data, Rpcs[Name]["payload"]>, optionsOrAbort: AbortingRpcOptions): Promise<Rpcs[Name]["response"] | RpcCancelled>;
+      <Name extends keyof Rpcs & string, Data>(functionName: Name, data: RpcPayload<Data, Rpcs[Name]["payload"]>, optionsOrAbort: AbortingRpcOptions): Promise<RpcAnswer<Rpcs[Name]["response"]> | RpcCancelled>;
       <Name extends keyof Rpcs & string, Data>(functionName: Name, ...rest: {} extends Rpcs[Name]["payload"] ? [
           data?: RpcPayload<Data, Rpcs[Name]["payload"]>,
           optionsOrAbort?: false | RuntimeRpcOptions

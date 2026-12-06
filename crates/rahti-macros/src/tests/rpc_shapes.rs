@@ -180,3 +180,17 @@ fn every_type_the_build_writes_is_read() {
         assert!(parse(text).is_none(), "{text:?}");
     }
 }
+
+/// A server value the build found to be a private struct is known by its
+/// script's line and its place among that script's values, in its own file.
+#[test]
+fn a_private_server_value_is_known_by_its_script_and_place() {
+    let text = "\
+U\tsrc/app/contacts/page.rs\t12\t1\tUser
+U\tsrc/app/other/page.rs\t12\t0\tElsewhere
+";
+    let shapes = Shapes::parse(text, FILE);
+    assert_eq!(shapes.private_struct(12, 1), Some("User"));
+    assert_eq!(shapes.private_struct(12, 0), None);
+    assert_eq!(shapes.private_struct(13, 1), None);
+}

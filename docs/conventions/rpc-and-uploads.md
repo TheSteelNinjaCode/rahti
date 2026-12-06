@@ -9,7 +9,10 @@ behind rahti's `ws` cargo feature.
 
 The browser posts to the page URL it is currently on with an RPC function
 header. The generated router dispatches page-owned names first, then falls
-through to the global component RPC registry.
+through to the global component RPC registry. A path no route claims answers
+component RPCs too: the root `not-found.rs` renders inside the root layout,
+so a component in that layout (a header cart, a sign-out button) posts to the
+mistyped URL and is answered there.
 
 - Page-owned RPC: place `#[rpc]` in the calling `page.rs`.
 - Application component RPC: place it in `src/components/<component>.rs`.
@@ -19,7 +22,10 @@ through to the global component RPC registry.
 Page RPCs are reachable only on their page URLs, so two different pages may
 reuse a page RPC name. Component RPC names are application-wide because a
 component can render on any page. All linked component RPC names must be
-unique, and cannot collide with any page RPC name.
+unique, and cannot collide with any page RPC name. A collision in the
+application is a compile error in the generated `src/routes.rs` that names
+both files, so `cargo rahti restart` keeps the running server; the linked set
+is checked again at startup.
 
 ## Rust Signature
 
@@ -60,8 +66,9 @@ messages remain public; unexpected 5xx diagnostics are generic in production
 and stay in server telemetry. A `ValidationErrors`-backed error uses status
 422 and named field messages; see `validation.md` and `error-handling.md`.
 
-For 401 and 403, the `message` is `Authentication required` or `Permission
-denied`, and the server's response is in `body`.
+For 401 and 403, the `message` is the server's `error` text when the response
+carries one, otherwise `Authentication required` or `Permission denied`; the
+server's response is in `body`.
 When `onStreamError` is supplied, PulsePoint calls it for a failed request or
 stream instead of rejecting the outer Promise; handle the error there.
 
@@ -95,6 +102,12 @@ pp.rpc("rename");                  // this call to `rename` sends no arguments
 pp.rpc(which, { id, name });       // `pp.rpc` names its `#[rpc]` with a string literal
 pp.rpc("rename", { id: 1, name: 12 }); // RAHTI_RPC_ARGUMENT_TYPE: name expects String
 ```
+
+A call to an rpc another file declares is refused by name,
+`RAHTI_RPC_OTHER_FILE`, with the file that declares it: move the call into
+that file, or the rpc beside the call. Importing the rpc's generated marker
+into the calling file does not make the call reach it, and is refused the
+same way.
 
 The name is always a string literal — `"rename"`, `'rename'` or
 `` `rename` `` — and anything else is refused. A call that chooses between rpcs
@@ -475,8 +488,14 @@ A struct is checked when all of these hold:
 - neither it nor a module above it is behind a `#[cfg]`.
 
 So a struct a page declares for its own data is written `pub struct Row`,
-not `struct Row`. A value whose struct does not qualify is not checked, and
-the build is silent about it unless a report is requested: with the
+not `struct Row`. When the function around the template says plainly that a
+server value is a struct its file declares private — a parameter or `let`
+with that type, a struct literal, or a call of a function of the file that
+returns it — and the script reads a field off the value, the compiler warns
+`RAHTI_PRIVATE_SERVER_VALUE` at the script, naming the struct and the fix,
+`pub(crate) struct Row`. Any other value whose struct does not qualify is not
+checked, and the build is silent about it unless a report is requested: with
+the
 environment variable `RAHTI_STATE_REPORT` set to a file path during
 `cargo check`, `html!` appends one tab-separated line per state, read, loop
 and `pp.rpc` payload saying whether it was checked, and the compiler warns
@@ -613,8 +632,9 @@ parameter). The shape honors `rename`, `rename_all`, `rename_all_fields`,
 | `RpcFile`, `RpcUpload` | `File` |
 
 A file parameter's manifest shape (`File`, `File[]`) names the Rust side.
-The call passes a `File`, or an `<input type="file">`'s `FileList` for a
-`Vec<RpcFile>`; never an array of files.
+The call passes a `File`, or for a `Vec<RpcFile>` an `<input type="file">`'s
+`FileList` or an array of `File`s — files gathered from a drop zone or picked
+one at a time.
 
 `schemaStatus` is one of:
 
@@ -673,9 +693,9 @@ declare namespace Rahti {
 - A `payload` is what each parameter's Rust type serializes from: `id: i32`
   is `id: number`. The server also reads text as JSON, which is how a form's
   fields arrive, but a call that writes its payload out is held to the
-  type: `{ id: "42" }` is an error. An `Option<T>` parameter is optional. A file parameter is `RahtiUpload`, which is `File | FileList` —
-  a `File`, or the `FileList` of an `<input type="file">`; an array of files
-  is not one.
+  type: `{ id: "42" }` is an error. An `Option<T>` parameter is optional. A file parameter is `RahtiUpload`, which is
+  `File | FileList | File[]` — a `File`, the `FileList` of an
+  `<input type="file">`, or an array of files.
 - A type the build could not follow, `unknown` in the manifest, is `any`
   here: `unknown` would refuse every read of a value that is only
   undescribed.
@@ -727,10 +747,13 @@ resource authorization.
 
 Compile-time diagnostic codes are `RAHTI_RPC_UNKNOWN_ARGUMENT`,
 `RAHTI_RPC_MISSING_ARGUMENT`, `RAHTI_RPC_ARGUMENT_TYPE`,
-`RAHTI_RPC_NAME_LITERAL`, and `RAHTI_RPC_NAME_MISSING` for the call, and
+`RAHTI_RPC_NAME_LITERAL`, `RAHTI_RPC_NAME_MISSING` and
+`RAHTI_RPC_OTHER_FILE` for the call, and
 `RAHTI_RPC_RESPONSE_FIELD`, `RAHTI_STATE_FIELD`, and
 `RAHTI_SERVER_VALUE_FIELD` for a field read that the response, the state, or
-the server value does not have. `RAHTI_UNSHAPED` appears only while
+the server value does not have. `RAHTI_PRIVATE_SERVER_VALUE` is a warning:
+the fields read off a server value whose struct is private to its file are
+not checked (see "Server Value Reads"). `RAHTI_UNSHAPED` appears only while
 `RAHTI_STATE_REPORT` is set: rustc reports it as a `deprecated` warning
 naming each server value whose struct has no shape, so its reads were not
 checked. Unknown literal function
@@ -740,10 +763,13 @@ name is its Rust function's name. Each diagnostic names the
 problem and the supported form to write.
 
 A missing or mistyped JSON argument that fails server deserialization returns
-HTTP 400 with `error`, `code`, `rpc`, `argument`, `expectedRustType`,
+HTTP 400 with `error`, `code`, `rpc`, `argument`, `expectedType`,
 `receivedType`, and `hint`. `code` is `RAHTI_RPC_MISSING_ARGUMENT` or
 `RAHTI_RPC_ARGUMENT_TYPE`. `receivedType` is a shape such as `string` or
-`missing`, never the input value. A custom deserializer that accepts an
+`missing`, never the input value. `expectedType` is named in the same JSON
+words — `string`, `number`, `boolean`, `array`, `object`, with `or null` for
+an `Option` — and an application's own type by its name alone, such as
+`Row`; neither it nor `error` carries a Rust path. A custom deserializer that accepts an
 absent argument as null succeeds. Business validation is HTTP 422 with named
 field messages. A missing file and a streaming-upload ordering error are
 HTTP 400 with an `error` message of their own and no `code`.
@@ -755,7 +781,7 @@ try {
     await pp.rpc("rename", draft);
 } catch (failure) {
     if (failure.body.code === "RAHTI_RPC_ARGUMENT_TYPE") {
-        console.warn(failure.body.argument, failure.body.expectedRustType);
+        console.warn(failure.body.argument, failure.body.expectedType);
     }
 }
 ```
@@ -791,6 +817,7 @@ pp.rpc(name, data?, optionsOrAbort?)
 Options:
 
 - `abortPrevious`
+- `signal`
 - `url`
 - `csrfUrl`
 - `credentials`
@@ -801,10 +828,53 @@ Options:
 - `onUploadComplete`
 
 Passing `true` as the third argument is shorthand for
-`{ abortPrevious: true }`. A call made that way resolves to
-`{ cancelled: true }` when a later call replaces it, so its result is the
-response or that marker; return on `"cancelled" in result` before reading a
-field.
+`{ abortPrevious: true }`. `abortPrevious` replaces this component's previous
+call of the same function: two components calling `search` do not cancel
+each other. A call made with `abortPrevious` or `signal` resolves to
+`{ cancelled: true }` instead of a response when it is stopped — replaced by
+a later `abortPrevious` call, aborted through its `signal`, or cut off
+because its component was destroyed. A cancelled call is not an error:
+nothing is logged and nothing rejects. Read such a call's result through the
+marker first; `result?.cancelled` is the guard for every response shape —
+object, array, string or number — and the check types the result as the
+response after it:
+
+```javascript
+const result = await pp.rpc("search", { query }, true);
+if (result?.cancelled) return;
+setHits(result.hits);
+```
+
+A call made without either option is not cancellable by its caller, so its
+type is the response alone. When its component is destroyed while it is in
+flight, the request is aborted and the call never settles: the rest of that
+script does not run against a component that is gone.
+
+`signal` takes an `AbortSignal` of the script's own, for a call the user can
+stop or one with a deadline:
+
+```javascript
+const stop = pp.ref(/** @type {AbortController | null} */ (null));
+
+async function load() {
+    stop.current = new AbortController();
+    const result = await pp.rpc("report", {}, { signal: stop.current.signal });
+    if (result?.cancelled) return;
+    setReport(result);
+}
+```
+
+The second argument may be a plain object or a `FormData`. A `FormData` is
+sent as its entries: one value per name becomes that field, several values
+under one name become an array, and a `File` entry makes the request
+multipart. `Object.fromEntries(new FormData(form))` keeps only the last
+value of a repeated name, so a form with checkboxes sharing a name passes
+the `FormData` itself.
+
+A payload's keys are the Rust parameter names, snake_case as written; a
+response's fields are what its type serializes to, camelCase when it says
+`#[serde(rename_all = "camelCase")]`. The two are independent: write
+`pp.rpc("save", { display_name })` and read `saved.displayName`.
 
 By default the URL is the current route. A CSRF cookie is established by a
 page GET and returned as `X-CSRF-Token`. The client includes Rahti/PulsePoint
@@ -818,7 +888,9 @@ outside development mode; in development mode `pp_csrf_<port>` when the
 loads a page, then sends the cookie and the header together. The server
 answers 400 when the function header is absent or the body is not a JSON
 object, 403 when the token is absent or differs from the cookie, and 404 for
-a name that is neither a page RPC of that URL nor a component RPC.
+a name that is neither a page RPC of that URL nor a component RPC — on every
+page, including one that declares no rpc of its own. An application with no
+`#[rpc]` anywhere routes no POST to its pages, which then answer 405.
 
 ## Server Streaming
 
@@ -860,7 +932,32 @@ await pp.rpc("count", { to: 5 }, {
 ```
 
 Each event is one JSON value. The request remains active until the stream
-closes and can be cancelled by `abortPrevious` or component disposal.
+closes and can be cancelled by `abortPrevious`, `signal`, or component
+disposal; a cancelled stream stops calling `onStream` and calls neither
+`onStreamError` nor `onStreamComplete`. `onStreamComplete` runs when the
+server closes the stream, which is also what a server does when its
+producer fails part way, so a stream whose end matters sends a last event
+that says so — `{ done: true }` — and the client treats a completion
+without it as cut short.
+
+Events that arrive close together render once per animation frame: every
+`onStream` call runs, and the state they set is drawn together. A handler
+that only needs the newest value writes it to state as it arrives. One that
+accumulates — log lines, chat tokens — appends to a `pp.ref` buffer and
+publishes it, so a fast stream costs one render per frame rather than one
+per event:
+
+```javascript
+const lines = pp.ref(/** @type {string[]} */ ([]));
+const [shown, setShown] = pp.state(/** @type {string[]} */ ([]));
+
+await pp.rpc("tail", {}, {
+    onStream: (line) => {
+        lines.current.push(line);
+        setShown(lines.current.slice(-500));
+    },
+});
+```
 
 ## Buffered/Spilled Files: `RpcFile`
 

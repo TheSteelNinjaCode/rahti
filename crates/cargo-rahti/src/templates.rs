@@ -247,6 +247,35 @@ pub const MCP_CONFIG: &str = r#"{
 "#;
 /// Tailwind's class-merging helper. Written only for a Tailwind project;
 /// 100 KB is a strange thing to serve an app that has no utility classes.
+/// The Tailwind CLI a new project compiles its stylesheet with.
+pub const TAILWIND_VERSION: &str = "4.3.3";
+
+/// The SHA-256 of each standalone CLI that version publishes, by the platform
+/// key `rahti-build` reads, from the release's own `sha256sums.txt`. Tailwind
+/// publishes no Windows-on-ARM binary, so there is no key for one.
+pub const TAILWIND_SHA256: [(&str, &str); 5] = [
+    (
+        "linux-arm64",
+        "55fd0b241214eff3de1e8ee4f22796662f2d2e7a49bcfca7477cfd0bac398195",
+    ),
+    (
+        "linux-x64",
+        "dc61b3ac6b8c9ca874c0cc4c57b2409791a64c5540404ca5f5367360babc313a",
+    ),
+    (
+        "macos-arm64",
+        "cdf646702987a743464dff4d9c60fd4480d1c1e73dd819a9a67f1078815dce9d",
+    ),
+    (
+        "macos-x64",
+        "7922e0953f2110c05976e3bf58f14e643d90427575e766b7d433f5f80cbee7e1",
+    ),
+    (
+        "windows-x64",
+        "e0e260ce048014e9268f6237ff18f8ccf02cef521cbd0ae04e82c2cdf7aa3955",
+    ),
+];
+
 pub const TAILWIND_MERGE: &[u8] = include_bytes!("../assets/js/tailwind-merge.mjs");
 pub const FAVICON: &[u8] = include_bytes!("../assets/favicon.ico");
 
@@ -366,6 +395,15 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 debug = false
+
+# Response compression runs on every development response too, and these
+# two encoders are many times slower unoptimized: a large page would
+# spend most of a second in Brotli. Optimizing just them costs seconds once.
+[profile.dev.package.brotli]
+opt-level = 3
+
+[profile.dev.package.miniz_oxide]
+opt-level = 3
 
 # Build scripts and proc macros (rahti-build, `html!`, derives) run on every
 # build, so optimizing them makes the compile itself faster.
@@ -893,7 +931,10 @@ pub struct StartupError {
 
 impl StartupError {
     fn new(step: &'static str, message: impl Into<String>) -> Self {
-        StartupError { step, message: message.into() }
+        StartupError {
+            step,
+            message: message.into(),
+        }
     }
 }
 
@@ -1020,12 +1061,12 @@ async fn main() {{
         app.router
             .into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
-        .with_graceful_shutdown(async {{
-            rahti::shutdown_signal().await;
-            println!("\nShutting down...");
-        }})
-        .await
-        .unwrap();
+    .with_graceful_shutdown(async {{
+        rahti::shutdown_signal().await;
+        println!("\nShutting down...");
+    }})
+    .await
+    .unwrap();
 
     // HTTP has stopped accepting work. Finish jobs already accepted during
     // the request drain, bounded by each queue's shutdown grace period.
@@ -1200,15 +1241,16 @@ pub fn metadata() -> Metadata {{
 /// The root layout: the document shell every page renders inside.
 ///
 /// `children` is the page — or the next layout down — already rendered.
-/// `<slot />` is where it lands.
+/// `@{{children}}` is where it lands.
 ///
-/// The slot is also where Rahti puts this layout's identity. `html!` names
+/// `@{{children}}` is also where Rahti puts this layout's identity. `html!` names
 /// every convention file for the client runtime, and the single parent here is
 /// `<html>` — naming that would make the whole document a component to
-/// re-render, `<head>` and all. So a document is named around its slot
-/// instead: the rendered page carries `<template pp-component="…">` there,
-/// derived from this file's path. Nothing to write, and nothing to keep in
-/// step.
+/// re-render, `<head>` and all. So a document is named around its children
+/// instead, by a name derived from this file's path: a page with no client
+/// code is served there as it is, readable without JavaScript, and any other
+/// inside a `<template pp-component="…">` the runtime renders. Nothing to
+/// write, and nothing to keep in step.
 pub fn layout(children: Html) -> Html {{
     html! {{
         <!DOCTYPE html>
@@ -1221,7 +1263,7 @@ pub fn layout(children: Html) -> Html {{
                 <script type="module" src=@{{rahti::asset("/js/main.js")}}></script>
             </head>
             <body>
-                <slot />
+                @{{children}}
             </body>
         </html>
     }}
@@ -1252,7 +1294,7 @@ pub fn readme_md(name: &str, db: Option<Backend>) -> String {
          ```sh\n\
          cargo run\n\
          ```\n\n\
-         Open [localhost:3000](http://localhost:3000). Edit `src/app/page.rs` to change the home page.\n\n\
+         Open [127.0.0.1:3000](http://127.0.0.1:3000). Edit `src/app/page.rs` to change the home page.\n\n\
          ## Develop\n\n\
          - Run `cargo test` to check the application's routes and RPCs.\n\
          - Run `cargo rahti status` to check browser scripts and report server status. The script checker uses TypeScript's `tsc`.\n\
@@ -1262,17 +1304,7 @@ pub fn readme_md(name: &str, db: Option<Backend>) -> String {
 
 /// The one page a new project has, in the classes its engine can style.
 pub fn page_rs(name: &str, tailwind: bool) -> String {
-    let (section, heading, lede, button) = if tailwind {
-        (
-            "mx-auto w-full max-w-2xl px-6 py-16",
-            "text-3xl font-bold tracking-tight text-gray-900 dark:text-gray-50",
-            "mt-3 text-sm text-gray-600 dark:text-gray-400",
-            "mt-6 inline-flex items-center rounded-lg bg-indigo-600 px-4 py-2 \
-             text-sm font-medium text-white transition-colors hover:bg-indigo-700",
-        )
-    } else {
-        ("page", "title", "lede", "button")
-    };
+    let (section, heading, lede, button) = starter_classes(tailwind);
 
     format!(
         r###"use crate::rahti::{{Html, html, rpc}};
@@ -1312,6 +1344,69 @@ pub async fn hello() -> String {{
     )
 }
 
+/// The classes the starter page, the error boundary and the 404 page share,
+/// in the vocabulary of the project's CSS engine: a section, a heading, a
+/// line of text, and a button.
+fn starter_classes(tailwind: bool) -> (&'static str, &'static str, &'static str, &'static str) {
+    if tailwind {
+        (
+            "mx-auto w-full max-w-2xl px-6 py-16",
+            "text-3xl font-bold tracking-tight text-gray-900 dark:text-gray-50",
+            "mt-3 text-sm text-gray-600 dark:text-gray-400",
+            "mt-6 inline-flex items-center rounded-lg bg-indigo-600 px-4 py-2 \
+             text-sm font-medium text-white transition-colors hover:bg-indigo-700",
+        )
+    } else {
+        ("page", "title", "lede", "button")
+    }
+}
+
+/// `src/app/error.rs` — the root error boundary, so a failing page is a page.
+pub fn error_rs(tailwind: bool) -> String {
+    let (section, heading, lede, button) = starter_classes(tailwind);
+    format!(
+        r###"use crate::rahti::{{ErrorInfo, Html, html}};
+
+/// The root error boundary. A page below it that returns `Err` or panics is
+/// replaced by this, still inside the root layout.
+///
+/// `error.message()` is safe to show: in development it is the diagnostic,
+/// and in production an unexpected failure says only that one happened.
+pub fn error(error: ErrorInfo) -> Html {{
+    html! {{
+        <section class="{section}">
+            <h1 class="{heading}">@{{error.code()}}</h1>
+            <p class="{lede}">@{{error.reason()}}</p>
+            <p class="{lede}">@{{error.message()}}</p>
+            <a class="{button}" href="/">"Back home"</a>
+        </section>
+    }}
+}}
+"###
+    )
+}
+
+/// `src/app/not-found.rs` — the page for a URL nothing answers.
+pub fn not_found_rs(tailwind: bool) -> String {
+    let (section, heading, lede, button) = starter_classes(tailwind);
+    format!(
+        r###"use crate::rahti::{{Html, html}};
+
+/// A URL no page, route or file in `public/` answers. Rahti sends it with
+/// status 404, inside the root layout.
+pub async fn not_found() -> Html {{
+    html! {{
+        <section class="{section}">
+            <h1 class="{heading}">"Page not found"</h1>
+            <p class="{lede}">"Nothing lives at this address."</p>
+            <a class="{button}" href="/">"Back home"</a>
+        </section>
+    }}
+}}
+"###
+    )
+}
+
 /// `src/tests/mod.rs` — one collector for the application's test areas.
 pub fn tests_mod_rs(db: bool) -> String {
     let database = if db { "mod database;\n" } else { "" };
@@ -1340,14 +1435,13 @@ pub fn test_support_rs(name: &str, db: bool) -> String {
     let mut out = String::from(
         r#"//! Shared infrastructure for the application test areas.
 //!
-//! No server starts and no port binds: `oneshot` drives the same
-//! `axum::Router` the binary serves.
+//! No server starts and no port binds: `rahti::testing::Client` drives the
+//! same `axum::Router` the binary serves, and keeps cookies between requests
+//! the way a browser does — the CSRF token a page hands out, and the session
+//! a sign-in sets.
 
-use axum::body::Body;
-use axum::http::Request;
 pub(super) use axum::http::StatusCode;
-use http_body_util::BodyExt;
-use tower::ServiceExt;
+pub(super) use rahti::testing::Client;
 
 /// Everything the suite installs once, before the first request.
 ///
@@ -1402,88 +1496,37 @@ pub(super) async fn setup() {
         .await;
 }
 
-/// GET a URL through the real router.
+/// A browser over the real router, with nothing in it yet. Keep one for a
+/// whole test when requests build on each other — sign in, then load a
+/// private page with the session the sign-in set:
+///
+/// ```ignore
+/// let mut browser = browser().await;
+/// let credentials = serde_json::json!({ "email": "ada@example.test", "password": "…" });
+/// let signed_in = browser
+///     .rpc("/signin", "sign_in", &credentials.to_string())
+///     .await;
+/// assert_eq!(signed_in.status, StatusCode::OK, "{}", signed_in.body);
+/// assert_eq!(browser.get("/account").await.status, StatusCode::OK);
+/// ```
+pub(super) async fn browser() -> Client {
+    setup().await;
+    Client::new(crate::routes::router())
+}
+
+/// GET a URL through the real router, as a fresh browser.
 pub(super) async fn get(url: &str) -> (StatusCode, String) {
-    setup().await;
-
-    let res = crate::routes::router()
-        .oneshot(Request::builder().uri(url).body(Body::empty()).unwrap())
-        .await
-        .expect("the router answered");
-
-    let status = res.status();
-    let bytes = res.into_body().collect().await.expect("a body").to_bytes();
-    (status, String::from_utf8_lossy(&bytes).into_owned())
+    let res = browser().await.get(url).await;
+    (res.status, res.body)
 }
 
-/// Call an `#[rpc]` the way the browser does: load its page, keep the CSRF
-/// cookie the response hands out, then POST back to the same URL with the
+/// Call an `#[rpc]` the way the browser does, as a fresh browser: load its
+/// page for the CSRF token, then POST back to the same URL with the
 /// function's name in `x-pp-function` and the token sent both ways.
-pub(super) async fn rpc(
-    url: &str,
-    name: &str,
-    payload: &str,
-) -> (StatusCode, String) {
-    rpc_from(url, url, name, payload).await
+pub(super) async fn rpc(url: &str, name: &str, payload: &str) -> (StatusCode, String) {
+    let res = browser().await.rpc(url, name, payload).await;
+    (res.status, res.body)
 }
-
-/// The same call with the CSRF token taken from `token_url`. A private page
-/// answers a signed-out GET with a redirect that carries no token, so a test
-/// of a signed-out `#[rpc(auth)]` takes its token from a public page.
-pub(super) async fn rpc_from(
-    token_url: &str,
-    url: &str,
-    name: &str,
-    payload: &str,
-) -> (StatusCode, String) {
-    setup().await;
-
-    let router = crate::routes::router();
-
-    let visit = router
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri(token_url)
-                .header("host", "127.0.0.1:3000")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .expect("the page answered");
-
-    let cookie = visit
-        .headers()
-        .get(axum::http::header::SET_COOKIE)
-        .expect("the page hands out a csrf token; a private page does not — use rpc_from")
-        .to_str()
-        .unwrap()
-        .split(';')
-        .next()
-        .unwrap()
-        .to_string();
-
-    let res = router
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri(url)
-                .header("host", "127.0.0.1:3000")
-                .header("x-pp-function", name)
-                .header("content-type", "application/json")
-                .header("cookie", &cookie)
-                .header("x-csrf-token", cookie.split_once('=').unwrap().1)
-                .body(Body::from(payload.to_string()))
-                .unwrap(),
-        )
-        .await
-        .expect("the rpc answered");
-
-    let status = res.status();
-    let bytes = res.into_body().collect().await.expect("a body").to_bytes();
-    (status, String::from_utf8_lossy(&bytes).into_owned())
-}
-
 "#,
     );
 
@@ -1495,7 +1538,8 @@ pub fn page_tests_rs(name: &str) -> String {
     format!(
         r#"use super::*;
 
-/// The scaffolded home page, inside the root layout's document.
+/// The home page, inside the root layout's document. The name it looks for is
+/// the root layout's title, so this holds when the starter page is replaced.
 #[tokio::test]
 async fn the_home_page_renders() {{
     let (status, body) = get("/").await;
@@ -1520,13 +1564,22 @@ pub fn rpc_tests_rs() -> String {
     String::from(
         r#"use super::*;
 
-/// `pp.rpc("hello", {})` from the scaffolded page, end to end: the CSRF
-/// pair accepted, the function found, the return value serialized.
+// The first test here calls the starter page's `hello` rpc. When you replace
+// src/app/page.rs, replace it with a test of your own page's rpc: it is the
+// one test in a new project that is about the starter page's content.
+
+/// `pp.rpc("hello", {})` from the starter page, end to end: the CSRF pair
+/// accepted, the function found, the return value serialized.
 #[tokio::test]
 async fn the_hello_rpc_answers() {
     let (status, body) = rpc("/", "hello", "{}").await;
 
-    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "the starter page's `hello` rpc did not answer; if src/app/page.rs was \
+         replaced, test the new page's rpc here instead: {body}"
+    );
     assert!(body.contains("Hello from Rust."), "{body}");
 }
 
@@ -1802,7 +1855,8 @@ pub fn agents_md(name: &str, db: bool, ws: bool, a2a: bool) -> String {
          types and checking limits, and write payload keys and response-field\n\
          accesses from the `typescript` shapes. A `schemaStatus` other than\n\
          `resolved` requires reading the Rust/Serde type. Use `pp.rpc` beside\n\
-         its `#[rpc]`; run\n\
+         its `#[rpc]`: a call to one another file declares is refused\n\
+         (`RAHTI_RPC_OTHER_FILE`). Run\n\
          compiler and router/browser checks. `html!` refuses a field read\n\
          directly off `const x = await pp.rpc(\"name\", …)` that the response\n\
          does not have, and a field read off a state that only ever holds\n\
@@ -2077,7 +2131,7 @@ pub fn agents_md(name: &str, db: bool, ws: bool, a2a: bool) -> String {
         "Components are PascalCase functions marked `#[component]`, return\n\
          `Html`, and take props as normal Rust arguments. In markup they are\n\
          called as tags — `<Card title=\"…\">…</Card>` — and children are an\n\
-         explicit `Html` argument rendered with `<slot />`. A prop is written\n\
+         explicit `Html` argument placed with `@{children}`. A prop is written\n\
          on the tag as HTML writes it, also when its name is a Rust keyword —\n\
          `<Input type=\"number\" />`, `<Label for=\"email\" />`; the raw\n\
          identifier (`r#type: &str`, `@{r#type}`) belongs only in the\n\
@@ -2091,7 +2145,8 @@ pub fn agents_md(name: &str, db: bool, ws: bool, a2a: bool) -> String {
          block's state — `html!` ships such children as an owner-scoped\n\
          `<template pp-owner=\"…\">`, the React children semantics.\n\
          Fragment-rooted (`<>…</>`) and `@{expr}`-built children read the\n\
-         component's scope instead. Children that carry their own\n\
+         scope of the component that finally places them with\n\
+         `@{children}`, and follow its state. Children that carry their own\n\
          `<script>` are a block of their own: one parent element with the\n\
          `<script>` inside it, as in\n\
          `<Shell><div>…<script>r##\"…\"##</script></div></Shell>`. `html!`\n\
@@ -2278,7 +2333,7 @@ pub fn agents_md(name: &str, db: bool, ws: bool, a2a: bool) -> String {
     rules.push(
         "Do not write PulsePoint's runtime-managed DOM attributes by hand. In\n\
          particular, do not invent `data-pp-*`, `pp-owner`, `pp-ref-owner`,\n\
-         `pp-script`, `pp-data`, `pp-on*`, `pp-event-owner` or `pp-loop-scope`, and write no root-layout marker — `html!` injects\n\
+         `pp-script`, `pp-data`, `pp-on*`, `pp-event-owner`, `pp-props-owner` or `pp-loop-scope`, and write no root-layout marker — `html!` injects\n\
          them."
             .to_string(),
     );

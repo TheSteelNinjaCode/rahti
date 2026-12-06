@@ -65,7 +65,7 @@ pub fn layout(children: Html) -> Html {
                 <link href=@{rahti::asset("/css/styles.css")} rel="stylesheet" />
                 <script type="module" src=@{rahti::asset("/js/main.js")}></script>
             </head>
-            <body><slot /></body>
+            <body>@{children}</body>
         </html>
     }
 }

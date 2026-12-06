@@ -202,7 +202,7 @@ impl RpcCall {
         } else {
             "RAHTI_RPC_ARGUMENT_TYPE"
         };
-        let expected = std::any::type_name::<T>();
+        let expected = expected_type(std::any::type_name::<T>());
         let received = if missing {
             "missing"
         } else {
@@ -216,8 +216,11 @@ impl RpcCall {
             }
         };
         let message = format!(
-            "rahti[{code}]: `{}` could not read its `{name}` argument. Expected {expected}; received {received}.\n  Send a value matching the Rust parameter in pp.rpc(\"{}\", {{ {name}: … }}).",
-            self.name, self.name
+            "rahti[{code}]: `{}` could not read its `{name}` argument: expected {}, received {}.\n  Send a value matching the parameter in pp.rpc(\"{}\", {{ {name}: … }}).",
+            self.name,
+            with_article(&expected),
+            if missing { "nothing" } else { received },
+            self.name
         );
         super::dev::record_server("warn", "rpc-contract", &message);
         Err(json_error_with_details(
@@ -225,8 +228,8 @@ impl RpcCall {
             message,
             Some(&serde_json::json!({
                 "code": code, "rpc": self.name, "argument": name,
-                "expectedRustType": expected, "receivedType": received,
-                "hint": "Send a value matching the Rust parameter; inspect the RPC contract or source declaration.",
+                "expectedType": expected, "receivedType": received,
+                "hint": "Send a value matching the parameter; inspect the RPC contract or source declaration.",
             })),
         ))
     }
@@ -872,6 +875,74 @@ pub fn rpc_panic_response(err: Box<dyn Any + Send + 'static>) -> Response {
 ///
 /// Shared with `auth.rs`: a call refused for want of a session is refused on
 /// the same wire as one refused for want of a token.
+/// What a parameter of Rust type `rust` accepts, in JSON's words: the same
+/// vocabulary `receivedType` uses, so a caller compares like with like and
+/// never reads a compiler path such as `alloc::string::String`.
+///
+/// An application's own type is named by its last path segment, `Row`, which
+/// is the name its declaration and the rpc contract give it. `Option<T>` adds
+/// "or null".
+pub(crate) fn expected_type(rust: &str) -> String {
+    let rust = rust.trim();
+    if let Some(inner) = generic_argument(rust, "Option") {
+        return format!("{} or null", expected_type(inner));
+    }
+    if rust.starts_with('[') || rust.starts_with('(') {
+        return "array".to_string();
+    }
+    let base = rust.split('<').next().unwrap_or(rust);
+    let base = base
+        .rsplit("::")
+        .next()
+        .unwrap_or(base)
+        .trim_start_matches('&');
+    match base {
+        "String" | "str" | "char" | "Cow" | "Uuid" | "PathBuf" | "Timestamp" | "Zoned" | "Date"
+        | "DateTime" | "NaiveDate" | "NaiveDateTime" => "string".to_string(),
+        "bool" => "boolean".to_string(),
+        "u8" | "u16" | "u32" | "u64" | "u128" | "usize" | "i8" | "i16" | "i32" | "i64" | "i128"
+        | "isize" | "f32" | "f64" | "Decimal" => "number".to_string(),
+        "Vec" | "VecDeque" | "HashSet" | "BTreeSet" | "IndexSet" => "array".to_string(),
+        "HashMap" | "BTreeMap" | "IndexMap" | "Map" => "object".to_string(),
+        "Value" => "any JSON value".to_string(),
+        "Box" | "Arc" | "Rc" => generic_argument(rust, base)
+            .map(expected_type)
+            .unwrap_or_else(|| base.to_string()),
+        other => other.to_string(),
+    }
+}
+
+/// `T` out of `Name<T>`, when `rust` is that generic.
+fn generic_argument<'a>(rust: &'a str, name: &str) -> Option<&'a str> {
+    let base = rust.split('<').next()?;
+    if base.rsplit("::").next()? != name {
+        return None;
+    }
+    let open = rust.find('<')?;
+    rust.strip_suffix('>').map(|inner| &inner[open + 1..])
+}
+
+/// "a string", "an array", "an object", "a `Row`".
+fn with_article(kind: &str) -> String {
+    match kind {
+        "string" | "number" | "boolean" => format!("a {kind}"),
+        "array" | "object" => format!("an {kind}"),
+        _ if kind.ends_with(" or null") || kind == "any JSON value" => {
+            let (head, tail) = kind.split_once(' ').unwrap_or((kind, ""));
+            if tail.is_empty() {
+                kind.to_string()
+            } else if ["string", "number", "boolean", "array", "object"].contains(&head) {
+                format!("{} {tail}", with_article(head))
+            } else if kind == "any JSON value" {
+                kind.to_string()
+            } else {
+                format!("`{head}` {tail}")
+            }
+        }
+        other => format!("a `{other}`"),
+    }
+}
+
 pub(crate) fn json_error(status: StatusCode, message: impl std::fmt::Display) -> Response {
     json_error_with_details(status, message, None)
 }

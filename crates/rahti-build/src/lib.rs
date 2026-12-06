@@ -249,14 +249,14 @@ pub fn run() {
     // A component's rpcs are reached by name from any page, so the names are
     // the app's rather than one file's — checked here, where both scans are in
     // hand.
-    components::check_rpc_names(&components.rpcs, &scan.entries);
+    let mut refusals = components::check_rpc_names(&components.rpcs, &scan.entries);
 
     // Sockets are one flat namespace wherever they were written — a page's
     // and a component's answer on the same endpoint — so the check is over
     // the combined list, and the combined list is what the router and the
     // manifest describe.
     let sockets = socket_list(&scan.entries, &components.sockets);
-    components::check_socket_names(&sockets);
+    refusals.extend(components::check_socket_names(&sockets));
 
     let jobs = jobs::scan(Path::new("."));
     jobs::check_names(&jobs.jobs);
@@ -293,7 +293,10 @@ pub fn run() {
     }
     write_if_changed(
         ROUTES_PATH,
-        &codegen::routes_rs(&scan.entries, &components.rpcs, &sockets, &config),
+        &codegen::refused(
+            &refusals,
+            codegen::routes_rs(&scan.entries, &components.rpcs, &sockets, &config),
+        ),
     );
     let contracts = contracts::inventory(
         &scan.entries,
@@ -587,6 +590,19 @@ fn check_schema(value: &serde_json::Value) {
              The project was set up by a newer Rahti — update the `rahti` \
              dependency in Cargo.toml to match."
         );
+    }
+}
+
+/// Rewrite the generated `mod.rs` files under `src/components/` from the tree
+/// as it stands, and nothing else of the build. Relative to the current
+/// directory, which is a project root.
+///
+/// `cargo fmt` resolves every `mod` declaration and refuses one whose file is
+/// gone, so a deleted component breaks it until a build rewrites the module
+/// list. `cargo rahti fmt` runs this first, which is the repair.
+pub fn write_component_modules() {
+    for (path, contents) in components::scan(Path::new(components::COMPONENTS_DIR)).modules {
+        write_if_changed(&path, &contents);
     }
 }
 

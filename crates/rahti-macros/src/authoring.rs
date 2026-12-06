@@ -57,3 +57,15 @@ pub fn server_value_field(
         ],
     }
 }
+
+/// A field read off a server value whose struct is private to its file: the
+/// warning's note. The check that refuses a missing field is generated
+/// beside the routes, where a private struct cannot be named, so the read
+/// goes unchecked.
+pub fn private_server_value(owner: &str, name: &str, line: &str) -> String {
+    format!(
+        "rahti[RAHTI_PRIVATE_SERVER_VALUE]: the fields read off `{owner}`{line} are not checked: \
+         its server value is a `{name}`, a struct private to this file, which the checks \
+         generated beside the routes cannot name. Write `pub(crate) struct {name}` (or `pub`)."
+    )
+}

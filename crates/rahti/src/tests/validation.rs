@@ -17,9 +17,9 @@ fn several_fields_and_messages_are_collected_in_stable_order() {
     assert_eq!(errors.field("email").unwrap().len(), 2);
     assert_eq!(
         errors.first("confirmation"),
-        Some("The confirmation field must match password.")
+        Some("Confirmation must match password.")
     );
-    assert!(errors.to_string().starts_with("The confirmation field"));
+    assert!(errors.to_string().starts_with("Confirmation must"));
 }
 
 #[test]
@@ -103,4 +103,47 @@ async fn an_api_route_can_return_the_same_structured_validation_contract() {
 #[should_panic(expected = "field names")]
 fn an_empty_field_name_is_a_programming_error() {
     ValidationErrors::new().add(" ", "Wrong.");
+}
+
+/// A message names its field as a person reads it, and stays filed under the
+/// wire name a form matches its inputs by.
+#[test]
+fn messages_name_a_field_by_its_label_not_its_wire_name() {
+    let mut validator = Validator::new();
+    validator
+        .required("full_name", "")
+        .label("email", "Email address")
+        .required("email", " ")
+        .same("confirm", "a", "newPassword", "b");
+
+    let errors = validator.finish().expect_err("invalid");
+    assert_eq!(errors.first("full_name"), Some("Full name is required."));
+    assert_eq!(errors.first("email"), Some("Email address is required."));
+    assert_eq!(
+        errors.first("confirm"),
+        Some("Confirm must match new password.")
+    );
+    assert!(!errors.to_string().contains("full_name"));
+}
+
+#[test]
+fn wire_names_humanize_into_words() {
+    assert_eq!(humanize("full_name"), "Full name");
+    assert_eq!(humanize("postalCode"), "Postal code");
+    assert_eq!(humanize("billing-address.city"), "Billing address city");
+    assert_eq!(humanize("items[0].sku"), "Items 1 sku");
+    assert_eq!(humanize("line_1"), "Line 1");
+    assert_eq!(humanize("email"), "Email");
+    assert_eq!(humanize("__"), "__");
+}
+
+/// A label the application wrote keeps its own capitals mid-sentence.
+#[test]
+fn an_acronym_label_keeps_its_case_mid_sentence() {
+    let mut validator = Validator::new();
+    validator
+        .label("pin", "PIN")
+        .same("pin_again", "1", "pin", "2");
+    let errors = validator.finish().expect_err("invalid");
+    assert_eq!(errors.first("pin_again"), Some("Pin again must match PIN."));
 }

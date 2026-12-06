@@ -593,10 +593,10 @@ tokio::task_local! {
 
 /// Run `f` against the current request's context, if there is one.
 ///
-/// There is not, outside a request — a unit test, or the 404 handler, which
-/// sits below the router's fallback rather than inside it. Reading the session
-/// there answers "nobody" rather than panicking: a page that renders for an
-/// anonymous visitor should also render when asked outside a request at all.
+/// There is not outside a request — a unit test, a spawned task. Reading the
+/// session there answers "nobody" rather than panicking: a page that renders
+/// for an anonymous visitor should also render when asked outside a request
+/// at all.
 fn with_context<T>(f: impl FnOnce(&Context) -> T) -> Option<T> {
     CONTEXT.try_with(|ctx| f(ctx)).ok()
 }
@@ -610,8 +610,7 @@ fn with_context<T>(f: impl FnOnce(&Context) -> T) -> Option<T> {
 /// return normally and the visitor would still be anonymous.
 ///
 /// Reported rather than silently dropped, because the symptom otherwise is a
-/// sign-in that reports success and does nothing. The two ways to reach it are
-/// a handler below the router's fallback — the root `not-found.rs` — and code
+/// sign-in that reports success and does nothing. The way to reach it is code
 /// running outside a request altogether, such as a spawned task.
 fn with_context_mut(what: &str, f: impl FnOnce(&Context)) {
     if with_context(f).is_none() {
@@ -622,10 +621,9 @@ fn with_context_mut(what: &str, f: impl FnOnce(&Context)) {
                 "rahti: `auth::{what}` was called outside a request, so it did \
                  nothing.\n  \
                  The session cookie is written by the auth layer as a response \
-                 leaves, and that layer covers pages, `route.rs` handlers and \
-                 rpcs — but not the root `not-found.rs`, which is below the \
-                 router's fallback, and not a spawned task, which outlives the \
-                 request that started it.\n  \
+                 leaves, and that layer covers pages, `route.rs` handlers, \
+                 rpcs and the root `not-found.rs` — but not a spawned task, \
+                 which outlives the request that started it.\n  \
                  Call it from the handler itself."
             ),
         );
@@ -840,10 +838,11 @@ impl Around for Guard {
 }
 
 /// A request the policy lets through: what its handler reads the session
-/// from, and the id the session arrived under.
+/// from, the id the session arrived under, and whether it carried one at all.
 struct Admitted {
     context: Arc<Context>,
     arrived: Option<String>,
+    signed_in: bool,
 }
 
 /// Apply the route policy to a request and the session it carries. The
@@ -892,6 +891,7 @@ fn admit(
     }
 
     let arrived = session.as_ref().and_then(|session| session.id.clone());
+    let signed_in = session.is_some();
 
     // A sliding session is re-issued before the handler runs rather than
     // after, so a handler that signs out still wins: `sign_out` overwrites the
@@ -907,7 +907,11 @@ fn admit(
             pending: Mutex::new(None),
         },
     });
-    Ok(Admitted { context, arrived })
+    Ok(Admitted {
+        context,
+        arrived,
+        signed_in,
+    })
 }
 
 /// Run the route with the session in reach, then write the cookie its
@@ -920,10 +924,17 @@ async fn finish<F>(
 where
     F: Future<Output = Result<Response, Infallible>>,
 {
-    let Admitted { context, arrived } = admitted;
+    let Admitted {
+        context,
+        arrived,
+        signed_in,
+    } = admitted;
     let mut res = CONTEXT.scope(context.clone(), route).await?;
 
     let pending = context.pending.lock().ok().and_then(|slot| slot.clone());
+    if signed_in || pending.is_some() {
+        keep_private(res.headers_mut());
+    }
     match pending {
         Some(Pending::Set(session)) => {
             let kept = match &settings.sessions {
@@ -1048,6 +1059,33 @@ fn refreshed_session(session: Option<&Session>, settings: &AuthSettings) -> Opti
         expires: now() + settings.validity.as_secs(),
         ..current.clone()
     })
+}
+
+/// Mark a response that was rendered for a session as that browser's alone.
+///
+/// A signed-in page names its visitor, so no shared cache — a proxy, a CDN —
+/// may keep it or hand it to someone else: `Cache-Control: private,
+/// no-cache`, unless the handler chose a policy of its own, which wins as
+/// every existing response header does. `Vary: Cookie` tells a cache that
+/// does store it that the same URL answers differently per cookie. Only
+/// session responses carry either, so an anonymous page stays cacheable.
+fn keep_private(headers: &mut HeaderMap) {
+    if !headers.contains_key(header::CACHE_CONTROL) {
+        headers.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("private, no-cache"),
+        );
+    }
+    let varies = headers.get_all(header::VARY).iter().any(|value| {
+        value.to_str().is_ok_and(|value| {
+            value.split(',').any(|name| {
+                matches!(name.trim(), "*") || name.trim().eq_ignore_ascii_case("cookie")
+            })
+        })
+    });
+    if !varies {
+        headers.append(header::VARY, HeaderValue::from_static("cookie"));
+    }
 }
 
 /// `Set-Cookie`, appended rather than inserted: the CSRF layer sets one too.

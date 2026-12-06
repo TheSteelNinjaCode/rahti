@@ -32,8 +32,11 @@ second client router.
   `event.detail.url`. `public/js/main.js` listens for
   `pp:navigation:complete` to carry the page's managed `<head>` metadata
   across; application code rarely needs these events.
-- A navigation that fails — a response outside 2xx, a network error, or no
-  response within 15 seconds — dispatches
+- A response outside 2xx that is an HTML document — the application's 404
+  page, an `error.rs` boundary's page — is shown in place like any other
+  page: the URL is the one the reader asked for, and Back returns from it.
+- A navigation that fails — a response outside 2xx that is not HTML, a
+  network error, or no response within 15 seconds — dispatches
   `pp:navigation:error`, with the failure in `event.detail.error`, and then
   loads the target with a normal browser navigation.
 
@@ -129,7 +132,7 @@ document marked `pp-loading-content="true"` — or the whole `<body>` when
 nothing is marked — with the markup of the nearest loading region, then
 restores it from the response. Everything outside that element stays on
 screen as it is, state included, until the response replaces the body. Marking a section layout's content pane rather
-than a root layout's slot keeps the chrome around it on screen for the wait.
+than a root layout's `@{children}` keeps the chrome around it on screen for the wait.
 The regions come from the application's `loading.rs` files; Rahti renders
 them once and writes them into every document inside a hidden container, so
 nothing is authored by hand beyond `pp-loading-content` and the optional

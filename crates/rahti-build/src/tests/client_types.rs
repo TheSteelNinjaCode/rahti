@@ -37,6 +37,111 @@ fn an_rpc_is_mapped_in_its_own_file_with_the_types_it_names() {
     assert!(!out.contains("namespace src_app_domains_page_rs {\n    type Sockets"));
 }
 
+/// What an rpc answers is named by the rpc alone, for a JSDoc type in a
+/// component the value is handed to; a name two pages share is either's.
+#[test]
+fn an_rpc_response_is_named_by_the_rpc() {
+    let contract = |file: &str, name: &str, response: &str| {
+        json!({
+            "file": file, "name": name, "parameters": [],
+            "response": { "typescript": response },
+        })
+    };
+    let contracts = json!([
+        contract("src/components/cart.rs", "cart", "CartView"),
+        contract("src/app/a/page.rs", "save", "number"),
+        contract("src/app/b/page.rs", "save", "string"),
+    ]);
+    let types = json!({ "src/components/cart.rs": { "CartView": "{ total: number }" } });
+    let out = render(&contracts, &types, &[], false);
+    assert!(
+        out.contains("    cart: src_components_cart_rs.Rpcs[\"cart\"];\n"),
+        "{out}"
+    );
+    assert!(
+        out.contains(
+            "    save: src_app_a_page_rs.Rpcs[\"save\"] | src_app_b_page_rs.Rpcs[\"save\"];\n"
+        ),
+        "{out}"
+    );
+    assert!(
+        out.contains(
+            "  type Response<Name extends keyof AllRpcs> = AllRpcs[Name][\"response\"];\n"
+        ),
+        "{out}"
+    );
+    assert!(
+        out.contains("  type Payload<Name extends keyof AllRpcs> = AllRpcs[Name][\"payload\"];\n"),
+        "{out}"
+    );
+    // An app with no rpc still declares both.
+    let none = render(&json!([]), &json!({}), &[], false);
+    assert!(none.contains("  type AllRpcs = {};\n"), "{none}");
+    assert!(none.contains("type Response<"), "{none}");
+}
+
+/// A socket's frames are typed from its body: what it reads with
+/// `recv::<T>()` is what the browser sends, and what it writes is what the
+/// browser receives.
+#[test]
+fn a_sockets_frames_are_typed_from_its_body() {
+    let tree = crate::tree::Tree::new("client-types-frames");
+    tree.file("lib.rs", "");
+    tree.file(
+        "app/echo/page.rs",
+        "#[derive(Deserialize)]\npub struct Said { pub text: String }\n\
+         #[derive(Serialize)]\npub struct Reply { pub number: u32, pub text: String }\n\
+         #[socket]\npub async fn echo(greeting: String, mut socket: Socket) -> Result<()> {\n\
+             socket.send(&Reply { number: 0, text: greeting }).await;\n\
+             while let Some(said) = socket.recv::<Said>().await? {\n\
+                 let reply = Reply { number: 1, text: said.text };\n\
+                 if !socket.send(&reply).await { break; }\n\
+                 other.send(&said);\n\
+             }\n\
+             Ok(())\n\
+         }\n\
+         #[socket]\npub async fn room(mut socket: Socket) -> Result<()> {\n\
+             keep(socket.sender());\n\
+             while let Some(text) = socket.recv::<String>().await? { socket.send(&format!(\"{text}\")).await; }\n\
+             Ok(())\n\
+         }\n\
+         #[socket]\npub async fn raw(mut socket: Socket) -> Result<()> {\n\
+             let value = socket.recv().await?;\n\
+             socket.send(&value).await;\n\
+             Ok(())\n\
+         }",
+    );
+    let file = tree
+        .path()
+        .join("app/echo/page.rs")
+        .to_string_lossy()
+        .replace('\\', "/");
+    let out = render(
+        &json!([]),
+        &json!({}),
+        &[
+            socket("echo", &file),
+            socket("room", &file),
+            socket("raw", &file),
+        ],
+        false,
+    );
+    assert!(
+        out.contains("      echo: { args: { greeting: string }; send: Said; receive: Reply };\n"),
+        "{out}"
+    );
+    // A sender handed elsewhere may write anything.
+    assert!(
+        out.contains("      room: { args: {}; send: string; receive: any };\n"),
+        "{out}"
+    );
+    // Nothing names the types.
+    assert!(
+        out.contains("      raw: { args: {}; send: any; receive: any };\n"),
+        "{out}"
+    );
+}
+
 #[test]
 fn the_page_globals_are_declared_and_twmerge_only_with_tailwind() {
     let out = render(&json!([]), &json!({}), &[], false);

@@ -46,6 +46,7 @@ pub mod shape;
 mod shutdown;
 mod static_export;
 mod statics;
+pub mod testing;
 pub mod time;
 mod upload;
 pub mod validation;
@@ -79,6 +80,7 @@ pub use env::load_env;
 pub use error::{Error, ErrorInfo, ErrorSource, Result, apply_error, panic_response};
 pub use html::{
     Html, Json, PageBody, Render, RenderJs, guard_binding_dollar, render_deferred_children,
+    render_document_children,
 };
 pub use layout::{
     ROOT_LAYOUT_HEADER, apply_layout, apply_layout_metadata, apply_root_layout,
@@ -87,7 +89,8 @@ pub use layout::{
 /// The listener `main` serves on. Binds the configured address; in dev mode a
 /// busy port falls forward to the next free one, in release it is an error.
 /// `local_url` is where to open a browser for it — a wildcard bind address is
-/// not somewhere a browser can go, so it is named as `localhost`.
+/// not somewhere a browser can go, so it is named as the loopback of its own
+/// family, `127.0.0.1` or `[::1]`.
 pub use listen::{listen, local_url};
 /// The app's `loading.rs` files, installed once by the generated router.
 pub use loading::{

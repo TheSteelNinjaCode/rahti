@@ -205,3 +205,73 @@ fn a_part_the_build_could_not_follow_is_any_to_a_checker() {
         "{ unknown: number; unknown_count?: any }"
     );
 }
+
+/// A server value made of a struct the file keeps private is listed, with
+/// its script's line and which `@{…}` it is: the checks generated beside
+/// the routes cannot name that struct.
+#[test]
+fn a_server_value_of_a_private_struct_is_listed() {
+    let page = r###"
+pub fn page() -> Html {
+    let user = User { name: "Ada" };
+    let rows: Vec<Row> = Vec::new();
+    let first = load();
+    html! {
+        <section>
+            <script>r##"
+                const count = @{3};
+                const user = @{Json(&user)};
+                const rows = @{Json(&rows)};
+                const first = @{Json(&first)};
+            "##</script>
+        </section>
+    }
+}
+fn load() -> rahti::Result<Option<Row>> { todo!() }
+#[derive(Serialize)]
+struct User { name: &'static str }
+#[derive(serde::Serialize, Clone)]
+struct Row { id: u32 }
+"###;
+    let line = page
+        .lines()
+        .position(|line| line.contains("<script>"))
+        .unwrap()
+        + 1;
+    assert_eq!(
+        private_values(page),
+        [
+            (line, 1, "User".to_string()),
+            (line, 2, "Row".to_string()),
+            (line, 3, "Row".to_string()),
+        ]
+    );
+}
+
+/// A `pub` or `pub(crate)` struct is named by the generated checks, and a
+/// struct that does not serialize is never a server value's JSON.
+#[test]
+fn a_reachable_or_unserialized_struct_is_not_listed() {
+    let page = r###"
+pub fn page() -> Html {
+    let user = User { name: "Ada" };
+    let team = Team { id: 1 };
+    let plain = Plain { id: 1 };
+    html! {
+        <section>
+            <script>r##"
+                const user = @{Json(&user)};
+                const team = @{Json(&team)};
+                const plain = @{plain};
+            "##</script>
+        </section>
+    }
+}
+#[derive(Serialize)]
+pub struct User { pub name: &'static str }
+#[derive(Serialize)]
+pub(crate) struct Team { pub id: u32 }
+struct Plain { id: u32 }
+"###;
+    assert!(private_values(page).is_empty());
+}

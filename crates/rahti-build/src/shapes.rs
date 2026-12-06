@@ -435,6 +435,12 @@ impl<'a> Scope<'a> {
     /// scope's file, is a `#[component]` function of this crate: one the
     /// file declares, or one a `use` brings in.
     pub fn component_file(&mut self, name: &str) -> Option<PathBuf> {
+        self.component(name).map(|(file, _)| file)
+    }
+
+    /// [`Self::component_file`], with the name the function is declared by:
+    /// `Modal` in `use dialog::Dialog as Modal` is `Dialog` there.
+    pub fn component(&mut self, name: &str) -> Option<(PathBuf, String)> {
         let home = self.home.clone();
         self.functions = true;
         let located = self.locate(&home, &[name.to_string()], 0);
@@ -447,7 +453,7 @@ impl<'a> Scope<'a> {
                         .iter()
                         .any(|attr| attr.path().is_ident("component")) =>
                 {
-                    Some(module.file)
+                    Some((module.file, function.sig.ident.to_string()))
                 }
                 _ => None,
             },

@@ -75,7 +75,11 @@ const MAX_LOG_ENTRIES: usize = 50;
 const MAX_LOG_FIELD: usize = 16 * 1024;
 
 static LOG_WRITE: Mutex<()> = Mutex::new(());
+/// Whether this process writes `.rahti/dev.log`.
 static DIAGNOSTICS_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Whether this process built the dev routes, and so may take the log over
+/// once it announces itself as the project's server.
+static DEV_ROUTES: AtomicBool = AtomicBool::new(false);
 static ANNOUNCED: AtomicBool = AtomicBool::new(false);
 static STARTED_AT_MS: OnceLock<u128> = OnceLock::new();
 
@@ -153,13 +157,17 @@ pub fn routes(public_dir: PathBuf) -> Router {
     let (tx, _) = broadcast::channel::<Signal>(64);
     watch_public(public_dir, tx.clone());
     if !cfg!(test) {
-        // A test binary builds this router too, and must not wipe the log of
-        // a server that is running. An announced server owns the file, so a
-        // process that finds one waits for its own `announce` to take over.
+        DEV_ROUTES.store(true, Ordering::Release);
+        // A test binary builds this router too, and must neither wipe nor
+        // write the log of a server that is running. An announced server owns
+        // the file, so a process that finds one stays out of it until its own
+        // `announce` — which only a process serving on a listener makes —
+        // takes the file over. A test suite never announces, so it never
+        // appends to the running server's diagnostics.
         if !Path::new(SERVER_INFO_PATH).exists() {
             init_diagnostics();
+            DIAGNOSTICS_ACTIVE.store(true, Ordering::Release);
         }
-        DIAGNOSTICS_ACTIVE.store(true, Ordering::Release);
     }
 
     println!(
@@ -208,7 +216,7 @@ fn authorized(headers: &HeaderMap) -> bool {
 /// Only with the dev routes installed, so a test binary that binds a listener
 /// for its own reasons does not claim to be the project's server.
 pub(crate) fn announce(listener: &tokio::net::TcpListener) {
-    if !DIAGNOSTICS_ACTIVE.load(Ordering::Acquire) {
+    if !DEV_ROUTES.load(Ordering::Acquire) {
         return;
     }
     let Ok(address) = listener.local_addr() else {
@@ -225,7 +233,10 @@ pub(crate) fn announce(listener: &tokio::net::TcpListener) {
         "startedAtMs": started,
     });
     match std::fs::write(SERVER_INFO_PATH, format!("{info}\n")) {
-        Ok(()) => ANNOUNCED.store(true, Ordering::Release),
+        Ok(()) => {
+            ANNOUNCED.store(true, Ordering::Release);
+            DIAGNOSTICS_ACTIVE.store(true, Ordering::Release);
+        }
         Err(error) => eprintln!("rahti dev: cannot write {SERVER_INFO_PATH}: {error}"),
     }
 }
@@ -334,8 +345,9 @@ fn ask_first<B, E>(answer: Answer<B, E>) -> Answer<B, E> {
 
 /// The client, for a document that does not have it yet.
 ///
-/// Asked on every layout in the chain; the marker keeps the second and later
-/// passes from stacking another copy.
+/// Asked by the root layout's wrap and the generated 404 document, which are
+/// what own `</body>`; the marker leaves a document that already carries it
+/// alone.
 pub(crate) fn insertion(html: &str) -> Option<Insertion> {
     (enabled() && !crate::document::contains(html, MARKER)).then(|| client_insertion(html))
 }
@@ -685,6 +697,9 @@ fn init_diagnostics() {
 }
 
 fn append_diagnostic(value: Value) {
+    if !DIAGNOSTICS_ACTIVE.load(Ordering::Acquire) {
+        return;
+    }
     let Ok(_guard) = LOG_WRITE.lock() else {
         return;
     };

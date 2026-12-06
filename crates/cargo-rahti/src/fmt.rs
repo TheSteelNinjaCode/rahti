@@ -30,6 +30,12 @@ pub fn run(args: &[&str]) -> Result<(), String> {
     if paths.is_empty() {
         paths.push(PathBuf::from("src"));
         if let Ok(config) = fs::read_to_string("rahti.config.json") {
+            // The component module list is what `cargo fmt` resolves, and it
+            // names a deleted component until a build rewrites it. Rewrite it
+            // now, so `cargo rahti fmt && cargo fmt` works after a deletion.
+            if !check {
+                rahti_build::write_component_modules();
+            }
             let config: serde_json::Value =
                 serde_json::from_str(&config).map_err(|e| format!("rahti.config.json: {e}"))?;
             if let Some(dir) = config.pointer("/app/dir").and_then(|v| v.as_str()) {
@@ -48,18 +54,18 @@ pub fn run(args: &[&str]) -> Result<(), String> {
     // a partially formatted project.
     let mut changes = Vec::new();
     for path in files {
-        let source = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let formatted = format_source(&source).map_err(|e| format!("{}: {e}", path.display()))?;
+        let source = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", shown(&path)))?;
+        let formatted = format_source(&source).map_err(|e| format!("{}: {e}", shown(&path)))?;
         if formatted != source {
             changes.push((path, formatted));
         }
     }
     for (path, source) in &changes {
         if check {
-            println!("Would format {}", path.display());
+            println!("Would format {}", shown(path));
         } else {
-            fs::write(path, source).map_err(|e| format!("{}: {e}", path.display()))?;
-            println!("Formatted {}", path.display());
+            fs::write(path, source).map_err(|e| format!("{}: {e}", shown(path)))?;
+            println!("Formatted {}", shown(path));
         }
     }
     if check && !changes.is_empty() {
@@ -81,6 +87,27 @@ fn generated(path: &Path) -> bool {
                 .rev()
                 .nth(1)
                 .is_some_and(|p| matches!(p.as_ref(), "components" | "models" | "migrations")))
+}
+
+/// A collected path the way a person types it: relative to the directory the
+/// command ran in when it is beneath it, and never with the `\\?\` prefix
+/// Windows puts on a canonical path.
+fn shown(path: &Path) -> String {
+    let path = std::env::current_dir()
+        .ok()
+        .and_then(|dir| fs::canonicalize(dir).ok())
+        .and_then(|dir| path.strip_prefix(dir).ok().map(Path::to_path_buf))
+        .unwrap_or_else(|| path.to_path_buf());
+    without_verbatim(&path.display().to_string())
+}
+
+/// `C:\app` for `\\?\C:\app`, and `\\server\share` for `\\?\UNC\server\share`.
+fn without_verbatim(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else {
+        path.strip_prefix(r"\\?\").unwrap_or(path).to_string()
+    }
 }
 
 fn collect(path: &Path, files: &mut BTreeSet<PathBuf>) -> Result<(), String> {

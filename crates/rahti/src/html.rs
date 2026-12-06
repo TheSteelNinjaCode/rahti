@@ -43,7 +43,7 @@ impl Html {
     /// `html!` renders a single parent element, so a list built in a loop is
     /// several `Html` values rather than one. This is how they become the one
     /// value a `children` argument takes — the pieces land side by side
-    /// wherever `<slot />` puts them, inside whatever element the component
+    /// wherever `@{children}` puts them, inside whatever element the component
     /// wraps them in.
     pub fn concat<I: IntoIterator<Item = Html>>(parts: I) -> Self {
         let mut parts = parts.into_iter();
@@ -134,7 +134,7 @@ pub trait Render {
 }
 
 impl Render for Html {
-    /// Already escaped — passes through, which is what makes `<slot />` and
+    /// Already escaped — passes through, which is what makes `@{children}` and
     /// nested components compose.
     fn render_into(&self, out: &mut String) {
         out.push_str(&self.0);
@@ -525,7 +525,7 @@ const BRACE_REFERENCES: [&str; 6] = [
 ];
 
 /// Write a root layout's children into the deferred `<template
-/// pp-component>` that `html!` wraps around its `<slot />`.
+/// pp-component>` that `html!` wraps around its `@{children}`.
 ///
 /// The browser decodes one layer of character references while it parses
 /// the response, so a value's `&#123;` would reach the runtime as a bare `{`
@@ -565,6 +565,91 @@ pub fn render_deferred_children(children: &Html, out: &mut String) {
         at += reference.len();
     }
     out.push_str(&html[from..]);
+}
+
+/// Write a root layout's children inside the layout's boundary, named `id`.
+///
+/// Children with no client code are written as they are, inside a
+/// layout-invisible `<pp-fragment>` — the element the client runtime turns
+/// the deferred template into — so the page shows, and reads, without
+/// JavaScript. Any other children go into a deferred `<template>` through
+/// [`render_deferred_children`]: the browser then never sees a `{…}` in an
+/// attribute, a URL or a table before the runtime has rendered it.
+///
+/// Client code is anything the runtime would evaluate or mount: a `{`, a
+/// `<script>`, a `<template>` (a loop or children owned by another block),
+/// and a brace reference in either encoding layer, which the runtime reads
+/// back from live markup as a bare brace. A `<style>` body is CSS, and its
+/// braces decide nothing.
+#[doc(hidden)]
+pub fn render_document_children(children: &Html, id: &str, out: &mut String) {
+    if has_client_code(children.as_str()) {
+        out.push_str("<template pp-component=\"");
+        out.push_str(id);
+        out.push_str("\">");
+        render_deferred_children(children, out);
+        out.push_str("</template>");
+    } else {
+        out.push_str("<pp-fragment style=\"display:contents\" pp-component=\"");
+        out.push_str(id);
+        out.push_str("\">");
+        out.push_str(children.as_str());
+        out.push_str("</pp-fragment>");
+    }
+}
+
+/// Whether `html` holds anything the client runtime evaluates or mounts. See
+/// [`render_document_children`].
+///
+/// Every page passes through here, so the scan looks only for what is rare:
+/// the two tags, whole, and a `{` or `&`. Tags are read only around a brace
+/// found, to tell a `<style>` body from markup. `html!` writes element names
+/// in lower case — an upper-case tag is a component call — so the tags are
+/// matched as written, in either case for trusted markup.
+fn has_client_code(html: &str) -> bool {
+    // A searcher is built once: building one costs more than running it over
+    // a page.
+    static TAGS: std::sync::LazyLock<[memchr::memmem::Finder<'static>; 4]> =
+        std::sync::LazyLock::new(|| {
+            ["<script", "<template", "<SCRIPT", "<TEMPLATE"].map(memchr::memmem::Finder::new)
+        });
+    let bytes = html.as_bytes();
+    if TAGS.iter().any(|tag| tag.find(bytes).is_some()) {
+        return true;
+    }
+    let mut outside = 0;
+    let mut at = 0;
+    while let Some(found) = memchr::memchr2(b'{', b'&', &bytes[at..]) {
+        at += found;
+        if bytes[at] == b'&' && !names_brace(&html[at..]) {
+            at += 1;
+            continue;
+        }
+        match raw_text_around(html, &mut outside, at) {
+            // A `<style>` body: CSS, whose braces open nothing.
+            Some(end) => at = end,
+            None => return true,
+        }
+    }
+    false
+}
+
+/// A brace reference at the start of `tail`, as a value writes it (`&#123;`)
+/// or raised one layer, as `html!` writes an authored one (`&amp;#123;`).
+fn names_brace(tail: &str) -> bool {
+    if brace_reference(tail).is_some() {
+        return true;
+    }
+    starts_with_ignore_case(tail, "&amp;")
+        && BRACE_REFERENCES.into_iter().any(|reference| {
+            tail.get(5..4 + reference.len())
+                .is_some_and(|rest| rest.eq_ignore_ascii_case(&reference[1..]))
+        })
+}
+
+fn starts_with_ignore_case(tail: &str, prefix: &str) -> bool {
+    tail.get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
 }
 
 /// The brace reference `tail` starts with, if it starts with one.

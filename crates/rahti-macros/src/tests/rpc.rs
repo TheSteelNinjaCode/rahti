@@ -48,8 +48,14 @@ fn the_signature_records_each_key_and_whether_it_is_required() {
         "pub async fn update(id: i32, text: Option<String>, tags: Vec<String>) -> bool { todo!() }",
     );
     assert!(out.contains("# [doc (hidden)]"), "{out}");
+    // Private to its module: no `use` from another file reaches it.
     assert!(
-        out.contains("pub const __RAHTI_RPC_update : :: rahti :: rpc_check :: Signature"),
+        out.contains("const __RAHTI_RPC_update : :: rahti :: rpc_check :: Signature"),
+        "{out}"
+    );
+    assert!(!out.contains("pub const __RAHTI_RPC_update"), "{out}");
+    assert!(
+        out.contains("const _ : & :: rahti :: rpc_check :: Signature = & __RAHTI_RPC_update"),
         "{out}"
     );
     assert!(out.contains("name : \"update\""), "{out}");

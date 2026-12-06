@@ -57,7 +57,8 @@ fn markup(src: &str, file: &str) -> String {
                 Op::ScriptData(_) => " pp-data=\"@{}\"".to_string(),
                 Op::Attr { name, .. } => format!("{name}=\"@{{}}\""),
                 Op::OpenTag(attrs) => attrs.iter().map(show_tag_attr).collect(),
-                Op::Slot | Op::DeferredSlot => "<slot/>".to_string(),
+                Op::Children | Op::DeferredChildren => "@{children}".to_string(),
+                Op::DocumentChildren(id) => format!("@{{document children of {id}}}"),
                 Op::DollarGuard => String::new(),
                 Op::Component(call) => match &call.children {
                     None => format!("<{}/>", call.name),
@@ -92,6 +93,26 @@ fn only_the_root_element_is_stamped() {
     assert!(out.starts_with("<main pp-component="), "{out}");
 }
 
+/// A loop built in its own `html!` and placed with `@{…}` is part of the
+/// block that places it: a `<template pp-component>` is the runtime's
+/// deferred boundary, which would unwrap the loop out of its template.
+#[test]
+fn a_template_root_is_never_named() {
+    let out = markup(
+        r#"<template pp-for="n in bars"><span key={n}>{n}</span></template>"#,
+        "src/app/page.rs",
+    );
+    assert!(!out.contains("pp-component"), "{out}");
+    assert!(out.starts_with("<template pp-for="), "{out}");
+
+    // An element root beside it is still named.
+    let out = markup(
+        r#"<div><template pp-for="n in bars"><i>{n}</i></template></div>"#,
+        "src/app/page.rs",
+    );
+    assert!(out.starts_with("<div pp-component="), "{out}");
+}
+
 #[test]
 fn a_name_the_author_wrote_wins() {
     let out = markup(r#"<div pp-component="mine">"x"</div>"#, "src/app/page.rs");
@@ -114,12 +135,13 @@ fn a_forced_name_beats_the_path() {
 
 /// A root layout renders the document, and `<html>` is no place for the name:
 /// the client runtime would take the whole document — `<head>` included — for
-/// a component to re-render. It goes on a `<template>` around the slot, which
-/// is where the reactive part of the page actually starts.
+/// a component to re-render. It goes on a boundary around `@{children}`, which
+/// is where the reactive part of the page actually starts; which element that
+/// is, `rahti::render_document_children` decides when the page renders.
 #[test]
-fn a_document_is_named_around_its_slot() {
+fn a_document_is_named_around_its_children() {
     let out = markup(
-        r#"<!DOCTYPE html><html lang="en"><head></head><body><slot /></body></html>"#,
+        r#"<!DOCTYPE html><html lang="en"><head></head><body>@{children}</body></html>"#,
         "src/app/layout.rs",
     );
     let expected =
@@ -128,26 +150,29 @@ fn a_document_is_named_around_its_slot() {
         out,
         format!(
             "<!DOCTYPE html><html lang=\"en\"><head></head><body>\
-             <template pp-component=\"{expected}\"><slot/></template></body></html>"
+             @{{document children of {expected}}}</body></html>"
         )
     );
 }
 
-/// The injected marker is the same name a non-document block would carry, so
+/// The injected name is the same name a non-document block would carry, so
 /// the manifest and the response header describe the markup that ships.
 #[test]
 fn the_injected_name_is_the_one_derived_from_the_path() {
-    let out = markup(
-        r#"<html><body><slot /></body></html>"#,
+    let ops = ops_of(
+        r#"<html><body>@{children}</body></html>"#,
         "src/app/(portal)/layout.rs",
     );
     let expected = component::identifier("src/app/(portal)/layout.rs")
         .expect("layout.rs is a convention file");
-    assert_eq!(out.matches("pp-component").count(), 1, "{out}");
-    assert!(
-        out.contains(&format!("<template pp-component=\"{expected}\">")),
-        "{out}"
-    );
+    let named: Vec<_> = ops
+        .iter()
+        .filter_map(|op| match op {
+            Op::DocumentChildren(id) => Some(id.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(named, [expected.as_str()]);
 }
 
 /// A layout that wants the boundary somewhere else writes its own marker, and
@@ -155,18 +180,18 @@ fn the_injected_name_is_the_one_derived_from_the_path() {
 #[test]
 fn a_document_with_its_own_name_is_left_alone() {
     let out = markup(
-        r#"<html><body><template pp-component="mine"><slot /></template></body></html>"#,
+        r#"<html><body><template pp-component="mine">@{children}</template></body></html>"#,
         "src/app/layout.rs",
     );
     assert_eq!(
         out,
-        "<html><body><template pp-component=\"mine\"><slot/></template></body></html>"
+        "<html><body><template pp-component=\"mine\">@{children}</template></body></html>"
     );
 }
 
 /// Nothing to own: a document that renders no children gets no boundary.
 #[test]
-fn a_document_without_a_slot_gets_no_template() {
+fn a_document_without_children_gets_no_template() {
     let out = markup(r#"<html><body>"x"</body></html>"#, "src/app/layout.rs");
     assert_eq!(out, "<html><body>x</body></html>");
 }
@@ -253,11 +278,11 @@ fn a_tag_without_a_spread_still_folds_into_static_markup() {
     assert_eq!(out.matches("push_str").count(), 1, "{out}");
 }
 
-/// `<slot />` is the `children` binding, so a block using one outside a
+/// `@{children}` is the `children` binding, so a block using one outside a
 /// layout fails with rustc's ordinary "cannot find value".
 #[test]
-fn slot_renders_the_children_binding() {
-    let ops = ops_of(r#"<main><slot /></main>"#, "src/lib/widgets.rs");
+fn children_render_the_children_binding() {
+    let ops = ops_of(r#"<main>@{children}</main>"#, "src/lib/widgets.rs");
     let out = emit(ops).to_string();
     assert!(out.contains("render_into (& children"), "{out}");
 }
@@ -353,7 +378,8 @@ fn component_children_outside_the_app_directory_are_left_alone() {
 }
 
 /// A `#[component]` has no file name, but its function has one: a child
-/// block that is a block of its own — scripted, or fragment-rooted — takes
+/// block that is a block of its own — scripted, or fragment-rooted with
+/// client code — takes
 /// it, so it is a boundary wherever the receiving component puts it.
 #[test]
 fn a_components_scripted_and_fragment_children_take_its_name() {
@@ -368,7 +394,7 @@ fn a_components_scripted_and_fragment_children_take_its_name() {
     );
 
     let fragment = markup(
-        r#"@component frame_1 <main><Card><><b>"a"</b><i>"b"</i></></Card></main>"#,
+        r#"@component frame_1 <main><Card><><b>{pp.props.a}</b><i>"b"</i></></Card></main>"#,
         "src/components/frame.rs",
     );
     assert!(fragment.contains("<!--pp:frame_1-->"), "{fragment}");
@@ -460,16 +486,19 @@ fn a_forced_name_on_a_composition_root_goes_unused() {
 
 // --------------------------------------------------------------- fragments
 
-/// A fragment-rooted page is named in its open marker, exactly where an
-/// element root would carry the name as an attribute.
+/// A fragment-rooted page with client code is named in its open marker,
+/// exactly where an element root would carry the name as an attribute.
 #[test]
 fn a_fragment_root_takes_the_page_stamp() {
-    let out = markup(r#"<><h1>"a"</h1><p>"b"</p></>"#, "src/app/users/page.rs");
+    let out = markup(
+        r#"<><h1>{title}</h1><p>"b"</p></>"#,
+        "src/app/users/page.rs",
+    );
     let expected =
         component::identifier("src/app/users/page.rs").expect("page.rs is a convention file");
     assert_eq!(
         out,
-        format!("<!--pp:{expected}--><h1>a</h1><p>b</p><!--/pp-->")
+        format!("<!--pp:{expected}--><h1>{{title}}</h1><p>b</p><!--/pp-->")
     );
 }
 
@@ -478,21 +507,55 @@ fn a_fragment_root_takes_the_page_stamp() {
 #[test]
 fn a_fragment_root_takes_a_forced_name() {
     let out = markup(
-        r#"@component tally_12345678 <><button>"x"</button><p>"y"</p></>"#,
+        r#"@component tally_12345678 <><button onclick={up()}>"x"</button><p>"y"</p></>"#,
         "src/components/tally.rs",
     );
     assert!(out.starts_with("<!--pp:tally_12345678-->"), "{out}");
 }
 
-/// Fragment-rooted children of a component tag are their own named block.
+/// A fragment with no client code is grouping only and ships unnamed, in a
+/// page and in a `#[component]` alike. The runtime refuses a named fragment
+/// under `<select>`, `<optgroup>` and `<colgroup>`, where no wrapper element
+/// can live; an unnamed one renders there as written.
+#[test]
+fn a_static_fragment_root_ships_unnamed() {
+    for (source, file) in [
+        (r#"<><h1>"a"</h1><p>"b"</p></>"#, "src/app/users/page.rs"),
+        (
+            r#"@component sizes_12345678 <><option value="s">"S"</option><option value="l">"L"</option></>"#,
+            "src/components/sizes.rs",
+        ),
+    ] {
+        let out = markup(source, file);
+        assert!(out.starts_with("<!--pp:--><"), "{out}");
+        assert!(out.ends_with("<!--/pp-->"), "{out}");
+    }
+}
+
+/// Fragment-rooted children of a component tag that carry client code are
+/// their own named block.
 #[test]
 fn fragment_rooted_children_are_stamped() {
     let out = markup(
-        r#"<main><Card><><p>"a"</p><p>"b"</p></></Card></main>"#,
+        r#"<main><Card><><p>{a}</p><p>"b"</p></></Card></main>"#,
         "src/app/page.rs",
     );
     let expected = component::identifier("src/app/page.rs").expect("a convention file");
     assert!(out.contains(&format!("<!--pp:{expected}-->")), "{out}");
+}
+
+/// Static fragment-rooted children are grouping only, like a static fragment
+/// root: they ship unnamed.
+#[test]
+fn static_fragment_rooted_children_ship_unnamed() {
+    let out = markup(
+        r#"<main><Card><><p>"a"</p><p>"b"</p></></Card></main>"#,
+        "src/app/page.rs",
+    );
+    assert!(
+        out.contains("<!--pp:--><p>a</p><p>b</p><!--/pp-->"),
+        "{out}"
+    );
 }
 
 // --------------------------------------------------------- owned children
@@ -836,21 +899,33 @@ fn children_handed_on_are_not_wrapped_again() {
     assert!(!out.contains("pp-owner"), "{out}");
 }
 
-/// A document's slot lands in a deferred template, so its children are
-/// written through `rahti::render_deferred_children` — injected marker or
-/// the layout's own.
+/// A document's `@{children}` inside a template the layout wrote is written
+/// through `rahti::render_deferred_children`; with no boundary of the
+/// layout's own, through `rahti::render_document_children`, which writes one.
 #[test]
-fn a_document_slot_raises_its_childrens_brace_references() {
-    for src in [
-        "<html><body><slot /></body></html>",
-        "<html><body><template pp-component=\"mine\"><slot /></template></body></html>",
+fn a_documents_children_raise_their_brace_references() {
+    for (src, deferred) in [
+        ("<html><body>@{children}</body></html>", false),
+        (
+            "<html><body><template pp-component=\"mine\">@{children}</template></body></html>",
+            true,
+        ),
     ] {
         let ops = ops_of(src, "src/app/layout.rs");
-        assert!(ops.iter().any(|op| matches!(op, Op::DeferredSlot)), "{src}");
-        assert!(!ops.iter().any(|op| matches!(op, Op::Slot)), "{src}");
+        assert_eq!(
+            ops.iter().any(|op| matches!(op, Op::DeferredChildren)),
+            deferred,
+            "{src}"
+        );
+        assert_eq!(
+            ops.iter().any(|op| matches!(op, Op::DocumentChildren(_))),
+            !deferred,
+            "{src}"
+        );
+        assert!(!ops.iter().any(|op| matches!(op, Op::Children)), "{src}");
     }
-    let ops = ops_of(r#"<main><slot /></main>"#, "src/app/dashboard/layout.rs");
-    assert!(ops.iter().any(|op| matches!(op, Op::Slot)));
+    let ops = ops_of(r#"<main>@{children}</main>"#, "src/app/dashboard/layout.rs");
+    assert!(ops.iter().any(|op| matches!(op, Op::Children)));
 }
 
 /// A question about a server value is written around that value, where it
@@ -934,4 +1009,50 @@ fn a_script_awaiting_inside_a_function_is_registered() {
     );
     assert!(!out.contains("compile_error"), "{out}");
     assert!(out.contains("ClientCode"), "{out}");
+}
+
+/// A tag's value for a `&str` or `&[T]` parameter passes through a call
+/// that coerces it, so `@{&owned}` reaches the function as a call would pass
+/// it; any other parameter, or a component the build did not list, is left
+/// as written.
+#[test]
+fn a_borrowed_prop_is_coerced_to_the_parameters_type() {
+    let shapes = rpc_shapes::Shapes::parse(
+        "A\tsrc/app/page.rs\tBadge\ttext:str rows:slice type:str\n",
+        "src/app/page.rs",
+    );
+    let ident = |name: &str| proc_macro2::Ident::new(name, proc_macro2::Span::call_site());
+    let value = || TokenStream::from_str("(&label)").unwrap();
+    let out = |component: &str, prop: proc_macro2::Ident, shapes: Option<&rpc_shapes::Shapes>| {
+        coerce_prop(shapes, &ident(component), &prop, value()).to_string()
+    };
+    assert_eq!(
+        out("Badge", ident("text"), Some(&shapes)),
+        ":: core :: convert :: identity :: < & str > (& label)"
+    );
+    assert_eq!(
+        out("Badge", ident("rows"), Some(&shapes)),
+        ":: core :: convert :: identity :: < & [_] > (& label)"
+    );
+    assert_eq!(
+        out(
+            "Badge",
+            proc_macro2::Ident::new_raw("type", proc_macro2::Span::call_site()),
+            Some(&shapes)
+        ),
+        ":: core :: convert :: identity :: < & str > (& label)"
+    );
+    for (component, prop, shapes) in [
+        ("Badge", "tone", Some(&shapes)),
+        ("Other", "text", Some(&shapes)),
+        ("Badge", "text", None),
+    ] {
+        assert_eq!(out(component, ident(prop), shapes), "(& label)");
+    }
+    // A tuple keeps its parentheses, and rustc says it is no `&str`.
+    let tuple = TokenStream::from_str("(a, b)").unwrap();
+    assert_eq!(
+        coerce_prop(Some(&shapes), &ident("Badge"), &ident("text"), tuple).to_string(),
+        ":: core :: convert :: identity :: < & str > ((a , b))"
+    );
 }

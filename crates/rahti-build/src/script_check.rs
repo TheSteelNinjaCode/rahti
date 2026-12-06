@@ -132,6 +132,11 @@ fn check(root: &Path) -> Value {
     for error in &mut errors {
         locate(error, &scripts);
     }
+    // One place in a template can stand in several checked functions — a
+    // binding a block reads twice, a script its fragment repeats — and tsc
+    // reports each copy. Once located they are one error.
+    let mut seen = std::collections::HashSet::new();
+    errors.retain(|error| seen.insert(error.to_string()));
     if !output.status.success() && errors.is_empty() {
         // Something tsc could not place in a file: a broken config, a crash.
         let message = text.lines().take(10).collect::<Vec<_>>().join("\n");

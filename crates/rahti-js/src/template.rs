@@ -44,7 +44,7 @@ mod tests;
 /// The attribute that names a block for the client runtime.
 pub const COMPONENT_ATTR: &str = "pp-component";
 
-/// The attribute that hands a `<template>` of slot content to the block that
+/// The attribute that hands a `<template>` of children to the block that
 /// wrote it. The client runtime renders the template's content in the named
 /// owner's scope and re-renders it whenever that owner's state changes —
 /// which is what lets `<Card>{count}</Card>` read the page's `count` the way
@@ -180,18 +180,21 @@ fn is_scope_binding(name: &str, value: &str, bound: bool) -> bool {
 ///
 /// A fragment is a run of siblings framed by a comment pair — the open
 /// marker carrying the block's name after `pp:`, or nothing when the
-/// fragment is grouping only:
+/// fragment is grouping only (it carries no client code):
 ///
 /// ```text
 /// <!--pp:page_6d4ae73d--><h1>…</h1><p>…</p><!--/pp-->
 /// ```
 ///
 /// Comments are legal in every content context — `<tbody>`, `<ul>`,
-/// `<select>` — so a fragment of table rows survives the browser's parser
-/// where a wrapper element would be foster-parented out. At mount the
-/// runtime turns each pair into a live layout-invisible boundary that
-/// carries the name; a close marker pairs with the nearest unclosed open
-/// among its siblings, so fragments nest.
+/// `<select>` — so the served markup stays valid wherever the fragment
+/// lands. At mount the runtime turns each pair into a live wrapper element
+/// that carries the name: a layout-invisible element, which it keeps inside
+/// a `<tr>` or `<tbody>` across every parse, and a `<g>` inside `<svg>`. A
+/// close marker pairs with the nearest unclosed open among its siblings, so
+/// fragments nest. Under `<select>`, `<optgroup>` and `<colgroup>` no wrapper
+/// can live, so a named fragment there is refused at mount and its script
+/// dropped; an unnamed one renders its siblings as plain grouping.
 pub const FRAGMENT_OPEN: &str = "<!--pp:-->";
 pub const FRAGMENT_CLOSE: &str = "<!--/pp-->";
 
@@ -285,7 +288,7 @@ enum Root {
     /// `<>…</>` as the block's root: several siblings between the fragment
     /// markers, whose open comment takes the block's name.
     Fragment(Span),
-    /// Text, `{expr}` or `<slot />` sitting outside any element.
+    /// Text, `{expr}` or `@{expr}` sitting outside any element.
     Loose(Span, &'static str),
 }
 
@@ -326,14 +329,22 @@ pub enum Op {
     /// attribute: one JSON array, in the order the script reads them as
     /// `__pp_server`.
     ScriptData(Vec<TokenStream>),
-    /// `<slot />` — the child content this layout wraps.
-    Slot,
-    /// A root layout's `<slot />`, which always sits in a deferred `<template
-    /// pp-component>` (injected by `wrap_slot`, or written by the layout). The children are
-    /// written through `rahti::render_deferred_children`, which raises each
-    /// brace reference one encoding layer so a value's `&#123;` survives the
-    /// browser's parse and the runtime never reads it as an expression.
-    DeferredSlot,
+    /// `@{children}` — the `children: Html` argument, placed where it
+    /// renders. Emitted like any `@{…}` value; kept apart because a root
+    /// layout's boundary is anchored on it.
+    Children,
+    /// A root layout's `@{children}` inside a `<template pp-component>` the
+    /// layout wrote itself. The children are written through
+    /// `rahti::render_deferred_children`, which raises each brace reference
+    /// one encoding layer so a value's `&#123;` survives the browser's parse
+    /// and the runtime never reads it as an expression.
+    DeferredChildren,
+    /// A root layout's `@{children}` with no boundary of the layout's own:
+    /// `rahti::render_document_children` writes the layout's boundary, named
+    /// by this id, around them at render time — live markup when the
+    /// children carry no client code, so the page shows without JavaScript,
+    /// and a deferred `<template>` when they do.
+    DocumentChildren(String),
     /// Written before a text binding whose left neighbour may end in a dollar
     /// sign. The runtime reads `${` as a literal template placeholder, so
     /// `rahti::guard_binding_dollar` turns that sign into a binding of its own
@@ -440,6 +451,10 @@ pub struct ChildBlock {
     pub has_script: bool,
     /// Same as [`Parsed::root_owns_events`], for the child block's root.
     pub root_owns_events: bool,
+    /// The block carries client code anywhere, deeper component children
+    /// included: a binding, a handler, a `pp-for`, a script. A fragment root
+    /// with none is grouping only and ships unnamed.
+    pub has_client_code: bool,
 }
 
 /// Where a block's name lands, which decides how it is written there.
@@ -499,13 +514,17 @@ pub struct Parsed {
     /// the second list is empty.
     pub root_element: Option<(Vec<String>, Vec<String>)>,
     /// The single parent element is `<html>`, so this block is a document —
-    /// a root layout. Its slot is wrapped rather than its root element
-    /// stamped; see `stamp` in `lib.rs`.
+    /// a root layout. Its `@{children}` is wrapped rather than its root
+    /// element stamped; see `stamp` in `lib.rs`.
     pub renders_document: bool,
-    /// Index of the first `Op::Slot`, which is where that wrapper goes.
-    pub slot_at: Option<usize>,
+    /// Index of the first `Op::Children`, which is where that wrapper goes.
+    pub children_at: Option<usize>,
     /// Every piece of client code in the block, children included.
     pub client_code: Vec<ClientSource>,
+    /// [`Parsed::client_code`] is not empty. Kept apart because the macro
+    /// takes the code for compiling before it names the block, and a
+    /// fragment root with no client code ships unnamed.
+    pub has_client_code: bool,
 }
 
 /// The element a block has to render to count as a document.
@@ -522,7 +541,7 @@ pub fn parse(input: TokenStream) -> Result<Parsed, Error> {
         component_slot: None,
         declares_component: false,
         root_owns_events: false,
-        slot_at: None,
+        children_at: None,
         client_bindings: 0,
         scripts: 0,
         component_scripts: Vec::new(),
@@ -573,7 +592,8 @@ pub fn parse(input: TokenStream) -> Result<Parsed, Error> {
         root_attributes: parser.root_attributes,
         root_element: parser.root_element,
         renders_document,
-        slot_at: parser.slot_at,
+        children_at: parser.children_at,
+        has_client_code: !parser.client_code.is_empty(),
         client_code: parser.client_code,
     })
 }
@@ -746,7 +766,7 @@ struct Parser {
     declares_component: bool,
     /// See [`Parsed::root_owns_events`].
     root_owns_events: bool,
-    slot_at: Option<usize>,
+    children_at: Option<usize>,
     /// Client `{…}` bindings seen in the block being parsed — text mustaches
     /// and element attribute values. Saved and reset around a component
     /// tag's children, so each [`ChildBlock`] reports only its own.
@@ -878,8 +898,21 @@ impl Parser {
                     let Some(TokenTree::Group(g)) = self.next() else {
                         unreachable!("checked by `brace_at`");
                     };
-                    self.mark_root(Root::Loose(g.span(), "`@{expr}`"));
-                    ops.push(Op::Text(g.stream()));
+                    // `@{children}` is where the children render, and where a
+                    // root layout's boundary is injected.
+                    let children = is_children(&g);
+                    let what = if children {
+                        "`@{children}`"
+                    } else {
+                        "`@{expr}`"
+                    };
+                    self.mark_root(Root::Loose(g.span(), what));
+                    if children {
+                        self.children_at.get_or_insert(ops.len());
+                        ops.push(Op::Children);
+                    } else {
+                        ops.push(Op::Text(g.stream()));
+                    }
                 }
                 // `{expr}` — the client runtime's, copied through untouched.
                 Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Brace => {
@@ -1043,9 +1076,18 @@ impl Parser {
 
         let name = self.tag_name()?;
 
-        if name == "slot" {
-            self.mark_root(Root::Loose(open, "`<slot />`"));
-            return self.slot(ops, open);
+        // Children are a value, placed with `@{children}`. A bare `<slot>` is
+        // the habit of other template languages and is refused with that
+        // form; one with attributes is HTML's own element and passes.
+        if name == "slot" && (self.is_punct(0, '/') || self.is_punct(0, '>')) {
+            return Err(Error {
+                span: open,
+                msg: "rahti[RAHTI_SLOT]: children are the `children: Html` argument, \
+                      placed with `@{children}` where they render — not `<slot />`.\n  \
+                      `<section class=\"card\">@{children}</section>`. See \
+                      \"Children\" in docs/conventions/rendering-and-components.md."
+                    .into(),
+            });
         }
 
         // A capital letter opens a component, exactly as in JSX: no HTML tag
@@ -1425,42 +1467,6 @@ impl Parser {
         Ok(())
     }
 
-    /// `<slot />` or `<slot></slot>` — where the wrapped content goes.
-    fn slot(&mut self, ops: &mut Vec<Op>, open: Span) -> Result<(), Error> {
-        if self.is_punct(0, '/') {
-            self.next();
-            if !self.is_punct(0, '>') {
-                return self.err("rahti: expected `>` after `<slot /`");
-            }
-            self.next();
-        } else if self.is_punct(0, '>') {
-            self.next();
-            // Tolerate the paired form; anything between the tags is ignored,
-            // so reject it rather than silently dropping it.
-            if !(self.is_punct(0, '<') && self.is_punct(1, '/')) {
-                return Err(Error {
-                    span: open,
-                    msg: "rahti: `<slot>` takes no children — write `<slot />`".into(),
-                });
-            }
-            self.next();
-            self.next();
-            let closing = self.tag_name()?;
-            if closing != "slot" || !self.is_punct(0, '>') {
-                return self.err("rahti: expected `</slot>`");
-            }
-            self.next();
-        } else {
-            return Err(Error {
-                span: open,
-                msg: "rahti: `<slot />` takes no attributes".into(),
-            });
-        }
-        self.slot_at.get_or_insert(ops.len());
-        ops.push(Op::Slot);
-        Ok(())
-    }
-
     /// `<> … </>` — a fragment: several roots for one block.
     ///
     /// JSX's answer to a block that renders siblings. It ships as the
@@ -1559,13 +1565,13 @@ impl Parser {
         self.next();
 
         // The children are a fresh block: their own roots, their own name
-        // slot. Save this block's bookkeeping and hand the parser a clean
+        // position. Save this block's bookkeeping and hand the parser a clean
         // slate, the way a nested `html! { … }` would have started with one.
         let outer_roots = std::mem::take(&mut self.roots);
         let outer_slot = self.component_slot.take();
         let outer_declares = std::mem::replace(&mut self.declares_component, false);
         let outer_owns_events = std::mem::replace(&mut self.root_owns_events, false);
-        let outer_slot_at = self.slot_at.take();
+        let outer_children_at = self.children_at.take();
         let outer_depth = std::mem::replace(&mut self.depth, 0);
         let outer_bindings = std::mem::replace(&mut self.client_bindings, 0);
         let outer_scripts = std::mem::replace(&mut self.scripts, 0);
@@ -1612,6 +1618,7 @@ impl Parser {
             self.roots.as_slice(),
             [Root::Element(..)] | [Root::Fragment(..)]
         );
+        let child_client_code = self.client_code.len() > first_child_code;
         let child_roots = std::mem::take(&mut self.roots);
         let child_component_scripts = std::mem::take(&mut self.component_scripts);
 
@@ -1619,7 +1626,7 @@ impl Parser {
         self.component_slot = outer_slot;
         self.declares_component = outer_declares;
         self.root_owns_events = outer_owns_events;
-        self.slot_at = outer_slot_at;
+        self.children_at = outer_children_at;
         self.depth = outer_depth;
         self.client_bindings = outer_bindings;
         self.scripts = outer_scripts;
@@ -1666,6 +1673,7 @@ impl Parser {
                 has_bindings: child_bindings > 0,
                 has_script: child_scripts > 0,
                 root_owns_events: child_owns_events && single_root,
+                has_client_code: child_client_code,
             }),
         }));
         Ok(())
@@ -2339,7 +2347,10 @@ fn script_segments(js: &str, span: Span) -> Result<Vec<ScriptSegment>, Error> {
         if !run.is_empty() {
             segments.push(ScriptSegment::Text(std::mem::take(&mut run)));
         }
-        segments.push(ScriptSegment::Value(expr));
+        // Parsed from text, the tokens would be located at the whole `html!`
+        // call; an error in them — a `Json` never imported — belongs to the
+        // script they are written in.
+        segments.push(ScriptSegment::Value(located(expr, span)));
         rest = &after[end + 1..];
     }
     run.push_str(rest);
@@ -2347,6 +2358,24 @@ fn script_segments(js: &str, span: Span) -> Result<Vec<ScriptSegment>, Error> {
         segments.push(ScriptSegment::Text(run));
     }
     Ok(segments)
+}
+
+/// `tokens`, resolved where they were and reported at `at`.
+fn located(tokens: TokenStream, at: Span) -> TokenStream {
+    tokens
+        .into_iter()
+        .map(|mut token| {
+            if let TokenTree::Group(group) = &token {
+                let mut inner =
+                    proc_macro2::Group::new(group.delimiter(), located(group.stream(), at));
+                inner.set_span(group.span().located_at(at));
+                token = TokenTree::Group(inner);
+            } else {
+                token.set_span(token.span().located_at(at));
+            }
+            token
+        })
+        .collect()
 }
 
 /// The collection of `pp-for="item in items"` or `pp-for="(item, i) in items"`.
@@ -2370,15 +2399,24 @@ fn fnv1a64(input: &str) -> u64 {
     hash
 }
 
+/// `@{children}`: the group holds the one identifier `children`.
+fn is_children(group: &proc_macro2::Group) -> bool {
+    let mut tokens = group.stream().into_iter();
+    matches!(
+        (tokens.next(), tokens.next()),
+        (Some(TokenTree::Ident(ident)), None) if ident == "children"
+    )
+}
+
 /// Could the markup so far end in a dollar sign once it is rendered?
 ///
-/// A value, a slot or a component is known only then. Static markup is known
+/// A value, the children or a component is known only then. Static markup is known
 /// now: a `;` is here for a reference such as `&#36;`, which the runtime reads
 /// back as `$`. Everything else, an element's `>` above all, closes the text.
 fn may_end_in_dollar(ops: &[Op]) -> bool {
     match ops.last() {
         Some(Op::Static(markup)) => markup.ends_with(['$', ';']),
-        Some(Op::Text(_) | Op::Slot | Op::DeferredSlot | Op::Component(_)) => true,
+        Some(Op::Text(_) | Op::Children | Op::DeferredChildren | Op::Component(_)) => true,
         _ => false,
     }
 }

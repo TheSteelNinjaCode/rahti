@@ -64,6 +64,51 @@ async fn layouts_nest() {
     );
 }
 
+/// The dev client goes in once, where the root layout closes `</body>`: a
+/// nested layout's output is the root's deferred children, where a script
+/// would never run and would make a static page look reactive.
+#[tokio::test]
+async fn only_the_root_layout_carries_the_dev_client() {
+    fn inner(children: Html) -> Html {
+        Html::from_raw(format!("<main>{}</main>", children.as_str()))
+    }
+
+    let once = apply_layout(inner, page("<p>hello</p>")).await;
+    let twice = apply_root_layout(shell, "layout_root", once).await;
+    let body = body_of(twice).await;
+    if crate::dev::enabled() {
+        assert_eq!(
+            body.matches("<script id=\"rahti-dev\"").count(),
+            1,
+            "{body}"
+        );
+        assert!(
+            body.contains("<script id=\"rahti-dev\" src=\"/__rahti/dev.js\"></script></body>"),
+            "last, before </body>: {body}"
+        );
+    } else {
+        assert!(!body.contains("rahti-dev"), "{body}");
+    }
+
+    let nested_only = body_of(apply_layout(inner, page("<p>x</p>")).await).await;
+    assert!(!nested_only.contains("rahti-dev"), "{nested_only}");
+}
+
+/// The generated 404 is a document too: its browser errors reach the dev log.
+#[tokio::test]
+async fn the_fallback_document_carries_the_dev_client() {
+    let res = root_document(
+        "layout_root",
+        shell(Html::from_raw("<p>missing</p>".into())),
+    );
+    let body = body_of(res).await;
+    assert_eq!(
+        body.contains("<script id=\"rahti-dev\""),
+        crate::dev::enabled(),
+        "{body}"
+    );
+}
+
 /// Layout layers sit above every route in their subtree, including API
 /// handlers and static files. Without the marker, `route.rs` returning JSON
 /// would come back inside a document.
@@ -173,6 +218,20 @@ async fn the_marker_goes_at_the_top_of_the_head() {
     let meta = body.find("pp-root-layout").expect("the marker");
     let title = body.find("<title>").expect("a title");
     assert!(head < meta && meta < title, "{body}");
+}
+
+/// A root layout cloaks its body until the runtime mounts it; a browser that
+/// runs no script is given a style that lifts the cloak, so a page served
+/// live is readable there.
+#[tokio::test]
+async fn the_hydration_cloak_lifts_without_script() {
+    let body = wrapped(apply_root_layout(document, "layout_portal", page("")).await).await;
+    let head_end = body.find("</head>").expect("a head");
+    let reveal = body
+        .find("<noscript><style>body{opacity:1!important;")
+        .expect("the reveal style");
+    assert!(reveal < head_end, "{body}");
+    assert_eq!(body.matches("<noscript>").count(), 1, "{body}");
 }
 
 /// `<header>` starts with `<head`. Skipping that check would put the marker

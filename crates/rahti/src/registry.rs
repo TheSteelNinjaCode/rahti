@@ -82,9 +82,11 @@ pub fn check_rpc_names(reserved: &[&str]) {
     let all: Vec<&RpcEntry> = unreserved(entries(), reserved);
     if let Some((first, second)) = duplicate(&all) {
         panic!(
-            "rahti: two rpcs are named `{}`.\n  {}\n  {}\n  \
-             The client posts a name and nothing else, so the names have to \
-             differ across everything linked into this binary.",
+            "rahti: two rpcs that are not page rpcs are named `{}`.\n  {}\n  {}\n  \
+             The client posts a name and nothing else, and a component's rpc (or one \
+             from a linked crate) is answered on every page, so its name has to be \
+             unique in the binary. A page's rpc is answered only on its own page, so \
+             two pages may each declare one of the same name. Rename one of these.",
             first.name, first.source, second.source
         );
     }

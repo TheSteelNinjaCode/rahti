@@ -199,8 +199,8 @@ Open the package's tree in a browser at the package's size — about 400 by 850
 for a phone, a desktop window for Windows — with the simulated bridge on:
 
 ```text
-http://localhost:3000/android?rahti-native=android
-http://localhost:3000/desktop?rahti-native=windows
+http://127.0.0.1:3000/android?rahti-native=android
+http://127.0.0.1:3000/desktop?rahti-native=windows
 ```
 
 In development mode the dev client then publishes `window.rahtiNative` in
@@ -387,7 +387,7 @@ pub fn layout(children: Html) -> Html {
                 // the same stylesheet and runtime entry as src/app/layout.rs
                 <link href=@{rahti::asset("/css/android.css")} rel="stylesheet" />
             </head>
-            <body><slot /></body>
+            <body>@{children}</body>
         </html>
     }
 }

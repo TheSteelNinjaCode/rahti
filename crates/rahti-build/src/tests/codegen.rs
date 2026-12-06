@@ -88,6 +88,12 @@ fn localization_catalogs_and_layers_are_generated_only_when_configured() {
         generated.contains("::rahti::i18n::middleware"),
         "{generated}"
     );
+    // A first segment that names no locale is not the locale route's to
+    // refuse; it reaches the same public files as any unclaimed path.
+    assert!(
+        generated.contains("i18n.fall_through_to(axum::Router::new().fallback_service("),
+        "{generated}"
+    );
 
     let plain = gen_routes(&app(), &[], &config());
     assert!(!plain.contains("::rahti::i18n"), "{plain}");
@@ -738,7 +744,7 @@ fn the_not_found_page_is_wrapped_and_served_as_a_fallback() {
         "{out}"
     );
     assert!(
-        out.contains(".not_found_service(axum::routing::any(not_found))"),
+        out.contains("axum::routing::any(not_found).layer(::rahti::auth_guard())"),
         "{out}"
     );
 }
@@ -754,6 +760,36 @@ fn the_not_found_page_names_its_root_layout() {
         out.contains(&format!(
             "::rahti::root_document_metadata(\"{id}\", l_root::layout("
         )),
+        "{out}"
+    );
+}
+
+/// The 404 renders the root layout, whose components post to the unclaimed
+/// URL: with component rpcs, that POST reaches their dispatcher through the
+/// pipeline, and `ServeDir`'s plain fallback keeps the rpc's own status.
+#[test]
+fn the_not_found_fallback_answers_component_rpcs() {
+    let out = gen_routes(
+        &app(),
+        &component_rpcs(&[("like_button", "like")]),
+        &config(),
+    );
+    assert!(
+        out.contains(".call_fallback_on_method_not_allowed(true)"),
+        "{out}"
+    );
+    assert!(
+        out.contains("axum::routing::post(rpc_components).layer("),
+        "{out}"
+    );
+    assert!(out.contains(".fallback(not_found)"), "{out}");
+    assert!(out.contains("async fn rpc_components("), "{out}");
+    assert!(!out.contains("not_found_service"), "{out}");
+
+    // Without component rpcs there is nothing to dispatch.
+    let out = gen_routes(&app(), &[], &config());
+    assert!(
+        !out.contains("call_fallback_on_method_not_allowed"),
         "{out}"
     );
 }
@@ -1142,7 +1178,12 @@ fn the_framework_layers_are_one_stack() {
         &config(),
     );
     let complete_router = out.split("    Router::new()\n").last().unwrap();
-    assert_eq!(complete_router.matches(".layer(").count(), 1, "{out}");
+    // The root 404 carries the auth guard on its own service, inside the
+    // fallback; the router itself takes one stack.
+    let guarded_404 = "axum::routing::any(not_found).layer(::rahti::auth_guard())";
+    assert!(complete_router.contains(guarded_404), "{out}");
+    let router_layers = complete_router.replace(guarded_404, "");
+    assert_eq!(router_layers.matches(".layer(").count(), 1, "{out}");
     assert!(
         complete_router.contains(
             "        .layer((\n            ::rahti::observability::layer(observability),\n"
@@ -1467,6 +1508,69 @@ fn a_page_without_rpcs_still_answers_post_for_them() {
         out.contains(".route(\"/\", axum::routing::post(rpc_components))"),
         "{out}"
     );
+}
+
+/// In an app whose components declare no rpc, a page without one of its own
+/// still answers POST once any page has an rpc: a call to it names no rpc
+/// there, which is the 404 any unknown name gets, never a 405.
+#[test]
+fn a_page_without_rpcs_answers_an_unknown_name_with_404() {
+    let out = gen_routes(
+        &with_rpcs(app(), "src/app/users/page.rs", &["greet"]),
+        &[],
+        &config(),
+    );
+    assert!(
+        out.contains("async fn rpc_none(req: axum::extract::Request)"),
+        "{out}"
+    );
+    assert!(out.contains("::rahti::rpc_unknown(&name)"), "{out}");
+    assert!(
+        out.contains(".route(\"/\", axum::routing::post(rpc_none))"),
+        "{out}"
+    );
+    assert!(!out.contains("rpc_components"), "{out}");
+    assert!(
+        out.contains("/// - `/customers` [GET, POST] — src/app/customers/page.rs"),
+        "{out}"
+    );
+}
+
+/// When every page declares an rpc, nothing falls back for a page without
+/// one, and no such handler is written for rustc to call dead.
+#[test]
+fn no_fallback_handler_is_written_when_every_page_has_rpcs() {
+    let pages = entries(&[
+        (PAGE, "src/app/page.rs", &[]),
+        (PAGE, "src/app/cart/page.rs", &[]),
+    ]);
+    let pages = with_rpcs(pages, "src/app/page.rs", &["load"]);
+    let pages = with_rpcs(pages, "src/app/cart/page.rs", &["add"]);
+    for components in [component_rpcs(&[("like_button", "like")]), Vec::new()] {
+        let out = gen_routes(&pages, &components, &config());
+        assert!(!out.contains("rpc_components"), "{out}");
+        assert!(!out.contains("rpc_none"), "{out}");
+    }
+}
+
+/// A mistake only the build can see is written into the router as a
+/// `compile_error!`, below the header, so rustc reports it as one error.
+#[test]
+fn a_refusal_is_a_compile_error_in_the_router() {
+    let routes = gen_routes(&app(), &[], &config());
+    assert_eq!(refused(&[], routes.clone()), routes);
+    let out = refused(
+        &["rahti: two components declare an rpc named `like`.\n  a.rs\n  b.rs".to_string()],
+        routes,
+    );
+    assert!(out.starts_with("// @generated by rahti-build"), "{out}");
+    assert!(
+        out.contains(
+            "\n\ncompile_error!(\"rahti: two components declare an rpc named `like`.\\n  a.rs\\n  b.rs\");\n"
+        ),
+        "{out}"
+    );
+    assert!(out.contains("pub fn router() -> Router"), "{out}");
 }
 
 /// A `route.rs` answers its own methods and renders no component, so it is

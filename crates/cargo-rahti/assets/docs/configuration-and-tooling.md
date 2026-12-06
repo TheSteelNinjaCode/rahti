@@ -108,10 +108,13 @@ as written, and so does any configured address that names an interface.
 The startup line names where to open a browser, which is not always the address
 that bound. `0.0.0.0` and `[::]` mean "every interface on this machine" — a
 sentence about listening, not a destination — and a browser handed one refuses
-it outright. So a wildcard bind prints as `localhost`, the same server named
-the way this machine reaches it, and so does the loopback development binds in
-its place; any other address prints as it is. That is
-`rahti::local_url(&listener)`, which the scaffold's `main.rs` calls.
+it outright. So a wildcard bind prints as the loopback of its own family —
+`http://127.0.0.1:3000` for `0.0.0.0`, `http://[::1]:3000` for `[::]` — and
+any other address prints as it is. Not `localhost`: a listener holds one
+family and `localhost` names both, so a browser on Windows tries `::1` first
+and waits out the refusal on every new connection to an IPv4 server. That is
+`rahti::local_url(&listener)`, which the scaffold's `main.rs` calls, and the
+address `cargo rahti restart` and `status` report.
 
 In development a busy port is not fatal: the server increments from the port it
 was given until it finds a free one and prints the address it actually bound —
@@ -707,6 +710,12 @@ debug = "line-tables-only"
 [profile.dev.package."*"]
 debug = false
 
+[profile.dev.package.brotli]
+opt-level = 3
+
+[profile.dev.package.miniz_oxide]
+opt-level = 3
+
 [profile.dev.build-override]
 opt-level = 3
 ```
@@ -714,9 +723,11 @@ opt-level = 3
 Backtraces keep this crate's file and line numbers; dependencies carry no
 debug info, which is most of what a linker otherwise copies into every build
 and most of what fills `target/`. Build scripts and proc macros — `rahti-build`,
-`html!`, the derives — run on every build, so they are optimized. `Cargo.toml`
-is the application's own file and the scaffold writes these three tables into
-it; changing a profile costs one full rebuild. Remove
+`html!`, the derives — run on every build, so they are optimized. So are
+the Brotli and gzip encoders, because every development response is
+compressed and a large page would otherwise spend most of a second there.
+`Cargo.toml` is the application's own file and the scaffold writes these
+tables into it; changing a profile costs one full rebuild. Remove
 `debug = false` for the session in which a debugger has to step into a
 dependency.
 
@@ -832,6 +843,13 @@ files or directories recursively. Generated `routes.rs` and `mod.rs` files
 directly under `components`, `models`, or `migrations` are excluded, as are
 symlinks and `target`, `.git`, `.rahti`, `node_modules`, `dist`, and `native`
 directories. Use explicit paths for other workspace packages.
+
+`cargo fmt` reads every `mod` declaration and stops at one whose file is
+missing, and the generated `src/components/mod.rs` keeps naming a deleted
+component until a build rewrites it. `cargo rahti fmt` with no paths rewrites
+the generated component modules first, so after deleting a component run it
+before `cargo fmt` (or run `cargo check`, which rewrites them as part of the
+build).
 
 The formatter uses four spaces per nesting level. Nested elements and
 sibling elements occupy separate lines; short elements containing only text
@@ -955,8 +973,8 @@ the render contract and output safety rules.
   read is reported with the line rather than guessed at.
 - `upgrade` appends the scaffold's development profile to a `Cargo.toml` that
   declares no profile at all: `[profile.dev]` with `debug =
-  "line-tables-only"`, no debug info for dependencies, and optimized build
-  scripts and macros. That is what keeps a restart's link short and `html!`
+  "line-tables-only"`, no debug info for dependencies, optimized response
+  encoders, and optimized build scripts and macros. That is what keeps a restart's link short and `html!`
   expansion fast, and the first build after it recompiles every dependency
   once. A manifest with any `[profile…]` table of its own is left as written,
   and so is a project inside another workspace, where cargo reads profiles

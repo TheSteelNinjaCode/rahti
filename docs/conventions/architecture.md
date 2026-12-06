@@ -100,7 +100,9 @@ The server runtime exports:
   response-owned values;
 - `rate_limit`: a bounded process-local sliding-window request budget keyed by
   validated client IP, with real-public-file exemptions, proxy opt-in, 429 RPC
-  compatibility, and limit/reset response headers;
+  compatibility, and limit/reset response headers; and `Budget`, a `const`
+  per-key budget a handler spends (a sign-in keyed by account) that refuses
+  with a public 429;
 - `request_pipeline`: ordered application middleware around matched pages,
   APIs, and RPCs, with owned request mutation, reverse response unwinding, and
   deliberate short circuits inside framework security boundaries;
@@ -157,8 +159,8 @@ The server runtime exports:
   a busy port falls forward to the next free one in dev mode while release
   treats it as an error;
 - `local_url`: where to open a browser for a listener, printing a wildcard
-  bind address, and the loopback dev mode binds in its place, as `localhost`
-  because `0.0.0.0` is not a destination;
+  bind address as the loopback of its own family (`127.0.0.1`, `[::1]`)
+  because `0.0.0.0` is not a destination and `localhost` names both families;
 - development reload routes, the token-protected status and shutdown routes
   tooling reads from `.rahti/dev-server.json`, and graceful-shutdown
   coordination — `shutdown_signal` for Ctrl+C or a request from inside the process, and
@@ -175,6 +177,9 @@ The server runtime exports:
   so `cargo-rahti-native` watches it on the development machine and rebuilds,
   reinstalls and restarts with a new embedded tree. A release host forces
   development mode off, leaving the reload routes and watcher inert;
+- `testing::Client`: a cookie-keeping browser over the generated router for
+  application tests — sessions, CSRF tokens and `pp.rpc` calls carried from
+  one request to the next (see `testing.md`);
 - behind the optional `browser-test` cargo feature: `rahti::browser`, a
   headless Chrome, Chromium or Edge driver for application tests — `serve`,
   `Browser::launch`, trusted input, `eval`, `wait_for`, and `errors` (see
@@ -196,8 +201,9 @@ The server runtime exports:
   uppercase-named tag is a component call: props map to the function's
   parameters by name, and the tag's children become its `children` argument.
   A `<>…</>` fragment roots several siblings between comment markers that
-  carry the block's name; the runtime raises them into a layout-invisible
-  boundary at hydration.
+  carry the block's name — or none, when the block has no client code; the
+  runtime raises a named pair into a wrapper boundary at hydration (a `<g>`
+  inside `<svg>`, kept in place inside table rows and sections).
 - In an open tag it also decides attribute *presence*: an `@{…}` value writes
   its own name, so `None` writes no attribute, and a `bool` on one of the
   names HTML reads by presence writes `name=""` or nothing. The list of those
@@ -280,7 +286,10 @@ On every relevant Cargo build it:
 - generates routes, modules, `.rahti/manifest.json`,
   `.rahti/rpc-shapes.tsv`, and `.rahti/contracts.d.ts` — every `#[rpc]` and
   `#[socket]` as TypeScript declarations, one namespace per file under
-  `Rahti`, in the form the runtime's `PulsePoint.ComponentRuntime` takes;
+  `Rahti`, in the form the runtime's `PulsePoint.ComponentRuntime` takes,
+  with `Rahti.Response<"name">` and `Rahti.Payload<"name">` naming any rpc's
+  response and payload, and each socket's frames typed from its handler's
+  `recv::<T>()` and `send(&…)`;
 - when `db` is configured, generates `src/models/mod.rs` and
   `src/migrations/mod.rs` — including the `Migrator` — without depending on
   SeaORM or reading any of its code. The files they declare are read from
@@ -527,14 +536,18 @@ The current implementation covers:
   and chosen in the browser by walking the current path up to the nearest one
   — with a build-time refusal of a region under a dynamic segment, which the
   literal-path walk could never match;
-- multiple root layouts, with the identity Rahti derives for each — injected
-  as the `<template>` around the layout's slot, as the `<meta>` in its head,
-  and as the response header — and the full browser load PulsePoint performs
-  when a navigation crosses two of them;
+- multiple root layouts, with the identity Rahti derives for each — written
+  on the boundary around the layout's `@{children}`, as the `<meta>` in its
+  head, and as the response header — and the full browser load PulsePoint
+  performs when a navigation crosses two of them;
+- pages readable without JavaScript: a page with no client code is served
+  live in a layout-invisible `<pp-fragment>` boundary rather than the
+  deferred `<template>` a reactive page takes, and a `<noscript>` style in
+  every document lifts the body's hydration cloak when no script runs;
 - Axum extractors in page handlers, including path parameters and query
   strings — with extractor rejections landing outside the error boundary;
 - server HTML interpolation, browser expression passthrough, safe script
-  seeding, trusted `Html`, optional fragments, concatenated fragments, slots;
+  seeding, trusted `Html`, optional fragments, concatenated fragments, `@{children}`;
 - server values that can never become client code: braces escaped in every
   value and spread, raised one encoding layer inside the root layout's
   deferred template, compile-time refusal of a server value in a handler or
@@ -603,7 +616,8 @@ The current implementation covers:
   bundled PulsePoint client exposes structured `RpcError` fields and client
   component error boundaries;
 - deterministic typed-input validation through `Validator`, including common
-  rules, custom checks, named field messages, and structured HTTP 422 RPC
+  rules, custom checks, named field messages that call a field by its label
+  (`label`, or the humanized wire name), and structured HTTP 422 RPC
   failures while malformed or mistyped payloads remain HTTP 400;
 - application-data caching through a backend-neutral async `CacheStore`, a
   typed JSON facade, explicit expiration/removal/clear operations, and a
@@ -657,12 +671,19 @@ The current implementation covers:
   the struct the value is made of has no such field. The build lists every
   `pub` struct of the application that derives `Serialize`, and
   `rahti::shapes!()`, written at the end of the generated `src/routes.rs`,
-  gives each a shape the compiler can follow a read through;
-- prop names checked at compile time: a `{…}` prop a component's file never
-  reads as `pp.props.name` is refused at the tag, a `pp.props.name` a
-  component's root can never be given is refused in the component, and a tag
-  that leaves out a prop the component's `Props` type requires is refused
-  (`RAHTI_PROP_MISSING`);
+  gives each a shape the compiler can follow a read through. A read off a
+  server value whose struct its file keeps private is a
+  `RAHTI_PRIVATE_SERVER_VALUE` warning naming the struct;
+- prop names checked at compile time, per component: a `{…}` prop a
+  component never reads as `pp.props.name` (or destructures) is refused at
+  the tag, a `pp.props.name` a component's root can never be given is
+  refused in the component, and a tag that leaves out a prop the component's
+  `Props` type requires is refused (`RAHTI_PROP_MISSING`). A tag's value for
+  a `&str` or `&[T]` parameter is coerced as the call would coerce it;
+- rpc calls held to their file: a `pp.rpc` naming an rpc another file
+  declares is refused with that file (`RAHTI_RPC_OTHER_FILE`), and an rpc or
+  socket name two files claim where one namespace holds both is a compile
+  error in the generated router naming both files;
 - names checked at compile time: a name a script, a binding or a handler
   reads that the block's script does not declare, no enclosing `pp-for`
   supplies, and the window does not have is refused on the name, with the
@@ -688,7 +709,9 @@ The current implementation covers:
   not exist, a name nothing supplies, a prop a component never reads, a
   second `<script>` in a block, and a field an rpc response, a state holding
   one, or a server value does not have;
-- `<>…</>` fragment roots and single-component composition roots;
+- `<>…</>` fragment roots — components with their own state inside table
+  rows and sections and inside `<svg>`, and unnamed grouping where no
+  wrapper can live (`<select>`) — and single-component composition roots;
 - attribute presence from the value — `Option::None` and a `false` on an
   HTML boolean attribute write nothing — and `@{..expr}` attribute spreads;
 - `cargo rahti fmt` for authored `html!` markup, and `cargo rahti generate

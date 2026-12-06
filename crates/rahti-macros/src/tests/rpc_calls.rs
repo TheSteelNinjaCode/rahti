@@ -381,3 +381,57 @@ fn a_followed_payload_checks_the_set_but_not_the_keys_it_brings() {
     assert!(!out.contains("complete ("), "{out}");
     assert!(out.contains(r#"key (__RAHTI_RPC_CALL_0 , "name""#), "{out}");
 }
+
+// ------------------------------------------------------- the file it calls
+
+/// Shapes for `src/components/card.rs`, in an app whose `move_card` is
+/// declared by `src/components/board.rs` and whose `flip` is the card's own.
+fn owned_shapes() -> crate::rpc_shapes::Shapes {
+    crate::rpc_shapes::Shapes::parse(
+        "P\t*\tmove_card\tsrc/components/board.rs\n\
+         P\t*\tflip\tsrc/components/card.rs\n\
+         P\t*\tsave\tsrc/app/a/page.rs\n\
+         P\t*\tsave\tsrc/app/b/page.rs\n",
+        "src/components/card.rs",
+    )
+}
+
+fn owned_refused(body: &str) -> Option<String> {
+    let parsed = parsed(&script(body));
+    let shapes = owned_shapes();
+    let mut next = 0;
+    parsed
+        .client_code
+        .iter()
+        .find_map(|source| checks_against(source, &mut next, Some(&shapes)).err())
+        .map(|error| error.msg)
+}
+
+/// A call to an rpc another file declares is refused with the rule and the
+/// file, rather than left to an unresolved name whose suggested import would
+/// get around the rule.
+#[test]
+fn a_call_to_another_files_rpc_is_refused_naming_that_file() {
+    let message = owned_refused("pp.rpc(\"move_card\", { id: 1 });").expect("a refusal");
+    assert!(message.contains("RAHTI_RPC_OTHER_FILE"), "{message}");
+    assert!(message.contains("`src/components/board.rs`"), "{message}");
+    assert!(
+        message.contains("only the `#[rpc]`s of its own file"),
+        "{message}"
+    );
+    // Every page that declares the name is listed.
+    let message = owned_refused("pp.rpc(\"save\", {});").expect("a refusal");
+    assert!(
+        message.contains("`src/app/a/page.rs`, `src/app/b/page.rs`"),
+        "{message}"
+    );
+}
+
+#[test]
+fn a_call_to_its_own_files_rpc_or_an_unknown_name_is_not_refused_here() {
+    // Its own: checked against the signature as ever.
+    assert_eq!(owned_refused("pp.rpc(\"flip\", { id: 1 });"), None);
+    // Declared nowhere: rustc's own "cannot find" error, with its
+    // suggestions of the names spelled most like it.
+    assert_eq!(owned_refused("pp.rpc(\"flipp\", { id: 1 });"), None);
+}

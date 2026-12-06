@@ -14,6 +14,12 @@ It is truncated when a new development server process initializes, so it
 describes the current server session. The scaffold's `.gitignore` ignores
 `/.rahti`.
 
+While a development server is running, the file is that server's alone. A
+`cargo test` run builds the same router in its own process, and that process
+neither truncates the file nor appends to it; its failures go to the test's
+own output. With no server running, a test process that builds the router
+starts the file itself.
+
 Browser diagnostics are also mirrored in concise form to the server terminal.
 
 ## For Coding Agents
@@ -90,8 +96,9 @@ scripts that passed. It is tried again on the next `cargo rahti status`.
 
 Only entries from the current boot count, so an old error cannot fail a new
 server and an old page load cannot prove one. The injected client records each
-full page load for this reason: a route the report does not list was never
-opened, and its lack of errors proves nothing.
+page load and each client navigation to a new path for this reason: a route
+the report does not list was never opened, and its lack of errors proves
+nothing.
 
 ## What Is Captured
 
@@ -135,9 +142,12 @@ Fields:
 - `receivedAtMs`: server receipt time;
 - `boot`: development server process identifier;
 - `level`: `warn`, `error`, `uncaught`, `unhandledrejection`,
-  `resource-error`, or `load` — one `load` record, message `page loaded`, per
-  full page load, which is evidence for `cargo rahti status` and not a
-  problem. A route reached by clicking a link writes none; open it by URL.
+  `resource-error`, or `load` — one `load` record per full page load, message
+  `page loaded`, and one per client navigation to a new path, message
+  `page navigated`, each evidence for `cargo rahti status` and not a
+  problem. A navigation proves the route rendered through the client
+  runtime; a full page load is still what proves its server render and
+  mount from nothing.
   `native` is a call a page made through the simulated native bridge
   (`?rahti-native=android`, see `native-packaging.md`): its message is the
   command and its payload. `cargo rahti status` and MCP `browser_status` list
@@ -174,7 +184,7 @@ the position inside the client registry.
 Example:
 
 ```json
-{"kind":"server","receivedAtMs":1785300000000,"boot":"...","level":"warn","target":"rpc","message":"rahti: 422 Unprocessable Entity — The text field is required."}
+{"kind":"server","receivedAtMs":1785300000000,"boot":"...","level":"warn","target":"rpc","message":"rahti: 422 Unprocessable Entity — Text is required."}
 ```
 
 `target` identifies the framework subsystem, such as `page`, `page-panic`,

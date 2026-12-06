@@ -130,9 +130,16 @@ pub trait Validate {
 }
 
 /// Collect several field-rule failures in one pass.
+///
+/// A message names its field the way a person reads it, never by its wire
+/// name: `full_name` is "Full name" unless [`Validator::label`] gave it
+/// another, so `required("full_name", …)` says "Full name is required." The
+/// field the message is filed under stays the wire name, which is what a
+/// form matches its inputs by.
 #[derive(Debug, Default)]
 pub struct Validator {
     errors: ValidationErrors,
+    labels: BTreeMap<String, String>,
 }
 
 impl Validator {
@@ -148,18 +155,34 @@ impl Validator {
         &mut self.errors
     }
 
+    /// Name `field` as `label` in every message a later rule writes about
+    /// it — "Email address" for `email`, a translated name in a localized
+    /// form. A field with no label is named by [`humanize`].
+    pub fn label(&mut self, field: &str, label: impl Into<String>) -> &mut Self {
+        self.labels.insert(field.to_string(), label.into());
+        self
+    }
+
+    /// The name a message gives `field`.
+    fn name(&self, field: &str) -> String {
+        self.labels
+            .get(field)
+            .cloned()
+            .unwrap_or_else(|| humanize(field))
+    }
+
     pub fn required(&mut self, field: &str, value: &str) -> &mut Self {
         if value.trim().is_empty() {
-            self.errors
-                .add(field, format!("The {field} field is required."));
+            let message = format!("{} is required.", self.name(field));
+            self.errors.add(field, message);
         }
         self
     }
 
     pub fn required_option<T>(&mut self, field: &str, value: &Option<T>) -> &mut Self {
         if value.is_none() {
-            self.errors
-                .add(field, format!("The {field} field is required."));
+            let message = format!("{} is required.", self.name(field));
+            self.errors.add(field, message);
         }
         self
     }
@@ -168,20 +191,19 @@ impl Validator {
     /// combine this with [`Self::required`] when they are not.
     pub fn min_chars(&mut self, field: &str, value: &str, minimum: usize) -> &mut Self {
         if !value.is_empty() && value.chars().count() < minimum {
-            self.errors.add(
-                field,
-                format!("The {field} field must be at least {minimum} characters."),
+            let message = format!(
+                "{} must be at least {minimum} characters.",
+                self.name(field)
             );
+            self.errors.add(field, message);
         }
         self
     }
 
     pub fn max_chars(&mut self, field: &str, value: &str, maximum: usize) -> &mut Self {
         if !value.is_empty() && value.chars().count() > maximum {
-            self.errors.add(
-                field,
-                format!("The {field} field must not exceed {maximum} characters."),
-            );
+            let message = format!("{} must not exceed {maximum} characters.", self.name(field));
+            self.errors.add(field, message);
         }
         self
     }
@@ -197,28 +219,30 @@ impl Validator {
                 && !value.ends_with('@')
                 && !value.contains(char::is_whitespace));
         if !plausible {
-            self.errors.add(
-                field,
-                format!("The {field} field must be a valid email address."),
-            );
+            let message = format!("{} must be a valid email address.", self.name(field));
+            self.errors.add(field, message);
         }
         self
     }
 
+    /// `value` must equal `expected`, the value of the field named `other` —
+    /// a confirmation against its password.
     pub fn same(&mut self, field: &str, value: &str, other: &str, expected: &str) -> &mut Self {
         if value != expected {
-            self.errors
-                .add(field, format!("The {field} field must match {other}."));
+            let message = format!(
+                "{} must match {}.",
+                self.name(field),
+                lowercase_first(&self.name(other))
+            );
+            self.errors.add(field, message);
         }
         self
     }
 
     pub fn one_of<T: PartialEq>(&mut self, field: &str, value: &T, allowed: &[T]) -> &mut Self {
         if !allowed.contains(value) {
-            self.errors.add(
-                field,
-                format!("The {field} field contains an unsupported value."),
-            );
+            let message = format!("{} contains an unsupported value.", self.name(field));
+            self.errors.add(field, message);
         }
         self
     }
@@ -230,10 +254,8 @@ impl Validator {
         minimum: T,
     ) -> &mut Self {
         if value < &minimum {
-            self.errors.add(
-                field,
-                format!("The {field} field must be at least {minimum}."),
-            );
+            let message = format!("{} must be at least {minimum}.", self.name(field));
+            self.errors.add(field, message);
         }
         self
     }
@@ -245,10 +267,8 @@ impl Validator {
         maximum: T,
     ) -> &mut Self {
         if value > &maximum {
-            self.errors.add(
-                field,
-                format!("The {field} field must not exceed {maximum}."),
-            );
+            let message = format!("{} must not exceed {maximum}.", self.name(field));
+            self.errors.add(field, message);
         }
         self
     }
@@ -267,6 +287,73 @@ impl Validator {
 
     pub fn validated<T>(self, value: T) -> ValidationResult<T> {
         self.finish().map(|()| value)
+    }
+}
+
+/// A wire name as a person reads it: separators become spaces and the first
+/// letter is capitalized. `full_name` is "Full name", `billingAddress.city`
+/// is "Billing address city", `items[0].sku` is "Items 1 sku" — an index
+/// counted from one, as a person counts rows.
+///
+/// ```
+/// assert_eq!(rahti::validation::humanize("full_name"), "Full name");
+/// assert_eq!(rahti::validation::humanize("postalCode"), "Postal code");
+/// ```
+pub fn humanize(field: &str) -> String {
+    let mut words: Vec<String> = Vec::new();
+    let mut word = String::new();
+    let mut previous_lower = false;
+    let flush = |word: &mut String, words: &mut Vec<String>| {
+        if !word.is_empty() {
+            words.push(std::mem::take(word));
+        }
+    };
+    for character in field.chars() {
+        if character.is_alphanumeric() {
+            if character.is_uppercase() && previous_lower {
+                flush(&mut word, &mut words);
+            }
+            previous_lower = character.is_lowercase() || character.is_ascii_digit();
+            word.extend(character.to_lowercase());
+        } else {
+            previous_lower = false;
+            flush(&mut word, &mut words);
+        }
+    }
+    flush(&mut word, &mut words);
+
+    // An index is counted from one.
+    let words: Vec<String> = words
+        .into_iter()
+        .map(|word| match word.parse::<u64>() {
+            Ok(index) if field.contains('[') || field.contains('.') => (index + 1).to_string(),
+            _ => word,
+        })
+        .collect();
+    if words.is_empty() {
+        return field.to_string();
+    }
+    let mut text = words.join(" ");
+    if let Some(first) = text.chars().next() {
+        let upper: String = first.to_uppercase().collect();
+        text.replace_range(..first.len_utf8(), &upper);
+    }
+    text
+}
+
+/// "Password" in the middle of a sentence is "password". A label written by
+/// the application with an inner capital — "PIN", "Postal code (US)" — keeps
+/// its case, because it is not a capital a sentence start put there.
+fn lowercase_first(name: &str) -> String {
+    let mut characters = name.chars();
+    match (characters.next(), characters.next()) {
+        (Some(first), Some(second)) if first.is_uppercase() && !second.is_uppercase() => {
+            let mut text: String = first.to_lowercase().collect();
+            text.push(second);
+            text.extend(characters);
+            text
+        }
+        _ => name.to_string(),
     }
 }
 

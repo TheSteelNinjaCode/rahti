@@ -57,6 +57,31 @@ Built-in rules are:
 | `min_value` / `max_value` | Bound a typed comparable number or value |
 | `check(field, passes, message)` | Add an application-defined synchronous rule |
 
+## Field Names in Messages
+
+A built-in rule's message names its field as a person reads it, not by the
+wire name: `required("full_name", …)` writes "Full name is required.", and
+`postalCode` reads as "Postal code". The message is still filed under the wire
+name, `full_name`, which is what a form matches its inputs by. Give a field a
+name of your own with `label`, before the rules that describe it — a clearer
+word, or a translated one in a localized form:
+
+```rust
+let mut validator = Validator::new();
+validator
+    .label("email", "Email address")
+    .required("email", &input.email)
+    .email("email", &input.email)
+    .required("full_name", &input.full_name);
+// "Email address is required." and "Full name is required."
+```
+
+`rahti::validation::humanize(field)` is the default naming on its own:
+separators become spaces, the first letter is capitalized, and an index in
+`items[0].sku` is counted from one ("Items 1 sku"). Messages written with
+`check` or `errors_mut().add` are the application's own text and are used as
+written.
+
 Use `errors_mut().add(field, message)` when a rule needs several steps. An
 asynchronous rule is checked outside the fluent chain, then added to the same
 bag:
@@ -127,10 +152,10 @@ field message:
 
 ```json
 {
-  "error": "The email field is required. The password field must be at least 10 characters.",
+  "error": "Email is required. Password must be at least 10 characters.",
   "errors": {
-    "email": ["The email field is required."],
-    "password": ["The password field must be at least 10 characters."]
+    "email": ["Email is required."],
+    "password": ["Password must be at least 10 characters."]
   }
 }
 ```
@@ -150,6 +175,66 @@ try {
     }
 }
 ```
+
+### A reusable field
+
+A form kit keeps the field map in the form's state and hands each field its
+own message as a `{…}` prop. Fields written between the form's tags read the
+writing block's state, however many components deep they are placed:
+
+```rust
+#[component]
+pub fn Field(name: &str, label: &str, bindings: Bindings) -> Html {
+    html! {
+        <label class="field" @{..bindings}>
+            @{label}
+            <input name=@{name} aria-invalid={pp.props.error ? "true" : "false"} />
+            <small hidden={!pp.props.error}>{pp.props.error}</small>
+            <script>r##"
+                /** @typedef {{ error?: string }} Props */
+            "##</script>
+        </label>
+    }
+}
+```
+
+```rust
+html! {
+    <form onsubmit={save(event)}>
+        <Card title="Profile">
+            <Field name="email" label="Email" error={errors.email?.[0]} />
+            <Field name="display_name" label="Name" error={errors.display_name?.[0]} />
+        </Card>
+        <p hidden={!summary}>{summary}</p>
+        <button>"Save"</button>
+        <script>r##"
+            const [errors, setErrors] = pp.state(/** @type {Record<string, string[]>} */ ({}));
+            const [summary, setSummary] = pp.state("");
+
+            /** @param {Rahti.On<"form", "submit">} event */
+            async function save(event) {
+                event.preventDefault();
+                try {
+                    await pp.rpc("save_profile", new FormData(event.currentTarget));
+                    setErrors({});
+                    setSummary("");
+                } catch (failure) {
+                    const error = /** @type {PulsePoint.RuntimeRpcError} */ (failure);
+                    setErrors(error.status === 422 ? error.errors : {});
+                    setSummary(error.message);
+                }
+            }
+        "##</script>
+    </form>
+}
+```
+
+The keys of `errors` are the Rust parameter names (or the names passed to
+`Validator`), so a field's `name` and its message share one spelling. When
+the fields are not written in the form's own markup — a field component
+rendered by another component's code — provide the map through a context
+instead (see "Context" in `pulsepoint-hooks.md`), and let each field read
+`pp.context(token)[name]`.
 
 The same shape is available for file uploads made with `onUploadProgress`.
 Never place secrets, password values, tokens, query text, or database

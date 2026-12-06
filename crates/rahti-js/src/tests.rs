@@ -1061,10 +1061,23 @@ fn a_read_of_a_prop_names_it() {
     );
 }
 
+/// `const { open, label: text = "" } = pp.props` reads `open` and `label`,
+/// each spanned to its key.
+#[test]
+fn a_destructured_read_names_each_prop() {
+    let source = "const { open, label: text = \"\" } = pp.props;";
+    let found = prop_reads(Code::Script, source);
+    assert!(!found.whole);
+    let names: Vec<&str> = found.names.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(names, ["open", "label"]);
+    assert_eq!(&source[found.names[1].1.clone()], "label");
+}
+
 #[test]
 fn props_used_whole_may_read_any_prop() {
     for source in [
-        "const { open } = pp.props;",
+        "const { open, ...rest } = pp.props;",
+        "const { [key]: value } = pp.props;",
         "show(pp.props);",
         "const value = pp.props[key];",
         "Object.keys(pp.props).length;",

@@ -271,13 +271,13 @@ changing CSS engines. This frontend behavior needs no Rust merger dependency.
 
 ### Runtime-managed — never author
 
-`pp-owner`, `pp-event-owner`, `pp-ref-owner`,
+`pp-owner`, `pp-event-owner`, `pp-props-owner`, `pp-ref-owner`,
 `pp-ref-forward`, `pp-script`, `pp-data`, `pp-loop-scope`, `pp-on*`,
 `pp-inert-*`, `pp-literal-*`, `pp-portal`, `pp-loading-url`,
 `<pp-context-provider>`, `<pp-fragment>`, every `data-pp-*` attribute, and
 `pp-keep*`. A `pp-*` name that is not in the template syntax table above is
 the runtime's. `html!` and the runtime write them — including the
-`<template pp-component="…">` around a root layout's `<slot />` and the
+boundary around a root layout's `@{children}` and the
 `<!--pp:…-->`/`<!--/pp-->` pair around a `<>…</>` fragment. A `pp-on*`
 attribute (`pp-onclick`) is a compile error, and a spread that writes one is
 refused at render (a debug assertion; dropped in release).
@@ -324,18 +324,36 @@ and never by hand:
 
 - **An element** carrying `pp-component="…"` — the ordinary case: a page's
   root, a `#[component]`'s root, a single-rooted child fragment. The
-  element anchors the scope: its script, its bindings, its re-renders.
+  element anchors the scope: its script, its bindings, its re-renders. A
+  root layout's boundary around a page with no client code is one too, a
+  layout-invisible `<pp-fragment>`.
 - **A template** — `<template pp-component="…">` around a root layout's
-  `<slot />`, and around server-deferred content generally. The runtime
-  materializes it into live DOM before mounting.
+  `@{children}` when the page carries client code, and around
+  server-deferred content generally. The runtime materializes it into live
+  DOM before mounting.
 - **A comment pair** — `<!--pp:…-->` … `<!--/pp-->` around a run of
   siblings: a `<>…</>` fragment. At mount the runtime raises the pair into
-  a live layout-invisible boundary element that carries the name; the
-  siblings sit in the parent's flex, grid, or flow as direct items. A close
-  marker pairs with the nearest unclosed open among its siblings, so
-  fragments nest. Under a table-model or `<select>` parent the markers stay
-  as served and no boundary is created — the fragment is grouping only
-  there, and its contents belong to the enclosing scope.
+  a live wrapper element that carries the name: a layout-invisible
+  `<pp-fragment>`, whose siblings sit in the parent's flex, grid, or flow as
+  direct items, and inside `<svg>` a `<g>`, which SVG draws through. The
+  wrapper stays in place in a `<table>`, `<tbody>`, `<thead>`, `<tfoot>` or
+  `<tr>` through every re-render, so a fragment of cells or rows is a
+  component with its own state like any other. A close marker pairs with
+  the nearest unclosed open among its siblings, so fragments nest. A
+  fragment with no client code ships unnamed, `<!--pp:-->`, and is grouping
+  only: the runtime drops its markers and adds no wrapper, so its siblings
+  render as written, in the enclosing scope — static rows are their
+  `<tbody>`'s own.
+  - Under `<select>`, `<optgroup>` or `<colgroup>` no wrapper can live: the
+    control would lose the options or columns it holds. A *named* fragment
+    there is not mounted; the runtime logs `[PP-ERROR] Fragment component
+    "…" was not mounted`, drops its `<script>`, and the enclosing component
+    keeps running. Options from a component are a static fragment, which
+    ships unnamed; state that drives them belongs to the component that
+    renders the `<select>`.
+  - The browser's parser puts rows written straight into a `<table>` under
+    a `<tbody>` it adds, which splits the markers of a fragment of rows; the
+    runtime refuses that named fragment the same way. Write the `<tbody>`.
 
 The runtime renders a boundary that has no `<script>` in its parent's
 scope. That is what lets a script-less component take expressions from the
@@ -436,7 +454,7 @@ written in the template:
 - a script-less component with a spread below its root, which keeps the
   caller's scope because the spread may carry the caller's `bindings`;
 - fragment-rooted (`<>…</>`) children written between component tags, which
-  read the component they are passed to;
+  read the component that finally places them with `@{children}`;
 - code inside a `pp-for` whose directive is not `item in items` or
   `(item, index) in items` with plain identifiers. Keep those two loop forms.
 
@@ -666,9 +684,11 @@ and a spread that brings an event handler onto such a root is refused
 at render (a debug assertion; dropped in release). Put the caller's handler on
 an inner element, or call it from the block's own handler.
 
-Handlers are the only client expressions a component writes on its own root.
-Every other root attribute is evaluated in the caller's scope, so a `{…}` the
-component writes there can never read the component's own state or
+Handlers and `pp-ref` are the only client expressions a component writes on
+its own root: `<div pp-ref={view}>` binds the component's own `view` to its
+root element, and a `pp-ref` the caller forwards through `bindings` binds the
+caller's. Every other root attribute is evaluated in the caller's scope, so a
+`{…}` the component writes there can never read the component's own state or
 `pp.props`. `html!` refuses it at compile time in a `#[component]`, whatever
 the binding starts with (`class={"badge " + kind}` included):
 
@@ -939,8 +959,13 @@ html! {
 }
 ```
 
-A `{…}` prop is refused when the component's file never reads
-`pp.props.<name>`. Write the prop in kebab-case: `online-now={…}` is read as
+A `{…}` prop is refused when the component never reads `pp.props.<name>`:
+in its own templates, or in a helper function of its file that is not itself
+a component. Each `#[component]` of a file is checked by its own reads, so
+two components side by side do not lend each other props. A destructure
+names its props, `const { open, current } = pp.props` reads `open` and
+`current`, and a comment or a string that says `pp.props.x` or `bindings`
+reads nothing. Write the prop in kebab-case: `online-now={…}` is read as
 `pp.props.onlineNow`. A `{…}` binding under an unhyphenated lowercase name
 that starts with `on` (`onclick={…}`, `online={…}`) is a native event handler
 on a component tag as on an element, never a client prop: write a callback
@@ -961,7 +986,8 @@ other prop. These are never refused:
 - a prop of a component that reads no prop itself: a wrapper, whose props
   are for its root;
 - a prop of a component that may read one where the build cannot see it:
-  one that uses `pp.props` whole (`const { open } = pp.props`), forwards its
+  one that uses `pp.props` whole (`const all = pp.props`,
+  `const { open, ...rest } = pp.props`, `pp.props[key]`), forwards its
   `bindings` to another component, or hands them to a function;
 - a prop of a component from another crate, or one brought in by a glob
   import.
@@ -983,6 +1009,12 @@ pub fn Greeting(user_name: &str) -> Html {
     }
 }
 ```
+
+**A prop the component requires and the tag leaves out** is
+`RAHTI_PROP_MISSING`, when the component declares `Props` (see "Typed
+props"). A required client prop written as a Rust prop, `title="…"` or
+`title=@{…}`, fills a Rust parameter rather than `pp.props.title`, and the
+refusal says so at that prop: write it `title={"…"}`.
 
 A component whose root element takes no spread has exactly the props that
 root is written with. Once the root carries `@{..bindings}` or `@{..attrs}`,
@@ -1057,7 +1089,11 @@ What is checked:
   `pp.state(null)` is open from there on; cast the start, as below. See
   "Typed Contracts" in `rpc-and-uploads.md`.
 - **`pp.socket`** against the application's `#[socket]`s: the name and its
-  arguments.
+  arguments, and the frames: `send` takes what the Rust handler reads with
+  `recv::<T>()`, and `receive` hands the callback what it writes with
+  `send(&…)`. A handler that reads with `text()` or `recv()` without a
+  type, hands its socket on, or sends a value the build cannot type, leaves
+  that direction open.
 - **State.** `pp.state("")` is text and `pp.state(0)` a number, and neither
   is given the other. An empty start — `pp.state(null)`, `pp.state([])`,
   `pp.state({})`, `pp.ref(null)` — says nothing about what will be held, so
@@ -1123,6 +1159,21 @@ function label(domain) {
 }
 ```
 
+An rpc's response and payload have names of their own,
+`Rahti.Response<"name">` and `Rahti.Payload<"name">`, for any `#[rpc]` of
+the application. Use them for a state or a parameter that holds a response:
+
+```javascript
+const [domains, setDomains] = pp.state(
+    /** @type {Rahti.Response<"list_domains">} */ ([]),
+);
+
+/** @param {Rahti.Response<"list_domains">[number]} domain */
+function label(domain) {
+    return domain.name;
+}
+```
+
 A function a handler calls with `event` types that parameter as
 `Rahti.On<Tag, Event>`: the event that attribute names, with `currentTarget`
 the element the handler is written on. `Rahti.ElementOf<Tag>` is that
@@ -1152,16 +1203,17 @@ Limits, so that a clean check is not read as more than it is:
 - markup is read only where its scope is certain: in a block with exactly
   one `<script>` of its own. A block with no script renders in the scope of
   the block around it, and fragment-rooted (`<>…</>`) children read the
-  component they are passed to; `html!` alone checks those. A binding that
+  component that places them; `html!` alone checks those. A binding that
   contains `//` — a URL written out — is not read either;
 - only templates under `src/` are read, and not those in a directory named
   `tests`;
 - a state that starts empty is open, and so is everything stored in it: the
   check passes `domain.nmae` in a `pp-for` over `pp.state([])`;
-- `pp.rpc(name, payload, true)` and `{ abortPrevious: true }` may resolve to
-  `{ cancelled: true }` instead of the response, so the result is the
-  response or `PulsePoint.RpcCancelled`; test `"cancelled" in result` before
-  reading a field;
+- `pp.rpc(name, payload, true)`, `{ abortPrevious: true }` and
+  `{ signal }` may resolve to `{ cancelled: true }` instead of the response,
+  so the result is the response or `PulsePoint.RpcCancelled`; return on
+  `result?.cancelled` before reading a field, which works for every response
+  shape;
 - a `{binding}`'s value is not checked against its attribute: `hidden={name}`
   is accepted whatever `name` is;
 - `pp.props` is open — any name, any type — in a component that does not
