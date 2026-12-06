@@ -522,6 +522,82 @@ fn an_rpc_named_in_a_doc_comment_is_not_one() {
     assert!(walk_tree(&tree).entry("page.rs").rpcs.is_empty());
 }
 
+/// A documentation page shows an rpc as a sample, held in a string whose
+/// lines are lines of the file. Only the rpc written as code is one.
+#[test]
+fn an_rpc_shown_in_a_string_is_not_one() {
+    let tree = Tree::new("rpc-in-string");
+    tree.file(
+        "page.rs",
+        r##"const SAMPLE: &str = "
+#[rpc]
+pub async fn sign_in(email: String) -> rahti::Result<()> { todo!() }
+";
+const RAW: &str = r#"
+#[rpc(auth)]
+pub async fn quoted(name: String) -> String { format!("\"{name}\"") }
+"#;
+const BYTES: &[u8] = br"
+#[rpc]
+pub async fn bytes() -> u8 { 0 }
+";
+pub async fn page() -> Html { todo!() }
+#[rpc]
+pub async fn save(name: String) -> String { todo!() }
+"##,
+    );
+    let scanned = walk_tree(&tree);
+    assert_eq!(scanned.entry("page.rs").rpcs, vec!["save"]);
+    assert!(scanned.entry("page.rs").auth_rpcs.is_empty());
+}
+
+/// Code commented out with `/* … */`, nested or not, declares nothing.
+#[test]
+fn an_rpc_in_a_block_comment_is_not_one() {
+    let tree = Tree::new("rpc-in-comment");
+    tree.file(
+        "page.rs",
+        "pub async fn page() -> Html { todo!() }\n\
+         /* old version /* kept */\n\
+         #[rpc]\n\
+         pub async fn retired() -> u32 { 0 }\n\
+         */\n\
+         #[rpc]\n\
+         pub async fn current() -> u32 { 1 }\n",
+    );
+    assert_eq!(walk_tree(&tree).entry("page.rs").rpcs, vec!["current"]);
+}
+
+/// Quotes that open no string — a char literal, a byte char, a lifetime, a raw
+/// identifier — leave the code after them read as code.
+#[test]
+fn quotes_that_open_no_string_leave_later_rpcs_found() {
+    let tree = Tree::new("rpc-after-quotes");
+    tree.file(
+        "page.rs",
+        "const QUOTE: char = '\"';\n\
+         const BYTE: u8 = b'\"';\n\
+         const ESCAPED: char = '\\'';\n\
+         fn first<'a>(text: &'a str) -> &'a str { text }\n\
+         pub async fn page() -> Html { todo!() }\n\
+         #[rpc]\n\
+         pub async fn label(r#type: String) -> String { r#type }\n",
+    );
+    assert_eq!(walk_tree(&tree).entry("page.rs").rpcs, vec!["label"]);
+}
+
+/// Blanking keeps every line where it was, so what the scan reports still
+/// points at the file as written.
+#[test]
+fn code_only_blanks_literals_and_keeps_lines() {
+    let src = "let a = \"x\n#[rpc]\"; // note\nlet b = r#\"\"q\"\"#; /* c */ 'z'\n";
+    let code = code_only(src);
+    assert_eq!(code.lines().count(), src.lines().count());
+    assert_eq!(code.len(), src.len());
+    assert!(!code.contains("#[rpc]") && !code.contains("note") && !code.contains('z'));
+    assert!(code.contains("let b = r#\"") && code.contains("\"#;"));
+}
+
 /// The client POSTs to the URL the page is on, so a `route.rs` has no page
 /// for the call to come from — the shim would be written and never reached.
 #[test]

@@ -338,8 +338,9 @@ fn is_attribute(line: &str, prefix: &str) -> bool {
 /// Text-scanned, like [`exported_methods`] — enough to write the dispatcher,
 /// and a wrong guess surfaces as an ordinary rustc error against the real
 /// file. The attribute counts only where it is written as an attribute: on a
-/// line of its own, which is where rustfmt puts it and which keeps a mention
-/// of `#[rpc]` in a doc comment from being read as one.
+/// line of its own in code, which is where rustfmt puts it. Comments and the
+/// insides of string literals are blanked first ([`code_only`]), so an
+/// `#[rpc]` shown as a sample in a string or kept in a comment is not one.
 ///
 /// Shared with `components.rs`: an rpc reads the same on either side of the
 /// tree, and only what it is reachable from differs.
@@ -354,7 +355,7 @@ pub fn socket_callables(file: &str) -> Vec<Callable> {
 }
 
 fn attribute_functions(file: &str, what: &str, is_attr: fn(&str) -> bool) -> Vec<Callable> {
-    let src = fs::read_to_string(file).unwrap_or_default();
+    let src = code_only(&fs::read_to_string(file).unwrap_or_default());
     let mut found: Vec<Callable> = Vec::new();
     let lines: Vec<&str> = src.lines().collect();
 
@@ -428,6 +429,147 @@ fn page_socket_functions(file: &str, kind: Kind) -> Vec<Callable> {
     }
 
     found
+}
+
+/// The source with every comment and the contents of every string and char
+/// literal blanked to spaces, newlines kept, so a line scan sees code only.
+///
+/// A page that shows an `#[rpc]` as a code sample holds it in a string, often
+/// on a line of its own; read as code it would register an rpc with no
+/// function behind it. Raw strings (`r#"…"#`, any number of `#`s, `br`/`cr`
+/// prefixes included) end only at their own closing quote, a char literal
+/// such as `'"'` opens no string, and a lifetime (`'a`) is left as code.
+pub(crate) fn code_only(src: &str) -> String {
+    let chars: Vec<char> = src.chars().collect();
+    let ident = |at: usize| chars[at].is_alphanumeric() || chars[at] == '_';
+    // A literal may open here: nothing word-like before it, or exactly a
+    // one-letter `b`/`c` prefix that itself starts a token.
+    let opens = |at: usize| {
+        at == 0
+            || !ident(at - 1)
+            || (matches!(chars[at - 1], 'b' | 'c') && (at == 1 || !ident(at - 2)))
+    };
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0;
+
+    while i < chars.len() {
+        let c = chars[i];
+        let next = chars.get(i + 1).copied();
+
+        if c == '/' && next == Some('/') {
+            while i < chars.len() && chars[i] != '\n' {
+                blank(&mut out, chars[i]);
+                i += 1;
+            }
+        } else if c == '/' && next == Some('*') {
+            let mut depth = 0usize;
+            while i < chars.len() {
+                if chars[i] == '/' && chars.get(i + 1) == Some(&'*') {
+                    depth += 1;
+                    out.push_str("  ");
+                    i += 2;
+                } else if chars[i] == '*' && chars.get(i + 1) == Some(&'/') {
+                    depth -= 1;
+                    out.push_str("  ");
+                    i += 2;
+                    if depth == 0 {
+                        break;
+                    }
+                } else {
+                    blank(&mut out, chars[i]);
+                    i += 1;
+                }
+            }
+        } else if let Some(hashes) = (c == 'r' && opens(i))
+            .then(|| raw_string_hashes(&chars[i + 1..]))
+            .flatten()
+        {
+            // `r`, the hashes and the opening quote stay; the body blanks up
+            // to a quote followed by as many hashes.
+            let open = 2 + hashes;
+            out.extend(&chars[i..i + open]);
+            i += open;
+            while i < chars.len() {
+                let closes = chars[i] == '"'
+                    && chars[i + 1..]
+                        .iter()
+                        .take(hashes)
+                        .filter(|h| **h == '#')
+                        .count()
+                        == hashes;
+                if closes {
+                    out.extend(&chars[i..i + 1 + hashes]);
+                    i += 1 + hashes;
+                    break;
+                }
+                blank(&mut out, chars[i]);
+                i += 1;
+            }
+        } else if c == '"' {
+            out.push('"');
+            i += 1;
+            while i < chars.len() {
+                match chars[i] {
+                    '\\' => {
+                        blank(&mut out, '\\');
+                        if let Some(&escaped) = chars.get(i + 1) {
+                            blank(&mut out, escaped);
+                        }
+                        i += 2;
+                    }
+                    '"' => {
+                        out.push('"');
+                        i += 1;
+                        break;
+                    }
+                    other => {
+                        blank(&mut out, other);
+                        i += 1;
+                    }
+                }
+            }
+        } else if c == '\'' && opens(i) {
+            // `'x'` or `'\…'` is a char literal; anything else is a lifetime.
+            let end = match next {
+                Some('\\') => chars
+                    .get(i + 3..)
+                    .and_then(|rest| rest.iter().position(|c| *c == '\''))
+                    .map(|at| i + 3 + at),
+                Some(_) if chars.get(i + 2) == Some(&'\'') => Some(i + 2),
+                _ => None,
+            };
+            match end {
+                Some(end) => {
+                    out.push('\'');
+                    for &inner in &chars[i + 1..end] {
+                        blank(&mut out, inner);
+                    }
+                    out.push('\'');
+                    i = end + 1;
+                }
+                None => {
+                    out.push(c);
+                    i += 1;
+                }
+            }
+        } else {
+            out.push(c);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// One character of a literal or comment: a space, or the line break itself.
+fn blank(out: &mut String, c: char) {
+    out.push(if c == '\n' || c == '\r' { c } else { ' ' });
+}
+
+/// After an `r`: the number of `#`s of a raw string's opening, when a quote
+/// follows them. `r#type` (a raw identifier) is not one.
+fn raw_string_hashes(after_r: &[char]) -> Option<usize> {
+    let hashes = after_r.iter().take_while(|c| **c == '#').count();
+    (after_r.get(hashes) == Some(&'"')).then_some(hashes)
 }
 
 /// The name of the function this line declares, if it declares one.
