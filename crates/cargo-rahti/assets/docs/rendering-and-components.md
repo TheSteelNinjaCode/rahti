@@ -453,6 +453,18 @@ The attribute stamps a stable component identifier derived from function name
 and source location. That boundary gives each rendered instance its own
 PulsePoint state.
 
+A component with nothing for the browser to run needs no boundary and is
+served as plain markup, with no `pp-component` on its root: no `<script>`,
+no `{…}` binding, handler or `pp-*` directive anywhere in its template, no
+`bindings` forwarded, and no markup handed to it. A badge that writes its
+`text: &str` into a `<span>` is such a component, and a hundred of them in a
+list cost a hundred spans and nothing else. Markup handed in decides at
+render time: a component that places `@{children}` or any other `Html`
+value is named when that value is not empty, because what it was handed may
+carry client code that reads the boundary. Nothing is written differently
+for either case, and a component gains its boundary the moment its template
+gains client code.
+
 A `page.rs`, `layout.rs`, `error.rs` or `not-found.rs` under `app/` is named
 the same way, from its path. A `loading.rs` is static markup shipped in every
 document and is not stamped. The one

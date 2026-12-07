@@ -35,7 +35,9 @@
 //! mode keeps nothing, because there the files change under the server.
 //!
 //! Everything else — a body of unknown length, or one too large to hold —
-//! is compressed as it streams.
+//! is compressed as it streams. The streaming encoder is set up for that
+//! response alone: it carries several kilobytes of state, which a response
+//! that is compressed whole, or not at all, never pays for.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -113,15 +115,21 @@ const KEPT_FILES: usize = 4096;
 
 /// The generated router's compression layer.
 ///
-/// Two layers, outermost first. The inner one compresses a body that is in
-/// memory and answers for a public file it has kept; a response it leaves
-/// alone reaches the outer one, which compresses a stream.
-pub fn layer() -> (
-    CompressionLayer<impl Predicate + Send + Sync + 'static>,
-    AroundLayer<Whole>,
-) {
+/// One step: it compresses a body that is in memory, answers for a public
+/// file it has kept, and hands a body it cannot hold to [`streamed`].
+pub fn layer() -> AroundLayer<Whole> {
+    AroundLayer(Whole)
+}
+
+/// `response` with its body compressed as it streams, when it is one the
+/// streaming encoder takes.
+///
+/// The encoder is a service around a route, so the response is handed to it
+/// as the answer of one: a request that accepts only `encoding` goes in, and
+/// what comes out is the response with its body wrapped.
+async fn streamed(response: Response, encoding: Encoding) -> Response {
     let [audio, video, woff, zip, gzip] = COMPRESSED_MEDIA.map(NotForContentType::const_new);
-    let streamed = CompressionLayer::new()
+    let layer = CompressionLayer::new()
         .quality(CompressionLevel::Precise(i32::from(QUALITY)))
         .compress_when(
             DefaultPredicate::new()
@@ -131,10 +139,22 @@ pub fn layer() -> (
                 .and(zip)
                 .and(gzip),
         );
-    (streamed, AroundLayer(Whole))
+    let mut answer = Some(response);
+    let route = tower::service_fn(move |_: axum::http::Request<()>| {
+        let answer = answer.take();
+        async move { Ok::<_, Infallible>(answer.unwrap_or_default()) }
+    });
+    let mut request = axum::http::Request::new(());
+    request
+        .headers_mut()
+        .insert(ACCEPT_ENCODING, encoding.header());
+    match tower::ServiceExt::oneshot(tower::Layer::layer(&layer, route), request).await {
+        Ok(response) => response.map(Body::new),
+        Err(never) => match never {},
+    }
 }
 
-/// The step that compresses a whole body. See the module documentation.
+/// The step that compresses a response. See the module documentation.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug)]
 pub struct Whole;
@@ -261,7 +281,9 @@ impl Encoding {
 /// for every response, that is memory mapped, cleared and unmapped each
 /// time, which threads do one at a time: 24 threads compressed 93,000 pages
 /// a second that way and 350,000 with the memory kept. A kept piece is
-/// cleared before it is used again, so the output is the same.
+/// cleared before it is used again, so the output is the same; the encoder
+/// reads its hash table as it finds it, and one left uncleared sends it out
+/// of bounds.
 ///
 /// A thread keeps at most [`KEPT_CELLS`] pieces of bytes and as many of
 /// words, each between [`SMALLEST_KEPT_CELL`] and [`LARGEST_KEPT_CELL`], and
@@ -387,8 +409,10 @@ async fn compress(
     get: bool,
     file: Option<Uri>,
 ) -> Response {
-    let Some(len) = whole_body(&response, get) else {
-        return response;
+    let len = match body_of(&response, get) {
+        Payload::No => return response,
+        Payload::Unknown => return Box::pin(streamed(response, encoding)).await,
+        Payload::Whole(len) => len,
     };
     // A public file says which version of itself it is; a rendered page says
     // nothing of the kind and is compressed each time.
@@ -397,7 +421,7 @@ async fn compress(
         .filter(|_| response.status() == StatusCode::OK && len <= KEPT_FILE)
         .and_then(|_| version(response.headers()));
     if version.is_none() && len > WHOLE_BODY {
-        return response;
+        return Box::pin(streamed(response, encoding)).await;
     }
 
     let (parts, body) = response.into_parts();
@@ -434,9 +458,12 @@ async fn compress(
         });
     }
     if len > WHOLE_BODY {
-        // Too large to compress on this thread: as it is, for the streaming
-        // layer outside this one.
-        return Response::from_parts(parts, Body::from(bytes));
+        // Too large to compress on this thread in one call.
+        return Box::pin(streamed(
+            Response::from_parts(parts, Body::from(bytes)),
+            encoding,
+        ))
+        .await;
     }
     match encoding.compress(&bytes, false) {
         Some(compressed) => encoded(parts, Bytes::from(compressed), encoding),
@@ -444,23 +471,24 @@ async fn compress(
     }
 }
 
-/// The length of a body this layer compresses, when `response` has one: a
-/// body of known length, large enough to be worth it, of a kind that is not
-/// compressed already, and not encoded or partial.
-fn whole_body(response: &Response, get: bool) -> Option<u64> {
+/// What this layer can do with a response's body.
+#[derive(Debug, PartialEq, Eq)]
+enum Payload {
+    /// Nothing: too small to be worth it, compressed already, encoded or
+    /// partial.
+    No,
+    /// A body of this many bytes.
+    Whole(u64),
+    /// A body that does not say how long it is, which is compressed as it
+    /// streams.
+    Unknown,
+}
+
+/// Whether `response` has a body to compress, and how much of one.
+fn body_of(response: &Response, get: bool) -> Payload {
     let headers = response.headers();
     if headers.contains_key(CONTENT_ENCODING) || headers.contains_key(CONTENT_RANGE) {
-        return None;
-    }
-    // A body in memory knows its length. A file read from disk does not, and
-    // says it in `Content-Length` — which the answer to a `HEAD` carries too,
-    // for a body it does not have.
-    let len = response.body().size_hint().exact().or_else(|| {
-        get.then(|| headers.get(CONTENT_LENGTH)?.to_str().ok()?.parse().ok())
-            .flatten()
-    })?;
-    if len < SMALLEST {
-        return None;
+        return Payload::No;
     }
     let kind = headers
         .get(CONTENT_TYPE)
@@ -470,7 +498,21 @@ fn whole_body(response: &Response, get: bool) -> Option<u64> {
         || kind.starts_with("text/event-stream")
         || (kind.starts_with("image/") && !kind.starts_with("image/svg+xml"))
         || COMPRESSED_MEDIA.iter().any(|media| kind.starts_with(media));
-    (!compressed).then_some(len)
+    if compressed {
+        return Payload::No;
+    }
+    // A body in memory knows its length. A file read from disk does not, and
+    // says it in `Content-Length` — which the answer to a `HEAD` carries too,
+    // for a body it does not have.
+    let len = response.body().size_hint().exact().or_else(|| {
+        get.then(|| headers.get(CONTENT_LENGTH)?.to_str().ok()?.parse().ok())
+            .flatten()
+    });
+    match len {
+        Some(len) if len < SMALLEST => Payload::No,
+        Some(len) => Payload::Whole(len),
+        None => Payload::Unknown,
+    }
 }
 
 /// What a response says about which version of a file it carries.

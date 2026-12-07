@@ -1222,12 +1222,13 @@ fn normalize(path: &str) -> String {
     out
 }
 
-fn segments(path: &str) -> Vec<String> {
-    normalize(path)
-        .split('/')
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .collect()
+/// The segments of a path or a pattern, read in place: `/a/b/` and `a/b`
+/// are both `a`, `b`.
+///
+/// The guard asks this of every scope in the policy on every request, so
+/// nothing is copied to answer it.
+fn segments(path: &str) -> impl Iterator<Item = &str> + Clone {
+    path.trim().split('/').filter(|segment| !segment.is_empty())
 }
 
 /// How many path segments one pattern segment stands for.
@@ -1260,30 +1261,24 @@ fn classify(segment: &str) -> (Segment, bool) {
 
 /// Whether `pattern` matches `path` exactly, segment for segment.
 fn pattern_matches(pattern: &str, path: &str) -> bool {
-    let pattern = segments(pattern);
-    let path = segments(path);
+    segments_match(pattern, segments(path))
+}
 
-    let mut p = 0;
-    let mut i = 0;
-    while p < pattern.len() {
-        let (kind, dynamic) = classify(&pattern[p]);
+/// Whether `pattern` matches a path given as its segments.
+fn segments_match<'a>(pattern: &str, mut path: impl Iterator<Item = &'a str>) -> bool {
+    for segment in segments(pattern) {
+        let (kind, dynamic) = classify(segment);
         match kind {
             // A catch-all is last by construction, so it takes the remainder.
-            Segment::Rest => return path.len() > i,
+            Segment::Rest => return path.next().is_some(),
             Segment::Maybe => return true,
-            Segment::One => {
-                if i >= path.len() {
-                    return false;
-                }
-                if !dynamic && pattern[p] != path[i] {
-                    return false;
-                }
-                p += 1;
-                i += 1;
-            }
+            Segment::One => match path.next() {
+                Some(given) if dynamic || given == segment => {}
+                _ => return false,
+            },
         }
     }
-    p == pattern.len() && i == path.len()
+    path.next().is_none()
 }
 
 /// Whether `scope` covers `path` — the pattern itself, or anything under it.
@@ -1296,14 +1291,11 @@ fn scope_matches(scope: &str, path: &str) -> bool {
         return true;
     }
 
-    let scope_segments = segments(scope);
-    let path_segments = segments(path);
-    if scope_segments.is_empty() || path_segments.len() <= scope_segments.len() {
+    let scope_len = segments(scope).count();
+    if scope_len == 0 || segments(path).count() <= scope_len {
         return false;
     }
-
-    let prefix = format!("/{}", path_segments[..scope_segments.len()].join("/"));
-    pattern_matches(scope, &prefix)
+    segments_match(scope, segments(path).take(scope_len))
 }
 
 fn matches_any(scopes: &[String], path: &str) -> bool {

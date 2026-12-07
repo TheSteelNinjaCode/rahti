@@ -220,7 +220,9 @@ fn secure<B, E>(answer: Answer<B, E>) -> Answer<B, E> {
 }
 
 fn apply(headers: &mut HeaderMap, settings: &Installed, production: bool) {
-    headers.reserve(settings.always.len() + settings.production.len());
+    // Room for these and for what the layers outside this one add — the
+    // request id, an encoding — so the map grows once.
+    headers.reserve(settings.always.len() + settings.production.len() + 2);
     insert_missing(headers, &settings.always);
     if production {
         insert_missing(headers, &settings.production);

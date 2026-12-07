@@ -52,9 +52,13 @@ impl Html {
         };
         // A list's rows are about the same size, so the first one and the
         // number still to come say how much room the rest need. The first
-        // row's own buffer is the one that grows, once.
+        // row's own buffer is the one that grows, once: later rows run a
+        // little longer than the first — an id gains a digit — so an eighth
+        // is added, where room for exact copies of the first had the buffer
+        // fill near the end and double.
         let (remaining, _) = parts.size_hint();
-        out.reserve(out.len().saturating_mul(remaining));
+        let rest = out.len().saturating_mul(remaining);
+        out.reserve(rest.saturating_add(rest / 8));
         for part in parts {
             out.push_str(&part.0);
         }
@@ -101,6 +105,22 @@ impl IntoResponse for Html {
     }
 }
 
+/// Room left after a piece of markup that outgrows the buffer it is written
+/// into, for what its block writes behind it.
+const ROOM_AFTER_MARKUP: usize = 256;
+
+/// Make room in `out` for `len` bytes of markup and the rest of its block.
+///
+/// `html!` sizes a buffer for its own markup and a short value in each
+/// place. A value that is itself markup — a list, a page — outgrows that,
+/// and a buffer grown to fit it exactly doubles when the block's closing
+/// tags arrive: a second copy of the page, for a few bytes.
+fn reserve_for_markup(out: &mut String, len: usize) {
+    if out.capacity() - out.len() < len {
+        out.reserve(len + ROOM_AFTER_MARKUP);
+    }
+}
+
 /// A value `html!` can interpolate.
 ///
 /// Implemented by hand rather than blanket-over-`Display`, so that `Html`
@@ -131,13 +151,31 @@ pub trait Render {
         let _ = boolean;
         Presence::Value
     }
+
+    /// Whether this value may write markup of its own, rather than text.
+    ///
+    /// `html!` asks it of the values a `#[component]` with no client code
+    /// writes: text is escaped and can carry nothing the client runtime
+    /// reads, so a component that writes only text needs no name on its
+    /// root, while markup handed in from elsewhere may hold bindings that
+    /// read the component's scope. The answer for a type this crate does not
+    /// know is "it may".
+    #[doc(hidden)]
+    fn is_markup(&self) -> bool {
+        true
+    }
 }
 
 impl Render for Html {
     /// Already escaped — passes through, which is what makes `@{children}` and
     /// nested components compose.
     fn render_into(&self, out: &mut String) {
+        reserve_for_markup(out, self.0.len());
         out.push_str(&self.0);
+    }
+
+    fn is_markup(&self) -> bool {
+        !self.0.is_empty()
     }
 }
 
@@ -149,6 +187,10 @@ impl Render for str {
     fn render_attr_into(&self, out: &mut String) {
         escape_attr_into(self, out);
     }
+
+    fn is_markup(&self) -> bool {
+        false
+    }
 }
 
 impl Render for String {
@@ -158,6 +200,10 @@ impl Render for String {
 
     fn render_attr_into(&self, out: &mut String) {
         escape_attr_into(self, out);
+    }
+
+    fn is_markup(&self) -> bool {
+        false
     }
 }
 
@@ -172,6 +218,10 @@ impl<T: Render + ?Sized> Render for &T {
 
     fn attribute_presence(&self, boolean: bool) -> Presence {
         (**self).attribute_presence(boolean)
+    }
+
+    fn is_markup(&self) -> bool {
+        (**self).is_markup()
     }
 }
 
@@ -200,6 +250,10 @@ impl<T: Render> Render for Option<T> {
             None => Presence::Absent,
         }
     }
+
+    fn is_markup(&self) -> bool {
+        self.as_ref().is_some_and(Render::is_markup)
+    }
 }
 
 /// A flag, which on a boolean attribute is the attribute itself.
@@ -220,6 +274,10 @@ impl Render for bool {
             (true, false) => Presence::Absent,
         }
     }
+
+    fn is_markup(&self) -> bool {
+        false
+    }
 }
 
 /// Numbers need no escaping, so they go straight in.
@@ -229,6 +287,10 @@ macro_rules! render_via_display {
             fn render_into(&self, out: &mut String) {
                 use ::std::fmt::Write;
                 let _ = write!(out, "{self}");
+            }
+
+            fn is_markup(&self) -> bool {
+                false
             }
         })*
     };
@@ -242,12 +304,20 @@ macro_rules! render_integer {
             fn render_into(&self, out: &mut String) {
                 push_integer(out, false, *self as u64);
             }
+
+            fn is_markup(&self) -> bool {
+                false
+            }
         })*
     };
     (signed: $($ty:ty),*) => {
         $(impl Render for $ty {
             fn render_into(&self, out: &mut String) {
                 push_integer(out, *self < 0, self.unsigned_abs() as u64);
+            }
+
+            fn is_markup(&self) -> bool {
+                false
             }
         })*
     };
@@ -281,6 +351,10 @@ impl Render for char {
 
     fn render_attr_into(&self, out: &mut String) {
         escape_attr_into(self.encode_utf8(&mut [0; 4]), out);
+    }
+
+    fn is_markup(&self) -> bool {
+        false
     }
 }
 
@@ -517,13 +591,6 @@ fn escape_into(text: &str, out: &mut String, attr: bool, braces: bool) {
     out.push_str(&text[from..]);
 }
 
-/// The brace references the client runtime recognises, matched without
-/// regard to case. `html!` sends an authored one already doubled; these are
-/// the single-layer forms a value, or `Html::from_raw` markup, carries.
-const BRACE_REFERENCES: [&str; 6] = [
-    "&#123;", "&#125;", "&#x7b;", "&#x7d;", "&lbrace;", "&rbrace;",
-];
-
 /// Write a root layout's children into the deferred `<template
 /// pp-component>` that `html!` wraps around its `@{children}`.
 ///
@@ -538,34 +605,41 @@ const BRACE_REFERENCES: [&str; 6] = [
 pub fn render_deferred_children(children: &Html, out: &mut String) {
     let html = children.as_str();
     let bytes = html.as_bytes();
-    out.reserve(html.len() + 32);
+    reserve_for_markup(out, html.len() + 32);
     // Only a brace reference is rewritten, and a page has few `&` and far
     // fewer of those, so the pass goes from one `&` to the next and copies
     // everything between in one piece. `from` is where the text not yet
     // written starts.
     let mut from = 0;
-    let mut at = 0;
+    // Where the pass has read to: past a reference written, or past a body
+    // the browser never decodes.
+    let mut past = 0;
     // Tags are read only as far as a reference makes it necessary: up to
     // here, the document is known to be outside `<script>` and `<style>`.
     let mut outside = 0;
-    while let Some(found) = memchr::memchr(b'&', &bytes[at..]) {
-        at += found;
-        let Some(reference) = brace_reference(&html[at..]) else {
-            at += 1;
+    for at in memchr::memchr_iter(b'&', bytes) {
+        if at < past {
+            continue;
+        }
+        let Some(reference) = brace_reference_len(&bytes[at..]) else {
             continue;
         };
         if let Some(end) = raw_text_around(html, &mut outside, at) {
             // Inside a body the browser never decodes: as written.
-            at = end;
+            past = end;
             continue;
         }
         out.push_str(&html[from..at]);
         out.push_str("&amp;");
         from = at + 1;
-        at += reference.len();
+        past = at + reference;
     }
     out.push_str(&html[from..]);
 }
+
+/// Room a document's buffer is given beyond the page it wraps. See
+/// [`render_document_children`].
+const DOCUMENT_ROOM: usize = 2048;
 
 /// Write a root layout's children inside the layout's boundary, named `id`.
 ///
@@ -583,6 +657,10 @@ pub fn render_deferred_children(children: &Html, out: &mut String) {
 /// braces decide nothing.
 #[doc(hidden)]
 pub fn render_document_children(children: &Html, id: &str, out: &mut String) {
+    // Room for the page, and for what the wrap writes into the finished
+    // document afterwards — its head furniture, the metadata tags and their
+    // template — so that neither copies the document to make it.
+    out.reserve(children.as_str().len() + DOCUMENT_ROOM);
     if has_client_code(children.as_str()) {
         out.push_str("<template pp-component=\"");
         out.push_str(id);
@@ -618,16 +696,15 @@ fn has_client_code(html: &str) -> bool {
         return true;
     }
     let mut outside = 0;
-    let mut at = 0;
-    while let Some(found) = memchr::memchr2(b'{', b'&', &bytes[at..]) {
-        at += found;
-        if bytes[at] == b'&' && !names_brace(&html[at..]) {
-            at += 1;
+    // Where a `<style>` body the scan found itself in ends.
+    let mut past = 0;
+    for at in memchr::memchr2_iter(b'{', b'&', bytes) {
+        if at < past || (bytes[at] == b'&' && !names_brace(&html[at..])) {
             continue;
         }
         match raw_text_around(html, &mut outside, at) {
             // A `<style>` body: CSS, whose braces open nothing.
-            Some(end) => at = end,
+            Some(end) => past = end,
             None => return true,
         }
     }
@@ -637,35 +714,36 @@ fn has_client_code(html: &str) -> bool {
 /// A brace reference at the start of `tail`, as a value writes it (`&#123;`)
 /// or raised one layer, as `html!` writes an authored one (`&amp;#123;`).
 fn names_brace(tail: &str) -> bool {
-    if brace_reference(tail).is_some() {
+    let tail = tail.as_bytes();
+    if brace_reference_len(tail).is_some() {
         return true;
     }
-    starts_with_ignore_case(tail, "&amp;")
-        && BRACE_REFERENCES.into_iter().any(|reference| {
-            tail.get(5..4 + reference.len())
-                .is_some_and(|rest| rest.eq_ignore_ascii_case(&reference[1..]))
-        })
+    // `&amp;` and then the rest of a reference, as if after its own `&`.
+    tail.get(1..5)
+        .is_some_and(|name| name.eq_ignore_ascii_case(b"amp;"))
+        && brace_reference_len(&tail[4..]).is_some()
 }
 
-fn starts_with_ignore_case(tail: &str, prefix: &str) -> bool {
-    tail.get(..prefix.len())
-        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
-}
-
-/// The brace reference `tail` starts with, if it starts with one.
-fn brace_reference(tail: &str) -> Option<&'static str> {
-    // Every reference continues `&#`, `&l` or `&r`; almost no `&` in a page
-    // does, and those are settled by one byte.
-    if !matches!(
-        tail.as_bytes().get(1),
-        Some(b'#' | b'l' | b'L' | b'r' | b'R')
-    ) {
-        return None;
+/// The length of the brace reference `tail` starts with, if it starts with
+/// one. `tail` starts at the reference's `&`, which is not looked at: a
+/// doubled reference is read from the `;` of its `&amp;`.
+///
+/// A page of escaped text has an `&` in every `&amp;` and `&lt;`, and this
+/// is asked of each, so it is decided a byte at a time: `&lt;` is turned
+/// away at its third byte, with nothing compared against the whole list.
+fn brace_reference_len(tail: &[u8]) -> Option<usize> {
+    let matches = |reference: &str| {
+        tail.get(1..reference.len())
+            .is_some_and(|rest| rest.eq_ignore_ascii_case(&reference.as_bytes()[1..]))
+            .then_some(reference.len())
+    };
+    match (tail.get(1)?, tail.get(2)?) {
+        (b'#', b'1') => matches("&#123;").or_else(|| matches("&#125;")),
+        (b'#', b'x' | b'X') => matches("&#x7b;").or_else(|| matches("&#x7d;")),
+        (b'l' | b'L', b'b' | b'B') => matches("&lbrace;"),
+        (b'r' | b'R', b'b' | b'B') => matches("&rbrace;"),
+        _ => None,
     }
-    BRACE_REFERENCES.into_iter().find(|reference| {
-        tail.get(..reference.len())
-            .is_some_and(|head| head.eq_ignore_ascii_case(reference))
-    })
 }
 
 /// The end of the `<script>` or `<style>` element `at` lies inside, if it

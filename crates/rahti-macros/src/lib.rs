@@ -147,7 +147,8 @@ pub fn html(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
                 return error.to_compile_error().into();
             }
             state_types::report(&sources);
-            let block = emit(stamp(parsed, &file));
+            let (ops, late) = stamp(parsed, &file);
+            let block = emit(ops, late.as_ref());
             quote! {{ #registrations #block }}.into()
         }
         Err(err) => err.to_compile_error().into(),
@@ -373,9 +374,75 @@ pub fn job(
     }
 }
 
+/// A component's name, written into its root's open tag only if the block
+/// turns out to write markup it was handed. See [`late_name`].
+struct LateName {
+    /// Where the attribute goes in the rendered block.
+    offset: usize,
+    /// The attribute, with its leading space.
+    attribute: String,
+}
+
+/// The name of a `#[component]` whose block needs none unless a value it
+/// writes is markup.
+///
+/// A name makes the root a boundary of the client runtime: the scope a
+/// `{…}` binding, a handler, a script or forwarded props are read in. A
+/// block with none of those, whose values are text, is markup like any
+/// other, and naming it costs the page an attribute for every instance and
+/// the browser a component to mount for each. Only a value that is itself
+/// markup — `@{children}`, the `Html` a helper built — can hold a binding
+/// that reads this component's scope, and that is known when the block
+/// renders, so the name is written then.
+///
+/// `None` when the block is named as written: it has client code, or a
+/// spread, which may carry a caller's bindings onto the root.
+fn late_name(
+    parsed: &Parsed,
+    (index, offset, kind): (usize, usize, SlotKind),
+    id: &str,
+) -> Option<LateName> {
+    if parsed.has_client_code || parsed.root_owns_events || kind != SlotKind::Element {
+        return None;
+    }
+    if carries_client_code(&parsed.ops) {
+        return None;
+    }
+    // The root's open tag leads the block, so its place in the output is
+    // known here.
+    let mut before = 0;
+    for op in &parsed.ops[..index] {
+        let Op::Static(markup) = op else { return None };
+        before += markup.len();
+    }
+    Some(LateName {
+        offset: before + offset,
+        attribute: format!(" {COMPONENT_ATTR}=\"{id}\""),
+    })
+}
+
+/// Whether a block writes something only the client runtime gives meaning
+/// to, beyond what [`Parsed::has_client_code`] counts: a spread, whose
+/// attributes may be a caller's bindings, or a component tag handed a
+/// `{…}` prop.
+fn carries_client_code(ops: &[Op]) -> bool {
+    ops.iter().any(|op| match op {
+        Op::Static(_) | Op::Text(_) | Op::Attr { .. } | Op::Children => false,
+        Op::Component(call) => {
+            !call.bindings.is_empty()
+                || call
+                    .children
+                    .as_ref()
+                    .is_some_and(|child| carries_client_code(&child.ops))
+        }
+        _ => true,
+    })
+}
+
 /// Write `pp-component="…"` into the root element's open tag — or, for a
-/// document, around its `@{children}`.
-fn stamp(mut parsed: Parsed, file: &str) -> Vec<Op> {
+/// document, around its `@{children}`. The name comes back apart when it is
+/// decided as the block renders.
+fn stamp(mut parsed: Parsed, file: &str) -> (Vec<Op>, Option<LateName>) {
     let file_id = component::identifier(file);
     // The scope children between component tags read is the block they were
     // written in — the page named after the file, or the `#[component]`
@@ -401,30 +468,34 @@ fn stamp(mut parsed: Parsed, file: &str) -> Vec<Op> {
     }
 
     if parsed.declares_component {
-        return parsed.ops;
+        return (parsed.ops, None);
     }
     // A name handed down by `#[component]` wins: it knows which function the
     // block was written in, which is more than the file path can say.
+    let component = parsed.forced_component.is_some();
     let Some(id) = parsed
         .forced_component
         .take()
         .or_else(|| component::identifier(file))
     else {
-        return parsed.ops;
+        return (parsed.ops, None);
     };
 
     if parsed.renders_document {
-        return wrap_children(parsed.ops, parsed.children_at, &id);
+        return (wrap_children(parsed.ops, parsed.children_at, &id), None);
     }
 
     let Some(slot) = parsed.component_slot else {
-        return parsed.ops;
+        return (parsed.ops, None);
     };
     if !names_fragment(slot, parsed.has_client_code) || root_is_template(&parsed.ops, slot) {
-        return parsed.ops;
+        return (parsed.ops, None);
+    }
+    if component && let Some(late) = late_name(&parsed, slot, &id) {
+        return (parsed.ops, Some(late));
     }
     write_name(&mut parsed.ops, slot, &id, parsed.root_owns_events);
-    parsed.ops
+    (parsed.ops, None)
 }
 
 /// Whether a block's name is written into its slot.
@@ -575,7 +646,30 @@ fn stamp_component_children(ops: &mut [Op], file_id: Option<&str>, owner_id: Opt
     }
 }
 
-fn emit(ops: Vec<Op>) -> TokenStream {
+/// The code a block renders with. `late` is a name written only if the
+/// block writes markup it was handed; see [`late_name`].
+fn emit(ops: Vec<Op>, late: Option<&LateName>) -> TokenStream {
+    let mut tracked = 0;
+    let block = emit_block(ops, late.is_some().then_some(&mut tracked));
+    // No value at all: nothing can be markup, and the name is never written.
+    let Some(late) = late.filter(|_| tracked > 0) else {
+        return block;
+    };
+    let (offset, attribute) = (late.offset, &late.attribute);
+    quote! {{
+        let mut __rahti_markup = false;
+        let mut __rahti_block = #block.into_string();
+        if __rahti_markup {
+            __rahti_block.insert_str(#offset, #attribute);
+        }
+        ::rahti::Html::from_raw(__rahti_block)
+    }}
+}
+
+/// One block's code. `tracked` counts the values the block asks whether
+/// they are markup, into the `__rahti_markup` its caller declares; `None`
+/// asks nothing.
+fn emit_block(ops: Vec<Op>, mut tracked: Option<&mut usize>) -> TokenStream {
     let mut body = TokenStream::new();
     let mut pending = String::new();
     let mut statics = 0usize;
@@ -590,8 +684,21 @@ fn emit(ops: Vec<Op>) -> TokenStream {
         values += 1;
         match op {
             Op::Static(_) => unreachable!("handled above"),
-            Op::Text(expr) => body.extend(quote! {
-                ::rahti::Render::render_into(&(#expr), &mut __rahti);
+            Op::Text(expr) => body.extend(match tracked.as_deref_mut() {
+                Some(tracked) => {
+                    *tracked += 1;
+                    quote! {
+                        match &(#expr) {
+                            __rahti_value => {
+                                __rahti_markup |= ::rahti::Render::is_markup(__rahti_value);
+                                ::rahti::Render::render_into(__rahti_value, &mut __rahti);
+                            }
+                        }
+                    }
+                }
+                None => quote! {
+                    ::rahti::Render::render_into(&(#expr), &mut __rahti);
+                },
             }),
             // `name=@{expr}` — the whole attribute, because the value is what
             // says whether there is one. `href=@{None}` writes nothing, and a
@@ -602,8 +709,21 @@ fn emit(ops: Vec<Op>) -> TokenStream {
                 name,
                 expr,
                 boolean,
-            } => body.extend(quote! {
-                ::rahti::attribute(#name, &(#expr), #boolean, &mut __rahti);
+            } => body.extend(match tracked.as_deref_mut() {
+                Some(tracked) => {
+                    *tracked += 1;
+                    quote! {
+                        match &(#expr) {
+                            __rahti_value => {
+                                __rahti_markup |= ::rahti::Render::is_markup(__rahti_value);
+                                ::rahti::attribute(#name, __rahti_value, #boolean, &mut __rahti);
+                            }
+                        }
+                    }
+                }
+                None => quote! {
+                    ::rahti::attribute(#name, &(#expr), #boolean, &mut __rahti);
+                },
             }),
             // The attributes of a tag carrying `@{..spread}`, assembled so a
             // later one replaces an earlier one rather than being written
@@ -651,9 +771,17 @@ fn emit(ops: Vec<Op>) -> TokenStream {
             }),
             // `children` is a plain binding, so `@{children}` where there is
             // none fails with rustc's ordinary "cannot find value" error.
-            Op::Children => body.extend(quote! {
-                ::rahti::Render::render_into(&children, &mut __rahti);
-            }),
+            Op::Children => {
+                if let Some(tracked) = tracked.as_deref_mut() {
+                    *tracked += 1;
+                    body.extend(quote! {
+                        __rahti_markup |= ::rahti::Render::is_markup(&children);
+                    });
+                }
+                body.extend(quote! {
+                    ::rahti::Render::render_into(&children, &mut __rahti);
+                });
+            }
             Op::DeferredChildren => body.extend(quote! {
                 ::rahti::render_deferred_children(&children, &mut __rahti);
             }),
@@ -713,7 +841,7 @@ fn emit(ops: Vec<Op>) -> TokenStream {
                     });
                 }
                 if let Some(child) = call.children {
-                    let block = emit(child.ops);
+                    let block = emit_block(child.ops, tracked.as_deref_mut());
                     fields.extend(quote! { children: #block, });
                 }
                 // A tag that names every prop leaves the update with nothing

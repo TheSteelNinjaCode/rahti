@@ -305,11 +305,22 @@ fn a_request_record_is_one_line_with_its_keys_in_order() {
 #[test]
 fn a_generated_request_id_is_32_lowercase_hex_characters() {
     let id = generated_request_id();
-    assert_eq!(id.len(), 32);
+    assert_eq!(id.as_str().len(), 32);
     assert!(
-        id.bytes()
+        id.as_str()
+            .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
         "{id}"
     );
     assert_ne!(id, generated_request_id());
+}
+
+/// Random bytes are asked of the operating system a pool at a time, and no
+/// part of a pool is handed out twice, across the refill included.
+#[test]
+fn request_ids_stay_distinct_across_a_refill_of_the_random_pool() {
+    let ids: std::collections::HashSet<String> = (0..RANDOM_POOL / 16 * 3 + 5)
+        .map(|_| generated_request_id().as_str().to_string())
+        .collect();
+    assert_eq!(ids.len(), RANDOM_POOL / 16 * 3 + 5);
 }

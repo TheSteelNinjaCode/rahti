@@ -132,10 +132,19 @@ fn kept_encoder_memory_writes_the_same_bytes() {
         encoder.flush().unwrap();
         encoder.into_inner()
     };
-    let bodies: Vec<String> = [300, 7, 300, 4_000, 1, 300]
+    // Every row differs, so each body leaves its own positions in the hash
+    // table the next one is handed uncleared.
+    let bodies: Vec<String> = [300, 7, 300, 4_000, 1, 300, 2_000, 300]
         .into_iter()
         .enumerate()
-        .map(|(at, rows)| format!("<li class=\"row\">row {at} &lt;&amp;&gt;</li>").repeat(rows))
+        .map(|(at, rows)| {
+            (0..rows)
+                .map(|row| {
+                    let mixed = (row * 2_654_435_761_usize + at * 40_503) % 99_991;
+                    format!("<li class=\"row\">row {at}.{row} {mixed:x} &lt;&amp;&gt;</li>")
+                })
+                .collect()
+        })
         .collect();
     for body in &bodies {
         let kept = Encoding::Brotli.compress(body.as_bytes(), false).unwrap();

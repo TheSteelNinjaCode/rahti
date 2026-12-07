@@ -233,7 +233,8 @@ The server runtime exports:
   (`names.rs`): a script's own declarations, `pp` and the window for a
   script; the block's script, the enclosing `pp-for` rows, `pp`, the event
   and the window for a binding or handler in a block with one script.
-- `#[component]` validates a PascalCase function, stamps its returned root,
+- `#[component]` validates a PascalCase function, stamps its returned root
+  when the component carries client code or places markup it was handed,
   and generates the hidden named-props companion the tag form calls through.
 - `#[rpc]` preserves the Rust function and generates its request shim,
   registry entry, and the hidden `__RAHTI_RPC_<name>` signature constant

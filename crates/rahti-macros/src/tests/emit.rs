@@ -45,7 +45,16 @@ fn ops_of(src: &str, file: &str) -> Vec<Op> {
     };
     let tokens = template(src, file, component).unwrap_or_else(|msg| panic!("{msg}"));
     let parsed = parse::parse(tokens).unwrap_or_else(|e| panic!("{}", e.msg));
-    stamp(parsed, file)
+    stamp(parsed, file).0
+}
+
+/// The code `html!` writes for a `#[component]` named `id` whose template
+/// is `src`.
+fn component_code(id: &str, src: &str) -> String {
+    let tokens = template(src, "src/components/widget.rs", Some(id)).unwrap();
+    let parsed = parse::parse(tokens).unwrap_or_else(|e| panic!("{}", e.msg));
+    let (ops, late) = stamp(parsed, "src/components/widget.rs");
+    emit(ops, late.as_ref()).to_string()
 }
 
 fn markup(src: &str, file: &str) -> String {
@@ -124,13 +133,75 @@ fn a_name_the_author_wrote_wins() {
 #[test]
 fn a_forced_name_beats_the_path() {
     let out = markup(
-        r#"@component user_card_3b91f0ae <article>"x"</article>"#,
+        r#"@component user_card_3b91f0ae <article><b>{count}</b></article>"#,
         "src/app/page.rs",
     );
-    assert_eq!(
-        out,
-        "<article pp-component=\"user_card_3b91f0ae\">x</article>"
+    assert!(
+        out.starts_with("<article pp-component=\"user_card_3b91f0ae\"><b>{count}</b>"),
+        "{out}"
     );
+}
+
+/// A component with no client code is markup like any other: its root
+/// carries no name, so a list of a hundred rows ships no hundred names and
+/// the browser mounts no hundred components.
+#[test]
+fn a_component_with_no_client_code_is_not_named() {
+    let out = markup(
+        r#"@component row_3b91f0ae <li class="row">"x"</li>"#,
+        "src/components/row.rs",
+    );
+    assert_eq!(out, "<li class=\"row\">x</li>");
+
+    // Nothing is asked of a block that writes no value.
+    let code = component_code("row_3b91f0ae", r#"<li class="row">"x"</li>"#);
+    assert!(!code.contains("__rahti_markup"), "{code}");
+    assert!(!code.contains("pp-component"), "{code}");
+}
+
+/// A value is text unless it says otherwise, and markup handed in from
+/// elsewhere may hold a binding that reads this component's scope: the name
+/// is written when a value the block renders is markup.
+#[test]
+fn a_static_component_is_named_when_it_renders_markup_it_was_handed() {
+    let code = component_code(
+        "card_3b91f0ae",
+        r#"<article class="card"><h2>@{title}</h2>@{children}</article>"#,
+    );
+    assert!(code.contains("is_markup"), "{code}");
+    // After `<article`, where a name written at compile time goes.
+    assert!(
+        code.contains(r#"insert_str (8usize , " pp-component=\"card_3b91f0ae\"")"#),
+        "{code}"
+    );
+    // A value inside the children of a component tag is this block's too.
+    let code = component_code(
+        "card_3b91f0ae",
+        r#"<article><Badge><b>@{label}</b></Badge></article>"#,
+    );
+    assert_eq!(code.matches("is_markup").count(), 1, "{code}");
+}
+
+/// A spread may carry a caller's bindings onto the element, and a `{…}`
+/// prop on a component tag is client code: both keep the name where it is
+/// written at compile time.
+#[test]
+fn a_component_that_may_carry_client_code_keeps_its_name() {
+    for src in [
+        r#"<button @{..attrs}>"x"</button>"#,
+        r#"<div><button @{..bindings}>"x"</button></div>"#,
+        r#"<div><Badge onclick={go()} /></div>"#,
+        r#"<div><b>{count}</b></div>"#,
+    ] {
+        let out = markup(
+            &format!("@component widget_3b91f0ae {src}"),
+            "src/app/page.rs",
+        );
+        assert!(
+            out.contains("pp-component=\"widget_3b91f0ae\""),
+            "{src}: {out}"
+        );
+    }
 }
 
 /// A root layout renders the document, and `<html>` is no place for the name:
@@ -210,7 +281,7 @@ fn markup_outside_the_app_directory_is_left_alone() {
 #[test]
 fn static_markup_folds_into_one_write() {
     let ops = ops_of(r#"<main><p>"hello"</p></main>"#, "src/lib/widgets.rs");
-    let out = emit(ops).to_string();
+    let out = emit(ops, None).to_string();
     assert_eq!(out.matches("push_str").count(), 1, "{out}");
     assert!(out.contains("with_capacity (25usize)"), "{out}");
     assert!(out.contains("Html :: from_raw"), "{out}");
@@ -220,7 +291,7 @@ fn static_markup_folds_into_one_write() {
 #[test]
 fn interpolation_splits_the_static_runs() {
     let ops = ops_of(r#"<h1>@{title}</h1>"#, "src/lib/widgets.rs");
-    let out = emit(ops).to_string();
+    let out = emit(ops, None).to_string();
     assert_eq!(out.matches("push_str").count(), 2, "{out}");
     assert!(out.contains("render_into (& (title)"), "{out}");
 }
@@ -230,7 +301,7 @@ fn interpolation_splits_the_static_runs() {
 #[test]
 fn an_attribute_expression_writes_the_whole_attribute() {
     let ops = ops_of(r#"<a href=@{url}>"x"</a>"#, "src/lib/widgets.rs");
-    let out = emit(ops).to_string();
+    let out = emit(ops, None).to_string();
     assert!(
         out.contains("attribute (\" href\" , & (url) , false ,"),
         "{out}"
@@ -246,7 +317,7 @@ fn an_attribute_expression_writes_the_whole_attribute() {
 #[test]
 fn a_boolean_attribute_expression_is_marked_as_one() {
     let ops = ops_of(r#"<input disabled=@{off} />"#, "src/lib/widgets.rs");
-    let out = emit(ops).to_string();
+    let out = emit(ops, None).to_string();
     assert!(
         out.contains("attribute (\" disabled\" , & (off) , true ,"),
         "{out}"
@@ -261,7 +332,7 @@ fn a_spread_builds_the_open_tag() {
         r#"<div class="a" @{..extra}>"x"</div>"#,
         "src/lib/widgets.rs",
     );
-    let out = emit(ops).to_string();
+    let out = emit(ops, None).to_string();
     assert!(out.contains("AttrList :: new ()"), "{out}");
     assert!(out.contains("set_source (\"class\" , \"a\")"), "{out}");
     assert!(out.contains("spread (& (extra))"), "{out}");
@@ -273,7 +344,7 @@ fn a_spread_builds_the_open_tag() {
 #[test]
 fn a_tag_without_a_spread_still_folds_into_static_markup() {
     let ops = ops_of(r#"<div class="a" id="b">"x"</div>"#, "src/lib/widgets.rs");
-    let out = emit(ops).to_string();
+    let out = emit(ops, None).to_string();
     assert!(!out.contains("AttrList"), "{out}");
     assert_eq!(out.matches("push_str").count(), 1, "{out}");
 }
@@ -283,7 +354,7 @@ fn a_tag_without_a_spread_still_folds_into_static_markup() {
 #[test]
 fn children_render_the_children_binding() {
     let ops = ops_of(r#"<main>@{children}</main>"#, "src/lib/widgets.rs");
-    let out = emit(ops).to_string();
+    let out = emit(ops, None).to_string();
     assert!(out.contains("render_into (& children"), "{out}");
 }
 
@@ -297,7 +368,7 @@ fn a_component_tag_calls_through_its_companion() {
         r#"<main><Card title="Profile" count=@{n} /></main>"#,
         "src/lib/widgets.rs",
     );
-    let out = emit(ops).to_string();
+    let out = emit(ops, None).to_string();
     assert!(out.contains("Card {"), "{out}");
     assert!(out.contains(". __rahti_call (Card)"), "{out}");
     assert!(out.contains("title : \"Profile\""), "{out}");
@@ -318,7 +389,7 @@ fn a_component_tag_allows_a_needless_update() {
         r#"<main><Card title="Profile" /></main>"#,
         "src/lib/widgets.rs",
     );
-    let out = emit(ops).to_string();
+    let out = emit(ops, None).to_string();
     assert!(
         out.contains(".. :: core :: default :: Default :: default ()"),
         "{out}"
@@ -339,7 +410,7 @@ fn component_children_become_the_children_field() {
         r#"<main><Card title="x"><p>"hi"</p></Card></main>"#,
         "src/lib/widgets.rs",
     );
-    let out = emit(ops).to_string();
+    let out = emit(ops, None).to_string();
     assert!(out.contains("children : {"), "{out}");
     assert!(out.contains("<p>hi</p>"), "{out}");
 }
@@ -399,12 +470,13 @@ fn a_components_scripted_and_fragment_children_take_its_name() {
     );
     assert!(fragment.contains("<!--pp:frame_1-->"), "{fragment}");
 
-    // Static children are markup, not a block: nothing to name.
+    // Static children are markup, not a block: nothing to name — and with
+    // no client code anywhere, neither is the component itself.
     let fixed = markup(
         r#"@component frame_1 <main><Card><p>"hi"</p></Card></main>"#,
         "src/components/frame.rs",
     );
-    assert_eq!(fixed.matches("pp-component").count(), 1, "{fixed}");
+    assert_eq!(fixed.matches("pp-component").count(), 0, "{fixed}");
 
     // Children that read the writer's state stay owner-scoped.
     let owned = markup(
@@ -451,7 +523,7 @@ fn nested_component_children_are_stamped_too() {
 #[test]
 fn a_composition_root_dissolves_the_page_stamp() {
     let ops = ops_of(r#"<Card title="x" />"#, "src/app/users/page.rs");
-    let out = emit(ops).to_string();
+    let out = emit(ops, None).to_string();
     assert!(!out.contains("pp-component"), "{out}");
     assert!(out.contains(". __rahti_call (Card)"), "{out}");
 }

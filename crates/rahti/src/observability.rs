@@ -206,20 +206,22 @@ pub fn configure(policy: Observability) {
 /// A validated correlation identifier available in request extensions and
 /// through [`request_id`].
 ///
-/// Shared rather than copied: one request hands it to the request's
-/// extensions, the task-local scope and the log record.
+/// Held as the header value it travels in, which is shared rather than
+/// copied: one request hands the same text to its own headers, its
+/// extensions, the task-local scope, the log record and the response.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct RequestId(Arc<str>);
+pub struct RequestId(HeaderValue);
 
 impl RequestId {
     pub fn as_str(&self) -> &str {
-        &self.0
+        // Every id is checked or written as visible ASCII before it is held.
+        self.0.to_str().unwrap_or_default()
     }
 }
 
 impl fmt::Display for RequestId {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.0)
+        formatter.write_str(self.as_str())
     }
 }
 
@@ -403,7 +405,7 @@ where
         }
 
         let request_id = choose_request_id(request.headers().get(REQUEST_ID), policy);
-        let header = HeaderValue::from_str(request_id.as_str()).expect("a validated request id");
+        let header = request_id.0.clone();
         request.headers_mut().insert(REQUEST_ID, header.clone());
         request.extensions_mut().insert(request_id.clone());
 
@@ -467,13 +469,11 @@ fn should_observe(state: ObservabilityState, request: &mut Request) -> bool {
 
 fn choose_request_id(value: Option<&HeaderValue>, policy: &Observability) -> RequestId {
     if policy.accept_request_ids
-        && let Some(value) = value
-            .and_then(|value| value.to_str().ok())
-            .filter(|value| valid_request_id(value))
+        && let Some(value) = value.filter(|value| value.to_str().is_ok_and(valid_request_id))
     {
-        return RequestId(value.into());
+        return RequestId(value.clone());
     }
-    RequestId(generated_request_id().into())
+    generated_request_id()
 }
 
 fn valid_request_id(value: &str) -> bool {
@@ -484,21 +484,52 @@ fn valid_request_id(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':'))
 }
 
-fn generated_request_id() -> String {
-    let mut bytes = [0_u8; 16];
-    if getrandom::fill(&mut bytes).is_ok() {
-        const HEX: &[u8; 16] = b"0123456789abcdef";
-        let mut id = String::with_capacity(bytes.len() * 2);
-        for byte in bytes {
-            id.push(HEX[usize::from(byte >> 4)] as char);
-            id.push(HEX[usize::from(byte & 0x0f)] as char);
+/// How many random bytes one thread asks the operating system for at a time:
+/// enough for 64 request ids.
+const RANDOM_POOL: usize = 1024;
+
+thread_local! {
+    /// Random bytes not yet handed out, and how many of them are used. Asking
+    /// the operating system for 16 bytes on every request is a call per
+    /// request; asking for a thousand is one call per 64.
+    static RANDOM: std::cell::RefCell<([u8; RANDOM_POOL], usize)> =
+        const { std::cell::RefCell::new(([0; RANDOM_POOL], RANDOM_POOL)) };
+}
+
+/// Sixteen bytes from the operating system's generator, none handed out
+/// twice. `None` when it has nothing to give.
+fn random_bytes() -> Option<[u8; 16]> {
+    RANDOM.with_borrow_mut(|(pool, used)| {
+        if *used + 16 > RANDOM_POOL {
+            getrandom::fill(pool).ok()?;
+            *used = 0;
         }
-        return id;
+        let mut bytes = [0_u8; 16];
+        bytes.copy_from_slice(&pool[*used..*used + 16]);
+        // Bytes that were handed out are not kept.
+        pool[*used..*used + 16].fill(0);
+        *used += 16;
+        Some(bytes)
+    })
+}
+
+fn generated_request_id() -> RequestId {
+    if let Some(bytes) = random_bytes() {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut id = [0_u8; 32];
+        for (at, byte) in bytes.into_iter().enumerate() {
+            id[at * 2] = HEX[usize::from(byte >> 4)];
+            id[at * 2 + 1] = HEX[usize::from(byte & 0x0f)];
+        }
+        if let Ok(value) = HeaderValue::from_bytes(&id) {
+            return RequestId(value);
+        }
     }
 
     static FALLBACK: AtomicU64 = AtomicU64::new(0);
     let sequence = FALLBACK.fetch_add(1, Ordering::Relaxed);
-    format!("{:x}-{sequence:x}", now_ms())
+    let id = format!("{:x}-{sequence:x}", now_ms());
+    RequestId(HeaderValue::from_str(&id).unwrap_or_else(|_| HeaderValue::from_static("0")))
 }
 
 struct ActiveRequest;

@@ -325,6 +325,9 @@ and never by hand:
 - **An element** carrying `pp-component="…"` — the ordinary case: a page's
   root, a `#[component]`'s root, a single-rooted child fragment. The
   element anchors the scope: its script, its bindings, its re-renders. A
+  `#[component]` with no client code and no markup handed to it has no
+  scope to anchor and is plain markup inside its parent's boundary; see
+  "Components" in `rendering-and-components.md`. A
   root layout's boundary around a page with no client code is one too, a
   layout-invisible `<pp-fragment>`.
 - **A template** — `<template pp-component="…">` around a root layout's
