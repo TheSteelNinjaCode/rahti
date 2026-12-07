@@ -1,0 +1,318 @@
+use std::path::Path;
+
+use serde_json::json;
+
+use super::*;
+
+fn root() -> &'static Path {
+    Path::new(r"C:\work\app")
+}
+
+fn message(value: serde_json::Value) -> String {
+    json!({ "reason": "compiler-message", "message": value }).to_string()
+}
+
+/// A refusal `html!` words carries its code, and the next step is the
+/// command that explains it.
+#[test]
+fn a_rahti_refusal_is_placed_and_points_at_its_explanation() {
+    let line = message(json!({
+        "level": "error",
+        "code": null,
+        "message": "rahti[RAHTI_UNKNOWN_NAME]: this binding reads `nmae`, a name nothing gives it.",
+        "spans": [{
+            "file_name": r"C:\work\app\src\app\page.rs",
+            "line_start": 12, "column_start": 9, "is_primary": true,
+        }],
+        "children": [],
+    }));
+    let problem = compiler_problem(&line, root()).expect("a problem");
+    assert_eq!(problem.step, "build");
+    assert_eq!(problem.severity, "error");
+    assert_eq!(problem.file, "src/app/page.rs");
+    assert_eq!((problem.line, problem.column), (12, 9));
+    assert_eq!(problem.code, "RAHTI_UNKNOWN_NAME");
+    assert_eq!(problem.next, "cargo rahti explain RAHTI_UNKNOWN_NAME");
+}
+
+/// A trait diagnostic names its explanation in a note, which is a child.
+#[test]
+fn a_trait_error_takes_its_code_from_the_note() {
+    let line = message(json!({
+        "level": "error",
+        "code": { "code": "E0277" },
+        "message": "`Row` cannot be written into a `<script>` with `@{…}`",
+        "spans": [{ "file_name": "src/app/page.rs", "line_start": 4, "column_start": 5, "is_primary": true }],
+        "children": [
+            { "level": "note", "message": "run: cargo rahti explain RAHTI_RENDER_JS" },
+        ],
+    }));
+    let problem = compiler_problem(&line, root()).expect("a problem");
+    assert_eq!(problem.code, "RAHTI_RENDER_JS");
+    assert_eq!(problem.next, "cargo rahti explain RAHTI_RENDER_JS");
+}
+
+/// A warning is a problem, and an unused item is told to go.
+#[test]
+fn a_warning_fails_the_check() {
+    let line = message(json!({
+        "level": "warning",
+        "code": { "code": "dead_code" },
+        "message": "function `Unused` is never used",
+        "spans": [{ "file_name": "src/components/unused.rs", "line_start": 3, "column_start": 8, "is_primary": true }],
+        "children": [],
+    }));
+    let problem = compiler_problem(&line, root()).expect("a problem");
+    assert_eq!(problem.severity, "warning");
+    assert_eq!(problem.code, "dead_code");
+    assert!(
+        problem.next.contains("delete the unused item"),
+        "{}",
+        problem.next
+    );
+
+    let mut report = Report::default();
+    report.finish("build", String::new(), vec![problem]);
+    assert!(!report.ok());
+}
+
+/// An ordinary rustc error keeps rustc's code and its first suggestion.
+#[test]
+fn a_rustc_error_keeps_its_code_and_help() {
+    let line = message(json!({
+        "level": "error",
+        "code": { "code": "E0425" },
+        "message": "cannot find value `nmae` in this scope",
+        "spans": [
+            { "file_name": "src/lib.rs", "line_start": 1, "column_start": 1, "is_primary": false },
+            { "file_name": "src/app/page.rs", "line_start": 7, "column_start": 21, "is_primary": true },
+        ],
+        "children": [{ "level": "help", "message": "a local variable with a similar name exists: `name`" }],
+    }));
+    let problem = compiler_problem(&line, root()).expect("a problem");
+    assert_eq!(problem.file, "src/app/page.rs");
+    assert_eq!(problem.code, "E0425");
+    assert_eq!(
+        problem.next,
+        "a local variable with a similar name exists: `name` (rustc --explain E0425)"
+    );
+}
+
+/// rustc's closing lines and cargo's other records are not problems.
+#[test]
+fn summaries_and_artifacts_are_not_problems() {
+    for text in [
+        "aborting due to 2 previous errors",
+        "1 warning emitted",
+        "3 warnings emitted",
+    ] {
+        let line =
+            message(json!({ "level": "error", "message": text, "spans": [], "children": [] }));
+        assert_eq!(compiler_problem(&line, root()), None, "{text}");
+    }
+    let artifact =
+        json!({ "reason": "compiler-artifact", "target": { "name": "app" } }).to_string();
+    assert_eq!(compiler_problem(&artifact, root()), None);
+    let note =
+        message(json!({ "level": "note", "message": "see above", "spans": [], "children": [] }));
+    assert_eq!(compiler_problem(&note, root()), None);
+}
+
+#[test]
+fn the_code_is_read_from_either_spelling() {
+    assert_eq!(
+        explain_code("rahti[RAHTI_SLOT]: children are the `children: Html` argument"),
+        Some("RAHTI_SLOT")
+    );
+    assert_eq!(
+        explain_code("…\n  run: cargo rahti explain RAHTI_PROP_MISSING"),
+        Some("RAHTI_PROP_MISSING")
+    );
+    assert_eq!(explain_code("rahti: a plain message"), None);
+    assert_eq!(explain_code("set RAHTI_DEV=1"), None);
+}
+
+const TEST_OUTPUT: &str = r"
+running 3 tests
+test app_tests::pages::the_home_page_renders ... ok
+test app_tests::rpc::the_hello_rpc_answers ... FAILED
+test app_tests::rpc::an_unknown_rpc_name_is_refused ... ok
+
+failures:
+
+---- app_tests::rpc::the_hello_rpc_answers stdout ----
+
+thread 'app_tests::rpc::the_hello_rpc_answers' (1234) panicked at src\tests\rpc.rs:14:5:
+assertion `left == right` failed: the rpc did not answer
+  left: 404
+ right: 200
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    app_tests::rpc::the_hello_rpc_answers
+
+test result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s
+
+running 4 tests
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+";
+
+/// A failed test is one problem, at its panic, with the command that runs
+/// it alone.
+#[test]
+fn a_failed_test_is_placed_at_its_panic() {
+    let (passed, problems) = test_failures(TEST_OUTPUT, root());
+    assert_eq!(passed, 6);
+    assert_eq!(problems.len(), 1);
+    let problem = &problems[0];
+    assert_eq!(problem.step, "tests");
+    assert_eq!(problem.file, "src/tests/rpc.rs");
+    assert_eq!((problem.line, problem.column), (14, 5));
+    assert_eq!(problem.code, "test");
+    assert!(
+        problem.message.starts_with(
+            "`app_tests::rpc::the_hello_rpc_answers` failed: assertion `left == right` failed"
+        ),
+        "{}",
+        problem.message
+    );
+    assert!(
+        problem.message.contains("right: 200"),
+        "{}",
+        problem.message
+    );
+    assert!(
+        !problem.message.contains("RUST_BACKTRACE"),
+        "{}",
+        problem.message
+    );
+    assert_eq!(
+        problem.next,
+        "cargo test app_tests::rpc::the_hello_rpc_answers"
+    );
+}
+
+#[test]
+fn rustfmt_names_the_files_that_differ() {
+    let files = rustfmt_files(
+        "C:\\work\\app\\src\\app\\page.rs\r\n\\\\?\\C:\\work\\app\\src\\lib.rs\n",
+        root(),
+    );
+    assert_eq!(files, ["src/app/page.rs", "src/lib.rs"]);
+}
+
+/// A script error keeps the Rust place the check gave it and TypeScript's
+/// code.
+#[test]
+fn a_script_error_is_a_problem_at_its_template() {
+    let scripts = json!({
+        "status": "failed",
+        "errors": [{
+            "file": "src/app/page.rs", "line": 21, "column": 17,
+            "code": "TS2339", "message": "Property 'nmae' does not exist on type 'Row'.",
+        }],
+    });
+    let problems = script_problems(&scripts);
+    assert_eq!(problems.len(), 1);
+    assert_eq!(problems[0].place(), "src/app/page.rs:21:17");
+    assert_eq!(problems[0].code, "TS2339");
+    assert!(problems[0].next.contains("Typed Scripts"));
+
+    assert!(script_problems(&json!({ "status": "passed", "errors": [] })).is_empty());
+}
+
+/// A server on old source is a problem whose next step is the restart; a
+/// page's error is one too, and a warning is not.
+#[test]
+fn a_stale_server_and_a_page_error_are_problems() {
+    let status = json!({
+        "running": true,
+        "stale": true,
+        "changedFiles": ["src/app/page.rs", "src/lib.rs"],
+        "browser": { "problems": [
+            { "level": "error", "route": "/board", "message": "save is not defined" },
+            { "level": "warning", "route": "/board", "message": "slow" },
+        ]},
+        "jobs": null,
+    });
+    let problems = server_problems(&status);
+    assert_eq!(problems.len(), 2);
+    assert_eq!(problems[0].code, "stale");
+    assert_eq!(problems[0].file, "src/app/page.rs");
+    assert!(problems[0].next.starts_with("cargo rahti restart"));
+    assert_eq!(problems[1].code, "browser");
+    assert_eq!(problems[1].message, "/board reported: save is not defined");
+
+    let current = json!({ "running": true, "stale": false, "changedFiles": [], "browser": { "problems": [] } });
+    assert!(server_problems(&current).is_empty());
+}
+
+/// One line a check, every problem with its next step, one verdict; and the
+/// same content as JSON.
+#[test]
+fn the_summary_and_the_json_say_the_same() {
+    let mut report = Report::default();
+    report.finish("fmt", String::new(), Vec::new());
+    report.finish(
+        "build",
+        "no errors, no warnings".to_string(),
+        vec![Problem {
+            step: "build",
+            severity: "error",
+            file: "src/app/page.rs".to_string(),
+            line: 12,
+            column: 9,
+            code: "RAHTI_UNKNOWN_NAME".to_string(),
+            message: "rahti[RAHTI_UNKNOWN_NAME]: this binding reads `nmae`.\n  Declare it."
+                .to_string(),
+            next: "cargo rahti explain RAHTI_UNKNOWN_NAME".to_string(),
+        }],
+    );
+    report.skip("tests", "the build has errors");
+    report.finish("scripts", "3 template script(s)".to_string(), Vec::new());
+    report.skip("server", "no development server is running");
+
+    let text = report.describe();
+    assert!(text.contains("fmt      ok\n"), "{text}");
+    assert!(text.contains("build    1 problem\n"), "{text}");
+    assert!(
+        text.contains("tests    skipped: the build has errors\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("scripts  ok (3 template script(s))\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "src/app/page.rs:12:9 error[RAHTI_UNKNOWN_NAME] rahti[RAHTI_UNKNOWN_NAME]: this \
+             binding reads `nmae`.\n      Declare it.\n    next: cargo rahti explain \
+             RAHTI_UNKNOWN_NAME\n"
+        ),
+        "{text}"
+    );
+    assert!(text.ends_with("FAILED: 1 problem(s). Fix them and run `cargo rahti check` again.\n"));
+
+    let json = report.json();
+    assert_eq!(json["ok"], false);
+    assert_eq!(json["problemCount"], 1);
+    assert_eq!(json["steps"][1]["name"], "build");
+    assert_eq!(json["steps"][1]["status"], "failed");
+    assert_eq!(json["steps"][1]["problems"], 1);
+    assert_eq!(json["steps"][2]["status"], "skipped");
+    assert_eq!(json["steps"][2]["reason"], "the build has errors");
+    let problem = &json["problems"][0];
+    assert_eq!(problem["file"], "src/app/page.rs");
+    assert_eq!(problem["line"], 12);
+    assert_eq!(problem["column"], 9);
+    assert_eq!(problem["code"], "RAHTI_UNKNOWN_NAME");
+    assert_eq!(problem["next"], "cargo rahti explain RAHTI_UNKNOWN_NAME");
+
+    let mut clean = Report::default();
+    clean.finish("fmt", String::new(), Vec::new());
+    clean.skip("server", "no development server is running");
+    assert!(clean.ok(), "a skipped check is not a failure");
+    assert!(clean.describe().ends_with("OK: every check passed.\n"));
+    assert_eq!(clean.json()["ok"], true);
+}

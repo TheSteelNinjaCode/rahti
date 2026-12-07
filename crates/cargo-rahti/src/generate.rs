@@ -36,6 +36,9 @@ use rahti::jobs::JobError;
 pub(crate) const USAGE: &str = "\
 cargo rahti generate <what>
 
+    page <route> [--rpc <name>]
+                       Add a page at a route, with an #[rpc] its form calls
+                       and a test of both.
     job <name> [--params name:Type,...]
                        Add a #[job] to src/jobs.rs.
     job-store          Keep jobs and schedule marks in the application's database.
@@ -56,6 +59,7 @@ pub fn run(args: &[&str]) -> Result<(), String> {
         return Err("this is not a Rahti project: rahti.config.json is missing".to_string());
     }
     match args {
+        ["page", route, rest @ ..] => page(&root, route, rest),
         ["job", name, rest @ ..] => job(&root, name, rest),
         ["job-store"] => job_store(&root),
         ["session-store"] => session_store(&root),
@@ -787,6 +791,425 @@ fn document_head(layout: &str) -> Option<String> {
             .collect::<Vec<_>>()
             .join("\n"),
     )
+}
+
+// ---------------------------------------------------------------- page
+
+/// One segment of a route as `generate page` reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Segment {
+    /// `notes`: part of the URL.
+    Static(String),
+    /// `(admin)`: a directory that groups routes and adds nothing to the URL.
+    Group(String),
+    /// `[id]`: one path parameter.
+    Dynamic(String),
+}
+
+/// A route as written, `/team/members` or `team/members`, as segments.
+pub(crate) fn parse_route(route: &str) -> Result<Vec<Segment>, String> {
+    let trimmed = route.trim().trim_matches('/');
+    if trimmed.is_empty() {
+        return Err(
+            "a route names where the page goes: `cargo rahti generate page /notes`. The \
+             home page is the `page.rs` the project already has."
+                .to_string(),
+        );
+    }
+    let plain = |name: &str| {
+        !name.is_empty()
+            && name
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+    };
+    let mut segments = Vec::new();
+    for part in trimmed.split('/') {
+        let segment = if let Some(name) = part.strip_prefix('(').and_then(|p| p.strip_suffix(')')) {
+            plain(name).then(|| Segment::Group(name.to_string()))
+        } else if let Some(name) = part.strip_prefix('[').and_then(|p| p.strip_suffix(']')) {
+            if name.starts_with('.') || name.starts_with('[') {
+                return Err(format!(
+                    "`{part}` is a catch-all segment, which `generate page` does not write. \
+                     Write that `page.rs` by hand: see \"Dynamic Routes\" in \
+                     docs/conventions/routing.md."
+                ));
+            }
+            (plain(name) && check_identifier(name).is_ok())
+                .then(|| Segment::Dynamic(name.to_string()))
+        } else if part.starts_with('_') {
+            return Err(format!(
+                "`{part}` starts with `_`, and the router ignores such a directory"
+            ));
+        } else {
+            plain(part).then(|| Segment::Static(part.to_string()))
+        };
+        segments.push(segment.ok_or_else(|| {
+            format!(
+                "`{part}` is not a route segment: use lowercase letters, digits, `-` and `_`, \
+                 `(group)` for a route group, or `[name]` for a path parameter"
+            )
+        })?);
+    }
+    if segments
+        .iter()
+        .filter(|segment| matches!(segment, Segment::Dynamic(_)))
+        .count()
+        > 1
+    {
+        return Err(
+            "`generate page` writes a page with one path parameter. Write a page with several \
+             by hand: see \"Dynamic Routes\" in docs/conventions/routing.md."
+                .to_string(),
+        );
+    }
+    if !segments
+        .iter()
+        .any(|segment| matches!(segment, Segment::Static(_)))
+    {
+        return Err(format!(
+            "`{route}` has no plain segment to name the page after: write one, as in \
+             `/notes/[id]`"
+        ));
+    }
+    Ok(segments)
+}
+
+/// What a generated page is called in its files and its tests.
+pub(crate) struct PageNames {
+    /// The directory under the app directory: `team/members`.
+    pub directory: String,
+    /// The URL a test loads: `/team/members`, with `1` for a parameter.
+    pub url: String,
+    /// The URL as the router matches it: `/notes/{id}`.
+    pub pattern: String,
+    /// The heading: `Team members`.
+    pub title: String,
+    /// The test module: `team_members`.
+    pub module: String,
+    /// The path parameter, when the route has one.
+    pub parameter: Option<String>,
+}
+
+pub(crate) fn page_names(segments: &[Segment]) -> PageNames {
+    let mut directory = Vec::new();
+    let mut url = String::new();
+    let mut pattern = String::new();
+    let mut words = Vec::new();
+    let mut parameter = None;
+    for segment in segments {
+        match segment {
+            Segment::Static(name) => {
+                directory.push(name.clone());
+                url.push_str(&format!("/{name}"));
+                pattern.push_str(&format!("/{name}"));
+                words.push(name.replace('-', "_"));
+            }
+            Segment::Group(name) => directory.push(format!("({name})")),
+            Segment::Dynamic(name) => {
+                directory.push(format!("[{name}]"));
+                url.push_str("/1");
+                pattern.push_str(&format!("/{{{name}}}"));
+                parameter = Some(name.clone());
+            }
+        }
+    }
+    let module = words.join("_");
+    let spoken = module.replace('_', " ");
+    let mut title = String::new();
+    let mut chars = spoken.chars();
+    if let Some(first) = chars.next() {
+        title.push(first.to_ascii_uppercase());
+        title.push_str(chars.as_str());
+    }
+    PageNames {
+        directory: directory.join("/"),
+        url,
+        pattern,
+        title,
+        module,
+        parameter,
+    }
+}
+
+/// `save_note` as a type's name: `SaveNote`.
+fn pascal(name: &str) -> String {
+    name.split('_')
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let mut chars = part.chars();
+            let first = chars.next().map(|c| c.to_ascii_uppercase());
+            first.into_iter().chain(chars).collect::<String>()
+        })
+        .collect()
+}
+
+/// The `page.rs` for a route, with the rpc its form calls when one is asked
+/// for. Markup, script, and rpc are one file, the script needs no cast, and
+/// both formatters leave it as written.
+pub(crate) fn page_source(names: &PageNames, rpc: Option<&str>, tailwind: bool) -> String {
+    let (section, heading, lede, button) = templates::starter_classes(tailwind);
+    let field = if tailwind {
+        "mt-6 block w-full rounded-lg border border-gray-300 px-3 py-2 text-sm"
+    } else {
+        "field"
+    };
+    let title = &names.title;
+    let file = format!("{}/page.rs", names.directory);
+    let pattern = &names.pattern;
+    let (extract, signature, shown) = match &names.parameter {
+        Some(name) => (
+            "use axum::extract::Path;\n\n",
+            format!("Path({name}): Path<String>"),
+            format!("\n            <p class=\"{lede}\">@{{&{name}}}</p>"),
+        ),
+        None => ("", String::new(), String::new()),
+    };
+
+    let Some(rpc) = rpc else {
+        return format!(
+            r###"{extract}use crate::rahti::{{Html, html}};
+
+/// `{file}` is the URL `{pattern}`.
+pub async fn page({signature}) -> Html {{
+    html! {{
+        <section class="{section}">
+            <h1 class="{heading}">"{title}"</h1>{shown}
+        </section>
+    }}
+}}
+"###
+        );
+    };
+
+    let reply = format!("{}Reply", pascal(rpc));
+    format!(
+        r###"{extract}use crate::rahti::{{self, Html, Validator, html, rpc}};
+
+/// What `{rpc}` answers. The script reads these fields off the result, and
+/// `html!` refuses a field this struct does not have.
+#[derive(serde::Serialize)]
+pub struct {reply} {{
+    pub message: String,
+}}
+
+/// `{file}` is the URL `{pattern}`.
+pub async fn page({signature}) -> Html {{
+    html! {{
+        <section class="{section}">
+            <h1 class="{heading}">"{title}"</h1>{shown}
+            <form onsubmit={{send(event)}}>
+                <input class="{field}" name="text" required />
+                <button class="{button}" disabled={{sending}}>"Send"</button>
+            </form>
+            <p id="reply" class="{lede}">{{reply}}</p>
+            <p class="{lede}" hidden={{!error}}>{{error}}</p>
+            <script>r##"
+                const [reply, setReply] = pp.state("");
+                const [error, setError] = pp.state("");
+                const [sending, setSending] = pp.state(false);
+
+                async function send(event) {{
+                    event.preventDefault();
+                    const form = event.currentTarget;
+                    setSending(true);
+                    try {{
+                        const answer = await pp.rpc("{rpc}", Object.fromEntries(new FormData(form)));
+                        setReply(answer.message);
+                        setError("");
+                        form.reset();
+                    }} catch (failure) {{
+                        setError(failure.message);
+                    }} finally {{
+                        setSending(false);
+                    }}
+                }}
+            "##</script>
+        </section>
+    }}
+}}
+
+/// Called by `pp.rpc("{rpc}", {{ text }})` above: it runs on the server, and
+/// the call's keys are checked against these parameters at compile time.
+/// Replace the body with the work.
+#[rpc]
+pub async fn {rpc}(text: String) -> rahti::Result<{reply}> {{
+    let mut validator = Validator::new();
+    validator.required("text", &text);
+    validator.finish()?;
+
+    Ok({reply} {{
+        message: format!("Received: {{text}}"),
+    }})
+}}
+"###
+    )
+}
+
+/// The tests a generated page starts with: it renders, and its rpc answers
+/// and refuses what it cannot read.
+pub(crate) fn page_tests_source(names: &PageNames, rpc: Option<&str>) -> String {
+    let (url, title, module) = (&names.url, &names.title, &names.module);
+    let mut out = format!(
+        r###"use super::*;
+
+/// `{url}` renders inside the root layout.
+#[tokio::test]
+async fn the_{module}_page_renders() {{
+    let (status, body) = get("{url}").await;
+
+    assert_eq!(status, StatusCode::OK, "{{body}}");
+    assert!(body.contains("{title}"), "{{body}}");
+}}
+"###
+    );
+    if let Some(rpc) = rpc {
+        out.push_str(&format!(
+            r###"
+/// `pp.rpc("{rpc}", {{ text }})` from that page, end to end.
+#[tokio::test]
+async fn the_{rpc}_rpc_answers() {{
+    let (status, body) = rpc("{url}", "{rpc}", r#"{{"text":"hello"}}"#).await;
+
+    assert_eq!(status, StatusCode::OK, "{{body}}");
+    assert!(body.contains("Received: hello"), "{{body}}");
+}}
+
+/// A blank field fails validation with its name; a payload without the
+/// field is malformed.
+#[tokio::test]
+async fn the_{rpc}_rpc_refuses_what_it_cannot_use() {{
+    let (status, body) = rpc("{url}", "{rpc}", r#"{{"text":""}}"#).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{{body}}");
+    assert!(body.contains("text"), "{{body}}");
+
+    let (status, _) = rpc("{url}", "{rpc}", "{{}}").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}}
+"###
+        ));
+    }
+    out
+}
+
+/// `mod name;` added after the last module a test `mod.rs` declares.
+pub(crate) fn with_test_module(tests: &str, module: &str) -> Option<String> {
+    let line = format!("mod {module};");
+    if tests.lines().any(|existing| existing.trim() == line) {
+        return None;
+    }
+    let ending = if tests.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut lines: Vec<&str> = tests.lines().collect();
+    let declares = |existing: &str| {
+        let existing = existing.trim();
+        existing.starts_with("mod ") && existing.ends_with(';')
+    };
+    match lines.iter().rposition(|existing| declares(existing)) {
+        // Into the last run of declarations, in the order rustfmt keeps a
+        // run in, so the file is still formatted.
+        Some(last) => {
+            let mut at = last + 1;
+            while at > 0 && declares(lines[at - 1]) && lines[at - 1].trim() > line.as_str() {
+                at -= 1;
+            }
+            lines.insert(at, &line);
+        }
+        None => {
+            lines.push("");
+            lines.push(&line);
+        }
+    }
+    let mut out = lines.join(ending);
+    out.push_str(ending);
+    Some(out)
+}
+
+const TESTS_DIR: &str = "src/tests";
+
+fn page(root: &Path, route: &str, args: &[&str]) -> Result<(), String> {
+    let rpc = match args {
+        [] => None,
+        ["--rpc", name] => {
+            check_identifier(name)?;
+            if matches!(
+                *name,
+                "page" | "layout" | "metadata" | "cache" | "static_paths"
+            ) {
+                return Err(format!(
+                    "`{name}` is a name a `page.rs` already gives a meaning; name the rpc for \
+                     what it does, as in `save_note`"
+                ));
+            }
+            Some(*name)
+        }
+        ["--rpc"] => return Err("`--rpc` takes the rpc function's name".to_string()),
+        [other, ..] => return Err(format!("unknown option `{other}`")),
+    };
+    let segments = parse_route(route)?;
+    let names = page_names(&segments);
+
+    let config = fs::read_to_string(root.join("rahti.config.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .unwrap_or(Value::Null);
+    let app_dir = config
+        .pointer("/app/dir")
+        .and_then(Value::as_str)
+        .unwrap_or("src/app")
+        .trim_end_matches('/')
+        .to_string();
+    let tailwind = config.pointer("/css/engine").and_then(Value::as_str) == Some("tailwind");
+
+    let directory = format!("{app_dir}/{}", names.directory);
+    let page_file = format!("{directory}/page.rs");
+    for taken in ["page.rs", "route.rs"] {
+        if root.join(&directory).join(taken).exists() {
+            return Err(format!(
+                "{directory}/{taken} already exists, and a segment holds one page or one API \
+                 route. Nothing was written."
+            ));
+        }
+    }
+    let tests_mod = root.join(TESTS_DIR).join("mod.rs");
+    let test_file = format!("{TESTS_DIR}/{}.rs", names.module);
+    let with_tests = tests_mod.is_file();
+    if with_tests && root.join(&test_file).exists() {
+        return Err(format!(
+            "{test_file} already exists, and this page's tests would go there. Nothing was \
+             written."
+        ));
+    }
+
+    let source = page_source(&names, rpc, tailwind);
+    let source = crate::fmt::format_source(&source).unwrap_or(source);
+    fs::create_dir_all(root.join(&directory)).map_err(|error| error.to_string())?;
+    fs::write(root.join(&page_file), source).map_err(|error| error.to_string())?;
+    println!("wrote {page_file}: the page at {}", names.pattern);
+
+    if with_tests {
+        fs::write(root.join(&test_file), page_tests_source(&names, rpc))
+            .map_err(|error| error.to_string())?;
+        let tests = fs::read_to_string(&tests_mod).map_err(|error| error.to_string())?;
+        if let Some(amended) = with_test_module(&tests, &names.module) {
+            fs::write(&tests_mod, amended).map_err(|error| error.to_string())?;
+        }
+        println!("wrote {test_file}: its tests, declared in {TESTS_DIR}/mod.rs");
+    } else {
+        println!(
+            "{TESTS_DIR}/mod.rs is missing, so no tests were written. See \
+             docs/conventions/testing.md."
+        );
+    }
+
+    if let Some(rpc) = rpc {
+        println!(
+            "The page's form calls `pp.rpc(\"{rpc}\", {{ text }})`; replace the rpc's body with the work."
+        );
+    }
+    println!(
+        "Run `cargo rahti check`, then `cargo rahti restart` and open {}.",
+        names.url
+    );
+    Ok(())
 }
 
 #[cfg(test)]

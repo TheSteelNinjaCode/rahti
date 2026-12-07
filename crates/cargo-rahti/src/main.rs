@@ -6,6 +6,7 @@
 //!
 //! Each command reads its own arguments and reports unsupported options.
 
+mod check;
 mod clean;
 mod dev_server;
 mod fmt;
@@ -43,6 +44,9 @@ fn main() -> ExitCode {
         Some("restart") => dev_server::run_restart(&args[1..]),
         Some("stop") => dev_server::run_stop(&args[1..]),
         Some("status") => dev_server::run_status(&args[1..]),
+        Some("check") => check::run(&args[1..]),
+        Some("docs") => docs(&args[1..]),
+        Some("explain") => explain(&args[1..]),
         Some("clean") => clean::run(&args[1..]),
         Some("__launch") => dev_server::run_launch(),
         // Handed to `cargo-rahti-native`, which is a separate install. Returns
@@ -58,6 +62,115 @@ fn main() -> ExitCode {
             eprintln!("error: {message}");
             ExitCode::FAILURE
         }
+    }
+}
+
+/// `cargo rahti docs [words...] [--in <document>] [--json]` — one section of
+/// the convention documents, by heading or by search; with no words, every
+/// document's headings.
+fn docs(args: &[&str]) -> Result<(), String> {
+    use rahti_build::conventions::{Request, describe, lookup, read};
+
+    let mut words = Vec::new();
+    let mut document = None;
+    let mut json = false;
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match *arg {
+            "--json" => json = true,
+            "--in" => {
+                document = Some(*args.next().ok_or("`--in` takes a document name")?);
+            }
+            flag if flag.starts_with('-') => return Err(format!("unknown option `{flag}`")),
+            word => words.push(word),
+        }
+    }
+    let root = dev_server::project_root()?;
+    let sections = read(&root)?;
+    let asked = words.join(" ");
+    // The words are tried as a heading first, then as a search.
+    let by_topic = lookup(
+        &sections,
+        &Request {
+            document,
+            topic: Some(&asked),
+            query: None,
+        },
+    );
+    let answer = if by_topic["found"] == true || asked.is_empty() {
+        by_topic
+    } else {
+        lookup(
+            &sections,
+            &Request {
+                document,
+                topic: None,
+                query: Some(&asked),
+            },
+        )
+    };
+    if json {
+        println!("{answer}");
+    } else {
+        print!("{}", describe(&answer));
+    }
+    if answer["found"] == true {
+        Ok(())
+    } else {
+        Err("no section matches".to_string())
+    }
+}
+
+/// `cargo rahti explain <CODE> [--json]` — what a `RAHTI_…` code means, a
+/// wrong form beside the right one, and the section that teaches it; with no
+/// code, every code there is.
+fn explain(args: &[&str]) -> Result<(), String> {
+    use rahti_build::explain::{describe, entry, list, lookup};
+
+    let mut code = None;
+    let mut json = false;
+    for arg in args {
+        match *arg {
+            "--json" => json = true,
+            flag if flag.starts_with('-') => return Err(format!("unknown option `{flag}`")),
+            word if code.is_none() => code = Some(word),
+            word => {
+                return Err(format!(
+                    "`explain` takes one code, and `{word}` is a second"
+                ));
+            }
+        }
+    }
+    let Some(code) = code else {
+        if json {
+            println!(
+                "{}",
+                serde_json::json!({ "codes": rahti_build::explain::codes() })
+            );
+        } else {
+            print!("{}", list());
+            println!("\nRun `cargo rahti explain <CODE>` for one of them.");
+        }
+        return Ok(());
+    };
+    if json {
+        let answer = lookup(code);
+        println!("{answer}");
+        return if answer["found"] == true {
+            Ok(())
+        } else {
+            Err(format!("`{code}` is not a code Rahti emits"))
+        };
+    }
+    match entry(code) {
+        Some(entry) => {
+            print!("{}", describe(entry));
+            Ok(())
+        }
+        None => Err(format!(
+            "`{code}` is not a code Rahti emits. Run `cargo rahti explain` for the list; a \
+             refusal names its code as `rahti[RAHTI_…]`."
+        )),
     }
 }
 
@@ -94,6 +207,8 @@ USAGE:
     cargo rahti restart [--timeout <seconds>]
     cargo rahti stop [--timeout <seconds>]
     cargo rahti status [--json]
+    cargo rahti check [--json]
+    cargo rahti docs [words...] [--in <document>] [--json]
     cargo rahti clean [--dry-run] [--older-than <days>] [--all]
     cargo rahti generate job <name> [--params name:Type,...]
     cargo rahti generate job-store
@@ -148,6 +263,41 @@ RESTART, STOP, STATUS:
     --timeout <seconds>  How long to wait at each step. Defaults to 60.
     --json               Print the status report as JSON.
 
+CHECK:
+    One verdict on the project as it stands. Runs, in order: the formatting
+    check (`cargo rahti fmt --check` and `cargo fmt --check`), `cargo check`
+    over every target, where a warning fails, `cargo test`, the script
+    type-check, and the development server's status when one is running.
+    Prints one line per check, then every problem as file:line:column with a
+    code and the next step to take, and exits non-zero when anything failed.
+    Tests are skipped when the build has errors; the server check is skipped
+    when no server is running.
+
+    --json               Print the report as JSON: `ok`, `steps`, and
+                         `problems`, each with `step`, `severity`, `file`,
+                         `line`, `column`, `code`, `message` and `next`.
+
+DOCS:
+    Prints one section of docs/conventions/ instead of a whole document. The
+    words are matched against section headings first, then searched for in
+    the text: `cargo rahti docs typed scripts`, `cargo rahti docs upload
+    limit`. With no words it lists every document's headings. The output
+    starts with the file and line of the section, and ends with its
+    subsections and the other headings that matched.
+
+    --in <document>      Search one document: `--in pulsepoint`.
+    --json               Print the answer as JSON.
+
+EXPLAIN:
+    A refusal from html!, #[rpc], #[component], #[job] or #[socket] names its
+    code as `rahti[RAHTI_…]` and ends with `run: cargo rahti explain <CODE>`.
+    This prints what the code means, a wrong form beside the right one, and
+    the section of docs/conventions/ that teaches the rule. With no code it
+    lists every code.
+
+    --json               Print the entry as JSON: `code`, `meaning`, `wrong`,
+                         `right`, `document`, `section` and `docs`.
+
 CLEAN:
     Cargo keeps every configuration of every crate it has compiled and removes
     none, so target/ only grows. Restart ends by removing the build
@@ -161,6 +311,13 @@ CLEAN:
                          server keeps running, and the next build is a full one.
 
 GENERATE:
+    page <route> [--rpc <name>]
+                       Add src/app/<route>/page.rs. With --rpc, the page has
+                       a form that calls that #[rpc], declared in the same
+                       file. Writes src/tests/<route>.rs too: the page
+                       renders, the rpc answers and refuses a bad payload.
+                       What it writes compiles, type-checks and passes.
+                       `(group)` and one `[name]` segment are accepted.
     job <name>         Add a #[job] to src/jobs.rs, declare the module, and
                        start the workers. Types default to String.
     job-store          Keep jobs in the application's database: an adapter, a

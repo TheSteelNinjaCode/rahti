@@ -33,6 +33,18 @@ pub struct Item {
     pub code: String,
     /// Set when the binding is a prop handed to a component.
     pub prop: Option<Prop>,
+    /// Set for a handler on a native element: what it is bound on.
+    pub handler: Option<Handler>,
+}
+
+/// An `on…` handler: `<form onsubmit={add(event)}>`.
+pub struct Handler {
+    /// The element's tag, `form`.
+    pub element: String,
+    /// The event, `submit`.
+    pub event: String,
+    /// The handler as written, `add(event)`.
+    pub code: String,
 }
 
 /// A `{…}` prop on a component's tag.
@@ -147,11 +159,22 @@ fn block(sources: &[ClientSource]) -> Option<((usize, usize), Vec<Item>)> {
             }
             _ => None,
         };
+        let handler = match (source.kind, &source.element, &source.attribute) {
+            (ClientKind::Handler, Some(element), Some(attribute)) => {
+                attribute.strip_prefix("on").map(|event| Handler {
+                    element: element.clone(),
+                    event: event.to_string(),
+                    code: code.clone(),
+                })
+            }
+            _ => None,
+        };
         items.push(Item {
             line: at.line,
             column: at.column,
             code: format!("{open}{body}{close}"),
             prop,
+            handler,
         });
     }
     Some(((start.line, start.column), items))

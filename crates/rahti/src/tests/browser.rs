@@ -15,6 +15,8 @@ const PAGE: &str = r#"<!doctype html>
 <p id="key"></p>
 <p id="moved">0</p>
 <p id="trusted"></p>
+<input id="name" value="old" oninput="document.getElementById('echo').textContent = this.value; document.getElementById('echo').setAttribute('data-state', 'typed')">
+<p id="echo">  nothing yet  </p>
 <script>
   document.addEventListener('keydown', (e) => {
     document.getElementById('key').textContent = e.key + ':' + e.code;
@@ -228,5 +230,42 @@ async fn a_content_security_policy_violation_is_an_error() {
     assert!(
         !browser.console().iter().any(|e| e.text.contains("ran")),
         "a blocked script ran"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_field_is_filled_and_text_and_attributes_are_read() {
+    let Some((mut browser, url)) = page().await else {
+        return;
+    };
+    browser.goto(&url).await.unwrap();
+
+    assert_eq!(browser.text("#echo").await.unwrap(), "nothing yet");
+    assert_eq!(
+        browser.attribute("#echo", "data-state").await.unwrap(),
+        None
+    );
+
+    // The old value is replaced, not appended to, and `oninput` runs.
+    browser.fill("#name", "Ada").await.unwrap();
+    browser.wait_for_text("#echo", "Ada").await.unwrap();
+    assert_eq!(
+        browser.attribute("#echo", "data-state").await.unwrap(),
+        Some("typed".to_string())
+    );
+    assert_eq!(
+        browser.attribute("#name", "id").await.unwrap(),
+        Some("name".to_string())
+    );
+
+    let missing = browser.text("#absent").await.unwrap_err();
+    assert!(
+        missing.0.contains("no element matches `#absent`"),
+        "{missing}"
+    );
+    let missing = browser.attribute("#absent", "id").await.unwrap_err();
+    assert!(
+        missing.0.contains("no element matches `#absent`"),
+        "{missing}"
     );
 }

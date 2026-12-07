@@ -211,7 +211,6 @@ html! {
             const [errors, setErrors] = pp.state(/** @type {Record<string, string[]>} */ ({}));
             const [summary, setSummary] = pp.state("");
 
-            /** @param {Rahti.On<"form", "submit">} event */
             async function save(event) {
                 event.preventDefault();
                 try {
@@ -219,9 +218,8 @@ html! {
                     setErrors({});
                     setSummary("");
                 } catch (failure) {
-                    const error = /** @type {PulsePoint.RuntimeRpcError} */ (failure);
-                    setErrors(error.status === 422 ? error.errors : {});
-                    setSummary(error.message);
+                    setErrors(failure.status === 422 ? failure.errors : {});
+                    setSummary(failure.message);
                 }
             }
         "##</script>

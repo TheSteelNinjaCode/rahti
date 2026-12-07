@@ -156,6 +156,10 @@ pub fn project_files(
             t::page_tests_rs(name).into_bytes(),
         ),
         ("src/tests/rpc.rs".into(), t::rpc_tests_rs().into_bytes()),
+        (
+            "src/tests/browser.rs".into(),
+            t::browser_tests_rs().into_bytes(),
+        ),
         ("src/app/layout.rs".into(), t::layout_rs(name).into_bytes()),
         (
             "src/app/page.rs".into(),
@@ -199,6 +203,10 @@ pub fn project_files(
             t::agents_md(name, db.is_some(), ws, a2a).into_bytes(),
         ),
         ("CLAUDE.md".into(), t::CLAUDE_MD.into()),
+        (
+            "docs/conventions/rules.md".into(),
+            t::rules_md(name, db.is_some(), ws, a2a).into_bytes(),
+        ),
     ];
 
     for (doc, contents) in t::CORE_DOCS {
@@ -241,6 +249,21 @@ pub fn project_files(
         // No entity and no migration: a new project's database starts with
         // no tables, and `rahti-build` creates both directories.
         files.push(("src/db.rs".into(), t::DB_RS.into()));
+    }
+
+    // A project starts formatted: `cargo rahti check` fails one whose
+    // markup `cargo rahti fmt` would change, and the classes a template is
+    // filled with decide where its lines wrap.
+    for (path, contents) in &mut files {
+        if !path.ends_with(".rs") {
+            continue;
+        }
+        if let Some(formatted) = std::str::from_utf8(contents)
+            .ok()
+            .and_then(|source| crate::fmt::format_source(source).ok())
+        {
+            *contents = formatted.into_bytes();
+        }
     }
 
     // `.env` is deliberately not here — see `UNTRACKED`.
@@ -581,7 +604,7 @@ fn report(name: &str, tailwind: bool, db: Option<Backend>, ws: bool, mcp: bool, 
     println!("  `cargo dev` runs the same server but rebuilds and restarts it on");
     println!("  every edit, and the open tab reloads itself. It needs cargo-watch");
     println!("  installed once: `cargo install cargo-watch`.\n");
-    println!("  AGENTS.md is the project guide, and docs/conventions/ documents the");
+    println!("  AGENTS.md is the short project guide, and docs/conventions/ documents the");
     println!("  framework — written for coding agents and the people beside them,");
     println!("  and kept current by `cargo rahti upgrade`.\n");
 

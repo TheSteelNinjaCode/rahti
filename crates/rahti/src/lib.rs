@@ -107,8 +107,8 @@ pub use rahti_macros::{component, html, job, rpc, shapes};
 pub use rate_limit::{layer as rate_limit, state as rate_limit_state};
 pub use registry::{RpcEntry, RpcHandler, check_rpc_names, dispatch as dispatch_registered};
 pub use rpc::{
-    RpcBody, RpcCall, RpcResponse, RpcSender, RpcStream, csrf, rpc_failed, rpc_name, rpc_ok,
-    rpc_panic_response, rpc_stream, rpc_unknown,
+    RpcArgument, RpcBody, RpcCall, RpcResponse, RpcReturn, RpcSender, RpcStream, csrf, rpc_failed,
+    rpc_name, rpc_ok, rpc_panic_response, rpc_stream, rpc_unknown,
 };
 pub use security::layer as security_headers;
 pub use shutdown::{

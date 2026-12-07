@@ -306,12 +306,23 @@ async fn first_frame(ws: &mut WebSocket) -> Result<Option<Map<String, Value>>, S
     }
 }
 
+/// A type a `#[socket]` parameter can have: anything Serde reads from the
+/// first frame's JSON.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` cannot be a `#[socket]` parameter",
+    label = "add `#[derive(serde::Deserialize)]` to `{Self}`",
+    note = "a socket's arguments arrive as JSON in its first frame, so each type is owned and implements `serde::Deserialize`; the connection itself is the `Socket` parameter",
+    note = "run: cargo rahti explain RAHTI_SOCKET_ARGUMENT"
+)]
+pub trait SocketArgument: DeserializeOwned {}
+impl<T: DeserializeOwned> SocketArgument for T {}
+
 /// Read one argument out of the first frame, by the parameter's own name.
 ///
 /// The socket half of `RpcCall::arg`, minus the multipart fallback: the wire
 /// is JSON end to end, so a value either fits or the message says why not.
 /// Called by the shim `#[socket]` writes; `func` is only here for the error.
-pub fn arg<T: DeserializeOwned>(
+pub fn arg<T: SocketArgument>(
     args: &Map<String, Value>,
     func: &str,
     name: &str,

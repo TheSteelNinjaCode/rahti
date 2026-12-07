@@ -463,3 +463,85 @@ fn an_unchanged_script_is_not_written_again_and_a_removed_one_is_deleted() {
     assert!(!written.exists());
     assert!(!globals.exists());
 }
+
+const INFERRED_PAGE: &str = "pub fn page() -> Html {\n    html! {\n        <section>\n            <form onsubmit={add(event)}>\n                <input name=\"title\" oninput={track(e)} />\n                <select onchange={track(event)}></select>\n            </form>\n            <button onclick={typed(event)}>\"Go\"</button>\n            <script>r##\"\n                const [n, setN] = pp.state(@{count});\n                async function add(event) {\n                    try {\n                        await pp.rpc(\"add\", {});\n                    } catch (failure) { setN(failure.status); }\n                }\n                const track = (event) => setN(event.currentTarget.value.length);\n                /** @param {MouseEvent} event */\n                function typed(event) {}\n            \"##</script>\n        </section>\n    }\n}\n";
+
+/// A function a handler hands its event to takes that event's type, and the
+/// `catch` around a `pp.rpc` call the error it rejects with, without the
+/// script saying either; what the author typed is left as written.
+#[test]
+fn a_handlers_event_and_an_rpcs_error_are_typed_for_the_script() {
+    let root = project("inferred");
+    fs::write(root.join("src/app/page.rs"), INFERRED_PAGE).unwrap();
+    fs::create_dir_all(root.join(".rahti")).unwrap();
+    fs::write(
+        root.join(crate::script_check::CONTRACTS_PATH),
+        "declare namespace Rahti {}\n",
+    )
+    .unwrap();
+    let script = &collect(&root)[0];
+    let text = &script.text;
+
+    assert!(
+        text.contains("async function add(/** @type {Rahti.On<\"form\", \"submit\">} */ event) {"),
+        "{text}"
+    );
+    // Called from two elements: the event of either.
+    assert!(
+        text.contains(
+            "const track = (/** @type {Rahti.On<\"input\", \"input\"> | \
+             Rahti.On<\"select\", \"change\">} */ event) =>"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "} catch (__rahti_caught_0) { const failure = /** @type \
+             {PulsePoint.RuntimeRpcError} */ (__rahti_caught_0); setN(failure.status); }"
+        ),
+        "{text}"
+    );
+    // The author's own type stands.
+    assert!(text.contains("function typed(event) {}"), "{text}");
+
+    // What follows an inserted type on its line is still placed where the
+    // author wrote it.
+    for needle in [
+        "setN(failure.status)",
+        "setN(event.currentTarget",
+        "event) {\n",
+    ] {
+        let (line, column) = find(text, needle.trim_end());
+        let (source_line, source_column) = script.source_position(line, column);
+        assert!(
+            at(INFERRED_PAGE, source_line, source_column).starts_with(needle.trim_end()),
+            "`{needle}` was placed at {source_line}:{source_column}: {}",
+            at(INFERRED_PAGE, source_line, source_column)
+        );
+    }
+}
+
+/// Before the first build nothing declares an event's type, so none is
+/// written; and a function no handler hands its event to is left untyped,
+/// for the checker to ask for its `@param`.
+#[test]
+fn nothing_is_inferred_that_the_template_does_not_state() {
+    let root = project("not-inferred");
+    fs::write(root.join("src/app/page.rs"), INFERRED_PAGE).unwrap();
+    assert!(!collect(&root)[0].text.contains("Rahti.On"));
+
+    fs::create_dir_all(root.join(".rahti")).unwrap();
+    fs::write(
+        root.join(crate::script_check::CONTRACTS_PATH),
+        "declare namespace Rahti {}\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/app/page.rs"),
+        "pub fn page() -> Html {\n    html! {\n        <section>\n            <button onclick={pick(row.id)}>\"Go\"</button>\n            <script>r##\"\n                function pick(id) {}\n                function other(event) {}\n            \"##</script>\n        </section>\n    }\n}\n",
+    )
+    .unwrap();
+    let text = &collect(&root)[0].text;
+    assert!(text.contains("function pick(id) {}"), "{text}");
+    assert!(text.contains("function other(event) {}"), "{text}");
+}

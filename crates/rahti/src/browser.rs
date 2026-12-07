@@ -461,6 +461,81 @@ impl Browser {
             .map(|_| ())
     }
 
+    /// Click a field, replace what it holds with `text`, typed as an input
+    /// method would, so the field's `oninput` handler runs.
+    pub async fn fill(&mut self, selector: &str, text: &str) -> BrowserResult<()> {
+        self.click(selector).await?;
+        let cleared: bool = self
+            .eval(&format!(
+                "(() => {{ const field = document.querySelector({selector});                  if (!field) return false;                  if (typeof field.select === 'function') field.select();                  else document.getSelection()?.selectAllChildren(field);                  return true; }})()",
+                selector = js_string(selector)
+            ))
+            .await?;
+        if !cleared {
+            return fail(format!("no element matches `{selector}`"));
+        }
+        if text.is_empty() {
+            return self.press("Backspace").await;
+        }
+        self.type_text(text).await
+    }
+
+    /// The text of the first element matching a selector, as the page shows
+    /// it now, trimmed. An `Err` when nothing matches.
+    pub async fn text(&mut self, selector: &str) -> BrowserResult<String> {
+        let text: Option<String> = self
+            .eval(&format!(
+                "document.querySelector({})?.textContent?.trim() ?? null",
+                js_string(selector)
+            ))
+            .await?;
+        match text {
+            Some(text) => Ok(text),
+            None => fail(format!("no element matches `{selector}`")),
+        }
+    }
+
+    /// An attribute of the first element matching a selector: `None` when
+    /// the element does not carry it, and an `Err` when nothing matches.
+    pub async fn attribute(&mut self, selector: &str, name: &str) -> BrowserResult<Option<String>> {
+        let found: Value = self
+            .eval(&format!(
+                "(() => {{ const el = document.querySelector({});                  return el ? {{ value: el.getAttribute({}) }} : null; }})()",
+                js_string(selector),
+                js_string(name)
+            ))
+            .await?;
+        match found {
+            Value::Null => fail(format!("no element matches `{selector}`")),
+            found => Ok(found["value"].as_str().map(str::to_string)),
+        }
+    }
+
+    /// Wait until the first element matching a selector shows exactly
+    /// `text` (trimmed), up to [`TIMEOUT`]. The failure names what it showed
+    /// instead.
+    pub async fn wait_for_text(&mut self, selector: &str, text: &str) -> BrowserResult<()> {
+        let condition = format!(
+            "document.querySelector({})?.textContent?.trim() === {}",
+            js_string(selector),
+            js_string(text)
+        );
+        match self.wait_for(&condition).await {
+            Ok(()) => Ok(()),
+            Err(_) => {
+                let shown = self.text(selector).await;
+                fail(format!(
+                    "waited {TIMEOUT:?} for `{selector}` to show {text:?}; it {}{}",
+                    match shown {
+                        Ok(shown) => format!("shows {shown:?}"),
+                        Err(_) => "matches no element".to_string(),
+                    },
+                    self.errors_suffix()
+                ))
+            }
+        }
+    }
+
     /// Everything the console said, and every uncaught error, so far.
     pub fn console(&self) -> &[ConsoleEntry] {
         &self.console
@@ -642,6 +717,11 @@ fn exception_text(details: &Value) -> String {
         .or_else(|| details["text"].as_str())
         .unwrap_or("an error")
         .to_string()
+}
+
+/// A string as the JavaScript literal that spells it.
+fn js_string(text: &str) -> String {
+    serde_json::to_string(text).expect("a `str` always serialises to a JSON string")
 }
 
 fn short(expression: &str) -> String {

@@ -298,6 +298,31 @@ attributes — `type="application/json"`, `src` — is not a component script an
 is written as it stands, its `@{…}` rendered in place. Keep large modules in
 `public/js/` and load them with `import()`.
 
+### What `@{…}` Accepts
+
+A value of a type `@{…}` cannot write is a compile error that names the form
+to write, and ends with the `cargo rahti explain` command for it.
+
+| Place | Accepts | Anything else |
+| --- | --- | --- |
+| Markup and attribute values, `<p>@{value}</p>`, `title=@{value}` | a string, a number, a `bool`, a `char`, `Html`, an `Option` of one | `@{value.to_string()}`, a field of it, or `Html::concat(…)` for a list (`RAHTI_RENDER`) |
+| A `<script>`, `const row = @{value};` | a string, a number, a `bool`, a `char`, an `Option` of one | `@{Json(&value)}`, whose type derives `serde::Serialize` (`RAHTI_RENDER_JS`) |
+| A spread, `<div @{..value}>` | `Attrs`, `Bindings`, an array, slice, `Vec` or map of `(name, value)` string pairs, an `Option` of one | name the attribute: `title=@{value}` (`RAHTI_SPREAD`) |
+
+```rust
+#[derive(serde::Serialize)]
+pub struct Row {
+    pub name: String,
+}
+
+// error: `Row` cannot be written into a `<script>` with `@{…}`
+//        wrap it as `Json(&value)`
+const row = @{row};
+
+// compiles
+const row = @{Json(&row)};
+```
+
 ## Escaping and Trusted Markup
 
 Rust strings and values are escaped in text and attribute position. Attributes

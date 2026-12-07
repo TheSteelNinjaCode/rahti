@@ -36,8 +36,10 @@ use oxc_span::SourceType;
 
 pub mod authoring;
 mod derive;
+pub mod explain;
 mod helpers;
 mod identifier;
+mod infer;
 mod names;
 mod props;
 mod reads;
@@ -47,6 +49,7 @@ pub mod template;
 
 pub use derive::{Binding, Derived, derive};
 pub use identifier::is_valid_js_identifier;
+pub use infer::{Caught, Param, Shape, event_calls, script_shape};
 pub use names::{free_names, is_global};
 pub use props::{PropReads, prop_reads, required_props};
 pub use reads::{Read, Step, rpc_reads};

@@ -488,7 +488,10 @@ fn span_of(toks: &[TokenTree]) -> Span {
 ///
 /// `Error::to_compile_error` wraps the call in a block, which only parses in
 /// expression position — where `html!` lives, and where this does not.
-pub fn to_compile_error_item(err: &Error) -> TokenStream {
-    let msg = &err.msg;
+///
+/// `default` is the code of the attribute that refused, for a message that
+/// names none of its own.
+pub fn to_compile_error_item(err: &Error, default: &str) -> TokenStream {
+    let msg = rahti_js::explain::coded(&err.msg, default);
     quote::quote_spanned! { err.span => ::core::compile_error!(#msg); }
 }

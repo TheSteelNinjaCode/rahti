@@ -72,6 +72,22 @@ server's response is in `body`.
 When `onStreamError` is supplied, PulsePoint calls it for a failed request or
 stream instead of rejecting the outer Promise; handle the error there.
 
+A parameter whose type Serde cannot read, or a return type Serde cannot
+write, is a compile error on that type that names the derive to add:
+
+```text
+error[E0277]: `Row` cannot be an `#[rpc]` parameter
+  |  async fn save(row: Row) -> String {
+  |                     ^^^ add `#[derive(serde::Deserialize)]` to `Row`
+  = note: run: cargo rahti explain RAHTI_RPC_PARAM
+
+error[E0277]: `Row` cannot be returned from an `#[rpc]`
+  = note: run: cargo rahti explain RAHTI_RPC_RETURN
+```
+
+A `#[job]` argument (`RAHTI_JOB_ARGUMENT`, both derives) and a `#[socket]`
+parameter (`RAHTI_SOCKET_ARGUMENT`) are refused the same way.
+
 ## Compile-Time Call Checking
 
 `html!` checks every `pp.rpc` call in a template's client code — component

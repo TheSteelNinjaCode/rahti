@@ -566,6 +566,8 @@ references but never writes source or generated output.
 | `recent_diagnostics` | the newest `.rahti/dev.log` records; `limit` is 1 to 200, 50 by default |
 | `server_status` | whether the dev server runs the current source: `running`, `url`, `stale`, `changedFiles`, the browser report, job health, `buildOutput` |
 | `browser_status` | the routes browsers loaded on the current server boot, with error and warning counts |
+| `explain` | what a `RAHTI_…` code from a compile error means: `meaning`, `wrong`, `right`, the `document` and `section` that teach it, and that section's text; with no `code`, every code |
+| `convention` | one section of the convention documents: by `topic` (a heading), by `query` (words to find), optionally within one `document`; with no arguments, every document's headings |
 
 Resources are `rahti://project/config`, `rahti://project/manifest`,
 `rahti://site/llms`, and `rahti://conventions/<name>` for each convention
@@ -651,6 +653,151 @@ that found it. The closing line says where the time went — `Took 6.2s: compile
 more means dependencies were rebuilt, which an edit to the application never
 causes: look for a changed dependency, feature, toolchain, or build
 environment.
+
+### One verdict: `cargo rahti check`
+
+Before reporting work as finished, run:
+
+```bash
+cargo rahti check
+```
+
+It runs five checks in order and prints one summary:
+
+| Check | What runs | Fails on |
+| --- | --- | --- |
+| `fmt` | `cargo rahti fmt --check`, `cargo fmt --check` | a file either formatter would change |
+| `build` | `cargo check --all-targets` | an error, and any warning |
+| `tests` | `cargo test` | a failed test; skipped when the build has errors |
+| `scripts` | the script type-check `status` runs | a type error in a template script or `public/js/` |
+| `server` | the running server's status | source newer than the server, an error a loaded page reported; skipped when no server is running |
+
+```text
+fmt      ok
+build    1 problem
+tests    skipped: the build has errors
+scripts  ok (4 template script(s))
+server   skipped: no development server is running
+
+src/app/page.rs:12:44 error[RAHTI_UNKNOWN_NAME] rahti[RAHTI_UNKNOWN_NAME]: this binding reads `mesage`, a name nothing gives it. Did you mean `message`?
+    next: cargo rahti explain RAHTI_UNKNOWN_NAME
+
+FAILED: 1 problem(s). Fix them and run `cargo rahti check` again.
+```
+
+Every problem is one record: where it is, a code, the message, and `next`,
+the command to run or the edit to make. The code is a `RAHTI_…` refusal, a
+rustc error code or lint name, a TypeScript `TS…` code, or the kind of
+problem (`fmt`, `test`, `stale`, `browser`, `jobs`). The exit status is zero
+only when every check that ran passed; a skipped check is not a failure.
+
+`cargo rahti check --json` prints the same report as one JSON document on
+standard output, with progress on standard error:
+
+```json
+{
+  "ok": false,
+  "problemCount": 1,
+  "steps": [
+    { "name": "build", "status": "failed", "problems": 1, "detail": "no errors, no warnings", "reason": null }
+  ],
+  "problems": [
+    {
+      "step": "build",
+      "severity": "error",
+      "file": "src/app/page.rs",
+      "line": 12,
+      "column": 44,
+      "code": "RAHTI_UNKNOWN_NAME",
+      "message": "rahti[RAHTI_UNKNOWN_NAME]: this binding reads `mesage`, …",
+      "next": "cargo rahti explain RAHTI_UNKNOWN_NAME"
+    }
+  ]
+}
+```
+
+A step's `status` is `passed`, `failed` or `skipped`, and `reason` says why
+a skipped one did not run. `line` and `column` are `0` when a problem has no
+place in a file.
+
+`check` does not restart the server and does not load a page. After it
+passes, apply the edit with `cargo rahti restart`, load each affected route,
+and run `cargo rahti status`.
+
+### One section: `cargo rahti docs`
+
+The convention documents are long because they are complete, and a question
+needs one section of them. `cargo rahti docs <words>` prints the section
+that answers:
+
+```text
+cargo rahti docs typed scripts          # the section headed "Typed Scripts"
+cargo rahti docs abortPrevious          # the section that mentions the word
+cargo rahti docs forms --in pulsepoint  # only within pulsepoint.md
+cargo rahti docs                        # every document's headings
+cargo rahti docs --in rules             # one document's full outline
+cargo rahti docs upload limit --json    # the same answer as JSON
+```
+
+The words are matched against headings first and then against the text of
+every section, which must hold all of them. The answer is the best section
+with its `file:line`, the headings directly below it, and up to eight other
+matches by name, so a second call can ask for one of those. A section longer
+than 12,000 characters is cut and says so. The MCP `convention` tool gives
+the same answer to a client that speaks MCP.
+
+`docs/conventions/rules.md` is the complete numbered rule list for the
+project, and `AGENTS.md` is the short guide read before the first edit: the
+loop of these commands, one page in one file, the ten rules broken most
+often, and which document to read for which work.
+
+### What a code means: `cargo rahti explain`
+
+A refusal from `html!`, `#[component]`, `#[rpc]`, `#[job]` or `#[socket]`
+names its code and ends with the command that explains it:
+
+```text
+error: rahti[RAHTI_FOR_OFF_TEMPLATE]: `pp-for` goes only on a `<template>`, not on `<li>`.
+         Wrap the repeated element: `<template pp-for="item in items"><li key={item.id}>…</li></template>`.
+         run: cargo rahti explain RAHTI_FOR_OFF_TEMPLATE
+```
+
+```text
+cargo rahti explain RAHTI_FOR_OFF_TEMPLATE
+```
+
+```text
+RAHTI_FOR_OFF_TEMPLATE
+
+A list is a `<template pp-for="item in items">` around the repeated element,
+which carries a `key`. `pp-for` on the element itself is refused.
+
+Wrong:
+
+    <li pp-for="task in tasks">{task.title}</li>
+
+Right:
+
+    <template pp-for="task in tasks">
+        <li key={task.id}>{task.title}</li>
+    </template>
+
+Read "Lists" in docs/conventions/pulsepoint.md
+  cargo rahti docs Lists --in pulsepoint
+```
+
+The message says what was wrong in this file; the entry is the rule behind
+it. `cargo rahti explain` alone lists every code with a line each, and
+`--json` prints an entry as `code`, `meaning`, `wrong`, `right`, `document`,
+`section` and `docs`. The code is matched without its `RAHTI_` prefix and in
+any case. `cargo rahti check` puts the same command in a problem's `next`,
+and the MCP `explain` tool returns the entry with the section's text.
+
+A type that cannot stand where it was written is reported by the compiler
+with a code too: a value `@{…}` cannot render (`RAHTI_RENDER`,
+`RAHTI_RENDER_JS`, `RAHTI_SPREAD`), an `#[rpc]` parameter or return type
+(`RAHTI_RPC_PARAM`, `RAHTI_RPC_RETURN`), a job's (`RAHTI_JOB_ARGUMENT`,
+`RAHTI_JOB_RETURN`) and a socket's (`RAHTI_SOCKET_ARGUMENT`).
 
 ### A build file held by another program
 
@@ -888,6 +1035,10 @@ cargo rahti restart [--timeout <seconds>]
 cargo rahti stop [--timeout <seconds>]
 cargo rahti status [--json]
 cargo rahti clean [-n|--dry-run] [--older-than <days>] [--all]
+cargo rahti check [--json]
+cargo rahti docs [words...] [--in <document>] [--json]
+cargo rahti explain [<CODE>] [--json]
+cargo rahti generate page <route> [--rpc <name>]
 cargo rahti generate job <name> [--params name:Type,...]
 cargo rahti generate job-store
 cargo rahti generate session-store
@@ -901,6 +1052,33 @@ That is every command. An option a command does not list is an error, and
 and `_`, and does not start with a digit. `generate job` and
 `generate job-store` are covered in `background-jobs.md`, and
 `generate session-store` in `authentication.md`.
+
+`cargo rahti generate page <route>` starts a page from code that already
+passes. It writes `page.rs` under the app directory at that route and
+`src/tests/<route>.rs`, declared in `src/tests/mod.rs`, and what it writes
+compiles, type-checks and passes `cargo rahti check` as it stands:
+
+```text
+cargo rahti generate page /notes --rpc save_note
+```
+
+```text
+wrote src/app/notes/page.rs: the page at /notes
+wrote src/tests/notes.rs: its tests, declared in src/tests/mod.rs
+```
+
+With `--rpc <name>` the page has a form whose handler calls that `#[rpc]`,
+declared in the same file with the struct it answers and one validated
+`text: String` parameter, and the tests cover the page rendering, the rpc
+answering, a blank field refused with 422 and a malformed payload with 400.
+Without it the page is markup alone and the test is that it renders. Rename
+the field, change the struct, and replace the rpc's body; the compiler and
+the script check follow the change. A route is written `/team/members`:
+lowercase letters, digits, `-` and `_`, with `(group)` for a route group and
+one `[name]` for a path parameter, which the page takes as
+`Path(name): Path<String>`. The generator refuses a segment that already has
+a `page.rs` or a `route.rs`, and a test file that already exists, and writes
+nothing then.
 
 Every feature flag adds something, and leaving it out is how you say no. One
 spelling per answer, so there are no opposing flags to reconcile. An
@@ -944,8 +1122,9 @@ the render contract and output safety rules.
   <https://rahti.tsnc.tech/docs/environment>; the variables
   themselves are covered in `authentication.md` and `database.md`.
 - Every project includes a `README.md` with startup and test instructions,
-  an `AGENTS.md` project guide that `CLAUDE.md` points at, and convention
-  documents under `docs/conventions/`, with `database.md`, `websockets.md` and `a2a.md` only where the
+  a short `AGENTS.md` project guide that `CLAUDE.md` points at, and convention
+  documents under `docs/conventions/` — the project's complete `rules.md`
+  among them, and `database.md`, `websockets.md` and `a2a.md` only where the
   feature was chosen. They are ledgered scaffold files, so `upgrade`
   refreshes unedited copies as the framework evolves and leaves edited ones
   alone.

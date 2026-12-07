@@ -37,7 +37,7 @@
 use crate::server_values::Context;
 use crate::shapes::{Scope, Sources};
 use proc_macro2::{TokenStream, TokenTree};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -638,8 +638,33 @@ fn project(
     )]];
     let mut slot = 0;
     let characters: Vec<char> = body.chars().collect();
+    // The types the template already states, written where the script left
+    // them out. See `inferred`.
+    let edits = inferred(
+        &characters,
+        values
+            .markup
+            .get(&(literal.line, literal.column))
+            .filter(|_| contracts.is_some())
+            .map_or(&[][..], Vec::as_slice),
+    );
+    let mut edit = 0;
     let mut at = 0;
     while at < characters.len() {
+        if let Some((start, end, text)) = edits.get(edit)
+            && *start == at
+        {
+            out.push_str(text);
+            written_column += text.chars().count();
+            source_column += end - start;
+            at = *end;
+            edit += 1;
+            shifts.last_mut()?.push((
+                written_column,
+                source_column as isize - written_column as isize,
+            ));
+            continue;
+        }
         let c = characters[at];
         let escaped = characters[at..].starts_with(&['@', '@', '{']);
         if c == '\n' {
@@ -745,6 +770,93 @@ fn project(
         column: literal.column,
         shifts,
     })
+}
+
+/// The names a handler knows its event by.
+const EVENT_NAMES: [&str; 3] = ["event", "e", "$event"];
+
+/// What the written file says in place of the script's own text, so that a
+/// type the template already states is not one the author has to repeat:
+/// `(from, to, text)` in characters of the body, in order, each within one
+/// line.
+///
+/// - A parameter of one of the script's functions that has no type, and
+///   that every handler calling the function fills with its event, takes
+///   that event's type: `<form onsubmit={add(event)}>` makes `add`'s first
+///   parameter a `SubmitEvent` whose `currentTarget` is the form.
+/// - The name a `catch` gives what a `try` around `pp.rpc` threw is typed as
+///   the error `pp.rpc` rejects with.
+///
+/// What the author typed is left as written.
+fn inferred(body: &[char], markup: &[crate::markup::Item]) -> Vec<(usize, usize, String)> {
+    // The script as JavaScript of the same length: each server value an
+    // expression that takes up exactly the characters `@{…}` did.
+    let mut script = String::with_capacity(body.len());
+    let mut at = 0;
+    while at < body.len() {
+        if body[at..].starts_with(&['@', '@', '{']) {
+            script.push_str("__{");
+            at += 3;
+        } else if body[at..].starts_with(&['@', '{']) {
+            let end = closing(body, at);
+            for (index, c) in body[at..end].iter().enumerate() {
+                script.push(match (index, *c) {
+                    (0, _) => '(',
+                    (1, _) => '0',
+                    (index, _) if index + 1 == end - at => ')',
+                    (_, '\n') => '\n',
+                    _ => ' ',
+                });
+            }
+            at = end;
+        } else {
+            script.push(body[at]);
+            at += 1;
+        }
+    }
+    let shape = rahti_js::script_shape(&script);
+    let characters = |bytes: usize| script[..bytes].chars().count();
+
+    // Each function parameter a handler fills with its event, with the
+    // event types it is filled with.
+    let mut filled: BTreeMap<(String, usize), BTreeSet<String>> = BTreeMap::new();
+    for handler in markup.iter().filter_map(|item| item.handler.as_ref()) {
+        for call in rahti_js::event_calls(&handler.code, &EVENT_NAMES) {
+            filled.entry(call).or_default().insert(format!(
+                "Rahti.On<{}, {}>",
+                serde_json::Value::String(handler.element.clone()),
+                serde_json::Value::String(handler.event.clone())
+            ));
+        }
+    }
+
+    let mut edits = Vec::new();
+    for param in &shape.params {
+        if let Some(types) = filled.get(&(param.function.clone(), param.index)) {
+            let types: Vec<&str> = types.iter().map(String::as_str).collect();
+            let at = characters(param.at);
+            edits.push((at, at, format!("/** @type {{{}}} */ ", types.join(" | "))));
+        }
+    }
+    for (index, caught) in shape.caught.iter().enumerate() {
+        let hidden = format!("__rahti_caught_{index}");
+        edits.push((
+            characters(caught.param.start),
+            characters(caught.param.end),
+            hidden.clone(),
+        ));
+        let body = characters(caught.body);
+        edits.push((
+            body,
+            body,
+            format!(
+                " const {} = /** @type {{PulsePoint.RuntimeRpcError}} */ ({hidden});",
+                caught.name
+            ),
+        ));
+    }
+    edits.sort_by_key(|(start, _, _)| *start);
+    edits
 }
 
 #[cfg(test)]

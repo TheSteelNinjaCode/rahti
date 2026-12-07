@@ -210,6 +210,13 @@ impl<'a> IntoIterator for &'a Attrs {
 /// Implemented for [`Attrs`], for pairs in an array, slice, `Vec` or map, and
 /// for an `Option` of any of them — so a spread that is sometimes nothing is
 /// `@{..maybe}` rather than a branch around the whole tag.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` cannot be spread onto an element with `@{{..…}}`",
+    label = "spread an `Attrs`, a `Bindings`, or `(name, value)` pairs",
+    note = "`@{{..expr}}` takes an `Attrs`, a `Bindings`, an array, slice, `Vec` or map of `(name, value)` string pairs, or an `Option` of one",
+    note = "to write one attribute, name it: `title=@{{value}}`",
+    note = "run: cargo rahti explain RAHTI_SPREAD"
+)]
 pub trait Attributes {
     fn write_attributes(&self, list: &mut AttrList);
 }

@@ -251,6 +251,43 @@ impl Project {
         Ok(json!({ "limit": limit, "entries": entries }))
     }
 
+    /// One section of the convention documents: by heading (`topic`), by
+    /// search (`query`), or, with neither, every document's headings.
+    pub fn convention(
+        &self,
+        document: Option<&str>,
+        topic: Option<&str>,
+        query: Option<&str>,
+    ) -> Result<Value, String> {
+        let sections = rahti_build::conventions::read(&self.root)?;
+        Ok(rahti_build::conventions::lookup(
+            &sections,
+            &rahti_build::conventions::Request {
+                document,
+                topic,
+                query,
+            },
+        ))
+    }
+
+    /// What a `RAHTI_…` code means, with the section that teaches it when
+    /// the project has the document; with no code, every code.
+    pub fn explain(&self, code: Option<&str>) -> Value {
+        let Some(code) = code.filter(|code| !code.trim().is_empty()) else {
+            return serde_json::json!({ "codes": rahti_build::explain::codes() });
+        };
+        let mut answer = rahti_build::explain::lookup(code);
+        if let Some(entry) = rahti_build::explain::entry(code)
+            && let Ok(section) = self.convention(Some(entry.document), Some(entry.section), None)
+            && section["found"] == true
+            && section["heading"] == entry.section
+        {
+            answer["sectionText"] = section["text"].clone();
+            answer["line"] = section["line"].clone();
+        }
+        answer
+    }
+
     pub fn convention_resources(&self) -> Result<Vec<(String, String, PathBuf)>, String> {
         let directory = self
             .root
@@ -492,6 +529,91 @@ pub(crate) fn test_project() -> TestProject {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const PULSEPOINT: &str = "# PulsePoint\n\nIntro.\n\n## Bindings\n\n### Forms\n\nA form \
+                              submit sends its fields through `pp.rpc`.\n\n### Lists\n\nA list is a \
+                              `<template pp-for>` with a `key` on the row.\n";
+
+    /// A code from a compile error is answered with the rule, both forms,
+    /// and the section the project's own documents teach it in.
+    #[test]
+    fn a_code_is_explained_with_its_section() {
+        let fixture = test_project();
+        let project = &fixture.project;
+        fs::write(
+            project.root().join("docs/conventions/pulsepoint.md"),
+            PULSEPOINT,
+        )
+        .expect("write convention");
+
+        let answer = project.explain(Some("RAHTI_FOR_OFF_TEMPLATE"));
+        assert_eq!(answer["found"], true, "{answer}");
+        assert_eq!(answer["section"], "Lists");
+        assert!(
+            answer["right"]
+                .as_str()
+                .unwrap()
+                .contains("<template pp-for=\"task in tasks\">"),
+            "{answer}"
+        );
+        assert!(
+            answer["sectionText"]
+                .as_str()
+                .unwrap()
+                .starts_with("### Lists"),
+            "{answer}"
+        );
+
+        let unknown = project.explain(Some("RAHTI_NOPE"));
+        assert_eq!(unknown["found"], false);
+        assert!(unknown["codes"].as_array().unwrap().len() > 40);
+
+        let all = project.explain(None);
+        assert!(
+            all["codes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|code| code == "RAHTI_UNKNOWN_NAME")
+        );
+    }
+
+    /// A question gets one section, with where it is, never the whole file.
+    #[test]
+    fn a_convention_question_gets_one_section() {
+        let fixture = test_project();
+        let project = &fixture.project;
+        fs::write(
+            project.root().join("docs/conventions/pulsepoint.md"),
+            PULSEPOINT,
+        )
+        .expect("write convention");
+
+        let forms = project
+            .convention(Some("pulsepoint"), Some("Forms"), None)
+            .expect("an answer");
+        assert_eq!(forms["found"], true, "{forms}");
+        assert_eq!(forms["heading"], "Forms");
+        assert_eq!(forms["file"], "docs/conventions/pulsepoint.md");
+        let text = forms["text"].as_str().unwrap();
+        assert!(text.starts_with("### Forms"), "{text}");
+        assert!(!text.contains("### Lists"), "one section, not the document");
+
+        let found = project
+            .convention(None, None, Some("key"))
+            .expect("an answer");
+        assert_eq!(found["heading"], "Lists", "{found}");
+
+        let outline = project.convention(None, None, None).expect("an outline");
+        assert!(
+            outline["documents"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|document| document["document"] == "pulsepoint"),
+            "{outline}"
+        );
+    }
 
     #[test]
     fn a_project_exposes_authenticated_callables() {

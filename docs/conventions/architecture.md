@@ -361,6 +361,18 @@ against it from the file the tag is written in.
   templates' scripts and in `public/js/` modules, and exit non-zero on one. `restart` ends by sweeping stale build output.
 - `cargo rahti clean [--dry-run] [--older-than <days>] [--all]` runs that
   sweep on request; `--all` is `cargo clean`.
+- `cargo rahti check [--json]` is one verdict: `cargo check` over every
+  target with warnings as failures, both formatters in check mode,
+  `cargo test`, the script type-check, and the running server's status, as
+  one list of problems, each with a file and line, a code and a next step.
+- `cargo rahti docs [words...] [--in <document>]` prints one section of the
+  project's convention documents, by heading or by search
+  (`rahti-build`'s `conventions.rs`); `cargo rahti explain <CODE>` prints a
+  refusal code's entry (`rahti-js`' `explain.rs`): the rule, a wrong form
+  beside the right one, and the section that teaches it.
+- `cargo rahti generate page <route> [--rpc <name>]` writes a `page.rs`, the
+  `#[rpc]` its form calls, and a test module, all of which compile,
+  type-check and pass as written.
 - `cargo rahti generate job <name> [--params name:Type,...]` adds a `#[job]`
   to `src/jobs.rs`, declares the module, and installs the queue. `cargo rahti generate job-store` adds the
   application-owned SeaORM adapter and the entities and migrations of its
@@ -716,7 +728,21 @@ The current implementation covers:
 - attribute presence from the value — `Option::None` and a `false` on an
   HTML boolean attribute write nothing — and `@{..expr}` attribute spreads;
 - `cargo rahti fmt` for authored `html!` markup, and `cargo rahti generate
-  job`, `generate job-store` and `generate session-store`;
+  page`, `generate job`, `generate job-store` and `generate session-store`;
+- an agent's working loop in the CLI: `cargo rahti check` for one verdict
+  with a next step per problem, `cargo rahti docs` for one section of the
+  convention documents, and `cargo rahti explain` for a refusal's code, with
+  the MCP `convention` and `explain` tools giving the same answers;
+- a code on every refusal: `html!`, `#[component]`, `#[rpc]`, `#[job]` and
+  `#[socket]` report `rahti[RAHTI_…]` and end with the command that explains
+  it, and a type that cannot stand where it was written is reported through
+  `#[diagnostic::on_unimplemented]` with the fix and its code;
+- script types the template already states: the event of a handler's
+  function and the error a `pp.rpc` call throws are typed by the script
+  check, so neither is cast;
+- a short scaffold guide: `AGENTS.md` is the command loop, one page in one
+  file, the ten rules broken most often and a reading index, and the
+  complete rules are the project's `docs/conventions/rules.md`;
 - browser tests through `rahti::browser`, behind the `browser-test` cargo
   feature: the installed Chrome, Chromium or Edge driven headless over the
   DevTools protocol against the application's own router;

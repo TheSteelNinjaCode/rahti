@@ -1,0 +1,689 @@
+//! `cargo rahti check` — one verdict on the project as it stands.
+//!
+//! Five checks, in the order a failure in one makes the next pointless:
+//! formatting, the build (a warning fails it), the tests, the template
+//! scripts' types, and, when a development server is running, whether it
+//! runs this source and what its pages reported. Every problem is one
+//! record: where it is, a code, what is wrong, and the next step to take.
+//! The exit status is zero only when every check that ran passed.
+
+use std::collections::HashSet;
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+use rahti_build::{dev_server, script_check};
+use serde_json::{Value, json};
+
+use crate::dev_server::{cargo_program, project_root};
+
+#[cfg(test)]
+#[path = "tests/check.rs"]
+mod tests;
+
+/// One thing that is wrong, and what to do about it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Problem {
+    /// The check that found it: `fmt`, `build`, `tests`, `scripts`, `server`.
+    pub step: &'static str,
+    /// `error`, or `warning` for a compiler warning. Both fail the check.
+    pub severity: &'static str,
+    /// Relative to the project root; empty when no file is to blame.
+    pub file: String,
+    pub line: u64,
+    pub column: u64,
+    /// `RAHTI_…`, a rustc error code or lint name, `TS…`, or the kind of
+    /// problem (`fmt`, `test`, `stale`, `browser`).
+    pub code: String,
+    pub message: String,
+    /// The command to run or the edit to make.
+    pub next: String,
+}
+
+impl Problem {
+    fn json(&self) -> Value {
+        json!({
+            "step": self.step,
+            "severity": self.severity,
+            "file": self.file,
+            "line": self.line,
+            "column": self.column,
+            "code": self.code,
+            "message": self.message,
+            "next": self.next,
+        })
+    }
+
+    /// `src/app/page.rs:12:9`, or as much of that as is known.
+    fn place(&self) -> String {
+        match (self.file.is_empty(), self.line) {
+            (true, _) => String::new(),
+            (false, 0) => self.file.clone(),
+            (false, line) => format!("{}:{line}:{}", self.file, self.column),
+        }
+    }
+}
+
+/// How one check ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Outcome {
+    Passed,
+    Failed,
+    /// Not run, and why. Not a failure.
+    Skipped(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Step {
+    pub name: &'static str,
+    pub outcome: Outcome,
+    /// What a passing check covered, in a few words.
+    pub detail: String,
+}
+
+/// Everything the command found.
+#[derive(Debug, Default)]
+pub(crate) struct Report {
+    pub steps: Vec<Step>,
+    pub problems: Vec<Problem>,
+}
+
+impl Report {
+    pub(crate) fn ok(&self) -> bool {
+        self.problems.is_empty() && self.steps.iter().all(|s| s.outcome != Outcome::Failed)
+    }
+
+    fn count(&self, step: &str) -> usize {
+        self.problems.iter().filter(|p| p.step == step).count()
+    }
+
+    /// Record a check: failed when it found a problem, passed otherwise.
+    fn finish(&mut self, name: &'static str, detail: String, problems: Vec<Problem>) {
+        let outcome = if problems.is_empty() {
+            Outcome::Passed
+        } else {
+            Outcome::Failed
+        };
+        self.problems.extend(problems);
+        self.steps.push(Step {
+            name,
+            outcome,
+            detail,
+        });
+    }
+
+    fn skip(&mut self, name: &'static str, reason: &str) {
+        self.steps.push(Step {
+            name,
+            outcome: Outcome::Skipped(reason.to_string()),
+            detail: String::new(),
+        });
+    }
+
+    pub(crate) fn json(&self) -> Value {
+        let steps: Vec<Value> = self
+            .steps
+            .iter()
+            .map(|step| {
+                let (status, reason) = match &step.outcome {
+                    Outcome::Passed => ("passed", Value::Null),
+                    Outcome::Failed => ("failed", Value::Null),
+                    Outcome::Skipped(reason) => ("skipped", json!(reason)),
+                };
+                json!({
+                    "name": step.name,
+                    "status": status,
+                    "problems": self.count(step.name),
+                    "detail": step.detail,
+                    "reason": reason,
+                })
+            })
+            .collect();
+        json!({
+            "ok": self.ok(),
+            "problemCount": self.problems.len(),
+            "steps": steps,
+            "problems": self.problems.iter().map(Problem::json).collect::<Vec<_>>(),
+        })
+    }
+
+    /// The summary a person or an agent reads: one line per check, then
+    /// every problem with its next step, then the verdict.
+    pub(crate) fn describe(&self) -> String {
+        let mut out = String::new();
+        for step in &self.steps {
+            let state = match &step.outcome {
+                Outcome::Passed if step.detail.is_empty() => "ok".to_string(),
+                Outcome::Passed => format!("ok ({})", step.detail),
+                Outcome::Failed => match self.count(step.name) {
+                    1 => "1 problem".to_string(),
+                    n => format!("{n} problems"),
+                },
+                Outcome::Skipped(reason) => format!("skipped: {reason}"),
+            };
+            out.push_str(&format!("{:<8} {state}\n", step.name));
+        }
+        for problem in &self.problems {
+            out.push('\n');
+            let place = problem.place();
+            let message = problem.message.replace('\n', "\n    ");
+            out.push_str(&format!(
+                "{place}{}{}[{}] {message}\n    next: {}\n",
+                if place.is_empty() { "" } else { " " },
+                problem.severity,
+                problem.code,
+                problem.next
+            ));
+        }
+        out.push('\n');
+        if self.ok() {
+            out.push_str("OK: every check passed.\n");
+        } else {
+            out.push_str(&format!(
+                "FAILED: {} problem(s). Fix them and run `cargo rahti check` again.\n",
+                self.problems.len()
+            ));
+        }
+        out
+    }
+}
+
+pub fn run(args: &[&str]) -> Result<(), String> {
+    let json_output = match args {
+        [] => false,
+        ["--json"] => true,
+        ["--help" | "-h"] => {
+            println!(
+                "cargo rahti check [--json]\nRuns the formatters' check, cargo check (a warning \
+                 fails), cargo test, the script type-check, and the development server's status \
+                 when one is running. Exits non-zero when anything failed."
+            );
+            return Ok(());
+        }
+        [other, ..] => return Err(format!("unknown option `{other}`")),
+    };
+    let root = project_root()?;
+    let mut report = Report::default();
+
+    // The build runs first and is reported second: its build script writes
+    // the module lists rustfmt resolves, so a project that has never been
+    // built has nothing for `cargo fmt` to read until it has.
+    progress("cargo check");
+    let build = build_problems(&root)?;
+    let built = !build.iter().any(|problem| problem.severity == "error");
+
+    progress("formatting");
+    let fmt = fmt_problems(&root);
+    report.finish("fmt", String::new(), fmt);
+    report.finish("build", "no errors, no warnings".to_string(), build);
+
+    if built {
+        progress("cargo test");
+        let (passed, problems) = test_problems(&root)?;
+        report.finish("tests", format!("{passed} passed"), problems);
+    } else {
+        report.skip("tests", "the build has errors");
+    }
+
+    progress("script types");
+    let scripts = if script_check::needs_run(&root) {
+        script_check::run(&root)
+    } else {
+        script_check::report(&root)
+    };
+    match scripts["status"].as_str() {
+        Some("skipped") => report.skip(
+            "scripts",
+            scripts["reason"].as_str().unwrap_or("nothing to check"),
+        ),
+        _ => report.finish(
+            "scripts",
+            format!("{} template script(s)", scripts["templateScripts"]),
+            script_problems(&scripts),
+        ),
+    }
+
+    let status = dev_server::status(&root);
+    if status["running"] == true {
+        report.finish(
+            "server",
+            format!("running at {}", status["url"].as_str().unwrap_or("?")),
+            server_problems(&status),
+        );
+    } else {
+        report.skip("server", "no development server is running");
+    }
+
+    if json_output {
+        println!("{}", report.json());
+    } else {
+        print!("{}", report.describe());
+    }
+    if report.ok() {
+        Ok(())
+    } else {
+        std::process::exit(1)
+    }
+}
+
+/// Said on stderr, so `--json` leaves one document on stdout.
+fn progress(what: &str) {
+    eprintln!("[rahti] check: {what}");
+}
+
+/// A path as the project names it: relative to its root, forward slashes.
+pub(crate) fn relative(root: &Path, file: &str) -> String {
+    let file = file.strip_prefix(r"\\?\").unwrap_or(file);
+    let root = root.display().to_string();
+    let root = root.strip_prefix(r"\\?\").unwrap_or(&root);
+    let file = file.replace('\\', "/");
+    let root = root.replace('\\', "/");
+    let lower = file.to_ascii_lowercase();
+    match lower.strip_prefix(&root.to_ascii_lowercase()) {
+        Some(rest) if rest.starts_with('/') => file[root.len() + 1..].to_string(),
+        _ => file,
+    }
+}
+
+const FMT_NEXT: &str = "cargo rahti fmt && cargo fmt";
+
+fn fmt_problems(root: &Path) -> Vec<Problem> {
+    let problem = |file: String, message: String, next: &str| Problem {
+        step: "fmt",
+        severity: "error",
+        file,
+        line: 0,
+        column: 0,
+        code: "fmt".to_string(),
+        message,
+        next: next.to_string(),
+    };
+    let mut problems = Vec::new();
+    match crate::fmt::unformatted() {
+        Ok(files) => problems.extend(files.into_iter().map(|file| {
+            problem(
+                file.replace('\\', "/"),
+                "the `html!` markup is not formatted".to_string(),
+                FMT_NEXT,
+            )
+        })),
+        // A template the formatter cannot read is a template `html!` refuses;
+        // the build reports it with its place.
+        Err(error) => problems.push(problem(
+            String::new(),
+            format!("the `html!` formatter could not read a template: {error}"),
+            "fix the template the build reports, then run `cargo rahti fmt`",
+        )),
+    }
+    let output = Command::new(cargo_program())
+        .args(["fmt", "--", "--check", "--files-with-diff"])
+        .current_dir(root)
+        .output();
+    match output {
+        Ok(output) if output.status.success() => {}
+        Ok(output) => {
+            let files = rustfmt_files(&String::from_utf8_lossy(&output.stdout), root);
+            if files.is_empty() {
+                let said = String::from_utf8_lossy(&output.stderr);
+                problems.push(problem(
+                    String::new(),
+                    format!("`cargo fmt --check` failed: {}", last_lines(&said, 6)),
+                    "install rustfmt with `rustup component add rustfmt`, or fix the syntax \
+                     error the build reports",
+                ));
+            }
+            for file in files {
+                if !problems.iter().any(|p| p.file == file) {
+                    problems.push(problem(
+                        file,
+                        "the Rust code is not formatted".to_string(),
+                        FMT_NEXT,
+                    ));
+                }
+            }
+        }
+        Err(error) => problems.push(problem(
+            String::new(),
+            format!("cannot run `cargo fmt`: {error}"),
+            "install rustfmt with `rustup component add rustfmt`",
+        )),
+    }
+    problems
+}
+
+/// The files `rustfmt --check --files-with-diff` names, one a line.
+pub(crate) fn rustfmt_files(stdout: &str, root: &Path) -> Vec<String> {
+    stdout
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.ends_with(".rs"))
+        .map(|line| relative(root, line))
+        .collect()
+}
+
+fn last_lines(text: &str, count: usize) -> String {
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    lines[lines.len().saturating_sub(count)..].join("\n")
+}
+
+fn build_problems(root: &Path) -> Result<Vec<Problem>, String> {
+    let output = Command::new(cargo_program())
+        .args(["check", "--all-targets", "--message-format=json"])
+        .current_dir(root)
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|error| format!("cannot run `cargo check`: {error}"))?;
+    let mut seen = HashSet::new();
+    let mut problems: Vec<Problem> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| compiler_problem(line, root))
+        .filter(|problem| seen.insert(format!("{problem:?}")))
+        .collect();
+    if !output.status.success() && !problems.iter().any(|p| p.severity == "error") {
+        // Cargo itself refused: a manifest, a lock file, a build script.
+        problems.push(Problem {
+            step: "build",
+            severity: "error",
+            file: String::new(),
+            line: 0,
+            column: 0,
+            code: "cargo".to_string(),
+            message: last_lines(&String::from_utf8_lossy(&output.stderr), 12),
+            next: "fix what cargo reports above, then run `cargo rahti check` again".to_string(),
+        });
+    }
+    Ok(problems)
+}
+
+/// The problem in one line of `cargo check --message-format=json`, if that
+/// line is an error or a warning about the source.
+pub(crate) fn compiler_problem(line: &str, root: &Path) -> Option<Problem> {
+    if !line.contains("\"compiler-message\"") {
+        return None;
+    }
+    let message: Value = serde_json::from_str(line).ok()?;
+    if message["reason"] != "compiler-message" {
+        return None;
+    }
+    let diagnostic = &message["message"];
+    let severity = match diagnostic["level"].as_str()? {
+        "error" => "error",
+        "warning" => "warning",
+        _ => return None,
+    };
+    let text = diagnostic["message"].as_str()?;
+    // rustc's closing summaries say nothing a problem above did not.
+    if text.starts_with("aborting due to")
+        || text.ends_with("warning emitted")
+        || text.ends_with("warnings emitted")
+    {
+        return None;
+    }
+    let spans = diagnostic["spans"].as_array();
+    let span = spans.and_then(|spans| {
+        spans
+            .iter()
+            .find(|span| span["is_primary"] == true)
+            .or(spans.first())
+    });
+    let (file, line_number, column) = match span {
+        Some(span) => (
+            relative(root, span["file_name"].as_str().unwrap_or("")),
+            span["line_start"].as_u64().unwrap_or(0),
+            span["column_start"].as_u64().unwrap_or(0),
+        ),
+        None => (String::new(), 0, 0),
+    };
+
+    let children: Vec<&str> = diagnostic["children"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|child| child["message"].as_str())
+        .collect();
+    let rustc_code = diagnostic["code"]["code"].as_str().unwrap_or("");
+    let explain = std::iter::once(text)
+        .chain(children.iter().copied())
+        .find_map(explain_code);
+    // The first thing rustc itself suggests, when it suggests anything.
+    let help = diagnostic["children"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|child| child["level"] == "help")
+        .and_then(|child| child["message"].as_str());
+
+    let (code, next) = match (explain, rustc_code) {
+        (Some(code), _) => (code.to_string(), format!("cargo rahti explain {code}")),
+        (None, "dead_code") => (
+            "dead_code".to_string(),
+            "delete the unused item, or use it; see \"Dead Code\" in \
+             docs/conventions/configuration-and-tooling.md"
+                .to_string(),
+        ),
+        (None, code) if code.starts_with('E') => (
+            code.to_string(),
+            match help {
+                Some(help) => format!("{help} (rustc --explain {code})"),
+                None => format!("rustc --explain {code}"),
+            },
+        ),
+        (None, code) => (
+            if code.is_empty() { severity } else { code }.to_string(),
+            match help {
+                Some(help) => help.to_string(),
+                None if severity == "warning" => {
+                    "fix the warning: a warning fails the check".to_string()
+                }
+                None => "fix the error at that place".to_string(),
+            },
+        ),
+    };
+    Some(Problem {
+        step: "build",
+        severity,
+        file,
+        line: line_number,
+        column,
+        code,
+        message: text.to_string(),
+        next,
+    })
+}
+
+/// The `RAHTI_…` code a message carries: `rahti[CODE]: …` at its start, or
+/// `cargo rahti explain CODE` anywhere in it.
+pub(crate) fn explain_code(text: &str) -> Option<&str> {
+    rahti_build::explain::code_of(text)
+}
+
+fn test_problems(root: &Path) -> Result<(u64, Vec<Problem>), String> {
+    let output = Command::new(cargo_program())
+        .args(["test", "--no-fail-fast", "--color", "never"])
+        .current_dir(root)
+        .output()
+        .map_err(|error| format!("cannot run `cargo test`: {error}"))?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let (passed, mut problems) = test_failures(&stdout, root);
+    if !output.status.success() && problems.is_empty() {
+        problems.push(Problem {
+            step: "tests",
+            severity: "error",
+            file: String::new(),
+            line: 0,
+            column: 0,
+            code: "test".to_string(),
+            message: last_lines(&String::from_utf8_lossy(&output.stderr), 12),
+            next: "run `cargo test` and read its output".to_string(),
+        });
+    }
+    Ok((passed, problems))
+}
+
+/// How many tests passed, and one problem per test that failed, placed at
+/// its panic.
+pub(crate) fn test_failures(stdout: &str, root: &Path) -> (u64, Vec<Problem>) {
+    let mut passed = 0;
+    let mut failed: Vec<&str> = Vec::new();
+    for line in stdout.lines() {
+        if let Some(rest) = line.strip_prefix("test result: ") {
+            // `ok. 5 passed; 0 failed; …`
+            passed += rest
+                .split(['.', ';'])
+                .find_map(|part| part.trim().strip_suffix(" passed"))
+                .and_then(|count| count.parse::<u64>().ok())
+                .unwrap_or(0);
+        } else if let Some(name) = line
+            .strip_prefix("test ")
+            .and_then(|rest| rest.strip_suffix(" ... FAILED"))
+        {
+            failed.push(name);
+        }
+    }
+    let problems = failed
+        .into_iter()
+        .map(|name| {
+            // `---- name stdout ----`, then the panic and its message.
+            let header = format!("---- {name} stdout ----");
+            let block: Vec<&str> = stdout
+                .split(&header)
+                .nth(1)
+                .unwrap_or("")
+                .lines()
+                .take_while(|line| !line.starts_with("---- "))
+                .collect();
+            let at = block.iter().position(|line| line.contains("panicked at "));
+            let (file, line, column) = at
+                .and_then(|at| panic_place(block[at]))
+                .map(|(file, line, column)| (relative(root, file), line, column))
+                .unwrap_or_default();
+            let said: Vec<&str> = at
+                .map(|at| {
+                    block[at + 1..]
+                        .iter()
+                        .copied()
+                        .take_while(|line| {
+                            !line.trim().is_empty() && !line.starts_with("note: run with")
+                        })
+                        .take(8)
+                        .collect()
+                })
+                .unwrap_or_default();
+            Problem {
+                step: "tests",
+                severity: "error",
+                file,
+                line,
+                column,
+                code: "test".to_string(),
+                message: if said.is_empty() {
+                    format!("`{name}` failed")
+                } else {
+                    format!("`{name}` failed: {}", said.join("\n"))
+                },
+                next: format!("cargo test {name}"),
+            }
+        })
+        .collect();
+    (passed, problems)
+}
+
+/// `thread 'x' panicked at src\tests\rpc.rs:12:5:` → the file, line, column.
+fn panic_place(line: &str) -> Option<(&str, u64, u64)> {
+    let place = line.split("panicked at ").nth(1)?.trim_end_matches(':');
+    let mut parts = place.rsplitn(3, ':');
+    let column = parts.next()?.parse().ok()?;
+    let line = parts.next()?.parse().ok()?;
+    Some((parts.next()?, line, column))
+}
+
+/// One problem per type error the script check recorded.
+pub(crate) fn script_problems(scripts: &Value) -> Vec<Problem> {
+    if scripts["status"] != "failed" {
+        return Vec::new();
+    }
+    scripts["errors"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|error| {
+            let code = error["code"].as_str().unwrap_or("");
+            Problem {
+                step: "scripts",
+                severity: "error",
+                file: error["file"].as_str().unwrap_or("").replace('\\', "/"),
+                line: error["line"].as_u64().unwrap_or(0),
+                column: error["column"].as_u64().unwrap_or(0),
+                code: if code.is_empty() { "script" } else { code }.to_string(),
+                message: error["message"].as_str().unwrap_or("").to_string(),
+                next: if error["line"].as_u64().unwrap_or(0) == 0 {
+                    "do what the message says, then run `cargo rahti check` again".to_string()
+                } else {
+                    "fix the script at that place; see \"Typed Scripts\" in \
+                     docs/conventions/pulsepoint.md"
+                        .to_string()
+                },
+            }
+        })
+        .collect()
+}
+
+/// What a running development server has to say: old source, and the errors
+/// its pages reported under this boot.
+pub(crate) fn server_problems(status: &Value) -> Vec<Problem> {
+    let problem = |file: String, code: &str, message: String, next: &str| Problem {
+        step: "server",
+        severity: "error",
+        file,
+        line: 0,
+        column: 0,
+        code: code.to_string(),
+        message,
+        next: next.to_string(),
+    };
+    let mut problems = Vec::new();
+    let changed: Vec<&str> = status["changedFiles"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    if status["stale"] == true {
+        problems.push(problem(
+            changed.first().copied().unwrap_or("").replace('\\', "/"),
+            "stale",
+            format!(
+                "the running server was built before {} file(s) changed: {}",
+                changed.len(),
+                changed.join(", ")
+            ),
+            "cargo rahti restart, then load each affected route",
+        ));
+    }
+    for entry in status["browser"]["problems"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|entry| entry["level"] == "error")
+    {
+        problems.push(problem(
+            String::new(),
+            "browser",
+            format!(
+                "{} reported: {}",
+                entry["route"].as_str().unwrap_or("a page"),
+                entry["message"].as_str().unwrap_or("")
+            ),
+            "read .rahti/dev.log, fix the cause, run `cargo rahti restart`, and load the \
+             route again",
+        ));
+    }
+    if let Some(error) = status["jobs"]["storeError"].as_str() {
+        problems.push(problem(
+            String::new(),
+            "jobs",
+            format!("the job store failed: {error}"),
+            "apply the job migrations; see docs/conventions/background-jobs.md",
+        ));
+    }
+    problems
+}

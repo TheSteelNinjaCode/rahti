@@ -5,6 +5,10 @@
 The configured `app.dir` is `src/app`. Directory segments become URL segments.
 Only known convention filenames participate.
 
+`cargo rahti generate page /notes [--rpc save_note]` writes a `page.rs` at a
+route with a test of it, and with `--rpc` an `#[rpc]` the page's form calls;
+see `configuration-and-tooling.md`.
+
 | File | Required export | Behavior |
 | --- | --- | --- |
 | `page.rs` | `pub async fn page(...)` | Server-rendered page |

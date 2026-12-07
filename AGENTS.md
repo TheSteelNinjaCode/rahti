@@ -369,7 +369,13 @@ preserve them, and documentation or scaffold changes must teach them.
     value) (`crates/rahti-js/src/authoring.rs`,
     `crates/rahti-js/src/template.rs`); a refusal names the form to
     write, and a new one lands with tests for the refusal and for the
-    ordinary code it must not catch.
+    ordinary code it must not catch. Every refusal is written
+    `rahti[RAHTI_…]: …` and leaves with `run: cargo rahti explain <CODE>`;
+    a new code lands with its entry in `crates/rahti-js/src/explain.rs` —
+    the rule, a wrong form beside the right one, and a section heading that
+    exists — which a test requires. The script check types a handler's
+    `event` and the error a `try` around `pp.rpc` catches, so neither is
+    cast or given a `@param`.
 
 44. `html!` checks literal `pp.rpc` calls against the `#[rpc]` declaration
     in the same module. Inspect `rpcContracts` in `.rahti/manifest.json`
@@ -436,14 +442,17 @@ preserve them, and documentation or scaffold changes must teach them.
   and shutdown.
 - `crates/rahti-macros/` - `html!`, `#[component]`, `#[rpc]`, `#[job]`, `#[socket]`, and `shapes!`.
 - `crates/rahti-js/` - the template grammar (`template.rs`, with the
-  refusals it words in `authoring.rs`) and the compile-time JavaScript
+  refusals it words in `authoring.rs` and the entry for each refusal's code
+  in `explain.rs`) and the compile-time JavaScript
   compiler, shared by `html!` and by the build's script check; the browser
   compiles nothing.
 - `crates/rahti-build/` - configuration, filesystem scan, router/component
-  generation, manifest, CSS, the template-script type-check, and the sweep
-  of stale cargo build output.
+  generation, manifest, CSS, the template-script type-check, the sweep
+  of stale cargo build output, and the lookup of one convention section
+  (`conventions.rs`) or one refusal code (`explain.rs`).
 - `crates/cargo-rahti/` - `cargo rahti new`, `upgrade`, `restart`, `status`,
-  `clean` and the rest of the CLI, plus
+  `check`, `docs`, `explain`, `generate page`, `clean` and the rest of the
+  CLI, plus
   the scaffold assets under `assets/` (documents, templates, the PulsePoint
   bundle). `cargo rahti native` is forwarded from here to a separately
   installed `cargo-rahti-native`; the forwarding is a `Command` spawn and adds

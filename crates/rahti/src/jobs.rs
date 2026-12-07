@@ -802,6 +802,12 @@ pub(crate) fn store_readiness() -> Option<impl Future<Output = Result<(), String
 
 /// What a `#[job]` function may return. Anything that is not success is a
 /// retry, unless it is a [`JobError::discard`].
+#[diagnostic::on_unimplemented(
+    message = "a `#[job]` cannot return `{Self}`",
+    label = "return `()`, `rahti::Result<()>` or `Result<(), JobError>`",
+    note = "a job has nobody to hand a value to: store what it produced, and return `Ok(())`",
+    note = "run: cargo rahti explain RAHTI_JOB_RETURN"
+)]
 pub trait IntoJobResult {
     fn into_job_result(self) -> Result<(), JobError>;
 }
@@ -836,10 +842,22 @@ pub fn arguments(payload: Value, job: &str) -> Result<Map<String, Value>, JobErr
     }
 }
 
+/// A type a `#[job]` parameter can have: anything Serde writes into the
+/// stored payload and reads back from it.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` cannot be a `#[job]` argument",
+    label = "add `#[derive(serde::Serialize, serde::Deserialize)]` to `{Self}`",
+    note = "a job's arguments are stored as JSON and read back when it runs, so each type is owned and implements `serde::Serialize` and `serde::Deserialize`",
+    note = "pass an id and load the record in the job: a payload is not encrypted and outlives the request",
+    note = "run: cargo rahti explain RAHTI_JOB_ARGUMENT"
+)]
+pub trait JobArgument: DeserializeOwned + serde::Serialize {}
+impl<T: DeserializeOwned + serde::Serialize> JobArgument for T {}
+
 /// One parameter of a `#[job]`, read by its own name. An absent key reads as
 /// `null`, so an added `Option` parameter accepts jobs stored before it.
 #[doc(hidden)]
-pub fn argument<T: DeserializeOwned>(
+pub fn argument<T: JobArgument>(
     arguments: &Map<String, Value>,
     job: &str,
     name: &str,

@@ -27,6 +27,34 @@ pub fn run(args: &[&str]) -> Result<(), String> {
             path => paths.push(PathBuf::from(path)),
         }
     }
+    let changes = changes(paths, check)?;
+    for (path, source) in &changes {
+        if check {
+            println!("Would format {}", shown(path));
+        } else {
+            fs::write(path, source).map_err(|e| format!("{}: {e}", shown(path)))?;
+            println!("Formatted {}", shown(path));
+        }
+    }
+    if check && !changes.is_empty() {
+        Err("html! formatting differs; run cargo rahti fmt".into())
+    } else {
+        Ok(())
+    }
+}
+
+/// The files whose `html!` markup is not formatted, as they would be typed.
+/// What `cargo rahti check` reports; nothing is written.
+pub(crate) fn unformatted() -> Result<Vec<String>, String> {
+    Ok(changes(Vec::new(), true)?
+        .iter()
+        .map(|(path, _)| shown(path))
+        .collect())
+}
+
+/// Each file under `paths` (the project's sources when empty) whose markup
+/// would change, with its formatted text.
+fn changes(mut paths: Vec<PathBuf>, check: bool) -> Result<Vec<(PathBuf, String)>, String> {
     if paths.is_empty() {
         paths.push(PathBuf::from("src"));
         if let Ok(config) = fs::read_to_string("rahti.config.json") {
@@ -60,19 +88,7 @@ pub fn run(args: &[&str]) -> Result<(), String> {
             changes.push((path, formatted));
         }
     }
-    for (path, source) in &changes {
-        if check {
-            println!("Would format {}", shown(path));
-        } else {
-            fs::write(path, source).map_err(|e| format!("{}: {e}", shown(path)))?;
-            println!("Formatted {}", shown(path));
-        }
-    }
-    if check && !changes.is_empty() {
-        Err("html! formatting differs; run cargo rahti fmt".into())
-    } else {
-        Ok(())
-    }
+    Ok(changes)
 }
 
 fn generated(path: &Path) -> bool {
@@ -136,7 +152,7 @@ fn punct(token: Option<&TokenTree>, c: char) -> bool {
     matches!(token, Some(TokenTree::Punct(p)) if p.as_char() == c)
 }
 
-pub(super) fn format_source(source: &str) -> Result<String, String> {
+pub(crate) fn format_source(source: &str) -> Result<String, String> {
     let stream: TokenStream = source
         .parse()
         .map_err(|e| format!("cannot lex Rust: {e}"))?;

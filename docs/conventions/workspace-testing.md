@@ -16,6 +16,11 @@ counterpart is `testing.md`, which teaches a scaffolded application's suite.
   API.
 - `crates/rahti/tests/sessions.rs` - revocable sessions through the real
   guard, a test binary of its own because the auth policy is process-wide.
+- `crates/rahti/tests/diagnostics.rs` - the wording of the compile errors a
+  value of the wrong type gets in `html!`, a `<script>`, a spread, and an
+  `#[rpc]`, `#[job]` or `#[socket]` signature. It compiles a crate of
+  mistakes under `target/ui-diagnostics/` with `cargo check --offline` and
+  reads what rustc printed; a new trait diagnostic adds its case there.
 
 The workspace has no JavaScript test suite; the browser runtime is a prebuilt
 asset, tested in its own repository. Rahti's browser-test driver,
@@ -94,6 +99,30 @@ cargo test -p rahti
 
 Test success, malformed payloads, missing values, wrong types, limits,
 serialization failures where possible, and boundary isolation.
+
+### Refusal, code, or agent tooling change
+
+Run:
+
+```text
+cargo test -p rahti-js
+cargo test -p rahti-build
+cargo test -p cargo-rahti
+cargo test -p rahti --test diagnostics
+```
+
+A refusal carries a code and ends with `run: cargo rahti explain <CODE>`.
+`rahti-js`' `tests/explain.rs` scans the sources of `rahti-js`,
+`rahti-macros` and `rahti` and fails on a code with no entry, an entry
+nothing emits, and a refusal in `authoring.rs` with no code of its own;
+`rahti-build`'s `tests/explain.rs` holds each entry to a section heading
+that exists in `docs/conventions/`. `rahti-js`' `tests/infer.rs` and
+`rahti-build`'s `tests/template_scripts.rs` cover the event and rpc-error
+types the script check writes. `cargo-rahti`'s tests cover `check`, the
+`generate page` output being formatted and cast-free, and the scaffold
+guide: its length, the commands it names, and that it and `rules.md` name
+only documents the project has. A change to what a generator or the guide's
+page writes is proved in a fresh scaffold with `cargo rahti check`.
 
 ### Database change
 

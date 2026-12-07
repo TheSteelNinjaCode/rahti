@@ -32,6 +32,7 @@ cargo test
   ├── support.rs
   ├── pages.rs
   ├── rpc.rs
+  ├── browser.rs   # the page in a real browser, after PulsePoint has run
   └── database.rs  # only when the project has a database
   ```
 
@@ -279,32 +280,69 @@ it — state, bindings, effects, the DOM a library builds, what a click or a key
 press changes — happens in a browser. `rahti::browser`, behind the
 `browser-test` feature, drives one: it launches the installed Chrome,
 Chromium or Edge headless, speaks the DevTools protocol to it, and needs no
-WebDriver, Node, or browser download. Turn it on for tests only:
+WebDriver, Node, or browser download. The feature is on for tests only:
 
 ```toml
 [dev-dependencies]
 rahti = { version = "…", features = ["browser-test"] }
 ```
 
-This example drives a page at `/` whose button increments the number in its
-first `<p>`; point the selectors at the page under test.
+`src/tests/support.rs` opens a page in it. `open` serves the application on
+a loopback port of its own, launches the browser, and loads the URL:
 
 ```rust
-use rahti::browser::{Browser, serve};
+pub(super) async fn open(url: &str) -> Option<rahti::browser::Browser> {
+    setup().await;
+    let addr = rahti::browser::serve(crate::routes::router()).await;
+    let mut browser = rahti::browser::Browser::launch()
+        .await
+        .expect("the browser starts")?;
+    browser
+        .goto(&format!("http://{addr}{url}"))
+        .await
+        .expect("the page loads");
+    Some(browser)
+}
+```
+
+Browser tests live in `src/tests/browser.rs`. This one drives a page at `/`
+whose button calls an rpc and shows the answer in `<p id="greeting">`; point
+the selectors at the page under test.
+
+```rust
+use super::*;
 
 #[tokio::test(flavor = "multi_thread")]
-async fn the_counter_counts() {
-    setup().await;
-    let addr = serve(crate::routes::router()).await;
-    let Some(mut browser) = Browser::launch().await.unwrap() else {
+async fn the_button_shows_the_greeting() {
+    let Some(mut browser) = open("/").await else {
         return; // no browser installed: skipped, with a note on stderr
     };
-    browser.goto(&format!("http://{addr}/")).await.unwrap();
+
+    assert_eq!(browser.text("#greeting").await.unwrap(), "");
     browser.click("button").await.unwrap();
-    browser.wait_for("document.querySelector('p').textContent === '1'").await.unwrap();
+    browser
+        .wait_for_text("#greeting", "Hello from Rust.")
+        .await
+        .unwrap();
     assert!(browser.errors().is_empty(), "{:?}", browser.errors());
 }
 ```
+
+A form is filled and submitted the same way, and an attribute a binding
+writes is read back:
+
+```rust
+browser.fill("input[name=title]", "Write the report").await.unwrap();
+browser.click("button[type=submit]").await.unwrap();
+browser.wait_for_text("li:last-child .title", "Write the report").await.unwrap();
+assert_eq!(
+    browser.attribute("li:last-child", "data-status").await.unwrap(),
+    Some("open".to_string())
+);
+```
+
+A browser test takes `#[tokio::test(flavor = "multi_thread")]`: the
+application is served beside the browser that loads it.
 
 - `goto`, `click`, `double_click`, `click_at`, `move_mouse`, `press`,
   `key_down`/`key_up` (hold a key), and `type_text` produce trusted input,
@@ -313,6 +351,14 @@ async fn the_counter_counts() {
   for a stable, unobstructed centre across animation frames before sending
   input. This lets SPA scroll restoration finish without invalidating the
   click position. `click_at` uses the exact coordinates supplied by the test.
+- `fill(selector, text)` clicks a field and replaces what it holds, typed as
+  an input method would, so the field's `oninput` handler runs.
+- `text(selector)` is the trimmed text an element shows now, and
+  `attribute(selector, name)` is one of its attributes, `None` when it does
+  not carry it. Both are an `Err` naming the selector when nothing matches.
+- `wait_for_text(selector, text)` waits until the element shows exactly that
+  text, and when it gives up says what the element showed instead. Wait for
+  what an rpc or an effect changes; never read it straight after the click.
 - `eval::<T>(js)` reads a value back; `wait_for(js)` polls a condition for up
   to 30 seconds and, when it gives up, names the condition and any page
   errors. `wait_for_within(js, timeout)` takes its own limit.
@@ -330,6 +376,11 @@ browser for what only a browser can show; keep rules and data in the router
 tests, which are faster and exact.
 
 ## What a Feature's Tests Cover
+
+`cargo rahti generate page <route> [--rpc <name>]` writes a page with its
+first tests, in a module of their own under `src/tests/`: the page renders,
+and the rpc answers and refuses what it cannot use. Extend that module as
+the page grows.
 
 Adding a feature means adding its tests in the same change:
 

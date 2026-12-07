@@ -31,6 +31,28 @@ struct DiagnosticsRequest {
     limit: Option<usize>,
 }
 
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct ConventionRequest {
+    #[schemars(
+        description = "A section heading, or words from one: \"Forms\", \"Typed Scripts\", \"State Reads\""
+    )]
+    topic: Option<String>,
+    #[schemars(description = "Words to find anywhere in a section: \"upload size limit\"")]
+    query: Option<String>,
+    #[schemars(
+        description = "Search only this document: \"pulsepoint\", \"rpc-and-uploads\", \"routing\""
+    )]
+    document: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct ExplainRequest {
+    #[schemars(
+        description = "The code a refusal names, as in `rahti[RAHTI_STATE_FIELD]`: \"RAHTI_STATE_FIELD\". Omit it to list every code."
+    )]
+    code: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct RahtiMcp {
     project: Project,
@@ -118,6 +140,30 @@ impl RahtiMcp {
     #[tool(description = "Validate generated manifest references without changing the project")]
     fn validate_project(&self) -> Result<Json<Value>, ErrorData> {
         Self::tool_result(self.project.validate())
+    }
+
+    #[tool(
+        description = "Read one section of the Rahti convention documents instead of a whole file. Give `topic` (a heading) or `query` (words to find), optionally `document`; with no arguments, returns every document's headings. The answer is the section's text, its file and line, its subsections, and other matching headings."
+    )]
+    fn convention(
+        &self,
+        Parameters(request): Parameters<ConventionRequest>,
+    ) -> Result<Json<Value>, ErrorData> {
+        Self::tool_result(self.project.convention(
+            request.document.as_deref(),
+            request.topic.as_deref(),
+            request.query.as_deref(),
+        ))
+    }
+
+    #[tool(
+        description = "Explain a RAHTI_ code from a compile error: what the rule is, a wrong form beside the right one, and the convention section that teaches it. With no code, lists every code."
+    )]
+    fn explain(
+        &self,
+        Parameters(request): Parameters<ExplainRequest>,
+    ) -> Result<Json<Value>, ErrorData> {
+        Self::tool_result(Ok(self.project.explain(request.code.as_deref())))
     }
 
     #[tool(description = "Read the newest bounded entries from .rahti/dev.log")]
@@ -223,7 +269,13 @@ mod tests {
         let tools = client.list_all_tools().await.unwrap();
         assert!(tools.iter().any(|tool| tool.name == "list_rpcs"));
         assert!(tools.iter().any(|tool| tool.name == "recent_diagnostics"));
-        for tool in ["list_jobs", "server_status", "browser_status"] {
+        for tool in [
+            "list_jobs",
+            "server_status",
+            "browser_status",
+            "convention",
+            "explain",
+        ] {
             assert!(tools.iter().any(|t| t.name == tool), "{tool}");
         }
 

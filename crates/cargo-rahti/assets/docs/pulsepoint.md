@@ -410,7 +410,13 @@ html! {
 ```text
 error: rahti[RAHTI_UNKNOWN_NAME]: this binding reads `domians`, a name nothing gives it.
        Did you mean `domains`?
+       …
+       run: cargo rahti explain RAHTI_UNKNOWN_NAME
 ```
+
+Every refusal names its code this way and ends with that command, which
+prints the rule, a wrong form beside the right one, and the section of these
+documents that teaches it.
 
 What each kind of code can read:
 
@@ -667,7 +673,6 @@ pub fn SubmitForm() -> Html {
         <form onsubmit={handleSubmit(event)}>
             "…"
             <script>r##"
-                /** @param {Rahti.On<"form", "submit">} e */
                 function handleSubmit(e) { e.preventDefault(); }
             "##</script>
         </form>
@@ -730,7 +735,6 @@ html! {
             const [saving, setSaving] = pp.state(false);
             const [errors, setErrors] = pp.state({});
 
-            /** @param {Rahti.On<"form", "submit">} event */
             async function save(event) {
                 event.preventDefault();
                 if (saving) return;
@@ -740,7 +744,7 @@ html! {
                     await pp.rpc('save_profile', data);
                     setErrors({});
                 } catch (failure) {
-                    setErrors(failure.errors ?? {}); // 422 field messages from Validator
+                    setErrors(failure.errors); // 422 field messages from Validator
                 } finally {
                     setSaving(false);
                 }
@@ -886,6 +890,136 @@ though the page never defines it.
   callback of the latest render, so the child never holds a stale closure.
 - A `pp-ref={…}` in children handed to a component binds the writing
   block's ref, in a row as anywhere else.
+
+### Updating a List from an RPC
+
+A list a page shows and an rpc changes is updated one of two ways. Use the
+first unless the second's condition holds; never mix them for one list.
+
+**1. Upsert the row the rpc returns.** The rpc returns the row as the
+server saved it, id included. The script puts it in the list by id: a row
+with that id is replaced, and a new one is added. The list is keyed by the
+same id.
+
+```rust
+#[derive(serde::Serialize)]
+pub struct Task {
+    pub id: i64,
+    pub title: String,
+    pub done: bool,
+}
+
+pub async fn page() -> Html {
+    let tasks: Vec<Task> = load_tasks().await;
+
+    html! {
+        <section>
+            <form onsubmit={add(event)}>
+                <input name="title" required />
+                <button>"Add"</button>
+            </form>
+            <ul>
+                <template pp-for="task in tasks">
+                    <li key={task.id}>
+                        <input
+                            type="checkbox"
+                            checked={task.done}
+                            onchange={toggle(task.id, event.currentTarget.checked)}
+                        />
+                        {task.title}
+                        <button onclick={remove(task.id)}>"Delete"</button>
+                    </li>
+                </template>
+            </ul>
+            <script>r##"
+                const [tasks, setTasks] = pp.state(@{Json(&tasks)});
+
+                /** @param {Rahti.Response<"save_task">} saved */
+                function upsert(saved) {
+                    setTasks((rows) =>
+                        rows.some((row) => row.id === saved.id)
+                            ? rows.map((row) => (row.id === saved.id ? saved : row))
+                            : [...rows, saved],
+                    );
+                }
+
+                async function add(event) {
+                    event.preventDefault();
+                    const form = event.currentTarget;
+                    upsert(await pp.rpc("save_task", Object.fromEntries(new FormData(form))));
+                    form.reset();
+                }
+
+                /** @param {number} id @param {boolean} done */
+                async function toggle(id, done) {
+                    upsert(await pp.rpc("set_done", { id, done }));
+                }
+
+                /** @param {number} id */
+                async function remove(id) {
+                    await pp.rpc("delete_task", { id });
+                    setTasks((rows) => rows.filter((row) => row.id !== id));
+                }
+            "##</script>
+        </section>
+    }
+}
+
+#[rpc]
+pub async fn save_task(title: String) -> rahti::Result<Task> { /* insert, return the row */ }
+
+#[rpc]
+pub async fn set_done(id: i64, done: bool) -> rahti::Result<Task> { /* update, return the row */ }
+
+#[rpc]
+pub async fn delete_task(id: i64) -> rahti::Result<()> { /* delete */ }
+```
+
+The rules that make it safe:
+
+- Every rpc that creates or changes a row **returns that row**, as the same
+  Rust struct the list was rendered from, so one `upsert` serves create and
+  update and the types agree.
+- Update with the **function form** of the setter, `setTasks((rows) => …)`.
+  After an `await`, the `tasks` the function closed over is the list as it
+  was when the call started; a second call that finished in between would be
+  overwritten by `setTasks([...tasks, saved])`.
+- Build a **new array** (`map`, `filter`, a spread). `tasks.push(saved)`
+  changes the array the state already holds, and nothing re-renders.
+- The row's `key` is the id the server assigned. Never key by index, and
+  never add a row under an id the browser made up.
+- Change the list only after the rpc resolves. A rejected call leaves the
+  list as it was; show `failure.message`.
+
+**2. Re-read the list from the server.** When the server decides what the
+list is — its order, its filter or page, rows other people change, or a
+write that touches several rows — ask for the list again after the write
+and replace the state with the answer:
+
+```javascript
+async function reload() {
+    const rows = await pp.rpc("list_tasks", { filter }, { abortPrevious: true });
+    if (rows?.cancelled) return;
+    setTasks(rows);
+}
+
+async function archiveDone() {
+    await pp.rpc("archive_done", {});
+    await reload();
+}
+```
+
+```rust
+#[rpc]
+pub async fn list_tasks(filter: String) -> rahti::Result<Vec<Task>> { /* the query the page ran */ }
+```
+
+`list_tasks` runs the query the page ran, so the two cannot disagree;
+`abortPrevious` makes the newest request the one that lands. Rows keep
+their identity across the replacement because they are keyed by id.
+
+Do not reload the page, navigate to the same URL, or patch the DOM to show
+a change: the state is the list, and the markup follows it.
 
 ### Resetting a Component with `key`
 
@@ -1147,10 +1281,11 @@ What is checked:
   read the state, not the field; write `event.target.value`. An error in a binding is reported at the binding's opening
   brace, and one in a `pp-for` at its opening quote.
 
-A JSDoc comment names a type where inference has nothing to go on. **Every
-parameter of a function the script declares takes a `@param`**: one without
-is an error, because everything passed through it would be unchecked. Close
-an empty start with a cast on its initial value:
+A JSDoc comment names a type where inference has nothing to go on. **A
+parameter of a function the script declares takes a `@param`**, unless it is
+the handler's event (below): one without is an error, because everything
+passed through it would be unchecked. Close an empty start with a cast on
+its initial value:
 
 ```javascript
 /** @typedef {{ id: number, name: string }} Domain */
@@ -1177,21 +1312,60 @@ function label(domain) {
 }
 ```
 
-A function a handler calls with `event` types that parameter as
-`Rahti.On<Tag, Event>`: the event that attribute names, with `currentTarget`
-the element the handler is written on. `Rahti.ElementOf<Tag>` is that
-element's type on its own.
+**The handler's event needs no `@param`.** A function that a handler hands
+its event to — `onsubmit={save(event)}`, `oninput={track(e)}` — has that
+parameter typed by the element and attribute the handler is written on:
+`onsubmit` on a `<form>` is a `SubmitEvent` whose `currentTarget` is the
+`HTMLFormElement`, and `oninput` on an `<input>` has a `currentTarget` with
+a `value`. Write the function with no annotation and no cast:
+
+```rust
+<form onsubmit={save(event)}>
+    <input name="title" required />
+</form>
+<script>r##"
+    async function save(event) {
+        event.preventDefault();
+        const form = event.currentTarget;            // HTMLFormElement
+        await pp.rpc("save", Object.fromEntries(new FormData(form)));
+        form.reset();
+    }
+"##</script>
+```
+
+The parameter is typed when the function is declared at the script's top
+level (`function save(event)`, `const save = (event) => …`), the handler
+passes the bare event (`event`, `e` or `$event`) in that position, and the
+parameter has no type of its own. A function two handlers call takes either
+event. A function's other parameters still take a `@param`:
 
 ```javascript
-/** @param {Rahti.On<"form", "submit">} event */
-async function save(event) {
-    event.preventDefault();
-    const data = Object.fromEntries(new FormData(event.currentTarget));
+/** @param {number} id */
+function move(event, id) {}        // `event` is typed by its handler
+```
+
+To type the event yourself — a function no handler calls directly — name
+it: `Rahti.On<"form", "submit">` is the event that attribute names with
+`currentTarget` the element, and `Rahti.ElementOf<"form">` is the element's
+type on its own. A plain `SubmitEvent` does not work there: its
+`currentTarget` is `EventTarget | null`, which `new FormData(…)` refuses.
+
+**What `pp.rpc` throws needs no cast.** The value a `catch` names, when its
+`try` block calls `pp.rpc`, is a `PulsePoint.RuntimeRpcError`: `message`,
+`status`, `errors` (the field messages of a 422), `requestId` and `body` are
+checked.
+
+```javascript
+try {
+    await pp.rpc("save", { title });
+} catch (failure) {
+    setError(failure.message);
+    setFieldErrors(failure.errors);         // checked: `failure.erors` is an error
 }
 ```
 
-A plain `SubmitEvent` does not work there: its `currentTarget` is
-`EventTarget | null`, which `new FormData(…)` refuses.
+A `catch` around a `try` that makes no `pp.rpc` call is open, and so is one
+whose author typed it: `catch (/** @type {any} */ error)`.
 
 `@typedef`, `@type`, `@param`, `@returns`, `@template`, `@callback`,
 `@satisfies` and `@overload` are read. `@enum` is not: write a union,
@@ -1221,10 +1395,10 @@ Limits, so that a clean check is not read as more than it is:
   is accepted whatever `name` is;
 - `pp.props` is open — any name, any type — in a component that does not
   declare its props (see "Typed props" below);
-- a value caught by `catch (error)` is open: nothing a script can test tells
-  an rpc's failure from any other, so `error.message` and `error.errors` are
-  not checked. Cast it to `PulsePoint.RuntimeRpcError` to have its `status`
-  and `errors` checked;
+- a value caught by `catch (error)` is typed as what `pp.rpc` rejects with
+  whenever its `try` block calls `pp.rpc`, whatever else in the block may
+  throw; a `catch` around anything else is open, and its fields are not
+  checked;
 - a payload with no known keys, `Object.fromEntries(new FormData(form))`, is
   the server's to check.
 

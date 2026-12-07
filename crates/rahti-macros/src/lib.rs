@@ -209,7 +209,8 @@ pub fn component(
         Err(err) => {
             // Emit the function alongside the error: whatever else refers to
             // it still resolves, so the one real problem is the one reported.
-            let mut out = attribute::to_compile_error_item(&err);
+            let mut out =
+                attribute::to_compile_error_item(&err, rahti_js::explain::default::COMPONENT);
             out.extend(original);
             out.into()
         }
@@ -271,7 +272,7 @@ pub fn rpc(
         Err(err) => {
             // The function still compiles, so the error reported is the one
             // that matters rather than every call site as well.
-            let mut out = attribute::to_compile_error_item(&err);
+            let mut out = attribute::to_compile_error_item(&err, rahti_js::explain::default::RPC);
             out.extend(original);
             out.into()
         }
@@ -325,7 +326,8 @@ pub fn socket(
         Err(err) => {
             // The function still compiles, so the error reported is the one
             // that matters rather than every call site as well.
-            let mut out = attribute::to_compile_error_item(&err);
+            let mut out =
+                attribute::to_compile_error_item(&err, rahti_js::explain::default::SOCKET);
             out.extend(original);
             out.into()
         }
@@ -367,7 +369,7 @@ pub fn job(
         Err(err) => {
             // The function still compiles, so the error reported is the one
             // that matters rather than every call site as well.
-            let mut out = attribute::to_compile_error_item(&err);
+            let mut out = attribute::to_compile_error_item(&err, rahti_js::explain::default::JOB);
             out.extend(original);
             out.into()
         }
@@ -1076,10 +1078,10 @@ fn register(
                 parse::ClientKind::Script => "this script",
             };
             let msg = if error.message == rahti_js::TOP_LEVEL_AWAIT {
-                format!("rahti: {error}")
+                format!("rahti[RAHTI_TOP_LEVEL_AWAIT]: {error}")
             } else {
                 format!(
-                    "rahti: {what} is not JavaScript the browser can run: {error}.\n  Client \
+                    "rahti[RAHTI_NOT_JAVASCRIPT]: {what} is not JavaScript the browser can run: {error}.\n  Client \
                      code is compiled into the page ahead of time; write a literal brace as \
                      `&#123;`."
                 )

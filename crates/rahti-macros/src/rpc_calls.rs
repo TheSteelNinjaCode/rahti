@@ -83,7 +83,7 @@ pub fn checks_against(
             return Err(Error {
                 span: name_span,
                 msg: format!(
-                    "rahti: `pp.rpc(\"{name}\", …)` names no `#[rpc]`: an rpc's name is its \
+                    "rahti[RAHTI_RPC_UNKNOWN]: `pp.rpc(\"{name}\", …)` names no `#[rpc]`: an rpc's name is its \
                      Rust function's name.\n  Write the function's name, as in \
                      `pp.rpc(\"save_contact\", {{ … }})`."
                 ),

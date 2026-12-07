@@ -125,6 +125,14 @@ fn reserve_for_markup(out: &mut String, len: usize) {
 ///
 /// Implemented by hand rather than blanket-over-`Display`, so that `Html`
 /// can opt out of escaping while everything else cannot.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` cannot be written into `html!` with `@{{…}}`",
+    label = "write `@{{value.to_string()}}`, or interpolate a field of it",
+    note = "markup and attributes take a string, a number, a `bool`, a `char`, `Html`, or an `Option` of one",
+    note = "a list is rendered in Rust first: `@{{Html::concat(rows.iter().map(|row| html! {{ <li>@{{&row.name}}</li> }}))}}`",
+    note = "to hand the value to a `<script>` as data, write `@{{Json(&value)}}` inside the script",
+    note = "run: cargo rahti explain RAHTI_RENDER"
+)]
 pub trait Render {
     /// Write into element content.
     fn render_into(&self, out: &mut String);
@@ -397,6 +405,12 @@ render_via_display!(u128, i128, f32, f64);
 /// have written by hand. Anything larger wraps itself in [`Json`] and goes
 /// through `serde_json`, which lands as a JSON object, array or literal that
 /// JS reads as its own source before the runtime ever sees it.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` cannot be written into a `<script>` with `@{{…}}`",
+    label = "wrap it as `Json(&value)`",
+    note = "a script takes a string, a number, a `bool`, a `char` or an `Option` of one as written; anything else is `@{{Json(&value)}}`, whose type derives `serde::Serialize`",
+    note = "run: cargo rahti explain RAHTI_RENDER_JS"
+)]
 pub trait RenderJs {
     /// Write the value as valid, self-contained JavaScript source.
     ///

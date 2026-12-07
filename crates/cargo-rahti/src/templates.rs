@@ -363,7 +363,10 @@ tower-http = {{ version = "0.7", features = ["catch-panic", "fs"] }}
 # What `src/tests/support.rs` needs to drive the generated router in-process:
 # a request in, a response out, no port bound. See docs/conventions/testing.md.
 [dev-dependencies]
-{dev}
+{dev}# The browser tests in `src/tests/browser.rs`: the same `rahti`, with the
+# driver for the installed Chrome, Chromium or Edge. Test builds only.
+rahti = {browser}
+
 [build-dependencies]
 rahti-build = {build}
 
@@ -378,6 +381,7 @@ rahti-build = {build}
             .iter()
             .map(|(_, line)| format!("{line}\n"))
             .collect::<String>(),
+        browser = with_feature(&rahti_dep, "browser-test"),
         build = rahti.replace("crates/rahti\"", "crates/rahti-build\"")
     )
 }
@@ -1262,9 +1266,7 @@ pub fn layout(children: Html) -> Html {{
                 <link href=@{{rahti::asset("/css/styles.css")}} rel="stylesheet" />
                 <script type="module" src=@{{rahti::asset("/js/main.js")}}></script>
             </head>
-            <body>
-                @{{children}}
-            </body>
+            <body>@{{children}}</body>
         </html>
     }}
 }}
@@ -1316,10 +1318,8 @@ pub async fn page() -> Html {{
         <section class="{section}">
             <h1 class="{heading}">"{name}"</h1>
             <p class="{lede}">"Edit src/app/page.rs and reload."</p>
-
             <button class="{button}" onclick={{greet()}}>"Say hello"</button>
-            <p class="{lede}">{{message}}</p>
-
+            <p id="greeting" class="{lede}">{{message}}</p>
             <script>r##"
                 const [message, setMessage] = pp.state("");
 
@@ -1347,7 +1347,9 @@ pub async fn hello() -> String {{
 /// The classes the starter page, the error boundary and the 404 page share,
 /// in the vocabulary of the project's CSS engine: a section, a heading, a
 /// line of text, and a button.
-fn starter_classes(tailwind: bool) -> (&'static str, &'static str, &'static str, &'static str) {
+pub(crate) fn starter_classes(
+    tailwind: bool,
+) -> (&'static str, &'static str, &'static str, &'static str) {
     if tailwind {
         (
             "mx-auto w-full max-w-2xl px-6 py-16",
@@ -1421,6 +1423,7 @@ pub fn tests_mod_rs(db: bool) -> String {
 mod support;
 use support::*;
 
+mod browser;
 {database}mod pages;
 mod rpc;
 "#
@@ -1527,10 +1530,62 @@ pub(super) async fn rpc(url: &str, name: &str, payload: &str) -> (StatusCode, St
     let res = browser().await.rpc(url, name, payload).await;
     (res.status, res.body)
 }
+
+/// A real, headless browser with `url` loaded, for what only a browser
+/// shows: a binding updating, a click, a typed field. The application is
+/// served on a loopback port of its own for the test.
+///
+/// `None` when no Chrome, Chromium or Edge is installed, so the test returns
+/// early and passes; set `RAHTI_BROWSER_REQUIRED=1` to make that a failure.
+/// See "Browser Tests" in docs/conventions/testing.md.
+pub(super) async fn open(url: &str) -> Option<rahti::browser::Browser> {
+    setup().await;
+    let addr = rahti::browser::serve(crate::routes::router()).await;
+    let mut browser = rahti::browser::Browser::launch()
+        .await
+        .expect("the browser starts")?;
+    browser
+        .goto(&format!("http://{addr}{url}"))
+        .await
+        .expect("the page loads");
+    Some(browser)
+}
 "#,
     );
 
     out
+}
+
+/// `src/tests/browser.rs` — the first browser test.
+pub fn browser_tests_rs() -> String {
+    String::from(
+        r##"use super::*;
+
+// The page in a real browser, after PulsePoint has run. The test here drives
+// the starter page; when you replace src/app/page.rs, replace it with a
+// journey through your own page. Every test needs the multi-thread runtime:
+// the application is served beside the browser that loads it.
+
+/// The starter page's button calls the `hello` rpc and the page shows the
+/// answer: a click, the round trip, a state update and a binding, together.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_button_shows_the_greeting() {
+    let Some(mut browser) = open("/").await else {
+        return; // no browser installed: skipped, with a note on stderr
+    };
+
+    assert_eq!(browser.text("#greeting").await.unwrap(), "");
+    browser.click("button").await.unwrap();
+    browser
+        .wait_for_text("#greeting", "Hello from Rust.")
+        .await
+        .unwrap();
+
+    // A script error, a failed request or a blocked script would be here.
+    assert!(browser.errors().is_empty(), "{:?}", browser.errors());
+}
+"##,
+    )
 }
 
 /// `src/tests/pages.rs` — the first page and routing tests.
@@ -1768,7 +1823,178 @@ body {
 }
 "#;
 
-/// `AGENTS.md` — the guide a coding agent reads before its first edit.
+/// The page `AGENTS.md` shows whole: state, a form, a list, an rpc and its
+/// failure, in one file. It is the scaffold's own proof of what compiles and
+/// type-checks with no cast, so a test holds it formatted and a scaffold
+/// check holds it passing.
+pub const GUIDE_PAGE: &str = r####"use crate::rahti::{self, Html, Json, html, rpc};
+
+#[derive(serde::Serialize)]
+pub struct Note {
+    pub id: i64,
+    pub text: String,
+}
+
+/// `src/app/notes/page.rs` is the URL `/notes`.
+pub async fn page() -> Html {
+    let notes: Vec<Note> = Vec::new();
+
+    html! {
+        <section>
+            <form onsubmit={add(event)}>
+                <input name="text" required />
+                <button disabled={saving}>"Add"</button>
+            </form>
+            <p hidden={!error}>{error}</p>
+            <ul>
+                <template pp-for="note in notes">
+                    <li key={note.id}>{note.text}</li>
+                </template>
+            </ul>
+            <script>r##"
+                const [notes, setNotes] = pp.state(@{Json(&notes)});
+                const [saving, setSaving] = pp.state(false);
+                const [error, setError] = pp.state("");
+
+                async function add(event) {
+                    event.preventDefault();
+                    const form = event.currentTarget;
+                    setSaving(true);
+                    try {
+                        const note = await pp.rpc("add_note", Object.fromEntries(new FormData(form)));
+                        setNotes((rows) => [...rows, note]);
+                        form.reset();
+                        setError("");
+                    } catch (failure) {
+                        setError(failure.message);
+                    } finally {
+                        setSaving(false);
+                    }
+                }
+            "##</script>
+        </section>
+    }
+}
+
+/// Runs on the server. `pp.rpc("add_note", { text })` is checked against it.
+#[rpc]
+pub async fn add_note(text: String) -> rahti::Result<Note> {
+    Ok(Note { id: 1, text })
+}
+"####;
+
+/// `AGENTS.md` — what a coding agent reads before its first edit, and short
+/// enough to be read whole: the loop, one page in one file, the ten rules
+/// broken most often, and which document answers which question. Every rule
+/// in full is `docs/conventions/rules.md`, written by [`rules_md`].
+///
+/// Built rather than pasted because it must only ever name documents and
+/// files this project actually has.
+pub fn agents_md(name: &str, db: bool, ws: bool, a2a: bool) -> String {
+    let mut out = String::new();
+    out.push_str(&format!("# {name} — Agent Guide\n\n"));
+    out.push_str(
+        "This is a Rahti application: server-rendered Rust, file-system routing\n\
+         under `src/app/`, typed HTML through `html!`, and browser reactivity from\n\
+         the bundled PulsePoint runtime. Rahti is not React, Leptos or htmx, and\n\
+         nothing about it can be guessed from them: look a rule up before you\n\
+         write, and let the tools tell you what is wrong.\n\n\
+         ## The loop\n\n\
+         1. **Look it up.** `cargo rahti docs <words>` prints the one section of\n\
+         \x20  `docs/conventions/` that answers a question (`cargo rahti docs` alone\n\
+         \x20  lists every heading). With MCP on, the `convention` tool is the same.\n\
+         2. **Edit**, then **`cargo rahti check`**: formatting, the build (a warning\n\
+         \x20  fails), the tests, every `<script>`'s types, and the running server, as\n\
+         \x20  one verdict. Each problem has a `file:line`, a code and a next step;\n\
+         \x20  `--json` gives the same to a program. Fix and run it again until `OK`.\n\
+         3. **A `RAHTI_…` code** in an error: `cargo rahti explain <CODE>` shows what\n\
+         \x20  it means, the wrong form and the right one.\n\
+         4. **Apply it.** `cargo rahti restart`, load each changed route with a full\n\
+         \x20  page load, then `cargo rahti status`. Nothing you edit is real until\n\
+         \x20  the server is replaced; a route status does not list was never opened.\n\
+         \x20  Never start a second server or force-kill one.\n\
+         5. **Report** what you applied and saw: \"Restarted, loaded `/notes`, added\n\
+         \x20  a note; check OK, browser clean.\" With no browser, say so.\n\n\
+         Start new work from a generator, which writes code that already passes:\n\
+         `cargo rahti generate page <route> [--rpc <name>]`, and\n\
+         `cargo rahti generate job <name>`.\n\n\
+         ## One page, one file\n\n\
+         Markup, client script, server data and the rpc it calls live together.\n\
+         This file compiles, type-checks and needs no cast:\n\n\
+         ```rust\n",
+    );
+    out.push_str(GUIDE_PAGE);
+    out.push_str(
+        "```\n\n\
+         ## The ten rules broken most often\n\n\
+         1. `@{…}` is Rust, evaluated on the server. `{…}` is JavaScript, evaluated\n\
+         \x20  in the browser. Never put one where the other goes; a script reads\n\
+         \x20  server data as `const rows = @{Json(&rows)};`, never as formatted code.\n\
+         2. Markup is HTML, not JSX: `class`, `onclick={save()}`, text in quotes\n\
+         \x20  (`<p>\"Hello\"</p>`). A condition is `hidden={!open}` on the element; a\n\
+         \x20  list is `<template pp-for=\"row in rows\">` with a `key` on the row.\n\
+         \x20  There is no `{cond && <p/>}`, no `.map()` in markup, no `pp-if`.\n\
+         3. A binding is JavaScript the Rust lexer accepts: double-quoted strings,\n\
+         \x20  no backticks. Anything longer is a named function in the script.\n\
+         4. A block has one root and one `<script>`, written\n\
+         \x20  `<script>r##\"…\"##</script>`. Client code reads only names its own\n\
+         \x20  script declares, a `pp-for` row, `pp`, `event`, or `window.name`.\n\
+         5. An `#[rpc]` lives in the file whose script calls it. Parameters are\n\
+         \x20  owned (`String`, not `&str`); it returns `rahti::Result<T>`; a struct a\n\
+         \x20  template reads is `pub` and derives `Serialize`.\n\
+         6. In a script, give every parameter of a function a JSDoc `@param`,\n\
+         \x20  except a handler's `event` and a caught `pp.rpc` error, which are\n\
+         \x20  typed for you. Type an empty start once,\n\
+         \x20  `pp.state(/** @type {Row | null} */ (null))`. Never `// @ts-nocheck`.\n\
+         7. The `pp` API is closed: use what `docs/conventions/pulsepoint.md` lists\n\
+         \x20  and invent nothing. Do not wire your own UI with ids, `querySelector`,\n\
+         \x20  `addEventListener` or `innerHTML`, and write no `pp-*` or `data-pp-*`\n\
+         \x20  attribute the lists do not name.\n\
+         8. Never edit a generated file: `src/routes.rs`, any `mod.rs` under\n\
+         \x20  `src/components/`, `.rahti/`, the built CSS, or\n\
+         \x20  `public/js/pp-reactive-v2.min.js`. The build rewrites them.\n\
+         9. A private page needs both: its route in `private_routes` and\n\
+         \x20  `#[rpc(auth)]` on every rpc that touches something private, which then\n\
+         \x20  authorizes before it reads or writes. Hiding a button protects nothing.\n\
+         10. Dead code is deleted, never `#[allow(dead_code)]`. Secrets live in the\n\
+         \x20   ignored `.env`, never in `rahti.config.json` or a committed file.\n\n\
+         Every rule, in full and numbered, is `docs/conventions/rules.md`.\n\n\
+         ## Read this when doing that\n\n\
+         Each is a file in `docs/conventions/`. Read the one for the work in hand.\n\n\
+         | Doing | Read |\n| --- | --- |\n\
+         | A page, layout, dynamic route, API endpoint, error or 404 page | `routing.md` |\n\
+         | `html!`, components, props, children, what `@{…}` accepts | `rendering-and-components.md` |\n\
+         | Bindings, events, forms, lists, typed scripts, updating a list from an rpc | `pulsepoint.md` |\n\
+         | A `pp.*` hook; slow lists; a canvas, worker or library; SPA navigation | `pulsepoint-hooks.md`, `pulsepoint-performance.md`, `pulsepoint-web-apis.md`, `pulsepoint-navigation.md` |\n\
+         | An `#[rpc]`, its errors, a stream or an upload | `rpc-and-uploads.md` |\n\
+         | Checking input, field errors, HTTP 422 | `validation.md` |\n\
+         | Sign-in, private routes, who may do what | `authentication.md`, `authorization.md` |\n",
+    );
+    if db {
+        out.push_str("| A table, a migration, a query, a database test | `database.md` |\n");
+    }
+    if ws {
+        out.push_str("| `#[socket]` and `pp.socket` | `websockets.md` |\n");
+    }
+    if a2a {
+        out.push_str("| The Agent2Agent skill in `src/a2a_agent.rs` | `a2a.md` |\n");
+    }
+    out.push_str(
+        "| A test: a page, an rpc, a private route, a real browser | `testing.md` |\n\
+         | A job that outlives the request; a schedule; dates and timezones | `background-jobs.md`, `task-scheduling.md`, `application-timezone.md` |\n\
+         | Titles and social cards; static export; caching; translations | `metadata-and-seo.md`, `static-generation.md`, `caching.md`, `localization.md` |\n\
+         | An error the user sees; what reached `.rahti/dev.log` | `error-handling.md`, `diagnostics.md` |\n\
+         | Escaping, CSRF, CSP, rate limits, middleware, logs and probes | `security.md`, `security-middleware.md`, `rate-limiting.md`, `request-pipeline.md`, `production-observability.md` |\n\
+         | `rahti.config.json`, CSS and `twMerge`, the CLI, formatting, build output | `configuration-and-tooling.md` |\n\
+         | A Windows or Android package | `native-packaging.md` |\n\n\
+         This file is the scaffold's until you edit it: `cargo rahti upgrade`\n\
+         refreshes an unedited copy and leaves an edited one alone.\n",
+    );
+    out
+}
+
+/// `docs/conventions/rules.md` — every rule of a Rahti application, numbered,
+/// with the agent notes for the areas that need one.
 ///
 /// Built rather than pasted because it must only ever name documents and
 /// files this project actually has: a table row pointing at a
@@ -1780,16 +2006,14 @@ body {
 /// Concatenated rather than formatted for the same reason `main_rs` is: the
 /// body is full of `@{…}` and `{…}` braces, and escaping every one to
 /// satisfy a placeholder makes a template nobody can read.
-pub fn agents_md(name: &str, db: bool, ws: bool, a2a: bool) -> String {
+pub fn rules_md(name: &str, db: bool, ws: bool, a2a: bool) -> String {
     let mut out = String::new();
-    out.push_str(&format!("# {name} — Agent Guide\n\n"));
+    out.push_str(&format!("# {name} — Rules\n\n"));
     out.push_str(
-        "This is a Rahti application: a server-rendered Rust web framework with\n\
-         file-system routing under `src/app/`, typed HTML through `html!`, and\n\
-         browser reactivity supplied by the bundled PulsePoint runtime. This file\n\
-         is written for coding agents and the people working beside them. Read it\n\
-         first, and read the matching convention document before working in its\n\
-         area.\n\n\
+        "Every rule of this Rahti application, in full. `AGENTS.md` is the short\n\
+         guide and names the ten broken most often; this is the complete list,\n\
+         with the notes for the areas that need one. Read one section with\n\
+         `cargo rahti docs <words> --in rules`.\n\n\
          This file is the scaffold's until you edit it: `cargo rahti upgrade`\n\
          refreshes an unedited copy as the framework evolves, and leaves an\n\
          edited one alone.\n\n",
@@ -1815,7 +2039,8 @@ pub fn agents_md(name: &str, db: bool, ws: bool, a2a: bool) -> String {
          A script error is listed as `file.rs:line:column TScode message`: fix the\n\
          `<script>` at that place and restart. The check is strict and lists every\n\
          error in one run: give every parameter of a function a script declares a\n\
-         JSDoc `@param`, close an empty start with a cast such as\n\
+         JSDoc `@param` (a handler's `event` and a caught `pp.rpc` error are\n\
+         typed for you), close an empty start with a cast such as\n\
          `pp.state(/** @type {Row | null} */ (null))`, read a list's element as\n\
          possibly missing (`rows[0]?.name`), and type a server value in Rust\n\
          (`let rows: Vec<Row> = …`). Mark a line that is wrong on purpose with\n\
@@ -2529,6 +2754,10 @@ pub fn agents_md(name: &str, db: bool, ws: bool, a2a: bool) -> String {
          cargo fmt              # format ordinary Rust\n\
          cargo rahti fmt        # format authored html! markup\n\
          cargo rahti fmt --check # verify markup formatting without writing\n\
+         cargo rahti check      # format, build, test and script checks as one verdict\n\
+         cargo rahti docs <words> # one section of docs/conventions/\n\
+         cargo rahti explain <CODE> # what a RAHTI_ code in an error means\n\
+         cargo rahti generate page <route> [--rpc <name>] # a page, its rpc, its tests\n\
          cargo rahti build --static # render the site into dist/\n\
          cargo rahti upgrade    # refresh unedited scaffold files, this guide included\n\
          ```\n\n\

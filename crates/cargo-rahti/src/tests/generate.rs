@@ -430,3 +430,225 @@ fn the_trees_follow_the_projects_app_directory_and_css_engine() {
     );
     assert!(layout.contains("rahti::asset(\"/js/main.js\")"), "{layout}");
 }
+
+// ------------------------------------------------------------------ page
+
+fn page_project(name: &str, config: &str) -> std::path::PathBuf {
+    let root = project(name, config);
+    fs::create_dir_all(root.join("src/tests")).unwrap();
+    fs::write(
+        root.join("src/tests/mod.rs"),
+        "mod support;\nuse support::*;\n\nmod browser;\nmod pages;\nmod rpc;\n",
+    )
+    .unwrap();
+    root
+}
+
+#[test]
+fn a_route_is_read_as_segments() {
+    use Segment::*;
+    assert_eq!(parse_route("/notes"), Ok(vec![Static("notes".into())]));
+    assert_eq!(
+        parse_route("team/members/"),
+        Ok(vec![Static("team".into()), Static("members".into())])
+    );
+    assert_eq!(
+        parse_route("/(admin)/orders/[id]"),
+        Ok(vec![
+            Group("admin".into()),
+            Static("orders".into()),
+            Dynamic("id".into())
+        ])
+    );
+
+    for (route, says) in [
+        ("/", "names where the page goes"),
+        ("/Notes", "is not a route segment"),
+        ("/docs/[...slug]", "catch-all"),
+        ("/docs/[[...slug]]", "catch-all"),
+        ("/_private", "ignores such a directory"),
+        ("/a/[x]/[y]", "one path parameter"),
+        ("/[id]", "no plain segment"),
+    ] {
+        let error = parse_route(route).expect_err(route);
+        assert!(error.contains(says), "{route}: {error}");
+    }
+}
+
+#[test]
+fn a_page_is_named_from_its_route() {
+    let names = page_names(&parse_route("/(admin)/team-members/[id]").unwrap());
+    assert_eq!(names.directory, "(admin)/team-members/[id]");
+    assert_eq!(names.url, "/team-members/1");
+    assert_eq!(names.pattern, "/team-members/{id}");
+    assert_eq!(names.title, "Team members");
+    assert_eq!(names.module, "team_members");
+    assert_eq!(names.parameter.as_deref(), Some("id"));
+}
+
+#[test]
+fn a_page_with_an_rpc_is_one_file_and_its_tests() {
+    let root = page_project("page-rpc", "{}");
+    page(&root, "/notes", &["--rpc", "save_note"]).unwrap();
+
+    let source = fs::read_to_string(root.join("src/app/notes/page.rs")).unwrap();
+    for part in [
+        "use crate::rahti::{self, Html, Validator, html, rpc};",
+        "pub struct SaveNoteReply {",
+        "pub async fn page() -> Html {",
+        "<form onsubmit={send(event)}>",
+        "await pp.rpc(\"save_note\", Object.fromEntries(new FormData(form)))",
+        "#[rpc]\npub async fn save_note(text: String) -> rahti::Result<SaveNoteReply> {",
+        "class=\"page\"",
+    ] {
+        assert!(source.contains(part), "{part} is missing:\n{source}");
+    }
+    // What it writes needs no cast, and is as both formatters leave it.
+    assert!(
+        !source.contains("@type") && !source.contains("@param"),
+        "{source}"
+    );
+    assert_eq!(crate::fmt::format_source(&source).unwrap(), source);
+
+    let tests = fs::read_to_string(root.join("src/tests/notes.rs")).unwrap();
+    for part in [
+        "async fn the_notes_page_renders()",
+        "get(\"/notes\")",
+        "async fn the_save_note_rpc_answers()",
+        "rpc(\"/notes\", \"save_note\", r#\"{\"text\":\"hello\"}\"#)",
+        "StatusCode::UNPROCESSABLE_ENTITY",
+        "StatusCode::BAD_REQUEST",
+    ] {
+        assert!(tests.contains(part), "{part} is missing:\n{tests}");
+    }
+
+    // Declared where rustfmt keeps it.
+    let declared = fs::read_to_string(root.join("src/tests/mod.rs")).unwrap();
+    assert!(
+        declared.ends_with("mod browser;\nmod notes;\nmod pages;\nmod rpc;\n"),
+        "{declared}"
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_page_alone_has_no_script_and_one_test() {
+    let root = page_project(
+        "page-plain",
+        r#"{"app":{"dir":"app"},"css":{"engine":"tailwind"}}"#,
+    );
+    page(&root, "team/members", &[]).unwrap();
+
+    let source = fs::read_to_string(root.join("app/team/members/page.rs")).unwrap();
+    assert!(
+        source.contains("use crate::rahti::{Html, html};"),
+        "{source}"
+    );
+    assert!(source.contains("\"Team members\""), "{source}");
+    assert!(source.contains("max-w-2xl"), "{source}");
+    assert!(
+        !source.contains("<script>") && !source.contains("#[rpc]"),
+        "{source}"
+    );
+
+    let tests = fs::read_to_string(root.join("src/tests/team_members.rs")).unwrap();
+    assert!(tests.contains("get(\"/team/members\")"), "{tests}");
+    assert!(!tests.contains("rpc("), "{tests}");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_dynamic_page_takes_its_parameter() {
+    let root = page_project("page-dynamic", "{}");
+    page(&root, "/orders/[id]", &["--rpc", "cancel_order"]).unwrap();
+
+    let source = fs::read_to_string(root.join("src/app/orders/[id]/page.rs")).unwrap();
+    assert!(source.contains("use axum::extract::Path;"), "{source}");
+    assert!(
+        source.contains("pub async fn page(Path(id): Path<String>) -> Html {"),
+        "{source}"
+    );
+    assert!(source.contains("@{&id}"), "{source}");
+    assert_eq!(crate::fmt::format_source(&source).unwrap(), source);
+
+    let tests = fs::read_to_string(root.join("src/tests/orders.rs")).unwrap();
+    assert!(tests.contains("get(\"/orders/1\")"), "{tests}");
+    assert!(
+        tests.contains("rpc(\"/orders/1\", \"cancel_order\""),
+        "{tests}"
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_page_never_overwrites() {
+    let root = page_project("page-refuse", "{}");
+    page(&root, "/notes", &[]).unwrap();
+    let written = fs::read_to_string(root.join("src/app/notes/page.rs")).unwrap();
+
+    // The page is there.
+    let error = page(&root, "/notes", &["--rpc", "save_note"]).unwrap_err();
+    assert!(error.contains("already exists"), "{error}");
+    assert_eq!(
+        fs::read_to_string(root.join("src/app/notes/page.rs")).unwrap(),
+        written
+    );
+
+    // An API route holds the segment.
+    fs::create_dir_all(root.join("src/app/api")).unwrap();
+    fs::write(root.join("src/app/api/route.rs"), "").unwrap();
+    let error = page(&root, "/api", &[]).unwrap_err();
+    assert!(
+        error.contains("src/app/api/route.rs already exists"),
+        "{error}"
+    );
+
+    // Its tests' file is taken: nothing is written, the page included.
+    fs::write(root.join("src/tests/reports.rs"), "").unwrap();
+    let error = page(&root, "/reports", &[]).unwrap_err();
+    assert!(
+        error.contains("src/tests/reports.rs already exists"),
+        "{error}"
+    );
+    assert!(!root.join("src/app/reports").exists());
+
+    // An rpc is a Rust function's name, and not one a page already means.
+    for (name, says) in [
+        ("save-note", "snake_case"),
+        ("page", "already gives a meaning"),
+    ] {
+        let error = page(&root, "/more", &["--rpc", name]).unwrap_err();
+        assert!(error.contains(says), "{name}: {error}");
+    }
+    assert!(page(&root, "/more", &["--force"]).is_err());
+    assert!(!root.join("src/app/more").exists());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_project_without_a_suite_gets_the_page_alone() {
+    let root = project("page-no-tests", "{}");
+    page(&root, "/notes", &["--rpc", "save_note"]).unwrap();
+    assert!(root.join("src/app/notes/page.rs").is_file());
+    assert!(!root.join("src/tests").exists());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_test_module_is_declared_once_and_in_order() {
+    let tests = "mod support;\nuse support::*;\n\nmod browser;\nmod pages;\n";
+    let amended = with_test_module(tests, "notes").unwrap();
+    assert_eq!(
+        amended,
+        "mod support;\nuse support::*;\n\nmod browser;\nmod notes;\nmod pages;\n"
+    );
+    assert_eq!(with_test_module(&amended, "notes"), None);
+    assert_eq!(
+        with_test_module(tests, "zones").unwrap(),
+        "mod support;\nuse support::*;\n\nmod browser;\nmod pages;\nmod zones;\n"
+    );
+    assert_eq!(
+        with_test_module("use super::*;\n", "notes").unwrap(),
+        "use super::*;\n\nmod notes;\n"
+    );
+}

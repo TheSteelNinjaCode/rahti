@@ -14,9 +14,12 @@ mod client_types;
 mod codegen;
 mod components;
 mod contracts;
+/// One section of the convention documents, by heading or by search.
+pub mod conventions;
 mod css;
 mod db;
 pub mod dev_server;
+pub mod explain;
 mod i18n;
 mod jobs;
 mod markup;

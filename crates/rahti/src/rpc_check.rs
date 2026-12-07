@@ -116,6 +116,7 @@ pub const fn value(signature: &Signature, key: &str, literal: Literal, at: &str)
                 message.push(" literal");
                 message.push(at);
                 message.push(".\n  Send a value matching the Rust parameter. Dynamic values are validated by the server.");
+                message.push("\n  run: cargo rahti explain RAHTI_RPC_ARGUMENT_TYPE");
                 panic!("{}", message.as_str());
             }
             return;
@@ -146,6 +147,7 @@ pub const fn key(signature: &Signature, key: &str, at: &str) {
     message.push(".\n  ");
     parameters(&mut message, signature);
     message.push(" A payload key is the parameter's own name.");
+    message.push("\n  run: cargo rahti explain RAHTI_RPC_UNKNOWN_ARGUMENT");
     panic!("{}", message.as_str());
 }
 
@@ -166,6 +168,7 @@ pub const fn complete(signature: &Signature, keys: &[&str], at: &str) {
             message.push("`, which it requires.\n  ");
             parameters(&mut message, signature);
             message.push(" Only an `Option<T>`, an optional file or a file list may be left out.");
+            message.push("\n  run: cargo rahti explain RAHTI_RPC_MISSING_ARGUMENT");
             panic!("{}", message.as_str());
         }
         i += 1;
@@ -189,6 +192,7 @@ pub const fn no_payload(signature: &Signature, at: &str) {
             message.push(" Send them by name: `pp.rpc(\"");
             message.push(signature.name);
             message.push("\", { … })`.");
+            message.push("\n  run: cargo rahti explain RAHTI_RPC_MISSING_ARGUMENT");
             panic!("{}", message.as_str());
         }
         i += 1;
@@ -248,14 +252,14 @@ const fn eq(a: &str, b: &str) -> bool {
 /// is not available: `panic!` takes one `{}` of a `&str`, so the pieces are
 /// copied into a buffer first.
 struct Message {
-    bytes: [u8; 1024],
+    bytes: [u8; 2048],
     len: usize,
 }
 
 impl Message {
     const fn new() -> Self {
         Message {
-            bytes: [0; 1024],
+            bytes: [0; 2048],
             len: 0,
         }
     }
@@ -278,7 +282,9 @@ impl Message {
         let (written, _) = self.bytes.split_at(self.len);
         match core::str::from_utf8(written) {
             Ok(message) => message,
-            Err(_) => "rahti: a `pp.rpc` call does not match its `#[rpc]`.",
+            Err(_) => {
+                "rahti[RAHTI_RPC_CALL]: a `pp.rpc` call does not match its `#[rpc]`.\n  run: cargo rahti explain RAHTI_RPC_CALL"
+            }
         }
     }
 }

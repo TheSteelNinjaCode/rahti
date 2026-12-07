@@ -784,6 +784,7 @@ fn a_database_changes_only_what_it_must() {
         ".gitignore",
         "README.md",
         "AGENTS.md",
+        "docs/conventions/rules.md",
     ];
     for path in a.keys().filter(|p| b.contains_key(*p)) {
         let same = a[path] == b[path];
@@ -811,6 +812,7 @@ fn every_project_starts_with_a_test_suite() {
         "src/tests/support.rs",
         "src/tests/pages.rs",
         "src/tests/rpc.rs",
+        "src/tests/browser.rs",
     ] {
         assert!(ledger.contains_key(path), "{path} is not scaffold-owned");
     }
@@ -837,6 +839,37 @@ fn every_project_starts_with_a_test_suite() {
     assert!(
         tree.read("src/tests/rpc.rs")
             .contains("the_hello_rpc_answers")
+    );
+
+    // What only a browser shows has a test from the start too: the starter
+    // page's click, rpc and binding, in the installed browser.
+    assert!(collector.contains("mod browser;"), "{collector}");
+    assert!(
+        support.contains("pub(super) async fn open(url: &str) -> Option<rahti::browser::Browser>"),
+        "{support}"
+    );
+    let browser = tree.read("src/tests/browser.rs");
+    assert!(
+        browser.contains("the_button_shows_the_greeting"),
+        "{browser}"
+    );
+    assert!(
+        browser.contains("wait_for_text(\"#greeting\", \"Hello from Rust.\")"),
+        "{browser}"
+    );
+    assert!(
+        tree.read("src/app/page.rs").contains("<p id=\"greeting\""),
+        "the element the browser test reads"
+    );
+    let manifest = tree.read("Cargo.toml");
+    let dev = manifest
+        .split("[dev-dependencies]")
+        .nth(1)
+        .and_then(|rest| rest.split("[build-dependencies]").next())
+        .expect("a dev-dependencies table");
+    assert!(
+        dev.contains("rahti = ") && dev.contains("features = [\"browser-test\"]"),
+        "the browser driver is a test-only feature: {dev}"
     );
 
     let lib = tree.read("src/lib.rs");
@@ -947,9 +980,11 @@ fn the_guide_names_only_documents_the_project_has() {
     let bare = Tree::new("guide-bare");
     scaffold(&bare, false);
 
-    let guide = bare.read("AGENTS.md");
-    assert!(!guide.contains("database.md"), "{guide}");
-    assert!(!guide.contains("websockets.md"), "{guide}");
+    for file in ["AGENTS.md", "docs/conventions/rules.md"] {
+        let guide = bare.read(file);
+        assert!(!guide.contains("database.md"), "{guide}");
+        assert!(!guide.contains("websockets.md"), "{guide}");
+    }
     assert!(!bare.0.join("docs/conventions/database.md").exists());
     assert!(!bare.0.join("docs/conventions/websockets.md").exists());
 
@@ -957,8 +992,26 @@ fn the_guide_names_only_documents_the_project_has() {
     let ledger = scaffold_full(&full, false, Some(Backend::Sqlite), true);
 
     let guide = full.read("AGENTS.md");
-    assert!(guide.contains("docs/conventions/database.md"), "{guide}");
-    assert!(guide.contains("docs/conventions/websockets.md"), "{guide}");
+    assert!(guide.contains("`database.md`"), "{guide}");
+    assert!(guide.contains("`websockets.md`"), "{guide}");
+    let rules = full.read("docs/conventions/rules.md");
+    assert!(rules.contains("docs/conventions/database.md"), "{rules}");
+    assert!(rules.contains("docs/conventions/websockets.md"), "{rules}");
+
+    // Every document either file names is one the project has.
+    for text in [&guide, &rules] {
+        for word in text.split(|c: char| !(c.is_alphanumeric() || c == '-' || c == '.')) {
+            if let Some(stem) = word.strip_suffix(".md")
+                && !stem.is_empty()
+                && !["AGENTS", "README", "CLAUDE"].contains(&stem)
+            {
+                assert!(
+                    ledger.contains_key(&format!("docs/conventions/{word}")),
+                    "{word} is named and not written"
+                );
+            }
+        }
+    }
     assert!(ledger.contains_key("docs/conventions/database.md"));
     assert!(ledger.contains_key("docs/conventions/websockets.md"));
 }
@@ -966,8 +1019,8 @@ fn the_guide_names_only_documents_the_project_has() {
 /// An agent working on a packaged project reads a tool's report rather than
 /// scraping a terminal, so the guide has to name where those reports are.
 #[test]
-fn the_guide_teaches_the_native_agent_surface() {
-    let guide = t::agents_md("example", false, false, false);
+fn the_rules_teach_the_native_agent_surface() {
+    let guide = t::rules_md("example", false, false, false);
     for surface in [
         "cargo rahti native doctor --json",
         "cargo rahti native icon <image>",
@@ -1045,7 +1098,7 @@ fn ws_puts_the_feature_on_the_rahti_dependency() {
 
     let without = t::cargo_toml("demo", "\"0.0.7\"", None, false, false, false);
     assert!(without.contains("rahti = \"0.0.7\""), "{without}");
-    assert!(!without.contains("ws"), "{without}");
+    assert!(!without.contains("\"ws\""), "{without}");
 }
 
 /// `upgrade` reads the key back to regenerate the same project, so the
@@ -1116,9 +1169,14 @@ fn a2a_and_mcp_are_independent_scaffold_choices() {
     // The guide names the A2A document and file only in a project that has
     // them.
     let guide = tree.read("AGENTS.md");
-    assert!(guide.contains("docs/conventions/a2a.md"));
+    assert!(guide.contains("`a2a.md`"));
     assert!(guide.contains("src/a2a_agent.rs"));
+    assert!(
+        tree.read("docs/conventions/rules.md")
+            .contains("docs/conventions/a2a.md")
+    );
     assert!(!t::agents_md("example", false, false, false).contains("a2a"));
+    assert!(!t::rules_md("example", false, false, false).contains("a2a"));
 
     let disabled = Tree::new("a2a-disabled");
     scaffold(&disabled, false);
@@ -1128,6 +1186,41 @@ fn a2a_and_mcp_are_independent_scaffold_choices() {
 /// Every Rust file the scaffold writes is already what `cargo fmt` would
 /// write, so the first `cargo fmt --check` in a new project passes and the
 /// first `cargo fmt` changes nothing the author did not touch.
+#[test]
+fn every_scaffolded_template_is_formatted() {
+    // `cargo rahti check` fails a project whose markup `cargo rahti fmt`
+    // would change, so a new project has to start formatted.
+    for (label, tailwind) in [("fmt-plain", false), ("fmt-tailwind", true)] {
+        let tree = Tree::new(label);
+        scaffold_features(&tree, tailwind, Some(Backend::Sqlite), true, true);
+        let mut files = Vec::new();
+        rust_files(&tree.0.join("src"), &mut files);
+        assert!(!files.is_empty());
+        for file in files {
+            let source = fs::read_to_string(&file).expect("a scaffolded file");
+            let formatted = crate::fmt::format_source(&source)
+                .unwrap_or_else(|error| panic!("{}: {error}", file.display()));
+            assert!(
+                formatted == source,
+                "{} is not `cargo rahti fmt` clean. Formatted, it is:
+{formatted}",
+                file.display()
+            );
+        }
+    }
+}
+
+fn rust_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            rust_files(&path, out);
+        } else if path.extension().is_some_and(|e| e == "rs") {
+            out.push(path);
+        }
+    }
+}
+
 #[test]
 fn every_scaffolded_rust_file_is_rustfmt_clean() {
     use std::io::Write as _;
@@ -1198,4 +1291,56 @@ fn first_difference(written: &str, formatted: &str) -> String {
         &written[at.min(written.len())..(at + 3).min(written.len())],
         &formatted[at.min(formatted.len())..(at + 3).min(formatted.len())],
     )
+}
+
+/// The guide is read whole before the first edit, so it stays short: the
+/// loop, one page, ten rules and the index. Everything else is a document
+/// it points at.
+#[test]
+fn the_guide_is_short_and_names_the_loop() {
+    let guide = t::agents_md("example", true, true, true);
+    let lines = guide.lines().count();
+    assert!(lines <= 160, "AGENTS.md is {lines} lines");
+    let prose = lines - t::GUIDE_PAGE.lines().count();
+    assert!(
+        prose <= 100,
+        "AGENTS.md has {prose} lines beside its example"
+    );
+
+    for surface in [
+        "cargo rahti docs <words>",
+        "cargo rahti check",
+        "cargo rahti explain <CODE>",
+        "cargo rahti restart",
+        "cargo rahti status",
+        "cargo rahti generate page <route> [--rpc <name>]",
+        "docs/conventions/rules.md",
+        "## The ten rules broken most often",
+        "
+10. ",
+    ] {
+        assert!(
+            guide.contains(surface),
+            "{surface} is missing:
+{guide}"
+        );
+    }
+    assert!(
+        !guide.contains(
+            "
+11. "
+        ),
+        "{guide}"
+    );
+    assert!(guide.contains(t::GUIDE_PAGE));
+}
+
+/// The page the guide shows is one an agent copies, so it is written the way
+/// both formatters leave it and with no cast.
+#[test]
+fn the_guide_page_is_formatted_and_cast_free() {
+    let formatted = crate::fmt::format_source(t::GUIDE_PAGE).expect("the guide page formats");
+    assert_eq!(formatted, t::GUIDE_PAGE);
+    assert!(!t::GUIDE_PAGE.contains("@type"), "{}", t::GUIDE_PAGE);
+    assert!(!t::GUIDE_PAGE.contains("@param"), "{}", t::GUIDE_PAGE);
 }

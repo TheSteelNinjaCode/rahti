@@ -474,8 +474,10 @@ pub struct Error {
 }
 
 impl Error {
+    /// The refusal as the compiler reports it: on the token that caused it,
+    /// with its code and the command that explains the code.
     pub fn to_compile_error(&self) -> TokenStream {
-        let msg = &self.msg;
+        let msg = crate::explain::coded(&self.msg, crate::explain::default::MARKUP);
         let span = self.span;
         quote::quote_spanned! { span => { ::core::compile_error!(#msg) } }
     }
@@ -626,7 +628,7 @@ fn check_single_root(roots: &[Root], call_site: Span) -> Result<(), Error> {
         return Err(Error {
             span: *span,
             msg: format!(
-                "rahti: `html!` renders a single parent element, and this block has {} \
+                "rahti[RAHTI_ONE_ROOT]: `html!` renders a single parent element, and this block has {} \
                  ({names}).\n  Wrap them in one element — `<div>`, `<section>`, `<main>` \
                  — the way a React component returns a single parent.",
                 parents.len()
@@ -638,7 +640,7 @@ fn check_single_root(roots: &[Root], call_site: Span) -> Result<(), Error> {
         return Err(Error {
             span: *span,
             msg: format!(
-                "rahti: {what} sits outside the parent element.\n  \
+                "rahti[RAHTI_ONE_ROOT]: {what} sits outside the parent element.\n  \
                  Everything a block renders goes inside its single parent element."
             ),
         });
@@ -647,7 +649,8 @@ fn check_single_root(roots: &[Root], call_site: Span) -> Result<(), Error> {
     if parents.is_empty() {
         return Err(Error {
             span: call_site,
-            msg: "rahti: `html!` is empty — it must render one parent element.".into(),
+            msg: "rahti[RAHTI_ONE_ROOT]: `html!` is empty — it must render one parent element."
+                .into(),
         });
     }
 
@@ -658,7 +661,7 @@ fn check_single_root(roots: &[Root], call_site: Span) -> Result<(), Error> {
         return Err(Error {
             span: *span,
             msg: format!(
-                "rahti: a document writes its root element literally, and `<{name}>` is \
+                "rahti[RAHTI_DOCUMENT_ROOT]: a document writes its root element literally, and `<{name}>` is \
                      a component.\n  A root layout's parent element is `<html>` — the \
                      doctype and the document element stay in the layout; components go \
                      inside them."
@@ -871,7 +874,7 @@ impl Parser {
         {
             return Err(Error {
                 span: lit.span(),
-                msg: "rahti: a template is markup written as tokens, not a string: \
+                msg: "rahti[RAHTI_TEMPLATE_STRING]: a template is markup written as tokens, not a string: \
                       `html! { <section class=\"page\">\"Hello\"</section> }`.\n  Only a \
                       `<script>` or `<style>` body is a raw string: \
                       `<script>r##\"…\"##</script>`. See \"Templates\" in \
@@ -1320,7 +1323,7 @@ impl Parser {
             return Err(Error {
                 span: body[0].span(),
                 msg: format!(
-                    "rahti: a `<{name}>` body is one raw string with two `#`s: \
+                    "rahti[RAHTI_SCRIPT_BODY]: a `<{name}>` body is one raw string with two `#`s: \
                      `<{name}>r##\"…\"##</{name}>`.\n  It reaches the browser exactly as \
                      written — quotes, `\"#fff\"`, template literals and comments included — \
                      and `@{{expr}}` inside a `<script>` is still interpolated. Only a body \
@@ -1484,7 +1487,7 @@ impl Parser {
         if self.depth > 0 {
             return Err(Error {
                 span: open,
-                msg: "rahti: `<>` opens a fragment, and a fragment is a block's root.\n  \
+                msg: "rahti[RAHTI_FRAGMENT]: `<>` opens a fragment, and a fragment is a block's root.\n  \
                       Inside an element, siblings need no wrapper — write them directly.\n  \
                       For a literal less-than sign in text, write `&lt;`."
                     .into(),
@@ -1716,7 +1719,7 @@ impl Parser {
             // has no way to know which of them it is filling.
             if self.is_punct(0, '@') && self.brace_at(1) && self.spread_at(1) {
                 return self.err(format!(
-                    "rahti: `@{{..attrs}}` spreads attributes onto an element, and `<{name}>` \
+                    "rahti[RAHTI_SPREAD_ON_COMPONENT]: `@{{..attrs}}` spreads attributes onto an element, and `<{name}>` \
                      is a component.\n  A component's props are its parameters, so they are \
                      named: `<{name} class=\"…\" />`. To forward a set of attributes, give \
                      `{name}` an `attrs: ::rahti::Attrs` prop, pass it by name, and spread it \
@@ -1773,7 +1776,7 @@ impl Parser {
                 // Static values still name a typed parameter and need `attrs`.
                 if !(self.is_punct(0, '=') && self.brace_at(1)) {
                     return self.err(format!(
-                        "rahti: `{html_name}` on `<{name}>` is an HTML attribute, not a Rust \
+                        "rahti[RAHTI_COMPONENT_ATTRIBUTE]: `{html_name}` on `<{name}>` is an HTML attribute, not a Rust \
                          parameter. Write `{html_name}={{expression}}` for a client binding, \
                          or pass static attributes through the component's `attrs` prop."
                     ));
@@ -1887,7 +1890,7 @@ impl Parser {
         Err(Error {
             span: *span,
             msg: format!(
-                "rahti: this component binds `{name}={value}` on its own root element.\n  \
+                "rahti[RAHTI_ROOT_BINDING]: this component binds `{name}={value}` on its own root element.\n  \
                  The client runtime evaluates a component root's attributes in the \
                  caller's scope, so this cannot read the component's own state or \
                  `pp.props`. Bind an element inside the root, or let the caller pass \
@@ -2240,7 +2243,7 @@ fn spread_expr(g: &proc_macro2::Group, span: Span) -> Result<TokenStream, Error>
     if dots == 3 {
         return Err(Error {
             span: g.span(),
-            msg: "rahti: a spread is `@{..attrs}` — two dots, the way a Rust struct \
+            msg: "rahti[RAHTI_SPREAD_SYNTAX]: a spread is `@{..attrs}` — two dots, the way a Rust struct \
                   literal spreads.\n  `{...attrs}` is JSX's spelling, and `{…}` in a tag \
                   belongs to the client runtime."
                 .into(),
@@ -2249,7 +2252,7 @@ fn spread_expr(g: &proc_macro2::Group, span: Span) -> Result<TokenStream, Error>
     if dots != 2 {
         return Err(Error {
             span,
-            msg: "rahti: expected an attribute name, or a spread.\n  \
+            msg: "rahti[RAHTI_SPREAD_SYNTAX]: expected an attribute name, or a spread.\n  \
                   A Rust value goes in an attribute's value — `class=@{name}` — and \
                   `@{..attrs}` spreads a set of them onto the element."
                 .into(),
@@ -2260,7 +2263,7 @@ fn spread_expr(g: &proc_macro2::Group, span: Span) -> Result<TokenStream, Error>
     if expr.is_empty() {
         return Err(Error {
             span: g.span(),
-            msg: "rahti: `@{..}` spreads nothing. Name what it spreads — `@{..attrs}`.".into(),
+            msg: "rahti[RAHTI_SPREAD_SYNTAX]: `@{..}` spreads nothing. Name what it spreads — `@{..attrs}`.".into(),
         });
     }
     Ok(expr)
@@ -2328,20 +2331,22 @@ fn script_segments(js: &str, span: Span) -> Result<Vec<ScriptSegment>, Error> {
         let Some(end) = closing_brace(after) else {
             return Err(Error {
                 span,
-                msg: "rahti: `@{` in a raw-string `<script>` is never closed — \
+                msg:
+                    "rahti[RAHTI_SCRIPT_VALUE]: `@{` in a raw-string `<script>` is never closed — \
                       write `@{expr}`, or `@@{` for a literal `@{`"
-                    .into(),
+                        .into(),
             });
         };
         let source = after[..end].trim();
         let expr = TokenStream::from_str(source).map_err(|_| Error {
             span,
-            msg: format!("rahti: `@{{{source}}}` in a `<script>` is not a Rust expression"),
+            msg: format!("rahti[RAHTI_SCRIPT_VALUE]: `@{{{source}}}` in a `<script>` is not a Rust expression"),
         })?;
         if expr.is_empty() {
             return Err(Error {
                 span,
-                msg: "rahti: `@{}` in a `<script>` is empty — write `@{expr}`".into(),
+                msg: "rahti[RAHTI_SCRIPT_VALUE]: `@{}` in a `<script>` is empty — write `@{expr}`"
+                    .into(),
             });
         }
         if !run.is_empty() {

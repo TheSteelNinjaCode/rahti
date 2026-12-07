@@ -233,8 +233,14 @@ fn a_failure_is_reported_as_an_item() {
         span: proc_macro2::Span::call_site(),
         msg: "boom".into(),
     };
-    let out = to_compile_error_item(&err).to_string();
+    let out = to_compile_error_item(&err, rahti_js::explain::default::COMPONENT).to_string();
     assert!(out.contains("compile_error !"), "{out}");
+    // It leaves with the attribute's code and the command that explains it.
+    assert!(out.contains("rahti[RAHTI_COMPONENT_FORM]: boom"), "{out}");
+    assert!(
+        out.contains("run: cargo rahti explain RAHTI_COMPONENT_FORM"),
+        "{out}"
+    );
     assert!(
         out.trim_end().ends_with(';'),
         "an item, not an expression: {out}"

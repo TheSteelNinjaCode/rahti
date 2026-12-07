@@ -97,12 +97,12 @@ pub fn attribute_mistake(tag: &str, name: &str) -> Option<String> {
         && crate::template::is_native_event_name(event)
     {
         return Some(format!(
-            "rahti: `{name}` is compiler-owned event metadata.\n  Write `{event}={{handler(event)}}`; html! emits the inert attribute and registers the handler."
+            "rahti[RAHTI_OWNED_ATTRIBUTE]: `{name}` is compiler-owned event metadata.\n  Write `{event}={{handler(event)}}`; html! emits the inert attribute and registers the handler."
         ));
     }
     let rename = |write: &str, why: &str| {
         Some(format!(
-            "rahti: `{name}` is JSX; this is HTML — write `{write}`.\n  {why} {NOT_JSX}"
+            "rahti[RAHTI_JSX_ATTRIBUTE]: `{name}` is JSX; this is HTML — write `{write}`.\n  {why} {NOT_JSX}"
         ))
     };
     match name {
@@ -122,7 +122,7 @@ pub fn attribute_mistake(tag: &str, name: &str) -> Option<String> {
         }
         "dangerouslySetInnerHTML" => {
             return Some(format!(
-                "rahti: `dangerouslySetInnerHTML` does not exist.\n  Render trusted markup on the \
+                "rahti[RAHTI_INNER_HTML]: `dangerouslySetInnerHTML` does not exist.\n  Render trusted markup on the \
                  server with `@{{Html::from_raw(…)}}`; a `{{…}}` binding is always escaped. \
                  {NOT_JSX}"
             ));
@@ -172,7 +172,7 @@ pub fn attribute_mistake(tag: &str, name: &str) -> Option<String> {
 
     let directive = |instead: &str| {
         Some(format!(
-            "rahti: `{name}` is not a PulsePoint directive — PulsePoint has no `pp-if`, \
+            "rahti[RAHTI_UNKNOWN_DIRECTIVE]: `{name}` is not a PulsePoint directive — PulsePoint has no `pp-if`, \
              `pp-show`, `pp-else`, `pp-model`, `pp-bind`, `pp-class`, `pp-text`, `pp-html`, \
              `pp-on`, `pp-key` or `pp-context`.\n  {instead} See \"Complete Directive and API \
              Surface\" in docs/conventions/pulsepoint.md."
@@ -201,7 +201,7 @@ pub fn attribute_mistake(tag: &str, name: &str) -> Option<String> {
 
     if name == "pp-for" && tag != "template" {
         return Some(format!(
-            "rahti: `pp-for` goes only on a `<template>`, not on `<{tag}>`.\n  Wrap the repeated \
+            "rahti[RAHTI_FOR_OFF_TEMPLATE]: `pp-for` goes only on a `<template>`, not on `<{tag}>`.\n  Wrap the repeated \
              element: `<template pp-for=\"item in items\"><{tag} key={{item.id}}>…</{tag}></template>`."
         ));
     }
@@ -218,7 +218,7 @@ const SERVER_VALUE_FIX: &str = "Hand the value to the script as data — `const 
 /// handler runs, so a value that reaches one can close its string and execute.
 pub fn server_value_as_handler(name: &str) -> String {
     format!(
-        "rahti: `{name}=@{{…}}` makes a server value a JavaScript handler.\n  The browser \
+        "rahti[RAHTI_SERVER_HANDLER]: `{name}=@{{…}}` makes a server value a JavaScript handler.\n  The browser \
          decodes the HTML escaping before the handler runs, so the value can end its string \
          and execute. Write the handler as a client binding, `{name}={{…}}`. \
          {SERVER_VALUE_FIX}"
@@ -229,7 +229,7 @@ pub fn server_value_as_handler(name: &str) -> String {
 /// writes a name as HTML does; `r#` is for the parameter's declaration.
 pub fn raw_prop_name(component: &str, name: &str) -> String {
     format!(
-        "rahti: `r#{name}` on `<{component}>` is Rust's spelling, and a tag writes a prop as \
+        "rahti[RAHTI_RAW_PROP_NAME]: `r#{name}` on `<{component}>` is Rust's spelling, and a tag writes a prop as \
          HTML does.\n  Write `{name}=\"…\"`: it fills the parameter `{component}` declares as \
          `r#{name}`, and only that declaration needs the `r#`."
     )
@@ -239,7 +239,7 @@ pub fn raw_prop_name(component: &str, name: &str) -> String {
 /// code, and every piece of client code in a template is a `{…}` binding.
 pub fn handler_as_text(name: &str) -> String {
     format!(
-        "rahti: `{name}` is a handler, and a handler is client code: write it as a binding, \
+        "rahti[RAHTI_QUOTED_HANDLER]: `{name}` is a handler, and a handler is client code: write it as a binding, \
          `{name}={{save()}}`.\n  A quoted value is text. {NOT_JSX}"
     )
 }
@@ -247,7 +247,7 @@ pub fn handler_as_text(name: &str) -> String {
 /// `title="Hi @{name}"` — `@{…}` inside a quoted value, where it is text.
 pub fn server_value_in_text(name: &str) -> String {
     format!(
-        "rahti: `@{{…}}` inside the quoted value of `{name}` is text, never interpolated.\n  A \
+        "rahti[RAHTI_SERVER_VALUE_IN_TEXT]: `@{{…}}` inside the quoted value of `{name}` is text, never interpolated.\n  A \
          server value is the whole value, unquoted: `{name}=@{{expr}}` — build the text in \
          Rust (`@{{format!(…)}}`) when it mixes with literal text."
     )
@@ -264,7 +264,7 @@ pub fn binding_mistake(attr: Option<&str>, source: &str) -> Option<String> {
     let code = js_outside_strings(inner);
     if code.contains("</") || code.contains("/>") {
         return Some(format!(
-            "rahti: a `{{…}}` binding renders text, never elements, and this one contains \
+            "rahti[RAHTI_MARKUP_IN_BINDING]: a `{{…}}` binding renders text, never elements, and this one contains \
              markup.\n  Show or hide an element with `hidden={{…}}` on the element itself, and \
              repeat one with `<template pp-for=\"item in items\">…</template>`. {NOT_JSX}"
         ));
@@ -273,14 +273,14 @@ pub fn binding_mistake(attr: Option<&str>, source: &str) -> Option<String> {
         let trimmed = inner.trim();
         if trimmed.starts_with('{') && trimmed.ends_with('}') {
             return Some(format!(
-                "rahti: `{name}` takes CSS text, not an object.\n  Bind a string: \
+                "rahti[RAHTI_STYLE_OBJECT]: `{name}` takes CSS text, not an object.\n  Bind a string: \
                  `pp-style={{\"color: \" + color}}`."
             ));
         }
     }
     if code.contains("@{") || code.contains("@ {") {
         return Some(format!(
-            "rahti: `@{{…}}` inside a client `{{…}}` binding is not interpolated: the binding is \
+            "rahti[RAHTI_SERVER_VALUE_IN_BINDING]: `@{{…}}` inside a client `{{…}}` binding is not interpolated: the binding is \
              browser JavaScript, copied through as written.\n  {SERVER_VALUE_FIX}"
         ));
     }
@@ -311,7 +311,7 @@ fn js_outside_strings(js: &str) -> String {
 }
 
 /// A `{` or `}` inside quoted text or a quoted attribute value.
-pub const RAW_BRACE: &str = "rahti: `{…}` inside quoted text holds a JavaScript expression — the \
+pub const RAW_BRACE: &str = "rahti[RAHTI_BRACE_IN_TEXT]: `{…}` inside quoted text holds a JavaScript expression — the \
      browser runtime would read it as client code, and only code written as a binding is \
      compiled into the page.\n  Write a binding outside the quotes, `\"Hi \"{name}` or \
      `class={\"row \" + state}`, or a literal brace as `&#123;` / `&#125;`.";

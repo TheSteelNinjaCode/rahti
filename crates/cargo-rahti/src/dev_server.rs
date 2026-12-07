@@ -761,7 +761,7 @@ fn stage(root: &Path, built: &Path) -> Result<PathBuf, String> {
     Ok(staged)
 }
 
-fn cargo_program() -> String {
+pub(crate) fn cargo_program() -> String {
     std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string())
 }
 

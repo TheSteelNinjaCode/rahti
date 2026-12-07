@@ -26,7 +26,7 @@ pub fn server_value_field(
             label,
             format!(
                 "{serde} To read a field the struct does not have, add it to the struct \
-                 `{value}` is rendered from."
+                 `{value}` is rendered from. run: cargo rahti explain RAHTI_SERVER_VALUE_FIELD"
             ),
         ],
         From::State(state) => [
@@ -39,7 +39,7 @@ pub fn server_value_field(
             format!(
                 "{serde} To keep other fields in `{state}`, give it a value built in the \
                  script, as in `rows.map((row) => ({{ ...row, open: false }}))`, and it is no \
-                 longer checked."
+                 longer checked. run: cargo rahti explain RAHTI_STATE_FIELD"
             ),
         ],
         From::SeededState(state, rpc) => [
@@ -52,7 +52,7 @@ pub fn server_value_field(
             format!(
                 "{serde} See that rpc's `response` in `.rahti/manifest.json`. To keep other \
                  fields in `{state}`, give it a value built in the script, as in \
-                 `rows.map((row) => ({{ ...row, open: false }}))`, and it is no longer checked."
+                 `rows.map((row) => ({{ ...row, open: false }}))`, and it is no longer checked. run: cargo rahti explain RAHTI_STATE_FIELD"
             ),
         ],
     }
@@ -66,6 +66,6 @@ pub fn private_server_value(owner: &str, name: &str, line: &str) -> String {
     format!(
         "rahti[RAHTI_PRIVATE_SERVER_VALUE]: the fields read off `{owner}`{line} are not checked: \
          its server value is a `{name}`, a struct private to this file, which the checks \
-         generated beside the routes cannot name. Write `pub(crate) struct {name}` (or `pub`)."
+         generated beside the routes cannot name. Write `pub(crate) struct {name}` (or `pub`). run: cargo rahti explain RAHTI_PRIVATE_SERVER_VALUE"
     )
 }

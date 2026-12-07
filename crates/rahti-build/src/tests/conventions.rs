@@ -1,0 +1,174 @@
+use std::path::Path;
+
+use serde_json::json;
+
+use super::*;
+
+const DOC: &str = "# PulsePoint\n\nIntro.\n\n## Bindings\n\nA binding renders text.\n\n\
+### Forms\n\nA form submit sends `FormData` through `pp.rpc`.\n\n```js\n# not a heading\n\
+const x = 1;\n```\n\n### Lists\n\nA list is a `<template pp-for>` with a key.\n\n\
+## Typed Scripts\n\nEvery script is type-checked. A form handler is typed.\n";
+
+fn all() -> Vec<Section> {
+    let mut all = sections("pulsepoint", DOC);
+    all.extend(sections(
+        "routing",
+        "# Routing\n\n## Pages\n\nA page is `page.rs`.\n\n## Forms of a route\n\nNone.\n",
+    ));
+    all
+}
+
+#[test]
+fn a_document_is_read_as_sections() {
+    let all = sections("pulsepoint", DOC);
+    let headings: Vec<&str> = all.iter().map(|s| s.heading.as_str()).collect();
+    assert_eq!(
+        headings,
+        ["PulsePoint", "Bindings", "Forms", "Lists", "Typed Scripts"],
+        "a `#` in a fenced block is code"
+    );
+    let bindings = &all[1];
+    assert_eq!(bindings.level, 2);
+    assert_eq!(bindings.line, 5);
+    assert_eq!(bindings.text, "## Bindings\n\nA binding renders text.");
+    assert_eq!(bindings.subsections, ["Forms", "Lists"]);
+    assert!(all[2].text.contains("# not a heading"));
+    assert_eq!(all[0].subsections, ["Bindings", "Typed Scripts"]);
+}
+
+/// A topic names a heading and gets that section alone, not the file.
+#[test]
+fn a_topic_returns_one_section() {
+    let answer = lookup(
+        &all(),
+        &Request {
+            topic: Some("forms"),
+            ..Request::default()
+        },
+    );
+    assert_eq!(answer["found"], true);
+    assert_eq!(answer["document"], "pulsepoint");
+    assert_eq!(answer["heading"], "Forms", "the exact heading wins");
+    assert_eq!(answer["file"], "docs/conventions/pulsepoint.md");
+    assert_eq!(answer["line"], 9);
+    let text = answer["text"].as_str().unwrap();
+    assert!(text.starts_with("### Forms"), "{text}");
+    assert!(!text.contains("### Lists"), "{text}");
+    assert!(!text.contains("Typed Scripts"), "{text}");
+    assert_eq!(answer["otherMatches"][0]["heading"], "Forms of a route");
+}
+
+#[test]
+fn a_document_narrows_the_search() {
+    let answer = lookup(
+        &all(),
+        &Request {
+            document: Some("routing.md"),
+            topic: Some("forms"),
+            ..Request::default()
+        },
+    );
+    assert_eq!(answer["heading"], "Forms of a route");
+
+    let missing = lookup(
+        &all(),
+        &Request {
+            document: Some("nope"),
+            ..Request::default()
+        },
+    );
+    assert_eq!(missing["found"], false);
+    assert_eq!(missing["documents"], json!(["pulsepoint", "routing"]));
+}
+
+/// A search finds the section that holds every word, heading or not.
+#[test]
+fn a_query_searches_the_text() {
+    let answer = lookup(
+        &all(),
+        &Request {
+            query: Some("FormData rpc"),
+            ..Request::default()
+        },
+    );
+    assert_eq!(answer["heading"], "Forms");
+
+    let none = lookup(
+        &all(),
+        &Request {
+            query: Some("websocket"),
+            ..Request::default()
+        },
+    );
+    assert_eq!(none["found"], false);
+}
+
+/// With nothing asked the answer is the outline, which is what to ask
+/// from.
+#[test]
+fn no_request_is_the_outline() {
+    let answer = lookup(&all(), &Request::default());
+    assert_eq!(answer["documents"][0]["document"], "pulsepoint");
+    assert_eq!(
+        answer["documents"][0]["headings"],
+        json!(["PulsePoint", "  Bindings", "  Typed Scripts"]),
+        "the whole set lists two levels"
+    );
+    let one = lookup(
+        &all(),
+        &Request {
+            document: Some("pulsepoint"),
+            ..Request::default()
+        },
+    );
+    assert_eq!(
+        one["documents"][0]["headings"],
+        json!([
+            "PulsePoint",
+            "  Bindings",
+            "    Forms",
+            "    Lists",
+            "  Typed Scripts"
+        ])
+    );
+    let text = describe(&answer);
+    assert!(
+        text.contains("docs/conventions/routing.md\n  Routing\n    Pages\n"),
+        "{text}"
+    );
+}
+
+#[test]
+fn an_answer_reads_as_text() {
+    let answer = lookup(
+        &all(),
+        &Request {
+            topic: Some("Bindings"),
+            ..Request::default()
+        },
+    );
+    let text = describe(&answer);
+    assert!(
+        text.starts_with("docs/conventions/pulsepoint.md:5\n\n## Bindings\n"),
+        "{text}"
+    );
+    assert!(text.contains("Subsections:\n  Forms\n  Lists\n"), "{text}");
+}
+
+/// The real documents: every one is read, and a heading the guides cite
+/// answers.
+#[test]
+fn the_workspace_documents_answer() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let all = read(&root).expect("the convention documents");
+    let answer = lookup(
+        &all,
+        &Request {
+            topic: Some("Typed Scripts"),
+            ..Request::default()
+        },
+    );
+    assert_eq!(answer["document"], "pulsepoint");
+    assert_eq!(answer["heading"], "Typed Scripts");
+    assert!(answer["text"].as_str().unwrap().len() <= MAX_TEXT);
+}
