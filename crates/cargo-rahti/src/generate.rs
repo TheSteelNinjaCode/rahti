@@ -58,18 +58,44 @@ pub fn run(args: &[&str]) -> Result<(), String> {
     if !root.join("rahti.config.json").is_file() {
         return Err("this is not a Rahti project: rahti.config.json is missing".to_string());
     }
-    match args {
-        ["page", route, rest @ ..] => page(&root, route, rest),
-        ["job", name, rest @ ..] => job(&root, name, rest),
-        ["job-store"] => job_store(&root),
-        ["session-store"] => session_store(&root),
-        ["native-routes"] => native_routes(&root),
-        _ => Err(format!(
+    let written = args.split_first().and_then(|(what, rest)| {
+        let (_, write) = WRITES.iter().find(|(name, _)| name == what)?;
+        write(&root, rest)
+    });
+    written.unwrap_or_else(|| {
+        Err(format!(
             "`cargo rahti generate {}` is not something generate writes.\n\n{USAGE}",
             args.join(" ")
-        )),
-    }
+        ))
+    })
 }
+
+/// One thing `generate` writes: the project and the arguments after its
+/// name in, and `None` when those arguments are not ones it reads.
+type Write = fn(&Path, &[&str]) -> Option<Result<(), String>>;
+
+/// Everything `generate` writes, by the name it is asked for. `run` writes
+/// from this table and from nowhere else, and a test holds both usage texts
+/// to it.
+pub(crate) const WRITES: &[(&str, Write)] = &[
+    ("page", |root, args| match args {
+        [route, rest @ ..] => Some(page(root, route, rest)),
+        [] => None,
+    }),
+    ("job", |root, args| match args {
+        [name, rest @ ..] => Some(job(root, name, rest)),
+        [] => None,
+    }),
+    ("job-store", |root, args| {
+        args.is_empty().then(|| job_store(root))
+    }),
+    ("session-store", |root, args| {
+        args.is_empty().then(|| session_store(root))
+    }),
+    ("native-routes", |root, args| {
+        args.is_empty().then(|| native_routes(root))
+    }),
+];
 
 fn job(root: &Path, name: &str, args: &[&str]) -> Result<(), String> {
     check_identifier(name)?;

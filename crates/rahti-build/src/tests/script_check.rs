@@ -80,7 +80,7 @@ fn without_a_jsconfig_there_is_nothing_to_check() {
     let root = project("no-config");
     fs::remove_file(root.join(CONFIG_PATH)).unwrap();
     assert_eq!(report(&root)["status"], "skipped");
-    assert!(!needs_run(&root));
+    assert_eq!(report(&root)["stale"], false);
 }
 
 #[test]
@@ -107,8 +107,6 @@ fn a_project_with_no_compiler_fails_rather_than_skips() {
             .unwrap()
             .contains("Install TypeScript")
     );
-    // One may be installed at any moment: the check is run again.
-    assert!(needs_run(&root));
 }
 
 #[test]
@@ -141,7 +139,7 @@ fn a_repeated_error_is_listed_once() {
 fn a_project_never_checked_needs_a_check() {
     let root = project("unchecked");
     assert_eq!(report(&root)["status"], "unchecked");
-    assert!(needs_run(&root));
+    assert_eq!(report(&root)["stale"], true);
 }
 
 #[test]
@@ -166,12 +164,12 @@ fn errors_are_recorded_and_go_stale_when_a_script_changes() {
     // Read back by another process, the way `status` and MCP read it.
     let recorded = report(&root);
     assert_eq!(recorded["errors"][0]["file"], "public/js/a.js");
-    assert!(!needs_run(&root));
+    assert_eq!(report(&root)["stale"], false);
 
     std::thread::sleep(std::time::Duration::from_millis(20));
     fs::write(root.join("public/js/a.js"), "// @ts-check\n").unwrap();
     assert_eq!(report(&root)["stale"], true);
-    assert!(needs_run(&root));
+    assert_eq!(report(&root)["stale"], true);
 }
 
 #[test]
@@ -179,14 +177,14 @@ fn a_check_goes_stale_when_the_server_contracts_change() {
     let root = project("contracts-changed");
     fake_tsc(&root, "", 0);
     assert_eq!(run(&root)["stale"], false);
-    assert!(!needs_run(&root));
+    assert_eq!(report(&root)["stale"], false);
 
     // A Cargo build rewrote the declarations: an rpc changed its signature.
     std::thread::sleep(std::time::Duration::from_millis(20));
     fs::create_dir_all(root.join(".rahti")).unwrap();
     fs::write(root.join(CONTRACTS_PATH), "declare namespace Rahti {}\n").unwrap();
     assert_eq!(report(&root)["stale"], true);
-    assert!(needs_run(&root));
+    assert_eq!(report(&root)["stale"], true);
 }
 
 #[test]
@@ -256,10 +254,10 @@ fn an_error_in_a_templates_script_is_reported_on_the_rust_file() {
     );
 
     // Editing the Rust file is editing a script.
-    assert!(!needs_run(&root));
+    assert_eq!(report(&root)["stale"], false);
     std::thread::sleep(std::time::Duration::from_millis(20));
     fs::write(root.join("src/app/page.rs"), "pub fn page() {}\n").unwrap();
-    assert!(needs_run(&root));
+    assert_eq!(report(&root)["stale"], true);
 }
 
 #[test]
@@ -334,4 +332,25 @@ fn a_changed_contract_or_config_is_a_changed_input() {
 
     fs::write(root.join(CONFIG_PATH), "{ \"compilerOptions\": {} }").unwrap();
     assert_ne!(run(&root)["inputs"], with_contracts);
+}
+
+/// What is checked changes between releases while no file in the project
+/// does, so a pass another version of the checker recorded is not this
+/// one's answer.
+#[test]
+fn a_record_from_another_checker_is_stale() {
+    let root = project("other-checker");
+    fake_tsc(&root, "", 0);
+    assert_eq!(run(&root)["stale"], false);
+    assert_eq!(report(&root)["checker"], env!("CARGO_PKG_VERSION"));
+
+    let path = root.join(RECORD_PATH);
+    let mut record: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    record["checker"] = json!("0.0.0");
+    fs::write(&path, record.to_string()).unwrap();
+    assert_eq!(report(&root)["stale"], true);
+
+    // Running it again is this checker's own answer.
+    assert_eq!(run(&root)["stale"], false);
+    assert_eq!(report(&root)["stale"], false);
 }

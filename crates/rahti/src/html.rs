@@ -233,6 +233,17 @@ impl<T: Render + ?Sized> Render for &T {
     }
 }
 
+/// A value on its way into a block that asks whether it was handed markup:
+/// `markup` is set when the value is, and the value goes on to be written.
+/// `html!` writes this around the value so the one expression is both asked
+/// and rendered, and a type that cannot be rendered is reported there.
+#[doc(hidden)]
+#[inline(always)]
+pub fn mark<'a, T: Render + ?Sized>(value: &'a T, markup: &mut bool) -> &'a T {
+    *markup |= value.is_markup();
+    value
+}
+
 /// Renders the value if present, nothing if not — the usual way to make an
 /// attribute or a block conditional.
 impl<T: Render> Render for Option<T> {

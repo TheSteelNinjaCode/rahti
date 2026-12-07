@@ -141,7 +141,7 @@ fn the_shim_knows_the_parameters_in_order() {
     let children = out.find("pub children").expect("a children field");
     assert!(title < count && count < children, "{out}");
     assert!(
-        out.contains("(self . title , self . count , self . children)"),
+        out.contains("(__rahti_props . title , __rahti_props . count , __rahti_props . children)"),
         "{out}"
     );
 }

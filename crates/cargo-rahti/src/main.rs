@@ -35,27 +35,49 @@ fn main() -> ExitCode {
         .skip_while(|a| *a == "rahti")
         .collect();
 
-    let result = match args.first().copied() {
-        Some("new") => new::run(&args[1..]),
-        Some("upgrade") => upgrade::run(&args[1..]),
-        Some("build") => static_build::run(&args[1..]),
-        Some("fmt") => fmt::run(&args[1..]),
-        Some("generate") => generate::run(&args[1..]),
-        Some("restart") => dev_server::run_restart(&args[1..]),
-        Some("stop") => dev_server::run_stop(&args[1..]),
-        Some("status") => dev_server::run_status(&args[1..]),
-        Some("check") => check::run(&args[1..]),
-        Some("docs") => docs(&args[1..]),
-        Some("explain") => explain(&args[1..]),
-        Some("clean") => clean::run(&args[1..]),
-        Some("__launch") => dev_server::run_launch(),
-        // Handed to `cargo-rahti-native`, which is a separate install. Returns
-        // rather than falling through to the `Result` below, because what the
-        // helper exited with is what this should exit with.
-        Some("native") => return native::run(&args[1..]),
-        _ => return other(&args),
-    };
+    let command = args
+        .split_first()
+        .and_then(|(name, rest)| Some((command(name)?, rest)));
+    match command {
+        Some((run, rest)) => run(rest),
+        None => other(&args),
+    }
+}
 
+/// A command: its arguments in, what the process exits with out.
+type Command = fn(&[&str]) -> ExitCode;
+
+/// Every command `cargo rahti` runs, by the name it is called with. `main`
+/// runs a command from this table and from nowhere else, and a test holds
+/// the usage text to it: a command added here is listed there. A name that
+/// starts `__` is one the tool calls on itself, and is not listed.
+const COMMANDS: &[(&str, Command)] = &[
+    ("new", |args| finish(new::run(args))),
+    ("build", |args| finish(static_build::run(args))),
+    ("upgrade", |args| finish(upgrade::run(args))),
+    // Handed to `cargo-rahti-native`, which is a separate install: what the
+    // helper exited with is what this exits with.
+    ("native", native::run),
+    ("fmt", |args| finish(fmt::run(args))),
+    ("restart", |args| finish(dev_server::run_restart(args))),
+    ("stop", |args| finish(dev_server::run_stop(args))),
+    ("status", |args| finish(dev_server::run_status(args))),
+    ("check", |args| finish(check::run(args))),
+    ("docs", |args| finish(docs(args))),
+    ("explain", |args| finish(explain(args))),
+    ("clean", |args| finish(clean::run(args))),
+    ("generate", |args| finish(generate::run(args))),
+    ("__launch", |_| finish(dev_server::run_launch())),
+];
+
+fn command(name: &str) -> Option<Command> {
+    COMMANDS
+        .iter()
+        .find(|(known, _)| *known == name)
+        .map(|(_, run)| *run)
+}
+
+fn finish(result: Result<(), String>) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
@@ -209,7 +231,9 @@ USAGE:
     cargo rahti status [--json]
     cargo rahti check [--json]
     cargo rahti docs [words...] [--in <document>] [--json]
+    cargo rahti explain [code] [--json]
     cargo rahti clean [--dry-run] [--older-than <days>] [--all]
+    cargo rahti generate page <route> [--rpc <name>]
     cargo rahti generate job <name> [--params name:Type,...]
     cargo rahti generate job-store
     cargo rahti generate session-store
@@ -322,6 +346,9 @@ GENERATE:
                        start the workers. Types default to String.
     job-store          Keep jobs in the application's database: an adapter, a
                        table and a migration. Needs a project with a database.
+    session-store      Record each session as a row, so a session can be
+                       revoked: an adapter, a table and a migration. Needs a
+                       project with a database.
     native-routes      Add a route tree for each native package beside the
                        website's: src/app/android/ and src/app/desktop/, each
                        with a root layout of its own. A tree that is already
@@ -375,3 +402,7 @@ only what they list.
 "
     )
 }
+
+#[cfg(test)]
+#[path = "tests/usage.rs"]
+mod tests;

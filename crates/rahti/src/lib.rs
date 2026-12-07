@@ -79,7 +79,7 @@ pub use dev::{DEV_ENV, revalidate, routes as dev_routes};
 pub use env::load_env;
 pub use error::{Error, ErrorInfo, ErrorSource, Result, apply_error, panic_response};
 pub use html::{
-    Html, Json, PageBody, Render, RenderJs, guard_binding_dollar, render_deferred_children,
+    Html, Json, PageBody, Render, RenderJs, guard_binding_dollar, mark, render_deferred_children,
     render_document_children,
 };
 pub use layout::{

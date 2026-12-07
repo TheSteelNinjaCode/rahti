@@ -71,9 +71,16 @@ hmac = "0.13"
 sha2 = "0.11"
 # CSRF tokens are asked of the operating system, not of the clock — see the
 # note in src/rpc.rs.
-getrandom = "0.4"
+#
+# `std` and `sys_rng` here, and `sink` on futures-util below, are what the
+# WebSocket client behind `browser-test` asks of these two crates. An
+# application takes that feature as a dev-dependency, so without them here a
+# test build and an ordinary build disagree about both crates, and cargo
+# compiles them and everything above them (axum, tower, tower-http) twice.
+# Naming them always costs nothing and keeps one copy.
+getrandom = { version = "0.4", features = ["std", "sys_rng"] }
 # Async middleware panic handling and concurrent readiness checks.
-futures-util = "0.3"
+futures-util = { version = "0.3", features = ["sink"] }
 fluent-bundle = "0.16"
 unic-langid = "0.9"
 # The streaming half of the upload wire. `axum::extract::Multipart` hands out

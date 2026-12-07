@@ -90,7 +90,7 @@ pub fn expand(attr: TokenStream, item: TokenStream, file: &str) -> Result<TokenS
 /// `html!` compiles `<Card title="Profile">…</Card>` into
 ///
 /// ```ignore
-/// Card { title: "Profile", children: … }.__rahti_call(Card)
+/// Card::__rahti_call(Card, Card { title: "Profile", children: … })
 /// ```
 ///
 /// and this is the `Card` the literal builds: a braced struct sharing the
@@ -152,10 +152,10 @@ fn companion(signature: &[TokenTree], name: &str) -> Result<TokenStream, Error> 
         impl<#(#types,)*> #ident<#(#types,)*> {
             #[inline]
             #vis fn __rahti_call(
-                self,
                 __rahti_component: impl ::core::ops::FnOnce(#(#types),*) -> ::rahti::Html,
+                __rahti_props: Self,
             ) -> ::rahti::Html {
-                __rahti_component(#(self.#params),*)
+                __rahti_component(#(__rahti_props.#params),*)
             }
         }
     })

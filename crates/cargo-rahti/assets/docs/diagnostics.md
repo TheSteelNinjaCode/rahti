@@ -57,9 +57,12 @@ of script are checked:
   scripts publish on the window;
 - a module under `public/js/` that starts with `// @ts-check`.
 
-`cargo rahti status` checks again whenever a Rust file, a script,
-`jsconfig.json` or `.rahti/contracts.d.ts` changed after the last check. A
-fixed module needs no restart; a fixed template does, like any Rust edit.
+`cargo rahti status` and `cargo rahti check` check the scripts every time
+they run, and run the compiler only when what it would read differs from the
+last pass. A recorded result is `stale` when a Rust file, a script,
+`jsconfig.json` or `.rahti/contracts.d.ts` changed after it, or when another
+version of the tool recorded it. A fixed module needs no restart; a fixed
+template does, like any Rust edit.
 Each error is listed as `file:line:column TScode message` under `Scripts:`:
 
 ```text

@@ -239,12 +239,11 @@ pub fn run_status(args: &[&str]) -> Result<(), String> {
         [other, ..] => return Err(format!("unknown option `{other}`")),
     };
 
-    // A script in `public/js` is served live, so a changed one is checked here
-    // rather than waiting for a restart it does not need; a template's script
-    // is checked as it now stands in the source.
-    if script_check::needs_run(&root) {
-        script_check::run(&root);
-    }
+    // Always checked, never read back from the last record: what the check
+    // writes for a template depends on this tool as well as on the source,
+    // so a record no file is newer than can still be wrong. A check whose
+    // inputs match the last pass does not run the compiler again.
+    script_check::run(&root);
     let mut report = dev_server::status(&root);
     report["mcpMissing"] = json!(missing_mcp_commands(&root));
     if json_output {

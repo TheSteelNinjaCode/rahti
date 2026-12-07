@@ -41,9 +41,6 @@ pub struct Shapes {
     /// Each component the file can call whose `Props` type the build could
     /// read, with the props a caller has to pass it.
     required: HashMap<String, Vec<String>>,
-    /// Each component the file can call, with its parameters taken as `&str`
-    /// or `&[T]`: what a tag's value for one is coerced to.
-    coerced: HashMap<String, Vec<(String, Coercion)>>,
     /// The file these shapes are of.
     file: String,
     /// Every rpc of the application, with the file that declares it: the
@@ -56,16 +53,6 @@ pub struct Shapes {
 
 /// The file the crate-wide shapes are written under.
 pub const CRATE_WIDE: &str = "*";
-
-/// What a component's borrowed parameter takes, which a tag's value is
-/// coerced to the way a function call would coerce it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Coercion {
-    /// `&str`: a `&String` is passed as its `&str`.
-    Str,
-    /// `&[T]`: a `&Vec<T>` or an array is passed as its slice.
-    Slice,
-}
 
 impl Shapes {
     /// The shapes `file` owns, read from the text the build writes: one
@@ -103,21 +90,6 @@ impl Shapes {
                     {
                         shapes.private.push((line, index, name.to_string()));
                     }
-                }
-                "A" => {
-                    let params = body
-                        .split_whitespace()
-                        .filter_map(|param| {
-                            let (prop, kind) = param.split_once(':')?;
-                            let kind = match kind {
-                                "str" => Coercion::Str,
-                                "slice" => Coercion::Slice,
-                                _ => return None,
-                            };
-                            Some((prop.to_string(), kind))
-                        })
-                        .collect();
-                    shapes.coerced.insert(name.to_string(), params);
                 }
                 "C" => {
                     // `read;required`, the second part only when the build
@@ -205,16 +177,6 @@ impl Shapes {
     /// component and every way it reads a prop.
     pub fn props_read(&self, component: &str) -> Option<&std::collections::BTreeSet<String>> {
         self.components.get(component)?.as_ref()
-    }
-
-    /// What the parameter `prop` of `component` is coerced to, when the
-    /// build found it taken as `&str` or `&[T]`.
-    pub fn coercion(&self, component: &str, prop: &str) -> Option<Coercion> {
-        self.coerced
-            .get(component)?
-            .iter()
-            .find(|(name, _)| name == prop)
-            .map(|(_, kind)| *kind)
     }
 
     /// The private struct the `index`th `@{…}` value of the script starting

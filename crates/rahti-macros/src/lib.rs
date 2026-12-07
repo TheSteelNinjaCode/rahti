@@ -35,7 +35,7 @@ mod agent_mistakes;
 
 use parse::{COMPONENT_ATTR, EVENT_OWNER_ATTR, OWNER_ATTR, Op, Parsed, SlotKind, TagAttr};
 use proc_macro2::TokenStream;
-use quote::quote;
+use quote::{quote, quote_spanned};
 
 /// Build an `Html` value from a template written as Rust tokens.
 ///
@@ -686,22 +686,21 @@ fn emit_block(ops: Vec<Op>, mut tracked: Option<&mut usize>) -> TokenStream {
         values += 1;
         match op {
             Op::Static(_) => unreachable!("handled above"),
-            Op::Text(expr) => body.extend(match tracked.as_deref_mut() {
-                Some(tracked) => {
-                    *tracked += 1;
-                    quote! {
-                        match &(#expr) {
-                            __rahti_value => {
-                                __rahti_markup |= ::rahti::Render::is_markup(__rahti_value);
-                                ::rahti::Render::render_into(__rahti_value, &mut __rahti);
-                            }
+            Op::Text(expr) => {
+                let value = Borrowed::new(&expr);
+                let at = value.first;
+                let render = value.callee(quote! { ::rahti::Render:: }, "render_into");
+                body.extend(match tracked.as_deref_mut() {
+                    Some(tracked) => {
+                        *tracked += 1;
+                        let mark = value.callee(quote! { ::rahti:: }, "mark");
+                        quote_spanned! {at=>
+                            #render(#mark(#value, &mut __rahti_markup), &mut __rahti);
                         }
                     }
-                }
-                None => quote! {
-                    ::rahti::Render::render_into(&(#expr), &mut __rahti);
-                },
-            }),
+                    None => quote_spanned! {at=> #render(#value, &mut __rahti); },
+                });
+            }
             // `name=@{expr}` — the whole attribute, because the value is what
             // says whether there is one. `href=@{None}` writes nothing, and a
             // `false` on an attribute HTML reads by presence writes nothing
@@ -711,22 +710,28 @@ fn emit_block(ops: Vec<Op>, mut tracked: Option<&mut usize>) -> TokenStream {
                 name,
                 expr,
                 boolean,
-            } => body.extend(match tracked.as_deref_mut() {
-                Some(tracked) => {
-                    *tracked += 1;
-                    quote! {
-                        match &(#expr) {
-                            __rahti_value => {
-                                __rahti_markup |= ::rahti::Render::is_markup(__rahti_value);
-                                ::rahti::attribute(#name, __rahti_value, #boolean, &mut __rahti);
-                            }
+            } => {
+                let value = Borrowed::new(&expr);
+                let at = value.first;
+                let attribute = value.callee(quote! { ::rahti:: }, "attribute");
+                body.extend(match tracked.as_deref_mut() {
+                    Some(tracked) => {
+                        *tracked += 1;
+                        let mark = value.callee(quote! { ::rahti:: }, "mark");
+                        quote_spanned! {at=>
+                            #attribute(
+                                #name,
+                                #mark(#value, &mut __rahti_markup),
+                                #boolean,
+                                &mut __rahti,
+                            );
                         }
                     }
-                }
-                None => quote! {
-                    ::rahti::attribute(#name, &(#expr), #boolean, &mut __rahti);
-                },
-            }),
+                    None => quote_spanned! {at=>
+                        #attribute(#name, #value, #boolean, &mut __rahti);
+                    },
+                });
+            }
             // The attributes of a tag carrying `@{..spread}`, assembled so a
             // later one replaces an earlier one rather than being written
             // beside it.
@@ -744,8 +749,20 @@ fn emit_block(ops: Vec<Op>, mut tracked: Option<&mut usize>) -> TokenStream {
                             name,
                             expr,
                             boolean,
-                        } => quote! { __rahti_attrs.value(#name, &(#expr), #boolean); },
-                        TagAttr::Spread(expr) => quote! { __rahti_attrs.spread(&(#expr)); },
+                        } => {
+                            let value = Borrowed::new(&expr);
+                            let write = value.callee(quote! { ::rahti::AttrList:: }, "value");
+                            quote_spanned! {value.first=>
+                                #write(&mut __rahti_attrs, #name, #value, #boolean);
+                            }
+                        }
+                        TagAttr::Spread(expr) => {
+                            let value = Borrowed::new(&expr);
+                            let spread = value.callee(quote! { ::rahti::AttrList:: }, "spread");
+                            quote_spanned! {value.first=>
+                                #spread(&mut __rahti_attrs, #value);
+                            }
+                        }
                         TagAttr::OwnsEvents => quote! { __rahti_attrs.own_events(); },
                     });
                 }
@@ -762,15 +779,20 @@ fn emit_block(ops: Vec<Op>, mut tracked: Option<&mut usize>) -> TokenStream {
             // and a string that renders bare in markup needs quoting in a
             // script. See `rahti::RenderJs`.
             // A component script's server values, as its `pp-data` attribute.
-            Op::ScriptData(values) => body.extend(quote! {
-                ::rahti::client::write_script_data(
-                    &[#(&(#values) as &dyn ::rahti::RenderJs),*],
-                    &mut __rahti,
-                );
-            }),
-            Op::ScriptText(expr) => body.extend(quote! {
-                ::rahti::RenderJs::render_js_into(&(#expr), &mut __rahti);
-            }),
+            Op::ScriptData(values) => {
+                let values = values.iter().map(|expr| {
+                    let value = Borrowed::new(expr);
+                    quote_spanned! {value.first=> #value as &dyn ::rahti::RenderJs }
+                });
+                body.extend(quote! {
+                    ::rahti::client::write_script_data(&[#(#values),*], &mut __rahti);
+                });
+            }
+            Op::ScriptText(expr) => {
+                let value = Borrowed::new(&expr);
+                let render = value.callee(quote! { ::rahti::RenderJs:: }, "render_js_into");
+                body.extend(quote_spanned! {value.first=> #render(#value, &mut __rahti); });
+            }
             // `children` is a plain binding, so `@{children}` where there is
             // none fails with rustc's ordinary "cannot find value" error.
             Op::Children => {
@@ -797,7 +819,12 @@ fn emit_block(ops: Vec<Op>, mut tracked: Option<&mut usize>) -> TokenStream {
             // `#[component]` generates beside the function: a struct literal
             // sharing the function's name takes the props in written order,
             // and its `__rahti_call` — which knows the declaration order —
-            // hands them to the function. The tag's children become the
+            // hands them to the function. The function is its first
+            // argument, so the compiler knows each parameter's type before
+            // it reads a prop: a value of another type is reported at that
+            // value, and `@{&title}` with `title: String` is passed as the
+            // `&str` the parameter takes, as a call would pass it. The tag's
+            // children become the
             // `children` field, built by this same emitter; a self-closing
             // tag passes no such field at all.
             //
@@ -813,13 +840,12 @@ fn emit_block(ops: Vec<Op>, mut tracked: Option<&mut usize>) -> TokenStream {
             // The cost is that a forgotten prop is no longer "missing
             // field": it compiles, and renders the default. The diagnostic
             // that remains is for a prop whose type has no `Default`, which
-            // reports as an unsatisfied trait bound at the tag.
+            // reports as an unsatisfied trait bound at the tag's name, where
+            // every token of the call is located.
             Op::Component(call) => {
                 let name = call.name;
-                let shapes = rpc_shapes::Shapes::current();
                 let mut fields = TokenStream::new();
                 for (prop, value) in call.props {
-                    let value = coerce_prop(shapes.as_deref(), &name, &prop, value);
                     fields.extend(quote! { #prop: #value, });
                 }
                 // Every `{…}` prop, as source, in one field. A component
@@ -850,14 +876,17 @@ fn emit_block(ops: Vec<Op>, mut tracked: Option<&mut usize>) -> TokenStream {
                 // to fill, which clippy reports as `needless_update` at each
                 // such call site. The call site cannot tell — see above — so
                 // the statement carries the allowance.
-                body.extend(quote! {
+                let at = proc_macro2::Span::call_site().located_at(name.span());
+                body.extend(quote_spanned! {at=>
                     #[allow(clippy::needless_update)]
                     ::rahti::Render::render_into(
-                        &(#name {
-                            #fields
-                            ..::core::default::Default::default()
-                        }
-                        .__rahti_call(#name)),
+                        &#name::__rahti_call(
+                            #name,
+                            #name {
+                                #fields
+                                ..::core::default::Default::default()
+                            },
+                        ),
                         &mut __rahti,
                     );
                 });
@@ -878,6 +907,60 @@ fn emit_block(ops: Vec<Op>, mut tracked: Option<&mut usize>) -> TokenStream {
         #body
         ::rahti::Html::from_raw(__rahti)
     }}
+}
+
+/// `&(expr)` for a server value, located so that the code checking the value
+/// is reported at the value.
+///
+/// Code `quote!` writes is located at the whole `html!` call, so a value of
+/// the wrong type had every line of its template underlined. rustc reports
+/// an expression from the start of its first token to the end of its last:
+/// the `&` is located at the value's first token and the parentheses at its
+/// last, and that is the expression as the author wrote it. A function the
+/// value is handed to is located the same way ([`Borrowed::callee`]), so
+/// rustc has one place to report and no second label for "this call". The
+/// names keep the macro's own hygiene; only the location moves.
+struct Borrowed {
+    first: proc_macro2::Span,
+    last: proc_macro2::Span,
+    tokens: TokenStream,
+}
+
+impl Borrowed {
+    fn new(expr: &TokenStream) -> Self {
+        let here = |span: proc_macro2::Span| proc_macro2::Span::call_site().located_at(span);
+        let mut tokens = expr.clone().into_iter();
+        let first = tokens
+            .next()
+            .map_or_else(proc_macro2::Span::call_site, |token| here(token.span()));
+        let last = tokens.last().map_or(first, |token| here(token.span()));
+        let mut reference = proc_macro2::Punct::new('&', proc_macro2::Spacing::Alone);
+        reference.set_span(first);
+        let mut value = proc_macro2::Group::new(proc_macro2::Delimiter::Parenthesis, expr.clone());
+        value.set_span(last);
+        Self {
+            first,
+            last,
+            tokens: quote! { #reference #value },
+        }
+    }
+
+    /// `path name`, a function's path, located across the value: its
+    /// leading tokens at the value's first token and its name at the last.
+    fn callee(&self, path: TokenStream, name: &str) -> TokenStream {
+        let path = path.into_iter().map(|mut token| {
+            token.set_span(self.first);
+            token
+        });
+        let name = proc_macro2::Ident::new(name, self.last);
+        quote! { #(#path)* #name }
+    }
+}
+
+impl quote::ToTokens for Borrowed {
+    fn to_tokens(&self, tokens: &mut TokenStream) {
+        self.tokens.to_tokens(tokens);
+    }
 }
 
 /// Writes each question about a server value around that value, where it is
@@ -924,57 +1007,6 @@ fn at_start(value: TokenStream) -> TokenStream {
             token
         })
         .collect()
-}
-
-/// A tag's value for a component parameter, coerced the way a call to the
-/// function would coerce it when the build found the parameter taken as
-/// `&str` or `&[T]`: `@{&title}` with `title: String` passes its `&str`.
-///
-/// The props struct is generic over every field, so nothing at the field
-/// says what type is wanted, and a `&String` would reach the function as a
-/// `&String`. An argument to `identity::<&str>` is a coercion site; its
-/// temporaries live as long as the literal's would, and a value of another
-/// type is reported there, on the value.
-fn coerce_prop(
-    shapes: Option<&rpc_shapes::Shapes>,
-    component: &proc_macro2::Ident,
-    prop: &proc_macro2::Ident,
-    value: TokenStream,
-) -> TokenStream {
-    use rpc_shapes::Coercion;
-    let name = prop.to_string();
-    let Some(kind) = shapes
-        .and_then(|shapes| shapes.coercion(&component.to_string(), name.trim_start_matches("r#")))
-    else {
-        return value;
-    };
-    // A value arrives parenthesised; an argument needs no parentheses, and
-    // rustc would say so at the author's `@{…}`.
-    let mut trees = value.clone().into_iter();
-    let value = match (trees.next(), trees.next()) {
-        (Some(proc_macro2::TokenTree::Group(group)), None)
-            if group.delimiter() == proc_macro2::Delimiter::Parenthesis
-                && !group.stream().into_iter().any(
-                    |tree| matches!(tree, proc_macro2::TokenTree::Punct(p) if p.as_char() == ','),
-                ) =>
-        {
-            group.stream()
-        }
-        _ => value,
-    };
-    let span = value
-        .clone()
-        .into_iter()
-        .next()
-        .map_or_else(proc_macro2::Span::call_site, |token| token.span());
-    match kind {
-        Coercion::Str => quote::quote_spanned! {span=>
-            ::core::convert::identity::<&str>(#value)
-        },
-        Coercion::Slice => quote::quote_spanned! {span=>
-            ::core::convert::identity::<&[_]>(#value)
-        },
-    }
 }
 
 fn ask_about_seeds(ops: &mut [parse::Op], probes: &[state_types::SeedProbe]) {

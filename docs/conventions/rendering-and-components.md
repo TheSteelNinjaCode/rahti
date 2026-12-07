@@ -323,6 +323,11 @@ const row = @{row};
 const row = @{Json(&row)};
 ```
 
+rustc underlines the value the error is about: the expression between the
+braces in markup, in an attribute and in a spread. A value in a `<script>`
+is inside one string, so its error is reported at the line that script's
+`r##"` opens on, and names the type that was written.
+
 ## Escaping and Trusted Markup
 
 Rust strings and values are escaped in text and attribute position. Attributes
@@ -443,6 +448,11 @@ loop, a condition, a `map`:
 ```rust
 @{Html::concat(users.iter().map(|user| Card(user, Html::empty())))}
 ```
+
+A prop's value is held to the parameter's type where it is written, and
+passed as a call would pass it: `title=@{&title}` with `title: String` is the
+`&str` the parameter takes, and `count=@{row}` for `count: u32` is
+`mismatched types`, underlined at `{row}`.
 
 An omitted prop takes its type's `Default` — `""`, `false`, `0`, `None`,
 `Html::empty()` — so a forgotten prop compiles and renders that default; a

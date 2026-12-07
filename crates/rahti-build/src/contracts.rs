@@ -22,9 +22,7 @@ pub struct Inventory {
     /// `R\tfile\trpc\ttype` for a response and `T\tfile\thead\tbody` for a
     /// declaration it names; `C\tfile\tComponent\tprops` for each component a
     /// file can call, with the props that component reads and, after a `;`,
-    /// the ones a caller has to pass (see [`component_props`]), and
-    /// `A\tfile\tComponent\tname:str name:slice` for its `&str` and `&[T]`
-    /// parameters, which a tag's value is coerced to; then, under
+    /// the ones a caller has to pass (see [`component_props`]); then, under
     /// the file `*`, `P\t*\trpc\tfile` for every rpc and the file that
     /// declares it, and `G\t*\tpath\ttype` for every
     /// struct of the crate a generated module can name, and the `T\t*\t…`
@@ -143,9 +141,6 @@ pub fn inventory(
                     .unwrap_or_default()
             });
             let props = components.get(&function).cloned().unwrap_or_default();
-            if !props.coerced.is_empty() {
-                lines.push_str(&format!("A\t{file}\t{name}\t{}\n", props.coerced.join(" ")));
-            }
             // `*`: the component may read any prop.
             let read = props
                 .read
@@ -226,41 +221,6 @@ pub(crate) struct ComponentProps {
     /// The props a caller has to pass it as `{…}` bindings; `None` when that
     /// cannot be said for certain.
     pub required: Option<Vec<String>>,
-    /// Each Rust parameter taken as `&str` or `&[T]`, as `name:str` or
-    /// `name:slice`: a tag's `@{&owned}` for it is coerced as a call would
-    /// coerce it, `&String` to `&str` and `&Vec<T>` to `&[T]`.
-    pub coerced: Vec<String>,
-}
-
-/// `name:str` for each parameter of `function` taken as `&str`, and
-/// `name:slice` for each taken as `&[T]`.
-fn coerced(function: &syn::ItemFn) -> Vec<String> {
-    function
-        .sig
-        .inputs
-        .iter()
-        .filter_map(|input| {
-            let FnArg::Typed(input) = input else {
-                return None;
-            };
-            let Pat::Ident(pattern) = &*input.pat else {
-                return None;
-            };
-            let Type::Reference(reference) = &*input.ty else {
-                return None;
-            };
-            if reference.mutability.is_some() {
-                return None;
-            }
-            let kind = match &*reference.elem {
-                Type::Path(path) if path.qself.is_none() && path.path.is_ident("str") => "str",
-                Type::Slice(_) => "slice",
-                _ => return None,
-            };
-            let name = pattern.ident.to_string();
-            Some(format!("{}:{kind}", name.trim_start_matches("r#")))
-        })
-        .collect()
 }
 
 /// What each `#[component]` a file declares at its top level reads and
@@ -299,7 +259,6 @@ pub(crate) fn component_props(source: &str) -> BTreeMap<String, ComponentProps> 
             let props = ComponentProps {
                 read,
                 required: required_in(tokens),
-                coerced: coerced(function),
             };
             (function.sig.ident.to_string(), props)
         })

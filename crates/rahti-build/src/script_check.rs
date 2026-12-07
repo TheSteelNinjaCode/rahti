@@ -38,6 +38,8 @@ const INSTALL_HINT: &str = "TypeScript is not installed, so the scripts in templ
      public/js cannot be type-checked. Install it with `npm install --global typescript`, or \
      `npm install --save-dev typescript` in the project, then run `cargo rahti status`.";
 
+/// The version of the checker a record was written by.
+const CHECKER: &str = env!("CARGO_PKG_VERSION");
 /// What `jsconfig.json` has to include for a template's script to be checked.
 const TEMPLATES_INCLUDE: &str = ".rahti/check/*.js";
 
@@ -72,19 +74,6 @@ pub fn report(root: &Path) -> Value {
             "next": "Run `cargo rahti status` to type-check the scripts.",
         }),
     }
-}
-
-/// Whether a check is worth running: there is a config, and the last result
-/// is missing, older than the scripts, or a skip (TypeScript may have been
-/// installed since, and looking for it is cheap).
-pub fn needs_run(root: &Path) -> bool {
-    if !root.join(CONFIG_PATH).is_file() {
-        return false;
-    }
-    let report = report(root);
-    // A check with no compiler is run again: one may have been installed
-    // since, and looking for it is cheap.
-    report["status"] == "skipped" || report["tool"].is_null() || report["stale"] == true
 }
 
 fn check(root: &Path) -> Value {
@@ -183,6 +172,7 @@ fn passed_or_failed(
     json!({
         "status": if count == 0 { "passed" } else { "failed" },
         "checkedAtMs": checked_at,
+        "checker": CHECKER,
         // What the compiler read, as one hash: a later check that would read
         // the same reuses a pass instead of running the compiler again.
         "inputs": inputs,
@@ -306,7 +296,11 @@ fn with_staleness(root: &Path, mut result: Value) -> Value {
         return result;
     }
     let checked_at = result["checkedAtMs"].as_u64().unwrap_or(0);
-    let stale = newest_script_ms(root).is_some_and(|newest| newest > checked_at);
+    // A record another version of the checker wrote says nothing about what
+    // this one would find: what is checked changes between releases while
+    // no file in the project does.
+    let stale = result["checker"] != CHECKER
+        || newest_script_ms(root).is_some_and(|newest| newest > checked_at);
     result["stale"] = json!(stale);
     let in_template = result["errors"]
         .as_array()

@@ -225,11 +225,7 @@ pub fn run(args: &[&str]) -> Result<(), String> {
     }
 
     progress("script types");
-    let scripts = if script_check::needs_run(&root) {
-        script_check::run(&root)
-    } else {
-        script_check::report(&root)
-    };
+    let scripts = script_check::run(&root);
     match scripts["status"].as_str() {
         Some("skipped") => report.skip(
             "scripts",

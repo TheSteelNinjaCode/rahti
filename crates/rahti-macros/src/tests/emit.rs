@@ -179,7 +179,7 @@ fn a_static_component_is_named_when_it_renders_markup_it_was_handed() {
         "card_3b91f0ae",
         r#"<article><Badge><b>@{label}</b></Badge></article>"#,
     );
-    assert_eq!(code.matches("is_markup").count(), 1, "{code}");
+    assert_eq!(code.matches(":: rahti :: mark (").count(), 1, "{code}");
 }
 
 /// A spread may carry a caller's bindings onto the element, and a `{…}`
@@ -335,7 +335,10 @@ fn a_spread_builds_the_open_tag() {
     let out = emit(ops, None).to_string();
     assert!(out.contains("AttrList :: new ()"), "{out}");
     assert!(out.contains("set_source (\"class\" , \"a\")"), "{out}");
-    assert!(out.contains("spread (& (extra))"), "{out}");
+    assert!(
+        out.contains(":: rahti :: AttrList :: spread (& mut __rahti_attrs , & (extra))"),
+        "{out}"
+    );
     assert!(out.contains("write_into (& mut __rahti)"), "{out}");
 }
 
@@ -361,7 +364,10 @@ fn children_render_the_children_binding() {
 // -------------------------------------------------------------- components
 
 /// A component tag compiles to a struct literal of the named-props companion
-/// `#[component]` generates, handed to the function by `__rahti_call`.
+/// `#[component]` generates, handed to `__rahti_call` after the function:
+/// the function says what each prop's type is before a value is read, so a
+/// value of another type is reported at that value and a `&String` is
+/// passed as the `&str` a parameter takes.
 #[test]
 fn a_component_tag_calls_through_its_companion() {
     let ops = ops_of(
@@ -370,7 +376,7 @@ fn a_component_tag_calls_through_its_companion() {
     );
     let out = emit(ops, None).to_string();
     assert!(out.contains("Card {"), "{out}");
-    assert!(out.contains(". __rahti_call (Card)"), "{out}");
+    assert!(out.contains("Card :: __rahti_call (Card , Card {"), "{out}");
     assert!(out.contains("title : \"Profile\""), "{out}");
     assert!(out.contains("count : (n)"), "{out}");
     assert!(
@@ -396,7 +402,7 @@ fn a_component_tag_allows_a_needless_update() {
     );
     assert!(
         out.contains(
-            "# [allow (clippy :: needless_update)] :: rahti :: Render :: render_into (& (Card {"
+            "# [allow (clippy :: needless_update)] :: rahti :: Render :: render_into (& Card :: __rahti_call (Card , Card {"
         ),
         "{out}"
     );
@@ -525,7 +531,7 @@ fn a_composition_root_dissolves_the_page_stamp() {
     let ops = ops_of(r#"<Card title="x" />"#, "src/app/users/page.rs");
     let out = emit(ops, None).to_string();
     assert!(!out.contains("pp-component"), "{out}");
-    assert!(out.contains(". __rahti_call (Card)"), "{out}");
+    assert!(out.contains("Card :: __rahti_call (Card , Card {"), "{out}");
 }
 
 /// …but the children the page writes into that root are still the page's
@@ -1081,50 +1087,4 @@ fn a_script_awaiting_inside_a_function_is_registered() {
     );
     assert!(!out.contains("compile_error"), "{out}");
     assert!(out.contains("ClientCode"), "{out}");
-}
-
-/// A tag's value for a `&str` or `&[T]` parameter passes through a call
-/// that coerces it, so `@{&owned}` reaches the function as a call would pass
-/// it; any other parameter, or a component the build did not list, is left
-/// as written.
-#[test]
-fn a_borrowed_prop_is_coerced_to_the_parameters_type() {
-    let shapes = rpc_shapes::Shapes::parse(
-        "A\tsrc/app/page.rs\tBadge\ttext:str rows:slice type:str\n",
-        "src/app/page.rs",
-    );
-    let ident = |name: &str| proc_macro2::Ident::new(name, proc_macro2::Span::call_site());
-    let value = || TokenStream::from_str("(&label)").unwrap();
-    let out = |component: &str, prop: proc_macro2::Ident, shapes: Option<&rpc_shapes::Shapes>| {
-        coerce_prop(shapes, &ident(component), &prop, value()).to_string()
-    };
-    assert_eq!(
-        out("Badge", ident("text"), Some(&shapes)),
-        ":: core :: convert :: identity :: < & str > (& label)"
-    );
-    assert_eq!(
-        out("Badge", ident("rows"), Some(&shapes)),
-        ":: core :: convert :: identity :: < & [_] > (& label)"
-    );
-    assert_eq!(
-        out(
-            "Badge",
-            proc_macro2::Ident::new_raw("type", proc_macro2::Span::call_site()),
-            Some(&shapes)
-        ),
-        ":: core :: convert :: identity :: < & str > (& label)"
-    );
-    for (component, prop, shapes) in [
-        ("Badge", "tone", Some(&shapes)),
-        ("Other", "text", Some(&shapes)),
-        ("Badge", "text", None),
-    ] {
-        assert_eq!(out(component, ident(prop), shapes), "(& label)");
-    }
-    // A tuple keeps its parentheses, and rustc says it is no `&str`.
-    let tuple = TokenStream::from_str("(a, b)").unwrap();
-    assert_eq!(
-        coerce_prop(Some(&shapes), &ident("Badge"), &ident("text"), tuple).to_string(),
-        ":: core :: convert :: identity :: < & str > ((a , b))"
-    );
 }

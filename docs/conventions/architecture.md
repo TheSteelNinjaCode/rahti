@@ -691,8 +691,9 @@ The current implementation covers:
   component never reads as `pp.props.name` (or destructures) is refused at
   the tag, a `pp.props.name` a component's root can never be given is
   refused in the component, and a tag that leaves out a prop the component's
-  `Props` type requires is refused (`RAHTI_PROP_MISSING`). A tag's value for
-  a `&str` or `&[T]` parameter is coerced as the call would coerce it;
+  `Props` type requires is refused (`RAHTI_PROP_MISSING`). A tag's value is
+  held to its parameter's type where it is written, and coerced as a call
+  would coerce it;
 - rpc calls held to their file: a `pp.rpc` naming an rpc another file
   declares is refused with that file (`RAHTI_RPC_OTHER_FILE`), and an rpc or
   socket name two files claim where one namespace holds both is a compile

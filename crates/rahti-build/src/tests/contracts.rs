@@ -459,21 +459,6 @@ fn each_component_of_a_file_reads_its_own_props() {
     );
 }
 
-/// The parameters a tag's value is coerced to: `&str` and `&[T]`, and no
-/// other borrow.
-#[test]
-fn a_components_str_and_slice_parameters_are_listed() {
-    let components = component_props(
-        "#[component]
-         pub fn Table(title: &str, rows: &[Row], r#type: &'static str, count: u32,
-                      owned: String, cells: &mut [u8], row: &Row, children: Html) -> Html { todo!() }",
-    );
-    assert_eq!(
-        components["Table"].coerced,
-        ["title:str", "rows:slice", "type:str"]
-    );
-}
-
 #[test]
 fn a_file_lists_each_component_it_can_call_with_its_props() {
     let tree = crate::tree::Tree::new("component-props");
