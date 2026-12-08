@@ -765,6 +765,28 @@ fn emit_block(ops: Vec<Op>, mut tracked: Option<&mut usize>) -> TokenStream {
                         }
                         TagAttr::OwnsEvents => quote! { __rahti_attrs.own_events(); },
                         TagAttr::OwnScope => quote! { __rahti_attrs.own_scope(); },
+                        TagAttr::Carried => quote! { __rahti_attrs.reads_props(); },
+                    });
+                }
+                body.extend(quote! {
+                    {
+                        let mut __rahti_attrs = ::rahti::AttrList::new();
+                        #writes
+                        __rahti_attrs.write_into(&mut __rahti);
+                    }
+                });
+            }
+            // The caller's bindings, on the root, as the props the block is
+            // handed, for the elements below it that spread them: one small
+            // list, written after the tag's own attributes and only by a
+            // block that has such a spread.
+            Op::CarryProps(spreads) => {
+                let mut writes = TokenStream::new();
+                for expr in spreads {
+                    let value = Borrowed::new(&expr);
+                    let carry = value.callee(quote! { ::rahti::AttrList:: }, "carry");
+                    writes.extend(quote_spanned! {value.first=>
+                        #carry(&mut __rahti_attrs, #value);
                     });
                 }
                 body.extend(quote! {
@@ -865,8 +887,32 @@ fn emit_block(ops: Vec<Op>, mut tracked: Option<&mut usize>) -> TokenStream {
                     // `Bindings` keeps the source's braces live when it is
                     // spread, which only literal source may claim; every
                     // other spread value is data and has its braces escaped.
+                    // Beside each binding, what it is as a prop: what a root
+                    // carries and what an element is given, when the
+                    // component spreads it below a scripted root.
+                    let carries: Vec<Option<parse::Carried>> = call
+                        .bindings
+                        .iter()
+                        .map(|(name, expr)| parse::carried(name, expr))
+                        .collect();
+                    let carrying = if carries.iter().any(Option::is_some) {
+                        let props = carries.iter().map(|carried| {
+                            let (attribute, source, element) = match carried {
+                                Some(carried) => (
+                                    carried.attribute.as_str(),
+                                    carried.source.as_str(),
+                                    carried.element.as_deref().unwrap_or_default(),
+                                ),
+                                None => ("", "", ""),
+                            };
+                            quote! { (#attribute, #source, #element), }
+                        });
+                        quote! { .__carrying(&[#(#props)*]) }
+                    } else {
+                        TokenStream::new()
+                    };
                     fields.extend(quote! {
-                        bindings: ::rahti::Bindings::__from_html(&[#(#entries)*]),
+                        bindings: ::rahti::Bindings::__from_html(&[#(#entries)*])#carrying,
                     });
                 }
                 if let Some(child) = call.children {
@@ -1071,6 +1117,65 @@ fn flush(pending: &mut String, body: &mut TokenStream) -> usize {
     len
 }
 
+/// Register what a `{…}` prop on a component's tag is when that component
+/// spreads it below a scripted root: the function a handler is handed over
+/// as, and the read of the prop the element is given (see
+/// [`parse::carried`]). The tag cannot know where the component spreads it,
+/// so both are registered wherever such a prop is written. Code that does
+/// not compile is left to the binding's own registration, which reports it
+/// on the token that wrote it.
+fn register_carried(
+    source: &parse::ClientSource,
+    seen: &mut std::collections::HashSet<(parse::ClientKind, String)>,
+) -> TokenStream {
+    let mut out = TokenStream::new();
+    let (Some(_), Some(attribute)) = (&source.component, &source.attribute) else {
+        return out;
+    };
+    let Some(carried) = parse::carried(attribute, &source.source) else {
+        return out;
+    };
+    let handler = source.kind == parse::ClientKind::Handler;
+    let mut submit = |kind: parse::ClientKind, key: String, js: Result<String, rahti_js::Error>| {
+        let Ok(js) = js else { return };
+        if !seen.insert((kind, key.clone())) {
+            return;
+        }
+        let kind = match kind {
+            parse::ClientKind::Handler => quote! { Handler },
+            _ => quote! { Expression },
+        };
+        out.extend(quote! {
+            ::rahti::inventory::submit! {
+                ::rahti::client::ClientCode {
+                    kind: ::rahti::client::ClientKind::#kind,
+                    key: #key,
+                    js: #js,
+                }
+            }
+        });
+    };
+    if handler {
+        submit(
+            parse::ClientKind::Expression,
+            carried.source,
+            rahti_js::handler_prop(&source.source),
+        );
+    }
+    if let Some(element) = carried.element {
+        let (kind, js) = if handler {
+            (parse::ClientKind::Handler, rahti_js::handler(&element))
+        } else {
+            (
+                parse::ClientKind::Expression,
+                rahti_js::expression(&element),
+            )
+        };
+        submit(kind, element, js);
+    }
+    out
+}
+
 /// Compile every piece of client code a block carries and register it with
 /// the page's client registry, which `rahti` serves as `/_rahti/client.js`.
 /// The browser runtime runs nothing else, so a binding that is not JavaScript
@@ -1084,6 +1189,7 @@ fn register(
     let mut out = TokenStream::new();
     let mut rpc_calls = 0;
     for source in sources {
+        out.extend(register_carried(source, &mut seen));
         if !seen.insert((source.kind, source.key.clone())) {
             continue;
         }

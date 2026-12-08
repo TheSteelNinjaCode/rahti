@@ -429,13 +429,13 @@ fn an_owning_root_still_takes_the_rest_of_a_spread() {
     );
 }
 
-/// Without the mark a spread's handler is written as always — forwarding a
+/// Without the mark a spread's handler is written as always — carrying a
 /// caller's `onclick` onto a root is the documented use of `bindings`.
 #[test]
 fn a_spread_handler_is_kept_on_a_root_that_does_not_own_its_events() {
     assert_eq!(
         list(|list| list.spread(&Bindings::__from_html(&[("onclick", "pick()")]))),
-        " pp-onclick=\"pick()\""
+        " pp-onclick=\"{pick()}\""
     );
 }
 
@@ -462,7 +462,7 @@ fn bindings_keep_their_source() {
     let bindings = Bindings::__from_html(&[("onclick", "pick({ id: 1 })"), ("title", "\"x\"")]);
     assert_eq!(
         list(|list| list.spread(&bindings)),
-        " pp-onclick=\"pick({ id: 1 })\" title=\"{&quot;x&quot;}\""
+        " pp-onclick=\"{pick({ id: 1 })}\" title=\"{&quot;x&quot;}\""
     );
     assert_eq!(bindings.iter().count(), 2);
     assert!(Bindings::default().is_empty());
@@ -480,7 +480,7 @@ fn a_value_binding_is_written_back_in_braces() {
     ]);
     assert_eq!(
         list(|list| list.spread(&bindings)),
-        " class=\"{active ? classes.on : classes.off}\" on-select=\"{pick}\" pp-onclick=\"save()\""
+        " class=\"{active ? classes.on : classes.off}\" on-select=\"{pick}\" pp-onclick=\"{save()}\""
     );
 }
 
@@ -603,8 +603,8 @@ fn a_callers_value_is_dropped_below_a_scripted_root_in_release() {
     assert_eq!(out, "");
 }
 
-/// A caller's handler and plain data are not value bindings: both still
-/// arrive.
+/// A caller's handler keeps the caller's scope wherever it lands, and data
+/// is data: both still arrive.
 #[test]
 fn a_scripted_blocks_element_still_takes_handlers_and_data() {
     let out = list(|list| {
@@ -612,5 +612,99 @@ fn a_scripted_blocks_element_still_takes_handlers_and_data() {
         list.spread(&Attrs::new().set("class", "wide"));
         list.spread(&Bindings::__from_html(&[("oninput", "setQuery(event)")]));
     });
-    assert_eq!(out, " class=\"wide\" pp-oninput=\"setQuery(event)\"");
+    assert_eq!(out, " class=\"wide\" pp-oninput=\"{setQuery(event)}\"");
+}
+
+// ------------------------------------------------- a value carried as a prop
+
+const CARRIED: Bindings = Bindings::__from_html(&[
+    ("value", "query"),
+    ("oninput", "setQuery(event)"),
+    ("on-change", "setQuery"),
+    ("aria-label", "\"Search \" + scope"),
+    ("key", "row.id"),
+])
+.__carrying(&[
+    ("pp-prop-value", "query", "pp.props.value"),
+    (
+        "pp-prop-oninput",
+        "(event) => { setQuery(event) }",
+        "pp.props.oninput?.(event)",
+    ),
+    ("pp-prop-on-change", "setQuery", ""),
+    (
+        "pp-prop-aria-label",
+        "\"Search \" + scope",
+        "pp.props.ariaLabel",
+    ),
+    ("", "", ""),
+]);
+
+/// The root's half: each binding as a prop, the caller's expression under
+/// its carrying attribute, and nothing else a spread holds.
+#[test]
+fn a_root_carries_a_callers_bindings_as_props() {
+    let out = list(|list| {
+        list.carry(&CARRIED);
+        list.carry(&Attrs::new().set("class", "wide"));
+    });
+    assert_eq!(
+        out,
+        " pp-prop-value=\"{query}\" pp-prop-oninput=\"{(event) =&gt; { setQuery(event) }}\" pp-prop-on-change=\"{setQuery}\" pp-prop-aria-label=\"{&quot;Search &quot; + scope}\" key=\"{row.id}\""
+    );
+}
+
+/// The inner element's half: a read of each prop under the binding's own
+/// name, a call of the handler it was handed, and no callback prop or row
+/// key, which are the component's to use.
+#[test]
+fn an_element_below_a_scripted_root_reads_the_props() {
+    let out = list(|list| {
+        list.reads_props();
+        list.spread(&Attrs::new().set("class", "wide"));
+        list.spread(&CARRIED);
+    });
+    assert_eq!(
+        out,
+        " class=\"wide\" value=\"{pp.props.value}\" pp-oninput=\"{pp.props.oninput?.(event)}\" aria-label=\"{pp.props.ariaLabel}\""
+    );
+}
+
+/// A handler the block writes after the spread replaces the call of the
+/// caller's, as a later prop replaces a spread one in React.
+#[test]
+fn a_handler_written_after_the_spread_is_the_blocks_own() {
+    let out = list(|list| {
+        list.reads_props();
+        list.spread(&CARRIED);
+        list.set_source("oninput", "{counted()}");
+    });
+    assert_eq!(
+        out,
+        " value=\"{pp.props.value}\" pp-oninput=\"{counted()}\" aria-label=\"{pp.props.ariaLabel}\""
+    );
+}
+
+/// A carried prop is a write like any other, and the last one counts: it
+/// replaces the attribute written before the spread, and an attribute
+/// written after the spread replaces it.
+#[test]
+fn a_carried_prop_and_an_attribute_of_its_name_are_last_wins() {
+    let before = list(|list| {
+        list.reads_props();
+        list.set("value", "typed");
+        list.spread(&CARRIED);
+    });
+    assert!(
+        before.starts_with(" value=\"{pp.props.value}\""),
+        "{before}"
+    );
+
+    let after = list(|list| {
+        list.reads_props();
+        list.spread(&CARRIED);
+        list.set("value", "typed");
+    });
+    assert!(after.starts_with(" value=\"typed\""), "{after}");
+    assert!(!after.contains("pp.props.value"), "{after}");
 }

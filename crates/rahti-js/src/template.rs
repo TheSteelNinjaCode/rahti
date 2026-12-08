@@ -157,6 +157,87 @@ pub fn is_native_event_name(name: &str) -> bool {
     lower.len() > 2 && lower.starts_with("on") && lower[2..].bytes().all(|b| b.is_ascii_lowercase())
 }
 
+/// What a `{…}` prop on a component's tag becomes when the component spreads
+/// it onto an element below the root of a block that has a `<script>`.
+///
+/// That element is evaluated in the block's own scope, where the caller's
+/// names do not exist, so the caller's expression is not written there. It
+/// travels on the root as a prop, `pp-prop-value="{query}"`, which the
+/// runtime evaluates in the caller's scope, hands to the block as
+/// `pp.props.value`, and never leaves on the root. The element reads the
+/// prop, as it would had the component written `value={pp.props.value}`
+/// itself. A component is given values, never its caller's names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Carried {
+    /// The root's attribute: `pp-prop-value`.
+    pub attribute: String,
+    /// The expression the root carries, in the caller's scope. A value's is
+    /// its source; a native handler's is that handler as a function,
+    /// `(event) => { setQuery(event.target.value) }`.
+    pub source: String,
+    /// The code the element is given under the binding's own name:
+    /// `pp.props.value`, or `pp.props.oninput?.(event)` for a handler.
+    /// `None` for a component callback (`on-change`), which is the
+    /// component's to call and no attribute of an element.
+    pub element: Option<String>,
+}
+
+/// See [`Carried`]. `None` for what does not travel as a prop: a row `key`
+/// and the runtime's own `pp-*` attributes.
+pub fn carried(name: &str, source: &str) -> Option<Carried> {
+    let lower = name.to_ascii_lowercase();
+    if lower.starts_with("pp-") || lower == "key" {
+        return None;
+    }
+    let read = prop_read(&lower);
+    let attribute = format!("{PROP_PREFIX}{lower}");
+    Some(if is_native_event_name(&lower) {
+        Carried {
+            attribute,
+            source: handler_prop_source(source),
+            element: Some(format!("{read}?.(event)")),
+        }
+    } else {
+        Carried {
+            attribute,
+            source: source.to_string(),
+            element: (!lower.starts_with("on-")).then_some(read),
+        }
+    })
+}
+
+/// A native handler written on a component's tag, as the function prop the
+/// component is handed. The text is what the page carries and the registry
+/// is keyed by; `rahti_js::handler_prop` is the code behind it.
+pub fn handler_prop_source(source: &str) -> String {
+    format!("(event) => {{ {source} }}")
+}
+
+/// `pp.props.<name>` for the prop an attribute of that name is: kebab-case
+/// read as camelCase, the way the runtime names props.
+fn prop_read(attribute: &str) -> String {
+    let mut name = String::with_capacity(attribute.len());
+    let mut chars = attribute.chars().peekable();
+    while let Some(c) = chars.next() {
+        match chars.peek() {
+            Some(next) if c == '-' && next.is_ascii_lowercase() => {
+                name.push(next.to_ascii_uppercase());
+                chars.next();
+            }
+            _ => name.push(c),
+        }
+    }
+    if crate::is_valid_js_identifier(&name) {
+        format!("pp.props.{name}")
+    } else {
+        format!("pp.props[{}]", crate::js_string(&name))
+    }
+}
+
+/// What leads the name of an attribute a root carries a prop under: the
+/// runtime's prefix for a prop that is not an attribute of the root.
+pub const PROP_PREFIX: &str = "pp-prop-";
+
 /// A root attribute the client runtime would evaluate in some scope: a `{…}`
 /// that is not an event handler (owned separately), not a runtime-managed
 /// `pp-*` attribute, and not JSON data (`data-config="{\"a\":1}"`).
@@ -353,6 +434,10 @@ pub enum Op {
     /// `<Card …>` — a call to the `#[component]` function of that name,
     /// rendered where the tag stands.
     Component(ComponentCall),
+    /// At the end of a root's open tag: the `{…}` bindings of each of these
+    /// spreads, written as the props the block is handed, for the elements
+    /// below the root that spread them. See [`carried`].
+    CarryProps(Vec<TokenStream>),
 }
 
 /// One attribute of an element whose open tag is built at runtime.
@@ -389,6 +474,10 @@ pub enum TagAttr {
     /// caller would read names that scope does not have. Put first in the
     /// list of such an element; see [`settle_inner_spreads`].
     OwnScope,
+    /// The same element, when the block's root carries the caller's values
+    /// ([`Op::CarryProps`]): what the spread brings is written as a read of
+    /// the prop it is. See [`carried`].
+    Carried,
 }
 
 /// A component tag: `<Card title="…">…</Card>`.
@@ -558,6 +647,7 @@ pub fn parse(input: TokenStream) -> Result<Parsed, Error> {
         root_close_at: None,
         inner_spread: false,
         in_children: 0,
+        root_carry_at: None,
         root_attributes: None,
         root_element: None,
         client_code: Vec::new(),
@@ -579,7 +669,27 @@ pub fn parse(input: TokenStream) -> Result<Parsed, Error> {
     check_single_root(&parser.roots, call_site)?;
     check_one_component_script(&parser.component_scripts, None)?;
     let mut own_scope = parser.scripts > 0;
-    settle_inner_spreads(&mut ops, own_scope);
+    let mut carries = Vec::new();
+    settle_inner_spreads(
+        &mut ops,
+        own_scope,
+        parser.root_carry_at.map(|_| &mut carries),
+    );
+    if let Some((at, taken)) = parser.root_carry_at
+        && !carries.is_empty()
+    {
+        // The root's open tag is split where its attributes end.
+        let rest = match ops.get_mut(at) {
+            Some(Op::Static(markup)) if taken > 0 => Some(markup.split_off(taken)),
+            _ => None,
+        };
+        let mut at = at;
+        if let Some(rest) = rest {
+            at += 1;
+            ops.insert(at, Op::Static(rest));
+        }
+        ops.insert(at, Op::CarryProps(carries));
+    }
     if forced_component.is_some() && !parser.declares_component {
         parser.reject_root_binding()?;
         own_scope |= parser.claim_scriptless_markup(&mut ops);
@@ -695,21 +805,72 @@ fn check_single_root(roots: &[Root], call_site: Span) -> Result<(), Error> {
 /// compile time; the mark has the render refuse it instead. Children between
 /// component tags read their writer's scope, or their own when they carry a
 /// script.
-fn settle_inner_spreads(ops: &mut [Op], scoped: bool) {
+///
+/// Where the block's root is an element, the mark becomes
+/// [`TagAttr::Carried`] and the spread is added to `carries`, for the
+/// root to carry: the runtime evaluates each binding in the caller's scope
+/// and hands it to the block as a prop, which the element reads. That needs
+/// a spread that is a plain name,
+/// which the root can read a second time; children with a script or a
+/// fragment root of their own have no such root, and keep the refusal.
+fn settle_inner_spreads(ops: &mut [Op], scoped: bool, mut carries: Option<&mut Vec<TokenStream>>) {
     for op in ops {
         match op {
             Op::OpenTag(attrs) if !scoped => {
                 attrs.retain(|attr| !matches!(attr, TagAttr::OwnScope));
             }
+            Op::OpenTag(attrs) => {
+                let Some(carries) = carries.as_deref_mut() else {
+                    continue;
+                };
+                if !matches!(attrs.first(), Some(TagAttr::OwnScope)) {
+                    continue;
+                }
+                let spreads: Vec<&TokenStream> = attrs
+                    .iter()
+                    .filter_map(|attr| match attr {
+                        TagAttr::Spread(expr) => Some(expr),
+                        _ => None,
+                    })
+                    .collect();
+                if !spreads.iter().all(|expr| is_plain_name(expr)) {
+                    continue;
+                }
+                for expr in spreads {
+                    let written = expr.to_string();
+                    if !carries.iter().any(|had| had.to_string() == written) {
+                        carries.push(expr.clone());
+                    }
+                }
+                attrs[0] = TagAttr::Carried;
+            }
             Op::Component(ComponentCall {
                 children: Some(block),
                 ..
             }) => {
-                settle_inner_spreads(&mut block.ops, scoped || block.has_script);
+                // Element-rooted children without a script read this
+                // block's scope, so its root serves them too.
+                let same_scope = !block.has_script
+                    && matches!(block.component_slot, Some((_, _, SlotKind::Element)));
+                settle_inner_spreads(
+                    &mut block.ops,
+                    scoped || block.has_script,
+                    carries.as_deref_mut().filter(|_| same_scope),
+                );
             }
             _ => {}
         }
     }
+}
+
+/// Whether a spread's expression is one name, `bindings`: reading it twice
+/// costs nothing and moves nothing.
+fn is_plain_name(expr: &TokenStream) -> bool {
+    let mut tokens = expr.clone().into_iter();
+    matches!(
+        (tokens.next(), tokens.next()),
+        (Some(TokenTree::Ident(_)), None)
+    )
 }
 
 fn check_one_component_script(scripts: &[Span], children: Option<&str>) -> Result<(), Error> {
@@ -836,6 +997,10 @@ struct Parser {
     inner_spread: bool,
     /// How many component tags' children the parser is inside.
     in_children: usize,
+    /// Where the open tag of the template's root element ends: the op the
+    /// rest of the tag is written into, and how much of it the tag has
+    /// already taken. [`Op::CarryProps`] goes there.
+    root_carry_at: Option<(usize, usize)>,
     /// See [`Parsed::root_attributes`].
     root_attributes: Option<Vec<String>>,
     /// See [`Parsed::root_element`].
@@ -1229,6 +1394,9 @@ impl Parser {
             attrs.insert(0, TagAttr::OwnScope);
         }
         emit_attributes(attrs, &mut markup, ops);
+        if is_root && self.in_children == 0 {
+            self.root_carry_at = Some((ops.len(), markup.len()));
+        }
 
         let void = VOID.contains(&name.as_str());
         let self_closing = self.is_punct(0, '/');
@@ -2257,7 +2425,7 @@ fn emit_attributes(attrs: Vec<TagAttr>, markup: &mut String, ops: &mut Vec<Op>) 
                 }
                 TagAttr::Spread(_) => unreachable!("checked above"),
                 // Only put in a list that carries a spread.
-                TagAttr::OwnsEvents | TagAttr::OwnScope => {}
+                TagAttr::OwnsEvents | TagAttr::OwnScope | TagAttr::Carried => {}
             }
         }
         return;

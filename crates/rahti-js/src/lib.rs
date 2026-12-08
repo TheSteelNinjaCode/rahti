@@ -131,6 +131,18 @@ pub fn handler(source: &str) -> Result<String, Error> {
     ))
 }
 
+/// The registry function for a native handler handed to a component as a
+/// prop: the function the component calls with the event, closed over the
+/// scope of whoever wrote the tag. Its key is
+/// [`template::handler_prop_source`].
+pub fn handler_prop(source: &str) -> Result<String, Error> {
+    let handler = handler(source)?;
+    Ok(format!(
+        "(__pp_scope) => {{ const __pp_handler = {handler}; return function (__pp_event) {{ \
+         return __pp_handler.call(this, __pp_scope, __pp_event); }}; }}"
+    ))
+}
+
 /// A compiled component script.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Script {

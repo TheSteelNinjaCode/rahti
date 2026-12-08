@@ -738,8 +738,9 @@ The current implementation covers:
 - client code written once: `cargo rahti check` reports a script function
   or a block of markup with its handlers written in more than one place
   (`RAHTI_DUPLICATE_CLIENT_CODE`), a
-  render refuses a caller's value binding spread below the root of a
-  component that has a script, and shared functions live in a typed module
+  caller's binding spread below the root of a component that has a script
+  reaches the element as a prop its root carries, evaluated in the caller's
+  scope, and shared functions live in a typed module
   under `public/js/`;
 - an agent's working loop in the CLI: `cargo rahti check` for one verdict
   with a next step per problem, `cargo rahti docs` for one section of the

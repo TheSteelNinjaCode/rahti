@@ -211,7 +211,7 @@ pub fn Button(bindings: Bindings, children: Html) -> Html {
 }
 
 // <Button onclick={save()} title={label}>"Save"</Button>
-// renders <button class="btn" pp-onclick="save()" title="{label}">Save</button>
+// renders <button class="btn" pp-onclick="{save()}" title="{label}">Save</button>
 ```
 
 Client binding names may contain hyphens or namespace separators, just as
@@ -842,17 +842,19 @@ written decides which block that is.
 | An element below the root, in a component with a `<script>` | the component | the component's |
 | An element below the root, in a component without a `<script>` and without a spread below the root | the component, which declares nothing | the component's |
 | A `{…}` prop on a component tag, spread on that component's root with `@{..bindings}` | the caller | the caller's |
-| A handler prop on a component tag (`onclick={…}`), wherever the component spreads it | the caller | the caller's |
-| A value prop on a component tag, spread **below** the root of a component without a `<script>` | the caller | the caller's |
-| A value prop on a component tag, spread **below** the root of a component with a `<script>` | refused at render: it would be the component's, where the caller's names do not exist | — |
+| A `{…}` prop on a component tag, spread **below** the root of a component without a `<script>` | the caller | the caller's |
+| A `{…}` prop on a component tag, value or handler, spread **below** the root of a component with a `<script>`, as `@{..bindings}` | the caller: it is a prop, and the element is given `pp.props.name` | the caller's |
+| The same spread written as anything but a plain name (`@{..pick(bindings)}`), or in a block whose root is not an element | a value is refused at render: it would be the component's, where the caller's names do not exist | — |
 | Children written between component tags, without a `<script>` of their own | the block that wrote them | the writer's |
 | Children that carry their own `<script>` | the children's own block | none |
 | Children rooted in `<>…</>`, and `Html` built in Rust | the component that places them with `@{children}` | that component's |
 | A page, layout or block with no `<script>` | the block around it | that block's |
 
-The two refusals are the two places where an expression would silently read
-the wrong block. A component reads a caller's value as `pp.props.name`
-below its root; it never receives the caller's names.
+An expression is evaluated by the block that wrote it, as in React: what a
+caller writes on a component's tag is evaluated in the caller's scope, and
+the component is handed the result as a prop. A component never receives
+its caller's names. The two refusals are the two places where an expression
+would otherwise read the wrong block.
 
 ## Wrapping a Native Input
 
@@ -925,13 +927,91 @@ How each part travels:
   misspelled prop is `RAHTI_PROP_NOT_READ`, a missing required one
   `RAHTI_PROP_MISSING`.
 
-Do not spread `bindings` onto the inner `<input>` of a component that has a
-`<script>`: the caller's `value={from}` would be evaluated in the
-component's scope, where `from` does not exist, and the render refuses it.
-A caller's handler is the one thing such a spread may carry. A component
-with no script and no state of its own — a styled `<input>` and nothing
-else — spreads `bindings` wherever it likes; it renders in its caller's
-scope.
+### Passing everything to the input
+
+A wrapper that adds nothing to what the caller says about the input spreads
+`bindings` on the `<input>` itself, beside state and handlers of its own:
+
+```rust
+#[component]
+pub fn DateInput(name: &str, required: bool, bindings: Bindings) -> Html {
+    html! {
+        <span class="date-input">
+            <input
+                type="date"
+                name=@{name}
+                required=@{required}
+                @{..bindings}
+                onclick={toggle(event)}
+            />
+            <script>r##"
+                const open = pp.ref(false);
+
+                /** @param {MouseEvent} event */
+                function toggle(event) {
+                    open.current = !open.current;
+                }
+            "##</script>
+        </span>
+    }
+}
+```
+
+```rust
+<DateInput name="from" value={from} onchange={setFrom(event.currentTarget.value)} />
+```
+
+`from` and `setFrom` are the caller's, and the caller's scope evaluates
+them. The component is handed the results as props, the way a React
+component is: `value` is `pp.props.value`, and the handler is the function
+`pp.props.onchange`. The spread gives the input a read of each prop, so
+what renders is the input the component would have written by hand:
+
+```rust
+<input
+    value={pp.props.value}
+    onchange={pp.props.onchange?.(event)}
+    onclick={toggle(event)}
+/>
+```
+
+The input follows the caller's state, and its change calls the caller's
+handler with the caller's names. A function the component declares under
+the same name is never the one called. A component that wants to act on
+the same event writes its own handler after the spread and calls the
+caller's from it:
+
+```rust
+<input @{..bindings} onchange={changed(event)} />
+// in the script:
+// function changed(event) { setTouched(true); pp.props.onchange?.(event); }
+```
+
+Everything on the tag is a prop of the component, so its script reads any
+of them too: `pp.props.value`, a callback `on-change={…}` as
+`pp.props.onChange`. A callback prop is the component's to call and is not
+written on the element.
+
+The props travel on the component's root as `pp-prop-*` attributes, which
+`html!` writes and the runtime takes off the root when the page mounts.
+Write none of that by hand.
+
+A prop and an attribute of the same name on the input are last-wins, as
+every spread is: `<input type="text" @{..bindings} />` lets a caller's
+`type={kind}` replace `text`, and `<input @{..bindings} type="text" />` does
+not.
+
+Two things are needed, and the render refuses a value spread without them,
+naming this section:
+
+- the spread is a plain name, `@{..bindings}`, which the root can read too;
+- the block's root is an element. Children that carry their own `<script>`
+  and a `<>…</>` root have no root to carry a prop.
+
+A caller's `pp-ref={…}` is not a prop: spread `bindings` on the root to
+bind the caller's ref to it. A component with no script and no state of its
+own — a styled `<input>` and nothing else — spreads `bindings` wherever it
+likes; it renders in its caller's scope.
 
 `cargo rahti generate component DateField --field` writes this shape.
 

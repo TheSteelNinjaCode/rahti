@@ -107,9 +107,10 @@ preserve them, and documentation or scaffold changes must teach them.
 6. Runtime values are escaped, braces included (`&#123;`), so no value can
    open a PulsePoint expression; `Html::from_raw` is only for explicitly
    trusted markup, whose braces stay live. A component forwards its tag's
-   `{…}` props through a `bindings: Bindings` parameter; a caller's value
-   binding spread below the root of a block that has a `<script>` is
-   refused at render, and is read there as `pp.props.name` instead.
+   `{…}` props through a `bindings: Bindings` parameter; spread below the
+   root of a block that has a `<script>`, a caller's binding is a prop the
+   root carries (`pp-prop-*`, written by `html!` only) and the element is
+   given `pp.props.name`.
    Client code is
    written in `html!`, where it is compiled into the client registry; the
    browser compiles nothing. `Attrs::set` writes data, never JavaScript, and

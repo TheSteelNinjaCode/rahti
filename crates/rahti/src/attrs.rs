@@ -243,20 +243,42 @@ impl Attributes for Attrs {
 /// are written live where every other spread's values are data and have
 /// theirs escaped.
 ///
-/// Spread below the root of a component that has a `<script>`, a value
-/// binding cannot be written as its source: that element reads the
-/// component's own names, where the caller's do not exist, so the render
-/// refuses it. Such a component spreads `bindings` on its root and reads
-/// each value below it as `pp.props.…`.
+/// Spread below the root of a component that has a `<script>`, a binding
+/// is not written as its source: that element reads the component's own
+/// names. It is a prop instead, as in React. The component's root carries
+/// the caller's expression under `pp-prop-*`, where the runtime evaluates it
+/// in the caller's scope and never leaves it on the root, and the element
+/// is given `pp.props.…`. `html!` works out both at the tag and arranges
+/// both writes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Bindings {
     source: &'static [(&'static str, &'static str)],
+    /// Beside each entry of `source`, as a prop: the attribute a root
+    /// carries it under, the expression that attribute holds, and the code
+    /// an element is given in its place. The attribute is empty for an entry
+    /// that does not travel as a prop, and the element's code for one that
+    /// is no attribute of an element. Empty when `html!` gave none.
+    carried: &'static [(&'static str, &'static str, &'static str)],
 }
 
 impl Bindings {
     #[doc(hidden)]
     pub const fn __from_html(source: &'static [(&'static str, &'static str)]) -> Self {
-        Bindings { source }
+        Bindings {
+            source,
+            carried: &[],
+        }
+    }
+
+    #[doc(hidden)]
+    pub const fn __carrying(
+        self,
+        carried: &'static [(&'static str, &'static str, &'static str)],
+    ) -> Self {
+        Bindings {
+            source: self.source,
+            carried,
+        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -268,6 +290,14 @@ impl Bindings {
     pub fn iter(&self) -> impl Iterator<Item = (&'static str, &'static str)> {
         self.source.iter().copied()
     }
+
+    /// Entry `index` as a prop: `(attribute, expression, element code)`.
+    fn carried(&self, index: usize) -> Option<(&'static str, &'static str, &'static str)> {
+        self.carried
+            .get(index)
+            .copied()
+            .filter(|(attribute, _, _)| !attribute.is_empty())
+    }
 }
 
 /// A binding goes back on an element in the form an element writes it: a
@@ -276,19 +306,38 @@ impl Bindings {
 /// binding would land as the static text of its own source.
 impl Attributes for Bindings {
     fn write_attributes(&self, list: &mut AttrList) {
-        for (name, source) in self.source {
-            if is_native_event_name(name) {
-                list.set_source(name, source);
-            } else if !list.own_scope || !list.refuses_caller_value(name) {
+        for (index, (name, source)) in self.source.iter().enumerate() {
+            let carried = self.carried(index);
+            if list.carrying {
+                // The root's half: each prop, in the caller's scope.
+                // A row `key` is the block's own identity, so the root has it
+                // wherever the rest is spread.
+                if let Some((attribute, expression, _)) = carried {
+                    list.carry_prop(attribute, &format!("{{{expression}}}"));
+                } else if *name == "key" {
+                    list.carry_prop(name, &format!("{{{source}}}"));
+                }
+            } else if list.reads_props {
+                // The element's half: the prop, read in the block's scope.
+                // A callback prop or a row key is the component's to use,
+                // not an attribute of an element.
+                match carried {
+                    Some((_, _, element)) if !element.is_empty() => {
+                        list.set_source(name, &format!("{{{element}}}"));
+                    }
+                    Some(_) => {}
+                    None if name.starts_with("pp-") => {
+                        list.refuses_caller_value(name);
+                    }
+                    None => {}
+                }
+            } else if is_native_event_name(name)
+                || !list.own_scope
+                || !list.refuses_caller_value(name)
+            {
                 list.set_source(name, &format!("{{{source}}}"));
             }
         }
-    }
-}
-
-impl<T: Attributes + ?Sized> Attributes for &T {
-    fn write_attributes(&self, list: &mut AttrList) {
-        (**self).write_attributes(list);
     }
 }
 
@@ -369,6 +418,12 @@ pub struct AttrList {
     /// The element is evaluated in the scope of a block that has a script.
     /// See [`AttrList::own_scope`].
     own_scope: bool,
+    /// The same element, in a block whose root carries the caller's
+    /// bindings as props. See [`AttrList::reads_props`].
+    reads_props: bool,
+    /// The list is the props a root carries and takes nothing else. See
+    /// [`AttrList::carry`].
+    carrying: bool,
 }
 
 impl AttrList {
@@ -378,19 +433,56 @@ impl AttrList {
             spreading: false,
             owns_events: false,
             own_scope: false,
+            reads_props: false,
+            carrying: false,
+        }
+    }
+
+    /// Mark this open tag as one a script's scope evaluates, in a block
+    /// whose root carries the caller's bindings as props.
+    ///
+    /// Written by `html!` first, in place of [`AttrList::own_scope`], when
+    /// the block's root is an element and the spread is a plain name. A
+    /// caller's `value={query}` is then written here as the prop it is,
+    /// `value="{pp.props.value}"`, and a handler as a call to the function
+    /// the caller passed.
+    pub fn reads_props(&mut self) {
+        self.reads_props = true;
+    }
+
+    /// Write the props a root carries for the elements below it: each `{…}`
+    /// binding of `attrs`, under its `pp-prop-*` attribute. Everything else
+    /// a spread holds belongs to the element that spreads it and is not
+    /// written here.
+    pub fn carry<A: Attributes + ?Sized>(&mut self, attrs: &A) {
+        self.carrying = true;
+        attrs.write_attributes(self);
+    }
+
+    fn carry_prop(&mut self, attribute: &str, source: &str) {
+        let mut escaped = String::with_capacity(source.len());
+        escape_source_attr_into(source, &mut escaped);
+        match self
+            .entries
+            .iter_mut()
+            .find(|(existing, _)| existing == attribute)
+        {
+            Some(entry) => entry.1 = escaped,
+            None => self.entries.push((attribute.to_string(), escaped)),
         }
     }
 
     /// Mark this open tag as one a script's scope evaluates: an element
     /// below the root of a block that has a `<script>`.
     ///
-    /// Written by `html!` first. A caller's value binding spread onto such
-    /// an element — `value={query}` forwarded through `bindings` — would be
-    /// evaluated against the block's own names, where `query` does not
-    /// exist, and fail in the browser. It is refused the way the other
-    /// spread refusals are: loudly in development, dropped in a release
-    /// build. A caller's handler is not refused: it is written where the
-    /// spread stands.
+    /// Written by `html!` first, where the block's root cannot carry the
+    /// caller's bindings as props (see [`AttrList::reads_props`]). A
+    /// caller's value binding spread onto such an element — `value={query}`
+    /// handed on through `bindings` — would be evaluated against the block's
+    /// own names, where `query` does not exist, and fail in the browser. It
+    /// is refused the way the other spread refusals are: loudly in
+    /// development, dropped in a release build. A caller's handler is not
+    /// refused: it is written where the spread stands.
     pub fn own_scope(&mut self) {
         self.own_scope = true;
     }
@@ -401,8 +493,9 @@ impl AttrList {
             false,
             "rahti: a spread brings the caller's `{name}={{…}}` onto an element below the root \
              of a block that has a `<script>`, which reads the block's own scope, where the \
-             caller's names do not exist. Spread `bindings` on the root and read the value \
-             below it as `pp.props.…`. See \
+             caller's names do not exist. Write the spread as a plain name, `@{{..bindings}}`, \
+             in a block whose root is an element, so the root carries the value as a prop; \
+             or spread `bindings` on the root and read the value below it as `pp.props.…`. See \
              \"Wrapping a Native Input\" in docs/conventions/rendering-and-components.md."
         );
         true
@@ -428,6 +521,9 @@ impl AttrList {
     /// travels as [`Bindings`]. Loud in development, dropped in a release
     /// build, like the other spread refusals.
     pub fn set(&mut self, name: &str, value: &str) {
+        if self.carrying {
+            return;
+        }
         if is_native_event_name(name) {
             debug_assert!(
                 false,
@@ -453,6 +549,9 @@ impl AttrList {
 
     /// Take an attribute off, whatever wrote it.
     pub fn unset(&mut self, name: &str) {
+        if self.carrying {
+            return;
+        }
         self.entries.retain(|(existing, _)| existing != name);
     }
 
@@ -492,6 +591,9 @@ impl AttrList {
     }
 
     fn put(&mut self, name: &str, value: String) {
+        if self.carrying {
+            return;
+        }
         if name
             .to_ascii_lowercase()
             .strip_prefix("pp-")

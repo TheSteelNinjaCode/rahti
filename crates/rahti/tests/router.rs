@@ -284,7 +284,7 @@ fn only_a_fragment_with_client_code_is_named() {
 #[tokio::test]
 async fn bindings_put_a_callers_handler_on_the_element() {
     let (_, body, _) = get_url("/users").await;
-    assert!(body.contains("onclick=\"save()\""), "{body}");
+    assert!(body.contains("onclick=\"{save()}\""), "{body}");
 }
 
 /// A `{…}` binding belongs to the client runtime: it is still in the HTML,

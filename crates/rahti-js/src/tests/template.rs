@@ -61,6 +61,7 @@ fn show(ops: &[Op]) -> String {
                         TagAttr::Spread(expr) => out.push_str(&format!(" @{{..{expr}}}")),
                         TagAttr::OwnsEvents => out.push_str(" @owns-events"),
                         TagAttr::OwnScope => out.push_str(" @own-scope"),
+                        TagAttr::Carried => out.push_str(" @reads-props"),
                     }
                 }
             }
@@ -73,6 +74,11 @@ fn show(ops: &[Op]) -> String {
                 out.push_str("@{children}");
             }
             Op::DollarGuard => out.push_str("@dollar"),
+            Op::CarryProps(spreads) => {
+                for spread in spreads {
+                    out.push_str(&format!(" @carry({spread})"));
+                }
+            }
             Op::Component(call) => {
                 out.push('<');
                 out.push_str(&call.name.to_string());
@@ -1950,4 +1956,71 @@ fn a_server_value_prop_may_start_with_on() {
     // On an element the same spelling is a handler, and is refused.
     let msg = error(r#"<div><button onclick=@{handler}>"x"</button></div>"#);
     assert!(msg.contains("onclick"), "{msg}");
+}
+
+/// A `{…}` prop travels on the root under the runtime's prefix for a prop
+/// that is not the root's attribute, and the element reads it as a prop.
+#[test]
+fn a_tags_binding_is_carried_as_a_prop() {
+    use crate::template::{Carried, carried};
+    let prop = |attribute: &str, source: &str, element: Option<&str>| {
+        Some(Carried {
+            attribute: attribute.into(),
+            source: source.into(),
+            element: element.map(str::to_string),
+        })
+    };
+    assert_eq!(
+        carried("value", "query"),
+        prop("pp-prop-value", "query", Some("pp.props.value"))
+    );
+    assert_eq!(
+        carried("aria-label", "label"),
+        prop("pp-prop-aria-label", "label", Some("pp.props.ariaLabel"))
+    );
+    // HTML lower-cases an attribute's name.
+    assert_eq!(
+        carried("viewBox", "box"),
+        prop("pp-prop-viewbox", "box", Some("pp.props.viewbox"))
+    );
+    assert_eq!(
+        carried("xlink:href", "url"),
+        prop(
+            "pp-prop-xlink:href",
+            "url",
+            Some("pp.props[\"xlink:href\"]")
+        )
+    );
+    // A native handler is the function the component is handed, and the
+    // element calls it.
+    assert_eq!(
+        carried("onchange", "setFrom(event.currentTarget.value)"),
+        prop(
+            "pp-prop-onchange",
+            "(event) => { setFrom(event.currentTarget.value) }",
+            Some("pp.props.onchange?.(event)")
+        )
+    );
+    // A callback prop is the component's to call, no attribute of an element.
+    assert_eq!(
+        carried("on-change", "setFrom"),
+        prop("pp-prop-on-change", "setFrom", None)
+    );
+    for name in ["key", "pp-ref"] {
+        assert_eq!(carried(name, "x"), None, "{name}");
+    }
+}
+
+/// The function a handler is handed over as calls that handler in the scope
+/// it was made in, with the event it is given.
+#[test]
+fn a_handler_prop_closes_over_its_writers_scope() {
+    let js = crate::handler_prop("setFrom(event.currentTarget.value)").unwrap();
+    assert!(js.starts_with("(__pp_scope) => {"), "{js}");
+    assert!(js.contains("return function (__pp_event)"), "{js}");
+    assert!(
+        js.contains("__pp_handler.call(this, __pp_scope, __pp_event)"),
+        "{js}"
+    );
+    assert!(crate::handler_prop("not javascript (").is_err());
 }
