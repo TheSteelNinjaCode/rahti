@@ -640,7 +640,8 @@ fn a_root_carries_a_callers_values_for_the_elements_below_it() {
 }
 
 /// The inner element's half: the name of each value it takes, the handler
-/// as written, and no callback prop, which is the component's to call.
+/// as written and named as the caller's, and no callback prop, which is the
+/// component's to call.
 #[test]
 fn an_element_below_a_scripted_root_names_the_values_it_takes() {
     let out = list(|list| {
@@ -650,7 +651,22 @@ fn an_element_below_a_scripted_root_names_the_values_it_takes() {
     });
     assert_eq!(
         out,
-        " class=\"wide\" pp-oninput=\"setQuery(event)\" pp-pass=\"value aria-label\""
+        " class=\"wide\" pp-oninput=\"setQuery(event)\" pp-pass=\"value oninput aria-label\""
+    );
+}
+
+/// A handler the block writes after the spread replaces the caller's, and is
+/// the block's own: the element no longer names it as passed.
+#[test]
+fn a_handler_written_after_the_spread_is_the_blocks_own() {
+    let out = list(|list| {
+        list.forwarded();
+        list.spread(&FORWARDED);
+        list.set_source("oninput", "{counted()}");
+    });
+    assert_eq!(
+        out,
+        " pp-oninput=\"{counted()}\" pp-pass=\"value aria-label\""
     );
 }
 
@@ -666,7 +682,7 @@ fn a_passed_value_and_an_attribute_of_its_name_are_last_wins() {
     });
     assert_eq!(
         before,
-        " pp-oninput=\"setQuery(event)\" pp-pass=\"value aria-label\""
+        " pp-oninput=\"setQuery(event)\" pp-pass=\"value oninput aria-label\""
     );
 
     let after = list(|list| {
@@ -676,6 +692,6 @@ fn a_passed_value_and_an_attribute_of_its_name_are_last_wins() {
     });
     assert_eq!(
         after,
-        " pp-oninput=\"setQuery(event)\" value=\"typed\" pp-pass=\"aria-label\""
+        " pp-oninput=\"setQuery(event)\" value=\"typed\" pp-pass=\"oninput aria-label\""
     );
 }

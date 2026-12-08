@@ -310,6 +310,11 @@ impl Attributes for Bindings {
                 }
             } else if is_native_event_name(name) {
                 list.set_source(name, source);
+                if list.forwarded {
+                    // The element says whose handler this is, so the runtime
+                    // runs it in the caller's scope beside the block's own.
+                    list.pass_handler(name);
+                }
             } else if list.forwarded {
                 // The inner element's half: the name of each value it takes.
                 // A callback prop or a row key is the component's to use,
@@ -453,6 +458,16 @@ impl AttrList {
     fn pass(&mut self, name: &str) {
         self.entries.retain(|(existing, _)| existing != name);
         if !self.passed.iter().any(|passed| passed == name) {
+            self.passed.push(name.to_string());
+        }
+    }
+
+    /// Name a handler just written on this element as the caller's. A write
+    /// of the same name after it is the block's own and takes the name back.
+    fn pass_handler(&mut self, name: &str) {
+        if self.entries.iter().any(|(existing, _)| existing == name)
+            && !self.passed.iter().any(|passed| passed == name)
+        {
             self.passed.push(name.to_string());
         }
     }

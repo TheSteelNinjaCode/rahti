@@ -961,11 +961,27 @@ pub fn Counted(label: &str, bindings: Bindings) -> Html {
 The handler runs in the caller's scope wherever it lands. Each value is
 evaluated in the caller's scope too, by the runtime: `html!` has the
 component's root carry it (`pp-pass-value`) and the input name what it takes
-(`pp-pass="value disabled"`), and the runtime binds each one on the input as
-if the component had written `value={…}` itself, so the input follows the
-caller's state. The root does not keep those attributes once the page has
-mounted. Write none of that by hand. It needs two things, and the render
-refuses the spread without them, naming this section:
+(`pp-pass="value disabled oninput"`), and the runtime binds each value on the
+input as if the component had written `value={…}` itself, so the input
+follows the caller's state. The root does not keep those attributes once the
+page has mounted. Write none of that by hand.
+
+The caller's handler reads the caller's names only. A function the component
+declares under the same name is not the one it calls, and a handler the
+component writes on the same input for another event runs in the component's
+own scope beside it:
+
+```rust
+<input @{..bindings} onclick={toggle(event)} />
+```
+
+Here a caller's `onchange={picked(event.currentTarget.value)}` calls the
+caller's `picked`, and `toggle` is the component's. A handler the component
+writes after the spread for the same event replaces the caller's, as every
+write after a spread does.
+
+Passing needs two things, and the render refuses the spread without them,
+naming this section:
 
 - the spread is a plain name, `@{..bindings}`, which the root can read too;
 - the block's root is an element. Children that carry their own `<script>`
