@@ -2399,9 +2399,9 @@ pub fn rules_md(name: &str, db: bool, ws: bool, a2a: bool) -> String {
         "A component reads a caller's value as `pp.props.name` below its\n\
          root: it spreads `bindings` on the root element and binds the inner\n\
          element to `pp.props`, and hands a change back through a callback\n\
-         prop written `on-change={…}`. A wrapper that passes everything to\n\
-         its input writes `<input @{..bindings} />` below the root: the\n\
-         spread is a plain name and the root an element, or the render\n\
+         prop written `on-change={…}`. A component that has a `<script>`\n\
+         never spreads `bindings` onto an inner element to carry a value:\n\
+         that element reads the component's own scope, and the render\n\
          refuses it. See \"Which Scope Evaluates an Expression\" and\n\
          \"Wrapping a Native Input\" in\n\
          `docs/conventions/rendering-and-components.md`."
@@ -2585,7 +2585,7 @@ pub fn rules_md(name: &str, db: bool, ws: bool, a2a: bool) -> String {
     rules.push(
         "Do not write PulsePoint's runtime-managed DOM attributes by hand. In\n\
          particular, do not invent `data-pp-*`, `pp-owner`, `pp-ref-owner`,\n\
-         `pp-script`, `pp-data`, `pp-on*`, `pp-event-owner`, `pp-props-owner`, `pp-loop-scope`, `pp-pass` or `pp-pass-*`, and write no root-layout marker — `html!` injects\n\
+         `pp-script`, `pp-data`, `pp-on*`, `pp-event-owner`, `pp-props-owner` or `pp-loop-scope`, and write no root-layout marker — `html!` injects\n\
          them."
             .to_string(),
     );

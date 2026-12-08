@@ -273,10 +273,10 @@ changing CSS engines. This frontend behavior needs no Rust merger dependency.
 
 `pp-owner`, `pp-event-owner`, `pp-props-owner`, `pp-ref-owner`,
 `pp-ref-forward`, `pp-script`, `pp-data`, `pp-loop-scope`, `pp-on*`,
-`pp-inert-*`, `pp-literal-*`, `pp-pass`, `pp-pass-*`, `pp-portal`,
-`pp-loading-url`, `<pp-context-provider>`, `<pp-fragment>`, every
-`data-pp-*` attribute, and `pp-keep*`. A `pp-*` name that is not in the
-template syntax table above is the runtime's. `html!` and the runtime write them — including the
+`pp-inert-*`, `pp-literal-*`, `pp-portal`, `pp-loading-url`,
+`<pp-context-provider>`, `<pp-fragment>`, every `data-pp-*` attribute, and
+`pp-keep*`. A `pp-*` name that is not in the template syntax table above is
+the runtime's. `html!` and the runtime write them — including the
 boundary around a root layout's `@{children}` and the
 `<!--pp:…-->`/`<!--/pp-->` pair around a `<>…</>` fragment. A `pp-on*`
 attribute (`pp-onclick`) is a compile error, and a spread that writes one is
@@ -367,13 +367,8 @@ before the root closes, so `<p>{pp.props.label}</p>` reads that component's
 props. A script-less block with a spread below its root keeps the parent's
 scope, because the spread may carry the caller's `bindings`. In a block that
 has a script, an element below the root reads the block's own scope, so a
-caller's value binding spread there with `@{..bindings}` is passed by the
-runtime: the root carries it, the caller's scope evaluates it, and the
-element takes it as its attribute; see "Which Scope Evaluates an Expression"
-and "Passing everything to the input" in `rendering-and-components.md`. The
-root's `pp-pass-*` attributes and the element's `pp-pass` are that passing,
-written by `html!` and never by hand, and the root does not keep them once
-the page has mounted.
+caller's value binding spread there is refused at render; see "Which Scope
+Evaluates an Expression" in `rendering-and-components.md`.
 
 A boundary re-renders when its own state changes, and when a render above it
 gives it something new: a prop whose value changed by identity, or — for a

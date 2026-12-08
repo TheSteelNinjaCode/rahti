@@ -245,35 +245,18 @@ impl Attributes for Attrs {
 ///
 /// Spread below the root of a component that has a `<script>`, a value
 /// binding cannot be written as its source: that element reads the
-/// component's own names. The runtime passes it instead. The component's
-/// root carries it under a `pp-pass-*` attribute, evaluated in the caller's
-/// scope and never left on the root, and the element names what it takes in
-/// `pp-pass`; `html!` works out the root's attribute at the tag and arranges
-/// both writes.
+/// component's own names, where the caller's do not exist, so the render
+/// refuses it. Such a component spreads `bindings` on its root and reads
+/// each value below it as `pp.props.…`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Bindings {
     source: &'static [(&'static str, &'static str)],
-    /// Beside each entry of `source`: the attribute a root carries the value
-    /// under, or an empty string for an entry that is not forwarded. Empty
-    /// when `html!` gave none.
-    forward: &'static [&'static str],
 }
 
 impl Bindings {
     #[doc(hidden)]
     pub const fn __from_html(source: &'static [(&'static str, &'static str)]) -> Self {
-        Bindings {
-            source,
-            forward: &[],
-        }
-    }
-
-    #[doc(hidden)]
-    pub const fn __forwarding(self, forward: &'static [&'static str]) -> Self {
-        Bindings {
-            source: self.source,
-            forward,
-        }
+        Bindings { source }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -285,14 +268,6 @@ impl Bindings {
     pub fn iter(&self) -> impl Iterator<Item = (&'static str, &'static str)> {
         self.source.iter().copied()
     }
-
-    /// The attribute a root carries entry `index` under.
-    fn forwarded(&self, index: usize) -> Option<&'static str> {
-        self.forward
-            .get(index)
-            .copied()
-            .filter(|attribute| !attribute.is_empty())
-    }
 }
 
 /// A binding goes back on an element in the form an element writes it: a
@@ -301,31 +276,9 @@ impl Bindings {
 /// binding would land as the static text of its own source.
 impl Attributes for Bindings {
     fn write_attributes(&self, list: &mut AttrList) {
-        for (index, (name, source)) in self.source.iter().enumerate() {
-            let forward = self.forwarded(index);
-            if list.forwarding {
-                // The root's half: each value under its passing attribute.
-                if let Some(attribute) = forward {
-                    list.forward_prop(attribute, &format!("{{{source}}}"));
-                }
-            } else if is_native_event_name(name) {
+        for (name, source) in self.source {
+            if is_native_event_name(name) {
                 list.set_source(name, source);
-                if list.forwarded {
-                    // The element says whose handler this is, so the runtime
-                    // runs it in the caller's scope beside the block's own.
-                    list.pass_handler(name);
-                }
-            } else if list.forwarded {
-                // The inner element's half: the name of each value it takes.
-                // A callback prop or a row key is the component's to use,
-                // not an attribute of an element.
-                match forward {
-                    Some(_) => list.pass(name),
-                    None if name.starts_with("pp-") => {
-                        list.refuses_caller_value(name);
-                    }
-                    None => {}
-                }
             } else if !list.own_scope || !list.refuses_caller_value(name) {
                 list.set_source(name, &format!("{{{source}}}"));
             }
@@ -416,15 +369,6 @@ pub struct AttrList {
     /// The element is evaluated in the scope of a block that has a script.
     /// See [`AttrList::own_scope`].
     own_scope: bool,
-    /// The same element, in a block whose root carries the caller's values
-    /// for it. See [`AttrList::forwarded`].
-    forwarded: bool,
-    /// The list is a root's forwarded props and takes nothing else. See
-    /// [`AttrList::forward`].
-    forwarding: bool,
-    /// The values the element takes from what its block's root was passed,
-    /// by attribute name. See [`AttrList::pass`].
-    passed: Vec<String>,
 }
 
 impl AttrList {
@@ -434,76 +378,19 @@ impl AttrList {
             spreading: false,
             owns_events: false,
             own_scope: false,
-            forwarded: false,
-            forwarding: false,
-            passed: Vec::new(),
-        }
-    }
-
-    /// Mark this open tag as one a script's scope evaluates, in a block
-    /// whose root carries the caller's values for it.
-    ///
-    /// Written by `html!` first, in place of [`AttrList::own_scope`], when
-    /// the block's root is an element and the spread is a plain name. A
-    /// caller's `value={query}` is then named here as a value the element
-    /// takes from what the root was passed.
-    pub fn forwarded(&mut self) {
-        self.forwarded = true;
-    }
-
-    /// Take the value the block's root was passed for `name` as this
-    /// element's attribute. Like any write it is the last one that counts:
-    /// it replaces an attribute of that name written before it, and one
-    /// written after it replaces it.
-    fn pass(&mut self, name: &str) {
-        self.entries.retain(|(existing, _)| existing != name);
-        if !self.passed.iter().any(|passed| passed == name) {
-            self.passed.push(name.to_string());
-        }
-    }
-
-    /// Name a handler just written on this element as the caller's. A write
-    /// of the same name after it is the block's own and takes the name back.
-    fn pass_handler(&mut self, name: &str) {
-        if self.entries.iter().any(|(existing, _)| existing == name)
-            && !self.passed.iter().any(|passed| passed == name)
-        {
-            self.passed.push(name.to_string());
-        }
-    }
-
-    /// Write what a root carries for the elements below it: each `{…}` value
-    /// of `attrs`, under its `pp-pass-*` attribute. Everything else a spread holds belongs to the
-    /// element that spreads it and is not written here.
-    pub fn forward<A: Attributes + ?Sized>(&mut self, attrs: &A) {
-        self.forwarding = true;
-        attrs.write_attributes(self);
-    }
-
-    fn forward_prop(&mut self, attribute: &str, source: &str) {
-        let mut escaped = String::with_capacity(source.len());
-        escape_source_attr_into(source, &mut escaped);
-        match self
-            .entries
-            .iter_mut()
-            .find(|(existing, _)| existing == attribute)
-        {
-            Some(entry) => entry.1 = escaped,
-            None => self.entries.push((attribute.to_string(), escaped)),
         }
     }
 
     /// Mark this open tag as one a script's scope evaluates: an element
     /// below the root of a block that has a `<script>`.
     ///
-    /// Written by `html!` first, where the block's root cannot carry the
-    /// caller's values for it (see [`AttrList::forwarded`]). A caller's
-    /// value binding spread onto such an element — `value={query}` forwarded
-    /// through `bindings` — would be evaluated against the block's own
-    /// names, where `query` does not exist, and fail in the browser. It is
-    /// refused the way the other spread refusals are: loudly in development,
-    /// dropped in a release build. A caller's handler is not refused: it
-    /// keeps the caller's scope wherever it lands.
+    /// Written by `html!` first. A caller's value binding spread onto such
+    /// an element — `value={query}` forwarded through `bindings` — would be
+    /// evaluated against the block's own names, where `query` does not
+    /// exist, and fail in the browser. It is refused the way the other
+    /// spread refusals are: loudly in development, dropped in a release
+    /// build. A caller's handler is not refused: it is written where the
+    /// spread stands.
     pub fn own_scope(&mut self) {
         self.own_scope = true;
     }
@@ -514,9 +401,8 @@ impl AttrList {
             false,
             "rahti: a spread brings the caller's `{name}={{…}}` onto an element below the root \
              of a block that has a `<script>`, which reads the block's own scope, where the \
-             caller's names do not exist. Write the spread as a plain name, `@{{..bindings}}`, \
-             in a block whose root is an element, so the root carries the value for it; or \
-             spread `bindings` on the root and read the value below it as `pp.props.…`. See \
+             caller's names do not exist. Spread `bindings` on the root and read the value \
+             below it as `pp.props.…`. See \
              \"Wrapping a Native Input\" in docs/conventions/rendering-and-components.md."
         );
         true
@@ -542,9 +428,6 @@ impl AttrList {
     /// travels as [`Bindings`]. Loud in development, dropped in a release
     /// build, like the other spread refusals.
     pub fn set(&mut self, name: &str, value: &str) {
-        if self.forwarding {
-            return;
-        }
         if is_native_event_name(name) {
             debug_assert!(
                 false,
@@ -570,11 +453,7 @@ impl AttrList {
 
     /// Take an attribute off, whatever wrote it.
     pub fn unset(&mut self, name: &str) {
-        if self.forwarding {
-            return;
-        }
         self.entries.retain(|(existing, _)| existing != name);
-        self.passed.retain(|passed| passed != name);
     }
 
     /// Write an attribute from an `@{…}` value, which decides for itself
@@ -610,17 +489,9 @@ impl AttrList {
             out.push_str(value);
             out.push('"');
         }
-        if !self.passed.is_empty() {
-            out.push_str(" pp-pass=\"");
-            out.push_str(&self.passed.join(" "));
-            out.push('"');
-        }
     }
 
     fn put(&mut self, name: &str, value: String) {
-        if self.forwarding {
-            return;
-        }
         if name
             .to_ascii_lowercase()
             .strip_prefix("pp-")
@@ -663,7 +534,6 @@ impl AttrList {
             );
             return;
         }
-        self.passed.retain(|passed| passed != name);
         match self
             .entries
             .iter_mut()

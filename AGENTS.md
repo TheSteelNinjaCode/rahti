@@ -107,10 +107,9 @@ preserve them, and documentation or scaffold changes must teach them.
 6. Runtime values are escaped, braces included (`&#123;`), so no value can
    open a PulsePoint expression; `Html::from_raw` is only for explicitly
    trusted markup, whose braces stay live. A component forwards its tag's
-   `{…}` props through a `bindings: Bindings` parameter; spread below the
-   root of a block that has a `<script>`, a caller's value is passed by the
-   runtime — the root carries it as `pp-pass-*` and the element names what
-   it takes in `pp-pass` (`forwarded` in `crates/rahti-js/src/template.rs`).
+   `{…}` props through a `bindings: Bindings` parameter; a caller's value
+   binding spread below the root of a block that has a `<script>` is
+   refused at render, and is read there as `pp.props.name` instead.
    Client code is
    written in `html!`, where it is compiled into the client registry; the
    browser compiles nothing. `Attrs::set` writes data, never JavaScript, and
@@ -185,8 +184,8 @@ preserve them, and documentation or scaffold changes must teach them.
 12. RPC parameters are owned, deserializable types (`String`, not `&str`).
     RPC return values must serialize. Failures go through `rahti::Result<T>`.
 13. PulsePoint's runtime-managed DOM attributes (`data-pp-*`, `pp-owner`,
-    `pp-ref-owner`, `pp-event-owner`, `pp-props-owner`, `pp-pass`,
-    `pp-pass-*`, the root-layout markers) are never written by hand —
+    `pp-ref-owner`, `pp-event-owner`, `pp-props-owner`, the root-layout
+    markers) are never written by hand —
     not in applications, not in scaffold templates, not in documentation
     examples.
 14. PulsePoint is a shipped binary asset. Its canonical copy in this

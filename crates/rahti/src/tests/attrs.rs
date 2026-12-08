@@ -603,8 +603,8 @@ fn a_callers_value_is_dropped_below_a_scripted_root_in_release() {
     assert_eq!(out, "");
 }
 
-/// A caller's handler keeps the caller's scope wherever it lands, and data
-/// is data: both still arrive.
+/// A caller's handler and plain data are not value bindings: both still
+/// arrive.
 #[test]
 fn a_scripted_blocks_element_still_takes_handlers_and_data() {
     let out = list(|list| {
@@ -613,85 +613,4 @@ fn a_scripted_blocks_element_still_takes_handlers_and_data() {
         list.spread(&Bindings::__from_html(&[("oninput", "setQuery(event)")]));
     });
     assert_eq!(out, " class=\"wide\" pp-oninput=\"setQuery(event)\"");
-}
-
-// ------------------------------------------------- a value carried as a prop
-
-const FORWARDED: Bindings = Bindings::__from_html(&[
-    ("value", "query"),
-    ("oninput", "setQuery(event)"),
-    ("on-change", "setQuery"),
-    ("aria-label", "\"Search \" + scope"),
-])
-.__forwarding(&["pp-pass-value", "", "", "pp-pass-aria-label"]);
-
-/// The root's half: each value under its passing attribute, as the caller
-/// wrote it, and nothing else a spread holds.
-#[test]
-fn a_root_carries_a_callers_values_for_the_elements_below_it() {
-    let out = list(|list| {
-        list.forward(&FORWARDED);
-        list.forward(&Attrs::new().set("class", "wide"));
-    });
-    assert_eq!(
-        out,
-        " pp-pass-value=\"{query}\" pp-pass-aria-label=\"{&quot;Search &quot; + scope}\""
-    );
-}
-
-/// The inner element's half: the name of each value it takes, the handler
-/// as written and named as the caller's, and no callback prop, which is the
-/// component's to call.
-#[test]
-fn an_element_below_a_scripted_root_names_the_values_it_takes() {
-    let out = list(|list| {
-        list.forwarded();
-        list.spread(&Attrs::new().set("class", "wide"));
-        list.spread(&FORWARDED);
-    });
-    assert_eq!(
-        out,
-        " class=\"wide\" pp-oninput=\"setQuery(event)\" pp-pass=\"value oninput aria-label\""
-    );
-}
-
-/// A handler the block writes after the spread replaces the caller's, and is
-/// the block's own: the element no longer names it as passed.
-#[test]
-fn a_handler_written_after_the_spread_is_the_blocks_own() {
-    let out = list(|list| {
-        list.forwarded();
-        list.spread(&FORWARDED);
-        list.set_source("oninput", "{counted()}");
-    });
-    assert_eq!(
-        out,
-        " pp-oninput=\"{counted()}\" pp-pass=\"value aria-label\""
-    );
-}
-
-/// A passed value is a write like any other, and the last one counts: it
-/// replaces the attribute written before the spread, and an attribute
-/// written after the spread replaces it.
-#[test]
-fn a_passed_value_and_an_attribute_of_its_name_are_last_wins() {
-    let before = list(|list| {
-        list.forwarded();
-        list.set("value", "typed");
-        list.spread(&FORWARDED);
-    });
-    assert_eq!(
-        before,
-        " pp-oninput=\"setQuery(event)\" pp-pass=\"value oninput aria-label\""
-    );
-
-    let after = list(|list| {
-        list.forwarded();
-        list.spread(&FORWARDED);
-        list.set("value", "typed");
-    });
-    assert_eq!(
-        after,
-        " pp-oninput=\"setQuery(event)\" value=\"typed\" pp-pass=\"oninput aria-label\""
-    );
 }

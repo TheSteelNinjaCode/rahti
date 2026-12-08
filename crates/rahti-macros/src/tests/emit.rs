@@ -15,7 +15,6 @@ fn show_tag_attr(attr: &parse::TagAttr) -> String {
         parse::TagAttr::Spread(expr) => format!(" @{{..{expr}}}"),
         parse::TagAttr::OwnsEvents => " @owns-events".to_string(),
         parse::TagAttr::OwnScope => " @own-scope".to_string(),
-        parse::TagAttr::Forwarded => " @forwarded".to_string(),
     }
 }
 
@@ -71,10 +70,6 @@ fn markup(src: &str, file: &str) -> String {
                 Op::Children | Op::DeferredChildren => "@{children}".to_string(),
                 Op::DocumentChildren(id) => format!("@{{document children of {id}}}"),
                 Op::DollarGuard => String::new(),
-                Op::ForwardProps(spreads) => spreads
-                    .iter()
-                    .map(|spread| format!(" @forward({spread})"))
-                    .collect(),
                 Op::Component(call) => match &call.children {
                     None => format!("<{}/>", call.name),
                     Some(child) => {
@@ -1106,63 +1101,34 @@ fn a_spread_below_a_scripted_root_is_marked() {
         r###"@component f_12345678 <label><input @{..bindings} /><script>r##"const [n] = pp.state(0);"##</script></label>"###,
         "src/components/f.rs",
     );
-    // The root carries the caller's values as props, and the element reads
-    // them: nothing is refused.
     assert!(
-        scripted.contains(
-            "<label pp-component=\"f_12345678\" @forward(bindings)><input @forwarded @{..bindings}"
-        ),
+        scripted.contains("<input @own-scope @{..bindings}"),
         "{scripted}"
     );
-
-    // A spread the root cannot read a second time keeps the refusal.
-    let computed = markup(
-        r###"@component f_12345678 <label><input @{..pick(bindings)} /><script>r##"const [n] = pp.state(0);"##</script></label>"###,
-        "src/components/f.rs",
-    );
-    assert!(computed.contains(" @own-scope"), "{computed}");
-    assert!(!computed.contains("@forward"), "{computed}");
 
     let plain = markup(
         r#"@component f_12345678 <label><input @{..bindings} /></label>"#,
         "src/components/f.rs",
     );
     assert!(!plain.contains("@own-scope"), "{plain}");
-    assert!(!plain.contains("@forward"), "{plain}");
 
     let root = markup(
         r###"@component f_12345678 <label @{..bindings}><script>r##"const [n] = pp.state(0);"##</script></label>"###,
         "src/components/f.rs",
     );
     assert!(!root.contains("@own-scope"), "{root}");
-    assert!(!root.contains("@forward"), "{root}");
 
-    // A root with attributes of its own carries the props after them.
-    let both = markup(
-        r###"@component f_12345678 <label class="a" @{..attrs}><input @{..bindings} /><script>r##"const [n] = pp.state(0);"##</script></label>"###,
-        "src/components/f.rs",
-    );
-    assert!(
-        both.contains(" class=\"a\" @{..attrs} @forward(bindings)><input @forwarded"),
-        "{both}"
-    );
-
-    // Children between tags read their writer's scope, so the same root
-    // serves them.
+    // Children between tags read their writer's scope, which has a script.
     let children = markup(
         r###"@component f_12345678 <section><Card><input @{..bindings} /></Card><script>r##"const [n] = pp.state(0);"##</script></section>"###,
         "src/components/f.rs",
     );
-    assert!(
-        children.contains("@forward(bindings)") && children.contains("<input @forwarded"),
-        "{children}"
-    );
+    assert!(children.contains("<input @own-scope"), "{children}");
 
-    // Children with a script of their own are a block with no such root.
+    // Children with a script of their own are a block of their own.
     let own = markup(
         r###"@component f_12345678 <section><Card><div><input @{..bindings} /><script>r##"const [m] = pp.state(0);"##</script></div></Card></section>"###,
         "src/components/f.rs",
     );
     assert!(own.contains(" @own-scope"), "{own}");
-    assert!(!own.contains("@forward"), "{own}");
 }
