@@ -1294,7 +1294,7 @@ fn first_difference(written: &str, formatted: &str) -> String {
 }
 
 /// The guide is read whole before the first edit, so it stays short: the
-/// loop, one page, ten rules and the index. Everything else is a document
+/// loop, one page, eleven rules and the index. Everything else is a document
 /// it points at.
 #[test]
 fn the_guide_is_short_and_names_the_loop() {
@@ -1314,10 +1314,12 @@ fn the_guide_is_short_and_names_the_loop() {
         "cargo rahti restart",
         "cargo rahti status",
         "cargo rahti generate page <route> [--rpc <name>]",
+        "cargo rahti generate component <Name> [--field]",
+        "RAHTI_DUPLICATE_CLIENT_CODE",
         "docs/conventions/rules.md",
-        "## The ten rules broken most often",
+        "## The eleven rules broken most often",
         "
-10. ",
+11. ",
     ] {
         assert!(
             guide.contains(surface),
@@ -1328,7 +1330,7 @@ fn the_guide_is_short_and_names_the_loop() {
     assert!(
         !guide.contains(
             "
-11. "
+12. "
         ),
         "{guide}"
     );

@@ -320,6 +320,43 @@ The wrapper has a defined size, the canvas fills it through classes, and the
 renderer sets only the drawing buffer. Dispose of textures, controls and
 every other resource the scene owns in the same cleanup.
 
+## Native Pickers and Controls
+
+The calendar of `<input type="date">`, the list of a `<select>`, the colour
+and file choosers, and the suggestions of a `<datalist>` are drawn, opened
+and closed by the browser. PulsePoint never opens or closes one, has no API
+for them, and its re-renders write only the attributes and text a binding
+names. How a picker behaves — that a second click on a date input closes
+its calendar, that it reopens on focus, where it is placed — is the
+browser's, and differs between browsers.
+
+What a script can do with one:
+
+- **Read what was chosen** with `onchange={…}`: a date, colour or file input
+  fires `change` when the choice is committed, and `input` while it is being
+  edited. `event.currentTarget.value` is the value; a date is `YYYY-MM-DD`
+  whatever the picker shows.
+- **Set it** by binding `value={day}` to state, and bound it with
+  `min={…}` and `max={…}`.
+- **Open it** from a handler with `event.currentTarget.showPicker()`, or
+  `inputRef.current.showPicker()` on a `pp-ref`. The browser allows this
+  only while it is handling a user's gesture, so it goes in an `on…`
+  handler and never in an effect.
+- **Close it** by moving focus: `event.currentTarget.blur()`.
+
+```rust
+<input type="date" value={day} max={today} onchange={setDay(event.currentTarget.value)} />
+<button type="button" onclick={dayInput.current?.showPicker()}>"Choose a day"</button>
+```
+
+Do not build a toggle that tracks whether a native picker is open: the
+browser does not report it, and a flag kept beside it goes out of step the
+first time the user presses Escape or clicks outside. When a picker opens or
+closes where it should not, write the same `<input>` into a page with no
+script: if it behaves the same there, the behaviour is the browser's and no
+binding will change it. A picker the application has to control completely
+is one it draws itself, as a `#[component]`.
+
 ## Verifying an Integration
 
 A browser test (`rahti::browser`, see "Browser Tests" in `testing.md`) proves

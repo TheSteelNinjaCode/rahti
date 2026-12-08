@@ -84,8 +84,15 @@ pub fn script_shape(source: &str) -> Shape {
     let mut take = |name: &str, start: u32, params: &FormalParameters<'_>| {
         let start = start as usize;
         // The whole function is typed: `/** @type {(e: Event) => void} */`.
+        // A `@typedef` above it declares a type and types nothing.
         let above = comment_before(&wrapped, start);
-        if above.is_some_and(|comment| comment.contains("@type")) {
+        let typed = |comment: &str| {
+            comment
+                .split("@type")
+                .skip(1)
+                .any(|rest| !rest.starts_with(|c: char| c.is_alphanumeric()))
+        };
+        if above.is_some_and(typed) {
             return;
         }
         for (index, param) in params.items.iter().enumerate() {

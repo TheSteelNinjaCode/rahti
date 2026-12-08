@@ -652,3 +652,92 @@ fn a_test_module_is_declared_once_and_in_order() {
         "use super::*;\n\nmod notes;\n"
     );
 }
+
+#[test]
+fn a_component_is_one_file_named_for_its_tag() {
+    let root = project("component", r#"{ "css": { "engine": "plain" } }"#);
+    component(&root, "DateField", &["--field"]).unwrap();
+    component(&root, "Notice", &[]).unwrap();
+
+    let field = fs::read_to_string(root.join("src/components/date_field.rs")).unwrap();
+    for part in [
+        "use crate::rahti::{Bindings, Html, component, html};",
+        "#[component]\npub fn DateField(label: &str, name: &str, bindings: Bindings) -> Html {",
+        "<label class=\"field\" @{..bindings}>",
+        "value={pp.props.value ?? \"\"}",
+        "<small class=\"field-error\" hidden={!pp.props.error}>{pp.props.error}</small>",
+        "/** @typedef {{ value?: string, error?: string, onChange?: (value: string) => void }} Props */",
+        "oninput={pp.props.onChange?.(event.currentTarget.value)}",
+    ] {
+        assert!(field.contains(part), "{part} is missing:\n{field}");
+    }
+    // The caller's props are spread on the root and nowhere below it.
+    assert_eq!(field.matches("@{..bindings}").count(), 1, "{field}");
+    // A second field left as generated is the first one again, which
+    // `check` says; once it is a field of its own the two are two.
+    component(&root, "TimeField", &["--field"]).unwrap();
+    assert_eq!(rahti_build::duplicates::find(&root).1.len(), 1);
+    let time = root.join("src/components/time_field.rs");
+    let own = fs::read_to_string(&time)
+        .unwrap()
+        .replace("name=@{name}", "type=\"time\" name=@{name}");
+    fs::write(&time, own).unwrap();
+    assert!(rahti_build::duplicates::find(&root).1.is_empty());
+    assert_eq!(crate::fmt::format_source(&field).unwrap(), field);
+
+    let notice = fs::read_to_string(root.join("src/components/notice.rs")).unwrap();
+    assert!(
+        notice.contains("pub fn Notice(title: &str, children: Html) -> Html {"),
+        "{notice}"
+    );
+    assert!(!notice.contains("<script>"), "{notice}");
+    assert_eq!(crate::fmt::format_source(&notice).unwrap(), notice);
+}
+
+#[test]
+fn a_component_is_refused_rather_than_overwritten_or_misnamed() {
+    let root = project("component-refused", "{}");
+    component(&root, "Notice", &[]).unwrap();
+    let written = fs::read_to_string(root.join("src/components/notice.rs")).unwrap();
+    let error = component(&root, "Notice", &["--field"]).unwrap_err();
+    assert!(error.contains("already exists"), "{error}");
+    assert_eq!(
+        fs::read_to_string(root.join("src/components/notice.rs")).unwrap(),
+        written
+    );
+    for name in ["notice", "date-field", "Date_Field", "9Lives", "Type"] {
+        let error = component(&root, name, &[]).unwrap_err();
+        assert!(error.contains("PascalCase"), "{name}: {error}");
+    }
+    assert!(
+        component(&root, "Other", &["--input"])
+            .unwrap_err()
+            .contains("unknown option")
+    );
+    assert_eq!(snake("DateField"), "date_field");
+    assert_eq!(snake("Notice"), "notice");
+}
+
+/// What the generator writes is rendered by `/contracts/fields` in this
+/// workspace and proven there in a browser.
+#[test]
+fn the_generated_components_are_the_ones_this_workspace_proves() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    // The demonstration application exists only in the development workspace.
+    if !root.join("src/components/text_field.rs").is_file() {
+        return;
+    }
+    for (file, name, field) in [
+        ("src/components/text_field.rs", "TextField", true),
+        ("src/components/notice.rs", "Notice", false),
+    ] {
+        let proven = fs::read_to_string(root.join(file))
+            .unwrap()
+            .replace('\r', "");
+        assert_eq!(
+            proven,
+            component_source(name, field, true),
+            "{file} has drifted"
+        );
+    }
+}

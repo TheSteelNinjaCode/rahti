@@ -19,6 +19,7 @@ pub mod conventions;
 mod css;
 mod db;
 pub mod dev_server;
+pub mod duplicates;
 pub mod explain;
 mod i18n;
 mod jobs;

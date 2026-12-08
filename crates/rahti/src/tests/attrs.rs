@@ -577,3 +577,105 @@ fn inert_event_metadata_cannot_be_supplied_as_attribute_data() {
 fn inert_event_metadata_from_attribute_data_is_dropped_in_release() {
     assert_eq!(list(|list| list.set("pp-onclick", "pick()")), "");
 }
+
+// ------------------------------------------------- a script's own elements
+
+/// Below the root of a block that has a script, an element reads that
+/// block's names. A caller's value binding spread there would read names the
+/// block does not have, so it is refused.
+#[test]
+#[cfg(debug_assertions)]
+#[should_panic(expected = "below the root")]
+fn a_spread_cannot_bring_a_callers_value_below_a_scripted_root() {
+    let _ = list(|list| {
+        list.own_scope();
+        list.spread(&Bindings::__from_html(&[("value", "query")]));
+    });
+}
+
+#[test]
+#[cfg(not(debug_assertions))]
+fn a_callers_value_is_dropped_below_a_scripted_root_in_release() {
+    let out = list(|list| {
+        list.own_scope();
+        list.spread(&Bindings::__from_html(&[("value", "query")]));
+    });
+    assert_eq!(out, "");
+}
+
+/// A caller's handler keeps the caller's scope wherever it lands, and data
+/// is data: both still arrive.
+#[test]
+fn a_scripted_blocks_element_still_takes_handlers_and_data() {
+    let out = list(|list| {
+        list.own_scope();
+        list.spread(&Attrs::new().set("class", "wide"));
+        list.spread(&Bindings::__from_html(&[("oninput", "setQuery(event)")]));
+    });
+    assert_eq!(out, " class=\"wide\" pp-oninput=\"setQuery(event)\"");
+}
+
+// ------------------------------------------------- a value carried as a prop
+
+const FORWARDED: Bindings = Bindings::__from_html(&[
+    ("value", "query"),
+    ("oninput", "setQuery(event)"),
+    ("on-change", "setQuery"),
+    ("aria-label", "\"Search \" + scope"),
+])
+.__forwarding(&["pp-pass-value", "", "", "pp-pass-aria-label"]);
+
+/// The root's half: each value under its passing attribute, as the caller
+/// wrote it, and nothing else a spread holds.
+#[test]
+fn a_root_carries_a_callers_values_for_the_elements_below_it() {
+    let out = list(|list| {
+        list.forward(&FORWARDED);
+        list.forward(&Attrs::new().set("class", "wide"));
+    });
+    assert_eq!(
+        out,
+        " pp-pass-value=\"{query}\" pp-pass-aria-label=\"{&quot;Search &quot; + scope}\""
+    );
+}
+
+/// The inner element's half: the name of each value it takes, the handler
+/// as written, and no callback prop, which is the component's to call.
+#[test]
+fn an_element_below_a_scripted_root_names_the_values_it_takes() {
+    let out = list(|list| {
+        list.forwarded();
+        list.spread(&Attrs::new().set("class", "wide"));
+        list.spread(&FORWARDED);
+    });
+    assert_eq!(
+        out,
+        " class=\"wide\" pp-oninput=\"setQuery(event)\" pp-pass=\"value aria-label\""
+    );
+}
+
+/// A passed value is a write like any other, and the last one counts: it
+/// replaces the attribute written before the spread, and an attribute
+/// written after the spread replaces it.
+#[test]
+fn a_passed_value_and_an_attribute_of_its_name_are_last_wins() {
+    let before = list(|list| {
+        list.forwarded();
+        list.set("value", "typed");
+        list.spread(&FORWARDED);
+    });
+    assert_eq!(
+        before,
+        " pp-oninput=\"setQuery(event)\" pp-pass=\"value aria-label\""
+    );
+
+    let after = list(|list| {
+        list.forwarded();
+        list.spread(&FORWARDED);
+        list.set("value", "typed");
+    });
+    assert_eq!(
+        after,
+        " pp-oninput=\"setQuery(event)\" value=\"typed\" pp-pass=\"aria-label\""
+    );
+}

@@ -764,6 +764,28 @@ fn emit_block(ops: Vec<Op>, mut tracked: Option<&mut usize>) -> TokenStream {
                             }
                         }
                         TagAttr::OwnsEvents => quote! { __rahti_attrs.own_events(); },
+                        TagAttr::OwnScope => quote! { __rahti_attrs.own_scope(); },
+                        TagAttr::Forwarded => quote! { __rahti_attrs.forwarded(); },
+                    });
+                }
+                body.extend(quote! {
+                    {
+                        let mut __rahti_attrs = ::rahti::AttrList::new();
+                        #writes
+                        __rahti_attrs.write_into(&mut __rahti);
+                    }
+                });
+            }
+            // The caller's values, on the root, for the elements below it
+            // that spread them: one small list, written after the tag's own
+            // attributes and only by a block that has such a spread.
+            Op::ForwardProps(spreads) => {
+                let mut writes = TokenStream::new();
+                for expr in spreads {
+                    let value = Borrowed::new(&expr);
+                    let forward = value.callee(quote! { ::rahti::AttrList:: }, "forward");
+                    writes.extend(quote_spanned! {value.first=>
+                        #forward(&mut __rahti_attrs, #value);
                     });
                 }
                 body.extend(quote! {
@@ -864,8 +886,25 @@ fn emit_block(ops: Vec<Op>, mut tracked: Option<&mut usize>) -> TokenStream {
                     // `Bindings` keeps the source's braces live when it is
                     // spread, which only literal source may claim; every
                     // other spread value is data and has its braces escaped.
+                    // Beside each value, the attribute a root carries it
+                    // under when the component spreads it below a scripted
+                    // root.
+                    let forwards: Vec<Option<String>> = call
+                        .bindings
+                        .iter()
+                        .map(|(name, _)| parse::forwarded(name))
+                        .collect();
+                    let forwarding = if forwards.iter().any(Option::is_some) {
+                        let attributes = forwards.iter().map(|forward| {
+                            let attribute = forward.clone().unwrap_or_default();
+                            quote! { #attribute, }
+                        });
+                        quote! { .__forwarding(&[#(#attributes)*]) }
+                    } else {
+                        TokenStream::new()
+                    };
                     fields.extend(quote! {
-                        bindings: ::rahti::Bindings::__from_html(&[#(#entries)*]),
+                        bindings: ::rahti::Bindings::__from_html(&[#(#entries)*])#forwarding,
                     });
                 }
                 if let Some(child) = call.children {

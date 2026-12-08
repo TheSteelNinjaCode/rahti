@@ -273,10 +273,10 @@ changing CSS engines. This frontend behavior needs no Rust merger dependency.
 
 `pp-owner`, `pp-event-owner`, `pp-props-owner`, `pp-ref-owner`,
 `pp-ref-forward`, `pp-script`, `pp-data`, `pp-loop-scope`, `pp-on*`,
-`pp-inert-*`, `pp-literal-*`, `pp-portal`, `pp-loading-url`,
-`<pp-context-provider>`, `<pp-fragment>`, every `data-pp-*` attribute, and
-`pp-keep*`. A `pp-*` name that is not in the template syntax table above is
-the runtime's. `html!` and the runtime write them — including the
+`pp-inert-*`, `pp-literal-*`, `pp-pass`, `pp-pass-*`, `pp-portal`,
+`pp-loading-url`, `<pp-context-provider>`, `<pp-fragment>`, every
+`data-pp-*` attribute, and `pp-keep*`. A `pp-*` name that is not in the
+template syntax table above is the runtime's. `html!` and the runtime write them — including the
 boundary around a root layout's `@{children}` and the
 `<!--pp:…-->`/`<!--/pp-->` pair around a `<>…</>` fragment. A `pp-on*`
 attribute (`pp-onclick`) is a compile error, and a spread that writes one is
@@ -364,8 +364,16 @@ page that renders it. A `#[component]` whose own
 markup below the root writes a client `{…}` binding and has no script is
 rendered in its own scope instead: `html!` adds an empty `<script></script>`
 before the root closes, so `<p>{pp.props.label}</p>` reads that component's
-props. A block with a spread below its root keeps the parent's scope, because
-the spread may carry the caller's `bindings`.
+props. A script-less block with a spread below its root keeps the parent's
+scope, because the spread may carry the caller's `bindings`. In a block that
+has a script, an element below the root reads the block's own scope, so a
+caller's value binding spread there with `@{..bindings}` is passed by the
+runtime: the root carries it, the caller's scope evaluates it, and the
+element takes it as its attribute; see "Which Scope Evaluates an Expression"
+and "Passing everything to the input" in `rendering-and-components.md`. The
+root's `pp-pass-*` attributes and the element's `pp-pass` are that passing,
+written by `html!` and never by hand, and the root does not keep them once
+the page has mounted.
 
 A boundary re-renders when its own state changes, and when a render above it
 gives it something new: a prop whose value changed by identity, or — for a
@@ -474,6 +482,82 @@ between component tags is `RAHTI_LOOSE_CHILD_SCRIPT`.
 A script is always checked. What is read *off* a name — `pp.sate(…)`,
 `domain.nmae` — is not a name; see "State Reads" in `rpc-and-uploads.md` for
 the fields that are checked.
+
+## Shared Client Helpers
+
+A function more than one page needs and that renders nothing — a money or
+date formatter, a slice of a list — is written once, in a module under
+`public/js/`, and published on the window. Every block reads it from there.
+A block's script cannot `import`, and a function pasted into a second
+script is reported by `cargo rahti check` as `RAHTI_DUPLICATE_CLIENT_CODE`.
+
+Three files, each written once:
+
+```javascript
+// public/js/format.js
+// @ts-check
+export const format = {
+    /** @param {number} value */
+    money(value) {
+        return new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" }).format(value);
+    },
+    /**
+     * @template T
+     * @param {T[]} rows
+     * @param {number} page counted from 1
+     */
+    pageOf(rows, page, size = 10) {
+        return rows.slice((page - 1) * size, page * size);
+    },
+};
+
+window.format = format;
+```
+
+```javascript
+// public/js/main.js, beside its other imports and before the mount
+import "./format.js";
+```
+
+```typescript
+// public/js/globals.d.ts
+declare var format: typeof import("./format.js").format;
+```
+
+Then, in any template:
+
+```rust
+html! {
+    <section>
+        <template pp-for="row in window.format.pageOf(rows, page)">
+            <p key={row.id}>{window.format.money(row.total)}</p>
+        </template>
+        <script>r##"
+            const [page, setPage] = pp.state(1);
+            const rows = @{Json(&rows)};
+        "##</script>
+    </section>
+}
+```
+
+- **One object per subject.** `window.format`, `window.paging`: a lower-case
+  name of the application's own, read through `window.` (a bare lower-case
+  name is `RAHTI_UNKNOWN_NAME`; see "Names a Block Can Read").
+- **`// @ts-check` and JSDoc** on the module make `cargo rahti check` type
+  it, and the one line in `globals.d.ts` gives every call in every template
+  that type: `window.format.mony(…)` and a wrong argument are errors at the
+  binding. Without the declaration the name is known and its members are
+  open.
+- **Import it from `main.js`**, by relative path, so it is loaded and
+  published before `pp.mount()`. Restart the server after adding an import:
+  the preload list is read at startup.
+- **Pure functions only.** A helper takes what it needs as arguments and
+  returns a value. It calls no hook: `pp.state`, `pp.effect` and the rest
+  belong to a block's own script. Something with state or markup is a
+  `#[component]`; see "Wrapping a Native Input" in
+  `rendering-and-components.md`.
+- **Server-rendered text needs no helper.** A value formatted once, on the
+  server, is formatted in Rust and written with `@{…}`.
 
 ## First-Party UI Is PulsePoint From the Start
 

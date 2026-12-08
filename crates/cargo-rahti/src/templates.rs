@@ -1884,7 +1884,7 @@ pub async fn add_note(text: String) -> rahti::Result<Note> {
 "####;
 
 /// `AGENTS.md` — what a coding agent reads before its first edit, and short
-/// enough to be read whole: the loop, one page in one file, the ten rules
+/// enough to be read whole: the loop, one page in one file, the eleven rules
 /// broken most often, and which document answers which question. Every rule
 /// in full is `docs/conventions/rules.md`, written by [`rules_md`].
 ///
@@ -1896,28 +1896,26 @@ pub fn agents_md(name: &str, db: bool, ws: bool, a2a: bool) -> String {
     out.push_str(
         "This is a Rahti application: server-rendered Rust, file-system routing\n\
          under `src/app/`, typed HTML through `html!`, and browser reactivity from\n\
-         the bundled PulsePoint runtime. Rahti is not React, Leptos or htmx, and\n\
-         nothing about it can be guessed from them: look a rule up before you\n\
-         write, and let the tools tell you what is wrong.\n\n\
+         the bundled PulsePoint runtime. It is not React, Leptos or htmx and cannot\n\
+         be guessed from them: look a rule up first, and let the tools say what is wrong.\n\n\
          ## The loop\n\n\
          1. **Look it up.** `cargo rahti docs <words>` prints the one section of\n\
          \x20  `docs/conventions/` that answers a question (`cargo rahti docs` alone\n\
-         \x20  lists every heading). With MCP on, the `convention` tool is the same.\n\
-         2. **Edit**, then **`cargo rahti check`**: formatting, the build (a warning\n\
-         \x20  fails), the tests, every `<script>`'s types, and the running server, as\n\
-         \x20  one verdict. Each problem has a `file:line`, a code and a next step;\n\
-         \x20  `--json` gives the same to a program. Fix and run it again until `OK`.\n\
+         \x20  lists every heading). With MCP on, the `docs` tool is the same.\n\
+         2. **Edit**, then **`cargo rahti check`**: formatting (`cargo rahti fmt`\n\
+         \x20  fixes it), the build (a warning fails), the tests, script types and\n\
+         \x20  client code written twice, as one verdict. Each problem has a\n\
+         \x20  `file:line`, a code and a next step; `--json` too. Repeat until `OK`.\n\
          3. **A `RAHTI_…` code** in an error: `cargo rahti explain <CODE>` shows what\n\
          \x20  it means, the wrong form and the right one.\n\
-         4. **Apply it.** `cargo rahti restart`, load each changed route with a full\n\
-         \x20  page load, then `cargo rahti status`. Nothing you edit is real until\n\
-         \x20  the server is replaced; a route status does not list was never opened.\n\
-         \x20  Never start a second server or force-kill one.\n\
+         4. **Apply it.** `cargo rahti restart`, full-load each changed route, then\n\
+         \x20  `cargo rahti status`. No edit is real until the server is replaced; a\n\
+         \x20  route status does not list was never opened. Never start a second\n\
+         \x20  server or force-kill one.\n\
          5. **Report** what you applied and saw: \"Restarted, loaded `/notes`, added\n\
          \x20  a note; check OK, browser clean.\" With no browser, say so.\n\n\
-         Start new work from a generator, which writes code that already passes:\n\
-         `cargo rahti generate page <route> [--rpc <name>]`, and\n\
-         `cargo rahti generate job <name>`.\n\n\
+         Start new work from a generator: `cargo rahti generate page <route> [--rpc <name>]`,\n\
+         `cargo rahti generate component <Name> [--field]`, `cargo rahti generate job <name>`.\n\n\
          ## One page, one file\n\n\
          Markup, client script, server data and the rpc it calls live together.\n\
          This file compiles, type-checks and needs no cast:\n\n\
@@ -1926,7 +1924,7 @@ pub fn agents_md(name: &str, db: bool, ws: bool, a2a: bool) -> String {
     out.push_str(GUIDE_PAGE);
     out.push_str(
         "```\n\n\
-         ## The ten rules broken most often\n\n\
+         ## The eleven rules broken most often\n\n\
          1. `@{…}` is Rust, evaluated on the server. `{…}` is JavaScript, evaluated\n\
          \x20  in the browser. Never put one where the other goes; a script reads\n\
          \x20  server data as `const rows = @{Json(&rows)};`, never as formatted code.\n\
@@ -1939,32 +1937,34 @@ pub fn agents_md(name: &str, db: bool, ws: bool, a2a: bool) -> String {
          4. A block has one root and one `<script>`, written\n\
          \x20  `<script>r##\"…\"##</script>`. Client code reads only names its own\n\
          \x20  script declares, a `pp-for` row, `pp`, `event`, or `window.name`.\n\
-         5. An `#[rpc]` lives in the file whose script calls it. Parameters are\n\
+         5. Write client code once. Markup with its handlers, or a script function,\n\
+         \x20  needed in a second place becomes a `#[component]` (`--field` wraps an\n\
+         \x20  input) or, when it renders nothing, a module under `public/js/`. A copy\n\
+         \x20  fails `check`: `RAHTI_DUPLICATE_CLIENT_CODE`. See \"Write It Once\".\n\
+         6. An `#[rpc]` lives in the file whose script calls it. Parameters are\n\
          \x20  owned (`String`, not `&str`); it returns `rahti::Result<T>`; a struct a\n\
          \x20  template reads is `pub` and derives `Serialize`.\n\
-         6. In a script, give every parameter of a function a JSDoc `@param`,\n\
-         \x20  except a handler's `event` and a caught `pp.rpc` error, which are\n\
-         \x20  typed for you. Type an empty start once,\n\
+         7. In a script, give every function parameter a JSDoc `@param`, except a\n\
+         \x20  handler's `event` and a caught `pp.rpc` error. Type an empty start once,\n\
          \x20  `pp.state(/** @type {Row | null} */ (null))`. Never `// @ts-nocheck`.\n\
-         7. The `pp` API is closed: use what `docs/conventions/pulsepoint.md` lists\n\
-         \x20  and invent nothing. Do not wire your own UI with ids, `querySelector`,\n\
-         \x20  `addEventListener` or `innerHTML`, and write no `pp-*` or `data-pp-*`\n\
-         \x20  attribute the lists do not name.\n\
-         8. Never edit a generated file: `src/routes.rs`, any `mod.rs` under\n\
+         8. The `pp` API is closed: use what `pulsepoint.md` lists, invent nothing.\n\
+         \x20  Do not wire UI with ids, `querySelector`, `addEventListener` or\n\
+         \x20  `innerHTML`, and write no `pp-*` or `data-pp-*` attribute it does not name.\n\
+         9. Never edit a generated file: `src/routes.rs`, any `mod.rs` under\n\
          \x20  `src/components/`, `.rahti/`, the built CSS, or\n\
          \x20  `public/js/pp-reactive-v2.min.js`. The build rewrites them.\n\
-         9. A private page needs both: its route in `private_routes` and\n\
-         \x20  `#[rpc(auth)]` on every rpc that touches something private, which then\n\
-         \x20  authorizes before it reads or writes. Hiding a button protects nothing.\n\
-         10. Dead code is deleted, never `#[allow(dead_code)]`. Secrets live in the\n\
+         10. A private page needs both: its route in `private_routes` and\n\
+         \x20   `#[rpc(auth)]` on every rpc that touches something private, which then\n\
+         \x20   authorizes before it reads or writes. Hiding a button protects nothing.\n\
+         11. Dead code is deleted, never `#[allow(dead_code)]`. Secrets live in the\n\
          \x20   ignored `.env`, never in `rahti.config.json` or a committed file.\n\n\
          Every rule, in full and numbered, is `docs/conventions/rules.md`.\n\n\
          ## Read this when doing that\n\n\
          Each is a file in `docs/conventions/`. Read the one for the work in hand.\n\n\
          | Doing | Read |\n| --- | --- |\n\
          | A page, layout, dynamic route, API endpoint, error or 404 page | `routing.md` |\n\
-         | `html!`, components, props, children, what `@{…}` accepts | `rendering-and-components.md` |\n\
-         | Bindings, events, forms, lists, typed scripts, updating a list from an rpc | `pulsepoint.md` |\n\
+         | `html!`, components, props, children, wrapping an input, which scope a `{…}` reads | `rendering-and-components.md` |\n\
+         | Bindings, events, forms, lists, typed scripts, shared client helpers | `pulsepoint.md` |\n\
          | A `pp.*` hook; slow lists; a canvas, worker or library; SPA navigation | `pulsepoint-hooks.md`, `pulsepoint-performance.md`, `pulsepoint-web-apis.md`, `pulsepoint-navigation.md` |\n\
          | An `#[rpc]`, its errors, a stream or an upload | `rpc-and-uploads.md` |\n\
          | Checking input, field errors, HTTP 422 | `validation.md` |\n\
@@ -2011,7 +2011,7 @@ pub fn rules_md(name: &str, db: bool, ws: bool, a2a: bool) -> String {
     out.push_str(&format!("# {name} — Rules\n\n"));
     out.push_str(
         "Every rule of this Rahti application, in full. `AGENTS.md` is the short\n\
-         guide and names the ten broken most often; this is the complete list,\n\
+         guide and names the eleven broken most often; this is the complete list,\n\
          with the notes for the areas that need one. Read one section with\n\
          `cargo rahti docs <words> --in rules`.\n\n\
          This file is the scaffold's until you edit it: `cargo rahti upgrade`\n\
@@ -2022,7 +2022,8 @@ pub fn rules_md(name: &str, db: bool, ws: bool, a2a: bool) -> String {
     out.push_str(
         "## Applying an edit\n\n\
          Nothing you edit is real until the running server is replaced, and you\n\
-         own that step. After every batch of edits:\n\n\
+         own that step. After every batch of edits, run `cargo rahti check` until\n\
+         it says `OK`, then:\n\n\
          1. `cargo rahti restart`. A compile error leaves the old server running\n\
             and says so. Do not start a second server, and never force-kill one.\n\
             When it says the linker cannot replace a file another program has\n\
@@ -2381,6 +2382,32 @@ pub fn rules_md(name: &str, db: bool, ws: bool, a2a: bool) -> String {
             .to_string(),
     );
     rules.push(
+        "Client code is written once. When the same element with the same\n\
+         handlers, or the same script function, is about to appear in a\n\
+         second place, it becomes a `#[component]`\n\
+         (`cargo rahti generate component <Name>`, with `--field` for one\n\
+         that wraps a native input) or, for a function that renders nothing,\n\
+         a `// @ts-check` module under `public/js/` that publishes it on the\n\
+         window and is imported by `public/js/main.js`. `cargo rahti check`\n\
+         fails on a script function written in more than one template\n\
+         (`RAHTI_DUPLICATE_CLIENT_CODE`), whatever each copy is called. See\n\
+         \"Write It Once\" in `docs/conventions/rendering-and-components.md`\n\
+         and \"Shared Client Helpers\" in `docs/conventions/pulsepoint.md`."
+            .to_string(),
+    );
+    rules.push(
+        "A component reads a caller's value as `pp.props.name` below its\n\
+         root: it spreads `bindings` on the root element and binds the inner\n\
+         element to `pp.props`, and hands a change back through a callback\n\
+         prop written `on-change={…}`. A wrapper that passes everything to\n\
+         its input writes `<input @{..bindings} />` below the root: the\n\
+         spread is a plain name and the root an element, or the render\n\
+         refuses it. See \"Which Scope Evaluates an Expression\" and\n\
+         \"Wrapping a Native Input\" in\n\
+         `docs/conventions/rendering-and-components.md`."
+            .to_string(),
+    );
+    rules.push(
         "A page-owned `#[rpc]` lives beside its caller in that `page.rs`; a\n\
          component-owned `#[rpc]` lives in the component file. Parameters are\n\
          owned, deserializable types (`String`, not `&str`); return values\n\
@@ -2558,7 +2585,7 @@ pub fn rules_md(name: &str, db: bool, ws: bool, a2a: bool) -> String {
     rules.push(
         "Do not write PulsePoint's runtime-managed DOM attributes by hand. In\n\
          particular, do not invent `data-pp-*`, `pp-owner`, `pp-ref-owner`,\n\
-         `pp-script`, `pp-data`, `pp-on*`, `pp-event-owner`, `pp-props-owner` or `pp-loop-scope`, and write no root-layout marker — `html!` injects\n\
+         `pp-script`, `pp-data`, `pp-on*`, `pp-event-owner`, `pp-props-owner`, `pp-loop-scope`, `pp-pass` or `pp-pass-*`, and write no root-layout marker — `html!` injects\n\
          them."
             .to_string(),
     );
@@ -2747,22 +2774,22 @@ pub fn rules_md(name: &str, db: bool, ws: bool, a2a: bool) -> String {
     out.push_str(
         "\n## Commands\n\n\
          ```text\n\
-         cargo run              # regenerate routes and serve\n\
-         cargo dev              # cargo run, restarted on every edit (needs cargo-watch)\n\
-         cargo check            # verify without running\n\
-         cargo test             # this application's tests\n\
-         cargo fmt              # format ordinary Rust\n\
-         cargo rahti fmt        # format authored html! markup\n\
-         cargo rahti fmt --check # verify markup formatting without writing\n\
-         cargo rahti check      # format, build, test and script checks as one verdict\n\
          cargo rahti docs <words> # one section of docs/conventions/\n\
          cargo rahti explain <CODE> # what a RAHTI_ code in an error means\n\
          cargo rahti generate page <route> [--rpc <name>] # a page, its rpc, its tests\n\
+         cargo rahti generate component <Name> [--field] # a component; --field wraps an input\n\
+         cargo rahti fmt        # format Rust and html! markup\n\
+         cargo rahti check      # format, build, tests, script types, repeated code: one verdict\n\
+         cargo rahti restart    # apply the source to the running server\n\
+         cargo rahti status     # is the server current, which routes loaded, what they reported\n\
+         cargo test <name>      # one test, while fixing it\n\
          cargo rahti build --static # render the site into dist/\n\
          cargo rahti upgrade    # refresh unedited scaffold files, this guide included\n\
          ```\n\n\
-         After editing markup, run `cargo fmt` then `cargo rahti fmt` on the changed\n\
-         files. Use four-space nesting and separate lines for nested elements;\n\
+         Each command has one job: `check` judges the source, `restart` applies\n\
+         it, `status` judges the server. Run them in that order.\n\n\
+         After editing markup, run `cargo rahti fmt`; `cargo rahti fmt --check`\n\
+         verifies without writing. Use four-space nesting and separate lines for nested elements;\n\
          keep visible spaces inside quoted text. The formatter preserves client\n\
          and server expressions, attribute order, and script/style raw strings.\n\
          See the formatting rules in `docs/conventions/configuration-and-tooling.md`.\n",

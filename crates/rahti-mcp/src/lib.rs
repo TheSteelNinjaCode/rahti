@@ -138,14 +138,14 @@ impl RahtiMcp {
     }
 
     #[tool(description = "Validate generated manifest references without changing the project")]
-    fn validate_project(&self) -> Result<Json<Value>, ErrorData> {
+    fn validate_manifest(&self) -> Result<Json<Value>, ErrorData> {
         Self::tool_result(self.project.validate())
     }
 
     #[tool(
-        description = "Read one section of the Rahti convention documents instead of a whole file. Give `topic` (a heading) or `query` (words to find), optionally `document`; with no arguments, returns every document's headings. The answer is the section's text, its file and line, its subsections, and other matching headings."
+        description = "Read one section of the Rahti convention documents instead of a whole file. Give `topic` (a heading) or `query` (words to find), optionally `document`; with no arguments, returns every document's headings. The answer is the section's text, its file and line, its subsections, and other matching headings; when no section holds every word of a `query`, `nearest` names the closest sections and no text is returned. The same answer as `cargo rahti docs`."
     )]
-    fn convention(
+    fn docs(
         &self,
         Parameters(request): Parameters<ConventionRequest>,
     ) -> Result<Json<Value>, ErrorData> {
@@ -273,7 +273,7 @@ mod tests {
             "list_jobs",
             "server_status",
             "browser_status",
-            "convention",
+            "docs",
             "explain",
         ] {
             assert!(tools.iter().any(|t| t.name == tool), "{tool}");

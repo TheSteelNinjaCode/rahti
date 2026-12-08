@@ -440,7 +440,7 @@ pub(crate) fn props_type(body: &str) -> Option<String> {
 }
 
 /// Rust sources, not the tests beside them: a test writes templates to break.
-fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
+pub(crate) fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };

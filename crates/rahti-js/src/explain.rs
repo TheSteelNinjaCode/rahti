@@ -40,6 +40,14 @@ pub mod default {
     pub const SOCKET: &str = "RAHTI_SOCKET_FORM";
 }
 
+/// The codes `cargo rahti check` reports itself, where no compiler refusal
+/// carries them.
+pub mod check {
+    /// A script function, or a block of markup with its handlers, written
+    /// in more than one place.
+    pub const DUPLICATE_CLIENT_CODE: &str = "RAHTI_DUPLICATE_CLIENT_CODE";
+}
+
 /// The command that prints a code's entry, as a refusal's last line.
 pub fn run_line(code: &str) -> String {
     format!("run: cargo rahti explain {code}")
@@ -227,6 +235,39 @@ pub const ENTRIES: &[Entry] = &[
         right: "<Shell>\n    <div>\n        <p>{count}</p>\n        <script>r##\"const [count] = pp.state(0);\"##</script>\n    </div>\n</Shell>",
         document: RENDER,
         section: "One Script, Inside Its Block",
+    },
+    Entry {
+        code: "RAHTI_DUPLICATE_CLIENT_CODE",
+        meaning: "Client code is written once. `cargo rahti check` reports two things written \
+                  the same in more than one place. A script function: its parameters and body \
+                  match, whatever each copy is called, with a body of 32 characters or more \
+                  written twice, or a shorter one of two statements written three times; a \
+                  body that only calls named functions with names and literals is wiring and \
+                  is never long. A block of markup: an element that holds a handler and three client `{…}` \
+                  expressions in all, written twice. Markup with its handlers, the state they \
+                  change and the functions they call moves into a `#[component]`. A function \
+                  that renders nothing — a formatter, a slice of a list — moves into a module \
+                  under `public/js/` that publishes it on the window; see \"Shared Client \
+                  Helpers\" in pulsepoint.md.",
+        wrong: "// src/app/sales/page.rs and src/app/users/page.rs, each:
+<script>r##\"
+    function money(value) {
+        return new Intl.NumberFormat(\"en-US\", { style: \"currency\", currency: \"USD\" }).format(value);
+    }
+\"##</script>",
+        right: "// public/js/format.js, imported by public/js/main.js
+// @ts-check
+window.format = {
+    /** @param {number} value */
+    money(value) {
+        return new Intl.NumberFormat(\"en-US\", { style: \"currency\", currency: \"USD\" }).format(value);
+    },
+};
+
+// each page
+<td>{window.format.money(row.total)}</td>",
+        document: RENDER,
+        section: "Write It Once",
     },
     Entry {
         code: "RAHTI_SLOT",

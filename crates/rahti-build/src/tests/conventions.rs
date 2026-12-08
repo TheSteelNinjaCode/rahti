@@ -101,6 +101,84 @@ fn a_query_searches_the_text() {
         },
     );
     assert_eq!(none["found"], false);
+    assert_eq!(none["nearest"], json!([]));
+}
+
+const KIT: &str = "# Components\n\n## Client Props\n\nA tag's props arrive in `bindings`.\n\n\
+## Wrapping a Native Input\n\nA component keeps the `<input>` and adds a label.\n\n\
+## Children\n\nChildren are wrapped for their owner. See `pp-ref` on an element.\n";
+
+fn kit() -> Vec<Section> {
+    let mut all = all();
+    all.extend(sections("components", KIT));
+    all
+}
+
+/// A word is found by what it names: `wrapping` answers `wrap`, and a
+/// section that says `props` answers a question about attributes. The words
+/// that ask nothing are set aside.
+#[test]
+fn a_query_finds_a_word_in_its_other_forms() {
+    let search = |query: &str| {
+        lookup(
+            &kit(),
+            &Request {
+                query: Some(query),
+                ..Request::default()
+            },
+        )
+    };
+    assert_eq!(
+        search("how do I wrap an input")["heading"],
+        "Wrapping a Native Input"
+    );
+    assert_eq!(
+        search("wrapped inputs")["heading"],
+        "Wrapping a Native Input"
+    );
+    assert_eq!(search("tag attributes")["heading"], "Client Props");
+    // `wrap` is not found inside `wrapped` by accident of spelling alone:
+    // the section whose heading says it comes first.
+    assert_eq!(search("wrap")["heading"], "Wrapping a Native Input");
+    // A word written as code is found as written.
+    assert_eq!(search("pp-ref")["heading"], "Children");
+}
+
+/// When no section holds every word, the nearest are named with their
+/// place and the words they do hold, and no section's text is shown.
+#[test]
+fn a_query_nothing_holds_whole_names_the_nearest() {
+    let answer = lookup(
+        &kit(),
+        &Request {
+            query: Some("wrap input websocket"),
+            ..Request::default()
+        },
+    );
+    assert_eq!(answer["found"], false);
+    assert!(answer["text"].is_null());
+    let nearest = answer["nearest"].as_array().unwrap();
+    assert!(!nearest.is_empty() && nearest.len() <= 5, "{answer}");
+    assert_eq!(nearest[0]["heading"], "Wrapping a Native Input");
+    assert_eq!(nearest[0]["file"], "docs/conventions/components.md");
+    assert_eq!(nearest[0]["line"], 7);
+    assert_eq!(nearest[0]["matched"], json!(["wrap", "input"]));
+
+    let text = describe(&answer);
+    assert!(
+        text.starts_with("no section holds every word; these are the nearest\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "  docs/conventions/components.md:7  Wrapping a Native Input  (has: wrap, input)\n"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.ends_with("Read one: cargo rahti docs Wrapping a Native Input --in components\n"),
+        "{text}"
+    );
 }
 
 /// With nothing asked the answer is the outline, which is what to ask
@@ -171,4 +249,58 @@ fn the_workspace_documents_answer() {
     assert_eq!(answer["document"], "pulsepoint");
     assert_eq!(answer["heading"], "Typed Scripts");
     assert!(answer["text"].as_str().unwrap().len() <= MAX_TEXT);
+}
+
+/// The questions an agent asked while building an application, against the
+/// real documents: each is answered, or names where to look.
+#[test]
+fn the_workspace_documents_answer_a_question_in_its_own_words() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let all = read(&root).expect("the convention documents");
+    let search = |query: &str| {
+        lookup(
+            &all,
+            &Request {
+                query: Some(query),
+                ..Request::default()
+            },
+        )
+    };
+    for (query, heading) in [
+        ("wrap input", "Wrapping a Native Input"),
+        ("date picker", "Native Pickers and Controls"),
+        ("shared helper functions", "Shared Client Helpers"),
+        ("format money", "Shared Client Helpers"),
+        ("duplicate function", "Write It Once"),
+    ] {
+        let answer = search(query);
+        let named: Vec<&str> = std::iter::once(&answer["heading"])
+            .chain(
+                answer["otherMatches"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .take(3)
+                    .map(|other| &other["heading"]),
+            )
+            .chain(
+                answer["nearest"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|near| &near["heading"]),
+            )
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(named.contains(&heading), "`{query}` named {named:?}");
+    }
+    // A name written as code is found as written, underscores included.
+    assert_eq!(search("wait_for_text")["document"], "testing");
+    for query in ["pp-ref autofocus dialog", "spread bindings inner element"] {
+        let answer = search(query);
+        assert!(
+            answer["found"] == true || !answer["nearest"].as_array().unwrap().is_empty(),
+            "`{query}` was answered with nothing"
+        );
+    }
 }

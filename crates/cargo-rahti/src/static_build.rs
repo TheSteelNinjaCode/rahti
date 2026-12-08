@@ -35,7 +35,9 @@ impl Options {
         }
         if !static_mode {
             return Err(format!(
-                "Rahti currently builds static output with `--static`.\n\n{}",
+                "`cargo rahti build` has one job, the static site, and is written \
+                 `cargo rahti build --static`.\n  The server binary is cargo's own: \
+                 `cargo build --release`.\n\n{}",
                 help()
             ));
         }
@@ -109,7 +111,8 @@ fn package_name(manifest: &str) -> Option<&str> {
 fn help() -> &'static str {
     "USAGE:\n    cargo rahti build --static [--out <directory>]\n\n\
      Builds CSS, starts the application in-process without a listener, renders\n\
-     its declared pages, and copies public assets. The default output is dist/."
+     its declared pages, and copies public assets. The default output is dist/.\n\n\
+     The server binary is not built here: that is `cargo build --release`."
 }
 
 #[cfg(test)]
@@ -130,7 +133,12 @@ mod tests {
 
     #[test]
     fn build_mode_is_explicit() {
-        assert!(Options::parse(&[]).unwrap_err().contains("--static"));
+        // Without the flag the answer names both builds, so neither is
+        // guessed at.
+        let error = Options::parse(&[]).unwrap_err();
+        assert!(error.contains("cargo rahti build --static"), "{error}");
+        assert!(error.contains("cargo build --release"), "{error}");
+        assert!(help().contains("cargo build --release"));
     }
 
     #[test]

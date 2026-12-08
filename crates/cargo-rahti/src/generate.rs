@@ -39,6 +39,10 @@ cargo rahti generate <what>
     page <route> [--rpc <name>]
                        Add a page at a route, with an #[rpc] its form calls
                        and a test of both.
+    component <Name> [--field]
+                       Add a #[component] under src/components/. With
+                       --field, one that wraps a native input: a label, the
+                       input, an error, and the caller's value and change.
     job <name> [--params name:Type,...]
                        Add a #[job] to src/jobs.rs.
     job-store          Keep jobs and schedule marks in the application's database.
@@ -80,6 +84,10 @@ type Write = fn(&Path, &[&str]) -> Option<Result<(), String>>;
 pub(crate) const WRITES: &[(&str, Write)] = &[
     ("page", |root, args| match args {
         [route, rest @ ..] => Some(page(root, route, rest)),
+        [] => None,
+    }),
+    ("component", |root, args| match args {
+        [name, rest @ ..] => Some(component(root, name, rest)),
         [] => None,
     }),
     ("job", |root, args| match args {
@@ -1147,6 +1155,154 @@ pub(crate) fn with_test_module(tests: &str, module: &str) -> Option<String> {
     let mut out = lines.join(ending);
     out.push_str(ending);
     Some(out)
+}
+
+const COMPONENTS_DIR: &str = "src/components";
+
+/// `DateField` as the file and module it lives in: `date_field`.
+pub(crate) fn snake(name: &str) -> String {
+    let mut out = String::new();
+    for (at, character) in name.chars().enumerate() {
+        if character.is_ascii_uppercase() && at > 0 {
+            out.push('_');
+        }
+        out.push(character.to_ascii_lowercase());
+    }
+    out
+}
+
+/// A component is called as a tag, and a tag that starts with a capital is
+/// what `html!` reads as a component.
+fn check_component_name(name: &str) -> Result<(), String> {
+    let mut characters = name.chars();
+    let valid = characters.next().is_some_and(|c| c.is_ascii_uppercase())
+        && characters.all(|c| c.is_ascii_alphanumeric())
+        && check_identifier(&snake(name)).is_ok();
+    if valid {
+        Ok(())
+    } else {
+        Err(format!(
+            "`{name}` is not a component name: use PascalCase, as in `DateField`"
+        ))
+    }
+}
+
+/// A component file: typed props and children, or with `field` a native
+/// input wrapped with its label and error. Both formatters leave it as
+/// written, and its script type-checks.
+pub(crate) fn component_source(name: &str, field: bool, tailwind: bool) -> String {
+    if !field {
+        let (section, heading) = if tailwind {
+            (
+                "rounded-lg border border-gray-200 p-4 dark:border-gray-800",
+                "text-sm font-semibold text-gray-900 dark:text-gray-50",
+            )
+        } else {
+            ("card", "card-title")
+        };
+        let source = format!(
+            r###"use crate::rahti::{{Html, component, html}};
+
+/// `<{name} title="…">…</{name}>`: a title above whatever is written between
+/// the tags. A value from the server is a parameter here and `title=@{{value}}`
+/// on the tag.
+#[component]
+pub fn {name}(title: &str, children: Html) -> Html {{
+    html! {{
+        <section class="{section}">
+            <h2 class="{heading}">@{{title}}</h2>
+            @{{children}}
+        </section>
+    }}
+}}
+"###
+        );
+        return crate::fmt::format_source(&source).unwrap_or(source);
+    }
+    let (label, input, error) = if tailwind {
+        (
+            "flex flex-col gap-1 text-sm font-medium text-gray-900 dark:text-gray-50",
+            "rounded-lg border border-gray-300 px-3 py-2 text-sm font-normal",
+            "text-xs font-normal text-red-600",
+        )
+    } else {
+        ("field", "field-input", "field-error")
+    };
+    let source = format!(
+        r###"use crate::rahti::{{Bindings, Html, component, html}};
+
+/// A native input with its label and its error.
+///
+/// `<{name} label="Email" name="email" value={{email}} error={{errors.email?.[0]}}
+/// on-change={{setEmail}} />`: `label` and `name` are the server's, written as
+/// text; `value`, `error` and `on-change` are the caller's `{{…}}` props, which
+/// land on the root and are read below it as `pp.props`.
+#[component]
+pub fn {name}(label: &str, name: &str, bindings: Bindings) -> Html {{
+    html! {{
+        <label class="{label}" @{{..bindings}}>
+            @{{label}}
+            <input
+                class="{input}"
+                name=@{{name}}
+                value={{pp.props.value ?? ""}}
+                aria-invalid={{pp.props.error ? "true" : "false"}}
+                oninput={{pp.props.onChange?.(event.currentTarget.value)}}
+            />
+            <small class="{error}" hidden={{!pp.props.error}}>{{pp.props.error}}</small>
+            <script>r##"
+                /** @typedef {{{{ value?: string, error?: string, onChange?: (value: string) => void }}}} Props */
+            "##</script>
+        </label>
+    }}
+}}
+"###
+    );
+    crate::fmt::format_source(&source).unwrap_or(source)
+}
+
+fn component(root: &Path, name: &str, args: &[&str]) -> Result<(), String> {
+    let field = match args {
+        [] => false,
+        ["--field"] => true,
+        [other, ..] => return Err(format!("unknown option `{other}`")),
+    };
+    check_component_name(name)?;
+    let module = snake(name);
+    let file = format!("{COMPONENTS_DIR}/{module}.rs");
+    if root.join(&file).exists() {
+        return Err(format!("{file} already exists. Nothing was written."));
+    }
+    let config = fs::read_to_string(root.join("rahti.config.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .unwrap_or(Value::Null);
+    let tailwind = config.pointer("/css/engine").and_then(Value::as_str) == Some("tailwind");
+
+    fs::create_dir_all(root.join(COMPONENTS_DIR)).map_err(|error| error.to_string())?;
+    fs::write(root.join(&file), component_source(name, field, tailwind))
+        .map_err(|error| error.to_string())?;
+    println!("wrote {file}: `{name}`");
+    println!("Import it with `use crate::components::{module}::{name};` and render it:");
+    if field {
+        println!(
+            "    <{name} label=\"Email\" name=\"email\" value={{email}} error={{errors.email?.[0]}} on-change={{setEmail}} />"
+        );
+    } else {
+        println!("    <{name} title=\"Title\">\"…\"</{name}>");
+    }
+    if field {
+        println!(
+            "One field serves every input written this way. A second one left as generated is \
+             a copy `cargo rahti check` reports: give it what makes it its own, such as its \
+             input `type`."
+        );
+    }
+    println!(
+        "The build reports a component no template renders as never used, so render it, \
+         then run `cargo rahti check`."
+    );
+    Ok(())
 }
 
 const TESTS_DIR: &str = "src/tests";

@@ -71,6 +71,8 @@ fn every_code_a_refusal_can_carry_has_an_entry() {
     ] {
         emitted.insert(default);
     }
+    // Reported by `cargo rahti check`, which no compiler message carries.
+    emitted.insert(check::DUPLICATE_CLIENT_CODE);
     assert!(emitted.len() > 40, "the scan found only {emitted:?}");
 
     let missing: Vec<&str> = emitted

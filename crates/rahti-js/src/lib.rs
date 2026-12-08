@@ -36,6 +36,7 @@ use oxc_span::SourceType;
 
 pub mod authoring;
 mod derive;
+mod duplicates;
 pub mod explain;
 mod helpers;
 mod identifier;
@@ -48,6 +49,7 @@ mod state;
 pub mod template;
 
 pub use derive::{Binding, Derived, derive};
+pub use duplicates::{Declared, declared_functions};
 pub use identifier::is_valid_js_identifier;
 pub use infer::{Caught, Param, Shape, event_calls, script_shape};
 pub use names::{free_names, is_global};

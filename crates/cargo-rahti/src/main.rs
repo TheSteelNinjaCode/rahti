@@ -39,9 +39,52 @@ fn main() -> ExitCode {
         .split_first()
         .and_then(|(name, rest)| Some((command(name)?, rest)));
     match command {
+        // One answer to `--help` for every command: its part of the usage
+        // text. `native` forwards its own, and `generate` lists what it
+        // writes.
+        Some((_, rest))
+            if matches!(rest.first(), Some(&("--help" | "-h")))
+                && !matches!(args[0], "native" | "generate") =>
+        {
+            print!("{}", help_for(args[0]));
+            ExitCode::SUCCESS
+        }
         Some((run, rest)) => run(rest),
         None => other(&args),
     }
+}
+
+/// What the usage text says about one command: its lines under `USAGE:`,
+/// then the section that describes it.
+fn help_for(command: &str) -> String {
+    let usage = usage();
+    let mut out = String::new();
+    let line = format!("    cargo rahti {command}");
+    for written in usage.lines() {
+        if written == line || written.starts_with(&format!("{line} ")) {
+            out.push_str(written.trim_start());
+            out.push('\n');
+        }
+    }
+    // A section's title names the commands it describes: `RESTART, STOP,
+    // STATUS:`.
+    let titled = |title: &str| {
+        title
+            .trim_end_matches(':')
+            .split(", ")
+            .any(|name| name.eq_ignore_ascii_case(command))
+    };
+    let mut lines = usage.lines().skip_while(|written| {
+        !(written.ends_with(':') && !written.starts_with(' ') && titled(written))
+    });
+    if lines.next().is_some() {
+        out.push('\n');
+        for written in lines.take_while(|written| written.starts_with(' ') || written.is_empty()) {
+            out.push_str(written.strip_prefix("    ").unwrap_or(written));
+            out.push('\n');
+        }
+    }
+    format!("{}\n", out.trim_end())
 }
 
 /// A command: its arguments in, what the process exits with out.
@@ -136,10 +179,12 @@ fn docs(args: &[&str]) -> Result<(), String> {
     } else {
         print!("{}", describe(&answer));
     }
-    if answer["found"] == true {
+    // An answer that names where to look is an answer. Only a document that
+    // does not exist is a mistake in the command.
+    if answer["found"] == true || answer["documents"].is_null() {
         Ok(())
     } else {
-        Err("no section matches".to_string())
+        Err("there is no such document; `--in` takes one of those".to_string())
     }
 }
 
@@ -234,6 +279,7 @@ USAGE:
     cargo rahti explain [code] [--json]
     cargo rahti clean [--dry-run] [--older-than <days>] [--all]
     cargo rahti generate page <route> [--rpc <name>]
+    cargo rahti generate component <Name> [--field]
     cargo rahti generate job <name> [--params name:Type,...]
     cargo rahti generate job-store
     cargo rahti generate session-store
@@ -262,10 +308,10 @@ BUILD:
     --out <directory>  Output directory. Defaults to dist/.
 
 FMT:
-    Formats authored html! markup under src/ and a configured external app
-    directory, or the explicit Rust files/directories supplied. Preserves
-    expressions, strings, comments and attribute order. Run cargo fmt for
-    ordinary Rust; script/style bodies keep their authored formatting.
+    The one formatting command: rustfmt for Rust, then authored html! markup,
+    over the project or the explicit Rust files/directories supplied.
+    Markup formatting preserves expressions, strings, comments and attribute
+    order; script/style bodies keep their authored formatting.
     --check           Report differences without writing; fail if any differ.
 
 RESTART, STOP, STATUS:
@@ -288,14 +334,17 @@ RESTART, STOP, STATUS:
     --json               Print the status report as JSON.
 
 CHECK:
-    One verdict on the project as it stands. Runs, in order: the formatting
-    check (`cargo rahti fmt --check` and `cargo fmt --check`), `cargo check`
-    over every target, where a warning fails, `cargo test`, the script
-    type-check, and the development server's status when one is running.
-    Prints one line per check, then every problem as file:line:column with a
-    code and the next step to take, and exits non-zero when anything failed.
-    Tests are skipped when the build has errors; the server check is skipped
-    when no server is running.
+    One verdict on the source as it stands. Runs, in order: the formatting
+    check (`cargo rahti fmt --check`), `cargo check` over every target, where
+    a warning fails, `cargo test`, the script type-check, the search for a
+    script function written in more than one template, and what the pages
+    of a running development server reported. Prints one line per check,
+    then every problem as file:line:column with a code and the next step to
+    take, and exits non-zero when anything failed. Tests are skipped when
+    the build has errors; the server check is skipped when no server is
+    running. A server that runs older source is a note, which fails
+    nothing: run `cargo rahti restart` next, and `cargo rahti status` to
+    judge the server.
 
     --json               Print the report as JSON: `ok`, `steps`, and
                          `problems`, each with `step`, `severity`, `file`,
@@ -304,10 +353,13 @@ CHECK:
 DOCS:
     Prints one section of docs/conventions/ instead of a whole document. The
     words are matched against section headings first, then searched for in
-    the text: `cargo rahti docs typed scripts`, `cargo rahti docs upload
-    limit`. With no words it lists every document's headings. The output
-    starts with the file and line of the section, and ends with its
-    subsections and the other headings that matched.
+    the text: `cargo rahti docs typed scripts`, `cargo rahti docs how do I
+    wrap an input`. A word is found in its other forms (wrap, wrapping) and
+    by words used for the same thing (props, bindings, attributes). With no
+    words it lists every document's headings. The output starts with the
+    file and line of the section, and ends with its subsections and the
+    other headings that matched. When no section holds every word, the five
+    nearest are listed with their file and line, and none is printed.
 
     --in <document>      Search one document: `--in pulsepoint`.
     --json               Print the answer as JSON.
@@ -342,6 +394,14 @@ GENERATE:
                        renders, the rpc answers and refuses a bad payload.
                        What it writes compiles, type-checks and passes.
                        `(group)` and one `[name]` segment are accepted.
+    component <Name> [--field]
+                       Add src/components/<name>.rs: a #[component] with
+                       typed props and children. With --field, one that
+                       wraps a native input with its label and error, takes
+                       the caller's value and error as {{…}} props, and hands
+                       a change back through on-change. Write markup or a
+                       script function once: the second place it is needed
+                       is where it becomes a component.
     job <name>         Add a #[job] to src/jobs.rs, declare the module, and
                        start the workers. Types default to String.
     job-store          Keep jobs in the application's database: an adapter, a

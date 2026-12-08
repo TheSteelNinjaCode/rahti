@@ -4,7 +4,7 @@
 //! complete, and a reader with one question needs one section. This reads
 //! them as sections — a heading and the text under it, up to the next
 //! heading — and answers with the one that matches, so `cargo rahti docs`
-//! and the MCP `convention` tool hand over a screen of text, not a file.
+//! and the MCP `docs` tool hand over a screen of text, not a file.
 
 use std::fs;
 use std::path::Path;
@@ -20,6 +20,9 @@ const MAX_TEXT: usize = 12_000;
 
 /// How many other matches an answer lists beside the one it shows.
 const MAX_OTHERS: usize = 8;
+
+/// How many sections are named when none holds every word asked for.
+const MAX_NEAREST: usize = 5;
 
 /// A heading and the text under it, up to the next heading of any level.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -148,26 +151,124 @@ fn topic_score(section: &Section, topic: &str) -> usize {
     0
 }
 
-/// How well a section answers a search; zero unless it holds every word.
-fn query_score(section: &Section, query: &str) -> usize {
-    let asked = words(query);
-    if asked.is_empty() {
-        return 0;
+/// Words that carry no question: `how do I wrap an input` asks for `wrap`
+/// and `input`.
+const STOP_WORDS: [&str; 30] = [
+    "a", "an", "the", "to", "of", "in", "on", "for", "how", "do", "does", "i", "is", "are", "with",
+    "and", "or", "my", "what", "when", "where", "which", "can", "it", "its", "from", "by", "as",
+    "be", "that",
+];
+
+/// Words a reader uses for one thing. A section that says `props` answers a
+/// question about `bindings`, less surely than one that says `bindings`.
+const SYNONYMS: [&[&str]; 14] = [
+    &["binding", "prop", "attribute", "attr"],
+    &["wrap", "wrapper", "reusable", "reuse", "component"],
+    &["input", "field", "textbox"],
+    &["duplicate", "copy", "repeat", "reuse", "twice"],
+    &["helper", "util", "utility", "shared", "module", "function"],
+    &["money", "currency", "price", "amount"],
+    &["picker", "calendar", "datepicker", "date"],
+    &["dialog", "modal", "overlay", "popup"],
+    &["focus", "autofocus"],
+    &["scope", "closure", "context"],
+    &["child", "children", "slot"],
+    &["handler", "event", "callback", "listener"],
+    &["list", "loop", "row", "iterate"],
+    &["error", "failure", "refusal", "refuse"],
+];
+
+/// A word without the endings that do not change what it names: `wrapping`,
+/// `wrapped` and `wraps` are `wrap`.
+fn stem(word: &str) -> String {
+    let mut word = word.trim_matches('.').to_string();
+    for ending in ["ing", "ed", "es", "s"] {
+        if word.len() > ending.len() + 2 && word.ends_with(ending) {
+            word.truncate(word.len() - ending.len());
+            break;
+        }
     }
-    let heading = section.heading.to_lowercase();
+    // `wrapp` from `wrapping`, and `attribut` for `attribute` and what is
+    // left of `attributes`.
+    let bytes = word.as_bytes();
+    if bytes.len() > 3
+        && (bytes[bytes.len() - 1] == bytes[bytes.len() - 2] || bytes[bytes.len() - 1] == b'e')
+    {
+        word.pop();
+    }
+    word
+}
+
+/// The stems of a text's words, where a word is letters and digits:
+/// `pp.rpc` holds `rpc`, `tag's` holds `tag`, and a code such as
+/// `RAHTI_UNKNOWN_NAME` holds each of its words.
+fn stems(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(stem)
+        .collect()
+}
+
+/// The words of a question that ask for something.
+fn asked_words(query: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for word in query.to_lowercase().split_whitespace() {
+        let word = word.trim_matches(|c: char| matches!(c, '`' | '"' | '\'' | ',' | '?' | '!'));
+        if word.is_empty() || STOP_WORDS.contains(&word) || out.iter().any(|had| had == word) {
+            continue;
+        }
+        out.push(word.to_string());
+    }
+    out
+}
+
+/// How one asked word is found in a piece of text: how often as itself, and
+/// whether a word used for the same thing is there.
+fn word_hits(asked: &str, text: &str, stems: &[String]) -> (usize, bool) {
+    // A word written as code is found as written: `pp-ref`, `pp.state`,
+    // `wait_for_text`.
+    if asked.contains(|c: char| !c.is_alphanumeric()) {
+        return (text.matches(asked).count(), false);
+    }
+    let wanted = stem(asked);
+    let exact = stems.iter().filter(|stem| **stem == wanted).count();
+    if exact > 0 {
+        return (exact, false);
+    }
+    let holds = |group: &[&str], word: &str| group.iter().any(|entry| stem(entry) == word);
+    let alike = SYNONYMS
+        .iter()
+        .filter(|group| holds(group, &wanted))
+        .any(|group| stems.iter().any(|stem| holds(group, stem)));
+    (0, alike)
+}
+
+/// How well a section answers a search: which of the asked words it holds,
+/// and a score to order sections that hold the same number.
+fn query_match<'a>(section: &Section, asked: &'a [String]) -> (Vec<&'a str>, usize) {
     let text = section.text.to_lowercase();
+    let stems = stems(&text);
+    let heading = section.heading.to_lowercase();
+    let heading_stems = self::stems(&heading);
+    let mut matched = Vec::new();
     let mut score = 0;
-    for word in &asked {
-        let found = text.matches(word.as_str()).count();
-        if found == 0 {
-            return 0;
+    for word in asked {
+        let (exact, alike) = word_hits(word, &text, &stems);
+        if exact == 0 && !alike {
+            continue;
         }
-        score += found.min(10);
-        if heading.contains(word.as_str()) {
+        matched.push(word.as_str());
+        score += if exact > 0 { 10 + 3 * exact.min(5) } else { 4 };
+        let (in_heading, alike_in_heading) = word_hits(word, &heading, &heading_stems);
+        if in_heading > 0 {
             score += 25;
+        } else if alike_in_heading {
+            score += 8;
         }
     }
-    score
+    // Of two sections that hold the words, the shorter is about them; a
+    // long inventory mentions everything.
+    (matched, score.saturating_sub(section.text.len() / 1_500))
 }
 
 fn summary(section: &Section) -> Value {
@@ -207,17 +308,64 @@ pub fn lookup(all: &[Section], request: &Request<'_>) -> Value {
         return outline(&within, document.is_some());
     }
 
-    let mut scored: Vec<(usize, &Section)> = within
-        .iter()
-        .map(|section| {
-            let by_topic = topic.map_or(0, |topic| topic_score(section, topic));
-            let by_query = query.map_or(0, |query| query_score(section, query));
-            // A request with both wants the topic's section that also holds
-            // the words; a heading match alone still answers.
-            (by_topic * 10 + by_query, *section)
-        })
-        .filter(|(score, _)| *score > 0)
-        .collect();
+    // A heading that answers the topic is the answer; words found in the
+    // text order the headings that tie.
+    let asked = asked_words(query.unwrap_or_default());
+    let mut scored: Vec<(usize, &Section)> = Vec::new();
+    if let Some(topic) = topic {
+        scored = within
+            .iter()
+            .map(|section| {
+                let by_query = query_match(section, &asked).1;
+                (topic_score(section, topic) * 1_000, by_query, *section)
+            })
+            .filter(|(by_topic, _, _)| *by_topic > 0)
+            .map(|(by_topic, by_query, section)| (by_topic + by_query, section))
+            .collect();
+    }
+    if scored.is_empty() && !asked.is_empty() {
+        let found: Vec<(Vec<&str>, usize, &Section)> = within
+            .iter()
+            .map(|section| {
+                let (matched, score) = query_match(section, &asked);
+                (matched, score, *section)
+            })
+            .filter(|(matched, _, _)| !matched.is_empty())
+            .collect();
+        // A section that holds every word answers. When none does, the
+        // sections that hold most of them are named, and none is shown: a
+        // screen of the wrong section reads as the answer.
+        scored = found
+            .iter()
+            .filter(|(matched, _, _)| matched.len() == asked.len())
+            .map(|(_, score, section)| (*score, *section))
+            .collect();
+        if scored.is_empty() {
+            let mut near = found;
+            near.sort_by_key(|(matched, score, _)| std::cmp::Reverse((matched.len(), *score)));
+            let nearest: Vec<Value> = near
+                .iter()
+                .take(MAX_NEAREST)
+                .map(|(matched, _, section)| {
+                    json!({
+                        "document": section.document,
+                        "file": format!("{DIR}/{}.md", section.document),
+                        "heading": section.heading,
+                        "line": section.line,
+                        "matched": matched,
+                    })
+                })
+                .collect();
+            if !nearest.is_empty() {
+                return json!({
+                    "found": false,
+                    "message": "no section holds every word; these are the nearest",
+                    "nearest": nearest,
+                    "next": "ask for one by its heading, with its document: `topic` and `document`",
+                });
+            }
+        }
+    }
     scored.sort_by_key(|scored| std::cmp::Reverse(scored.0));
 
     let Some((_, best)) = scored.first() else {
@@ -225,6 +373,7 @@ pub fn lookup(all: &[Section], request: &Request<'_>) -> Value {
             "found": false,
             "message": "no section matches; call with no arguments for every document's \
                         headings, or search with other words",
+            "nearest": [],
         });
     };
     let truncated = best.text.len() > MAX_TEXT;
@@ -297,6 +446,32 @@ pub fn describe(answer: &Value) -> String {
         out.push('\n');
         for document in answer["documents"].as_array().into_iter().flatten() {
             out.push_str(&format!("  {}\n", document.as_str().unwrap_or("")));
+        }
+        let nearest = answer["nearest"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        for section in nearest {
+            let matched: Vec<&str> = section["matched"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            out.push_str(&format!(
+                "  {}:{}  {}  (has: {})\n",
+                section["file"].as_str().unwrap_or(""),
+                section["line"],
+                section["heading"].as_str().unwrap_or(""),
+                matched.join(", ")
+            ));
+        }
+        if let Some(first) = nearest.first() {
+            out.push_str(&format!(
+                "\nRead one: cargo rahti docs {} --in {}\n",
+                first["heading"].as_str().unwrap_or(""),
+                first["document"].as_str().unwrap_or("")
+            ));
         }
         return out;
     }

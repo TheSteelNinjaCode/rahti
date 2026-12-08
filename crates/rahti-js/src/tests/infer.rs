@@ -126,3 +126,15 @@ fn a_handler_hands_its_event_on() {
     assert_eq!(event_calls("store.add(event)", &names), []);
     assert_eq!(event_calls("save()", &names), []);
 }
+
+/// A `@typedef` just above a function declares a type of its own. The
+/// function is still untyped, so its event parameter is still filled in.
+#[test]
+fn a_typedef_above_a_function_types_nothing() {
+    assert_eq!(
+        params(
+            "/** @typedef {{ onChange?: (value: string) => void }} Props */\nfunction changed(event) {}"
+        ),
+        [("changed".to_string(), 0, "event".to_string())]
+    );
+}

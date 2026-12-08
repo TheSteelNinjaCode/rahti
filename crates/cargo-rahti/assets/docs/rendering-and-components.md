@@ -2,8 +2,8 @@
 
 ## Templates
 
-Format authored markup with `cargo rahti fmt` after `cargo fmt`, and verify
-with `cargo rahti fmt --check`. Use four-space nesting, separate lines for
+Format with `cargo rahti fmt`, which formats Rust and authored markup, and
+verify with `cargo rahti fmt --check`. Use four-space nesting, separate lines for
 nested elements, and wrapped long attribute lists. Keep client `{…}` and
 server `@{…}` contents intact; a long expression may exceed the line width.
 Keep visible spaces inside quoted text. See "Formatting authored markup" in
@@ -743,6 +743,49 @@ State, functions, and the script that declares them still belong together: a
 reusable interactive child should be its own `#[component]` or carry its own
 script inside its own root.
 
+### Write It Once
+
+Markup, bindings and script functions are written once; a copy is a
+duplicate to remove, not a second implementation to keep in step. When the
+same element with the same handlers, or the same script function, is about
+to appear in a second place, stop and give it one home:
+
+| What is about to be copied | Where it goes |
+| --- | --- |
+| An element with its handlers, the state they change, the functions they call | a `#[component]`; see "Wrapping a Native Input" |
+| A function that renders nothing: a formatter, a slice of a list, a date helper | a module under `public/js/`; see "Shared Client Helpers" in `pulsepoint.md` |
+| Markup with no client code | a `#[component]` with typed props |
+
+`cargo rahti check` compares the functions every template script declares
+and fails on one written in more than one script, as
+`RAHTI_DUPLICATE_CLIENT_CODE`, naming every copy with its `file:line`. Two
+functions are the same when their parameters and bodies match once comments
+and spacing are set aside; a different name does not make a copy a different
+function. A body of 32 characters or more counts the second time it is
+written; a shorter body of two statements or more counts the third time. A
+one-statement function every page has its own reason to write, such as
+`function close() { setOpen(false); }`, is never reported.
+
+A function that only passes values on is wiring, not a copy: every
+statement is one call of a named function with names and literals for
+arguments, as in `const commit = (next) => { setSelected(next);
+announce(next); }`. Two components arrive at the same wiring between their
+own state and their own functions without either copying the other, so its
+length never makes it a duplicate; with two statements it counts the third
+time, as any short body does.
+
+Markup is compared the same way. An element is a block once it holds a
+handler and three client `{…}` expressions in all, its own and those of the
+elements inside it; an input with its `value`, its `oninput` and the button
+that submits it is one. A block written the same in two places, whatever
+its spacing, is reported at its outermost element: `` the `<div>` block and
+its 2 handlers are written the same in 2 places ``. A lone button with one
+handler is not a block, markup with no handler is not compared, and a
+component tag used in two places is never a copy.
+
+`cargo rahti generate component <Name>` starts a component that already
+passes the check; `--field` starts one that wraps a native input.
+
 ### One Script, Inside Its Block
 
 A block has one scope, so it carries one `<script>` — a bare one, compiled
@@ -785,6 +828,158 @@ html! {
 
 The same holds when the `<script>` is the only child: it has no element to
 belong to, and `html!` refuses it.
+
+## Which Scope Evaluates an Expression
+
+A client `{…}` is evaluated in one block's scope: the names that block's
+`<script>` declares, and that block's `pp.props`. Where the expression is
+written decides which block that is.
+
+| Where the `{…}` is written | Scope that evaluates it | `pp.props` it reads |
+| --- | --- | --- |
+| A value on a component's own root element | refused at compile time; it would be the caller's | — |
+| A handler or `pp-ref` on a component's own root | the component | the component's |
+| An element below the root, in a component with a `<script>` | the component | the component's |
+| An element below the root, in a component without a `<script>` and without a spread below the root | the component, which declares nothing | the component's |
+| A `{…}` prop on a component tag, spread on that component's root with `@{..bindings}` | the caller | the caller's |
+| A handler prop on a component tag (`onclick={…}`), wherever the component spreads it | the caller | the caller's |
+| A value prop on a component tag, spread **below** the root of a component without a `<script>` | the caller | the caller's |
+| A value prop on a component tag, spread **below** the root of a component with a `<script>`, as `@{..bindings}` | the caller: the runtime passes it from the root to the element | the caller's |
+| The same spread written as anything but a plain name (`@{..pick(bindings)}`), or in a block whose root is not an element | refused at render: it would be the component's, where the caller's names do not exist | — |
+| Children written between component tags, without a `<script>` of their own | the block that wrote them | the writer's |
+| Children that carry their own `<script>` | the children's own block | none |
+| Children rooted in `<>…</>`, and `Html` built in Rust | the component that places them with `@{children}` | that component's |
+| A page, layout or block with no `<script>` | the block around it | that block's |
+
+The two refusals are the two places where an expression would silently read
+the wrong block. A component never receives the caller's names: a caller's
+value reaches an element below the root as a prop, read there as
+`pp.props.name`, or passed to it by `@{..bindings}`.
+
+## Wrapping a Native Input
+
+When the same input, label and handlers are about to be written a second
+time, they become one `#[component]`. The component keeps the native
+`<input>`, adds a label and behaviour of its own, and the caller drives it
+with ordinary `{…}` props:
+
+```rust
+use crate::rahti::{Bindings, Html, component, html};
+
+#[component]
+pub fn DateField(label: &str, name: &str, bindings: Bindings) -> Html {
+    html! {
+        <label class="field" @{..bindings}>
+            @{label}
+            <input
+                type="date"
+                name=@{name}
+                value={pp.props.value ?? ""}
+                max={pp.props.max ?? ""}
+                onchange={changed(event)}
+                onfocus={setTouched(true)}
+            />
+            <small hidden={!touched}>"Pick a day"</small>
+            <script>r##"
+                /** @typedef {{ value?: string, max?: string, onChange?: (value: string) => void }} Props */
+                const [touched, setTouched] = pp.state(false);
+
+                function changed(event) {
+                    pp.props.onChange?.(event.currentTarget.value);
+                }
+            "##</script>
+        </label>
+    }
+}
+```
+
+```rust
+html! {
+    <form>
+        <DateField label="From" name="from" value={from} max={to} on-change={setFrom} />
+        <DateField label="To" name="to" value={to} on-change={setTo} />
+        <script>r##"
+            const [from, setFrom] = pp.state("");
+            const [to, setTo] = pp.state("");
+        "##</script>
+    </form>
+}
+```
+
+How each part travels:
+
+- **Text the server knows** — `label`, `name`, `required` — is a Rust
+  parameter, written with `@{…}`. A `bool` parameter on `required=@{required}`
+  writes the attribute or leaves it out.
+- **A value from the caller's state** — `value={from}`, `max={to}` — arrives
+  in `bindings`, is spread on the root, and is read below it as
+  `pp.props.value`. The inner `<input value={pp.props.value ?? ""}>` follows
+  the caller's state on every render.
+- **A change going back** is a callback prop, written in kebab-case and
+  starting `on-`: `on-change={setFrom}` is `pp.props.onChange`, and the
+  component calls it from its own handler. `onchange={…}` on the tag is a
+  native handler instead: it lands on the root with the rest of `bindings`
+  and fires for whatever bubbles to it.
+- **The component's own behaviour** — `touched`, `changed` — lives in its
+  script and is written on the inner elements. Each instance has its own
+  state.
+- **Declare `Props`** so `pp.props` is typed and every tag is checked: a
+  misspelled prop is `RAHTI_PROP_NOT_READ`, a missing required one
+  `RAHTI_PROP_MISSING`.
+
+### Passing everything to the input
+
+A wrapper that adds nothing to what the caller says about the input spreads
+`bindings` on the `<input>` itself, with or without a `<script>` of its own:
+
+```rust
+#[component]
+pub fn Counted(label: &str, bindings: Bindings) -> Html {
+    html! {
+        <label class="field">
+            @{label}
+            <input class="field-input" @{..bindings} />
+            <small>{count}" edits"</small>
+            <button type="button" onclick={setCount(count + 1)}>"Count"</button>
+            <script>r##"
+                const [count, setCount] = pp.state(0);
+            "##</script>
+        </label>
+    }
+}
+```
+
+```rust
+<Counted
+    label="Word"
+    value={word}
+    disabled={locked}
+    oninput={setWord(event.currentTarget.value)}
+/>
+```
+
+The handler runs in the caller's scope wherever it lands. Each value is
+evaluated in the caller's scope too, by the runtime: `html!` has the
+component's root carry it (`pp-pass-value`) and the input name what it takes
+(`pp-pass="value disabled"`), and the runtime binds each one on the input as
+if the component had written `value={…}` itself, so the input follows the
+caller's state. The root does not keep those attributes once the page has
+mounted. Write none of that by hand. It needs two things, and the render
+refuses the spread without them, naming this section:
+
+- the spread is a plain name, `@{..bindings}`, which the root can read too;
+- the block's root is an element. Children that carry their own `<script>`
+  and a `<>…</>` root have no root to carry a value.
+
+A passed value and an attribute of the same name on the input are last-wins,
+as every spread is: `<input type="text" @{..bindings} />` lets a caller's
+`type={kind}` replace `text`, and `<input @{..bindings} type="text" />` does
+not.
+
+A callback prop (`on-change={…}`) and a row `key` are the component's to
+read, as `pp.props.onChange`, and are not written on the element.
+
+`cargo rahti generate component DateField --field` writes this shape.
 
 ## Component Modules
 

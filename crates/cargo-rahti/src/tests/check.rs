@@ -222,10 +222,11 @@ fn a_script_error_is_a_problem_at_its_template() {
     assert!(script_problems(&json!({ "status": "passed", "errors": [] })).is_empty());
 }
 
-/// A server on old source is a problem whose next step is the restart; a
-/// page's error is one too, and a warning is not.
+/// A server on old source is a note whose next step is the restart: said,
+/// and not a failure, because applying the edit comes after the check. A
+/// page's error is a problem, and a warning is not.
 #[test]
-fn a_stale_server_and_a_page_error_are_problems() {
+fn a_stale_server_is_a_note_and_a_page_error_is_a_problem() {
     let status = json!({
         "running": true,
         "stale": true,
@@ -239,6 +240,8 @@ fn a_stale_server_and_a_page_error_are_problems() {
     let problems = server_problems(&status);
     assert_eq!(problems.len(), 2);
     assert_eq!(problems[0].code, "stale");
+    assert_eq!(problems[0].severity, "note");
+    assert_eq!(problems[1].severity, "error");
     assert_eq!(problems[0].file, "src/app/page.rs");
     assert!(problems[0].next.starts_with("cargo rahti restart"));
     assert_eq!(problems[1].code, "browser");
@@ -315,4 +318,85 @@ fn the_summary_and_the_json_say_the_same() {
     assert!(clean.ok(), "a skipped check is not a failure");
     assert!(clean.describe().ends_with("OK: every check passed.\n"));
     assert_eq!(clean.json()["ok"], true);
+}
+
+/// A note is printed with its next step and counted apart: the check passes.
+#[test]
+fn a_note_is_said_and_does_not_fail_the_check() {
+    let status = json!({
+        "running": true,
+        "stale": true,
+        "changedFiles": ["src/app/page.rs"],
+        "browser": { "problems": [] },
+    });
+    let mut report = Report::default();
+    report.finish(
+        "server",
+        "running at http://127.0.0.1:3000".to_string(),
+        server_problems(&status),
+    );
+    assert!(report.ok());
+    let text = report.describe();
+    assert!(
+        text.contains(
+            "server   ok (running at http://127.0.0.1:3000; 1 note)
+"
+        ),
+        "{text}"
+    );
+    assert!(text.contains("src/app/page.rs note[stale] "), "{text}");
+    assert!(text.contains("next: cargo rahti restart"), "{text}");
+    assert!(
+        text.ends_with(
+            "OK: every check passed.
+"
+        ),
+        "{text}"
+    );
+    let json = report.json();
+    assert_eq!(json["ok"], true);
+    assert_eq!(json["problemCount"], 0);
+    assert_eq!(json["noteCount"], 1);
+    assert_eq!(json["steps"][0]["status"], "passed");
+    assert_eq!(json["steps"][0]["notes"], 1);
+    assert_eq!(json["problems"][0]["severity"], "note");
+}
+
+/// A function written in two scripts is one problem, at the second copy,
+/// naming every copy and the code that explains what to do.
+#[test]
+fn a_duplicated_function_is_a_problem_at_its_second_copy() {
+    use rahti_build::duplicates::{Copy, Duplicate};
+    let copy = |file: &str, line: usize| Copy {
+        file: file.to_string(),
+        line,
+        column: 17,
+        name: "pageOf".to_string(),
+    };
+    let problems = duplicate_problems(&[Duplicate {
+        copies: vec![
+            copy("src/app/sales/page.rs", 40),
+            copy("src/app/users/page.rs", 52),
+        ],
+        handlers: None,
+    }]);
+    assert_eq!(problems.len(), 1);
+    let problem = &problems[0];
+    assert_eq!(problem.step, "reuse");
+    assert_eq!(problem.severity, "error");
+    assert_eq!(problem.code, "RAHTI_DUPLICATE_CLIENT_CODE");
+    assert_eq!(problem.file, "src/app/users/page.rs");
+    assert_eq!((problem.line, problem.column), (52, 17));
+    assert_eq!(
+        problem.message,
+        "the function `pageOf` is written the same in 2 scripts: src/app/sales/page.rs:40, src/app/users/page.rs:52"
+    );
+    assert!(
+        problem
+            .next
+            .ends_with("cargo rahti explain RAHTI_DUPLICATE_CLIENT_CODE")
+    );
+    let mut report = Report::default();
+    report.finish("reuse", "2 template script(s)".to_string(), problems);
+    assert!(!report.ok());
 }

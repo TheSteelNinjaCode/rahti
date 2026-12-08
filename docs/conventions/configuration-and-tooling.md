@@ -562,12 +562,12 @@ references but never writes source or generated output.
 | `list_jobs` | each `#[job]`: parameters, retry policy, source location, and the call that enqueues it |
 | `list_database_artifacts` | the configured backend, model files and migration files |
 | `site_info` | the public service description from `/llms.txt` |
-| `validate_project` | whether the generated manifest's references resolve |
+| `validate_manifest` | whether the generated manifest's references resolve |
 | `recent_diagnostics` | the newest `.rahti/dev.log` records; `limit` is 1 to 200, 50 by default |
 | `server_status` | whether the dev server runs the current source: `running`, `url`, `stale`, `changedFiles`, the browser report, job health, `buildOutput` |
 | `browser_status` | the routes browsers loaded on the current server boot, with error and warning counts |
 | `explain` | what a `RAHTI_…` code from a compile error means: `meaning`, `wrong`, `right`, the `document` and `section` that teach it, and that section's text; with no `code`, every code |
-| `convention` | one section of the convention documents: by `topic` (a heading), by `query` (words to find), optionally within one `document`; with no arguments, every document's headings |
+| `docs` | what `cargo rahti docs` answers: one section of the convention documents by `topic` (a heading) or `query` (words to find), optionally within one `document`; `nearest` sections when none holds every word; with no arguments, every document's headings |
 
 Resources are `rahti://project/config`, `rahti://project/manifest`,
 `rahti://site/llms`, and `rahti://conventions/<name>` for each convention
@@ -608,8 +608,9 @@ The credential belongs in neither `rahti.config.json` nor `public/llms.txt`.
 
 ## Applying an Edit
 
-`cargo dev` suits a person watching a browser. A coding agent works in batches
-and has to know when its edit is live, so it owns the step:
+`cargo dev` suits a person watching a browser, and is not a step of an
+agent's work. A coding agent works in batches and has to know when its edit
+is live, so it owns the step:
 
 ```bash
 cargo rahti restart
@@ -662,21 +663,23 @@ Before reporting work as finished, run:
 cargo rahti check
 ```
 
-It runs five checks in order and prints one summary:
+It runs six checks in order and prints one summary:
 
 | Check | What runs | Fails on |
 | --- | --- | --- |
-| `fmt` | `cargo rahti fmt --check`, `cargo fmt --check` | a file either formatter would change |
+| `fmt` | `cargo rahti fmt --check` | a file the formatter would change, Rust or markup |
 | `build` | `cargo check --all-targets` | an error, and any warning |
 | `tests` | `cargo test` | a failed test; skipped when the build has errors |
 | `scripts` | the script type-check `status` runs | a type error in a template script or `public/js/` |
-| `server` | the running server's status | source newer than the server, an error a loaded page reported; skipped when no server is running |
+| `reuse` | a comparison of the functions every template script declares, and of the markup blocks that hold handlers | a function or a block written in more than one place (`RAHTI_DUPLICATE_CLIENT_CODE`) |
+| `server` | the running server's status | an error a loaded page reported, a failed job store; skipped when no server is running |
 
 ```text
 fmt      ok
 build    1 problem
 tests    skipped: the build has errors
 scripts  ok (4 template script(s))
+reuse    ok (4 template script(s))
 server   skipped: no development server is running
 
 src/app/page.rs:12:44 error[RAHTI_UNKNOWN_NAME] rahti[RAHTI_UNKNOWN_NAME]: this binding reads `mesage`, a name nothing gives it. Did you mean `message`?
@@ -691,6 +694,29 @@ rustc error code or lint name, a TypeScript `TS…` code, or the kind of
 problem (`fmt`, `test`, `stale`, `browser`, `jobs`). The exit status is zero
 only when every check that ran passed; a skipped check is not a failure.
 
+A problem's severity is `error`, `warning` or `note`. An error and a
+compiler warning both fail the check. A note is printed with its next step
+and fails nothing. A server that runs older source than the files on disk is
+a note, `stale`, whose next step is `cargo rahti restart`: `check` judges
+the source, and applying it is the step after. `cargo rahti status` is the
+command that fails on a stale server.
+
+```text
+server   ok (running at http://127.0.0.1:3000; 1 note)
+
+src/app/notes/page.rs note[stale] the running server was built before 1 file(s) changed: src/app/notes/page.rs
+    next: cargo rahti restart, then load each affected route
+```
+
+The `reuse` check is described in "Write It Once" in
+`rendering-and-components.md`. Its problem is placed at the second copy and
+names every copy:
+
+```text
+src/app/users/page.rs:52:17 error[RAHTI_DUPLICATE_CLIENT_CODE] the function `pageOf` is written the same in 2 scripts: src/app/sales/page.rs:40, src/app/users/page.rs:52
+    next: write it once and use it in each place: cargo rahti explain RAHTI_DUPLICATE_CLIENT_CODE
+```
+
 `cargo rahti check --json` prints the same report as one JSON document on
 standard output, with progress on standard error:
 
@@ -698,8 +724,9 @@ standard output, with progress on standard error:
 {
   "ok": false,
   "problemCount": 1,
+  "noteCount": 0,
   "steps": [
-    { "name": "build", "status": "failed", "problems": 1, "detail": "no errors, no warnings", "reason": null }
+    { "name": "build", "status": "failed", "problems": 1, "notes": 0, "detail": "no errors, no warnings", "reason": null }
   ],
   "problems": [
     {
@@ -718,11 +745,14 @@ standard output, with progress on standard error:
 
 A step's `status` is `passed`, `failed` or `skipped`, and `reason` says why
 a skipped one did not run. `line` and `column` are `0` when a problem has no
-place in a file.
+place in a file. `problemCount` and a step's `problems` count what fails;
+`noteCount` and `notes` count the notes, which are listed in `problems` with
+`"severity": "note"`.
 
 `check` does not restart the server and does not load a page. After it
 passes, apply the edit with `cargo rahti restart`, load each affected route,
-and run `cargo rahti status`.
+and run `cargo rahti status`. That order — `check`, `restart`, load,
+`status` — is the whole loop.
 
 ### One section: `cargo rahti docs`
 
@@ -733,6 +763,7 @@ that answers:
 ```text
 cargo rahti docs typed scripts          # the section headed "Typed Scripts"
 cargo rahti docs abortPrevious          # the section that mentions the word
+cargo rahti docs how do I wrap an input # a question in its own words
 cargo rahti docs forms --in pulsepoint  # only within pulsepoint.md
 cargo rahti docs                        # every document's headings
 cargo rahti docs --in rules             # one document's full outline
@@ -740,15 +771,38 @@ cargo rahti docs upload limit --json    # the same answer as JSON
 ```
 
 The words are matched against headings first and then against the text of
-every section, which must hold all of them. The answer is the best section
-with its `file:line`, the headings directly below it, and up to eight other
-matches by name, so a second call can ask for one of those. A section longer
-than 12,000 characters is cut and says so. The MCP `convention` tool gives
-the same answer to a client that speaks MCP.
+every section. A word is found as a whole word, in its other forms (`wrap`
+finds `wrapping` and `wrapped`), and, less strongly, by a word used for the
+same thing: `bindings`, `props` and `attributes`; `input` and `field`;
+`wrap`, `reusable` and `component`. Words that ask nothing (`how`, `do`,
+`an`) are set aside, and a word written as code (`pp-ref`, `pp.state`) is
+found as written.
+
+The answer is the best section that holds every word, with its `file:line`,
+the headings directly below it, and up to eight other matches by name, so a
+second call can ask for one of those. A section longer than 12,000
+characters is cut and says so.
+
+When no section holds every word, no section is printed. The five nearest
+are listed instead, each with its `file:line` and the words it does hold,
+and the command to read the first:
+
+```text
+no section holds every word; these are the nearest
+  docs/conventions/pulsepoint-hooks.md:313  Portals  (has: pp-ref, dialog)
+  docs/conventions/pulsepoint-hooks.md:561  Refs  (has: pp-ref, autofocus)
+
+Read one: cargo rahti docs Portals --in pulsepoint-hooks
+```
+
+That is an answer, and the command exits zero; only a document `--in` does
+not know is an error. With `--json` the same list is `nearest`, beside
+`"found": false`. The MCP `docs` tool gives the same answer to a client that
+speaks MCP.
 
 `docs/conventions/rules.md` is the complete numbered rule list for the
 project, and `AGENTS.md` is the short guide read before the first edit: the
-loop of these commands, one page in one file, the ten rules broken most
+loop of these commands, one page in one file, the eleven rules broken most
 often, and which document to read for which work.
 
 ### What a code means: `cargo rahti explain`
@@ -976,27 +1030,28 @@ For a coding agent:
 ### Formatting authored markup
 
 ```text
-cargo fmt
 cargo rahti fmt
 cargo rahti fmt --check
 cargo rahti fmt src/app/page.rs src/components
 ```
 
-`cargo fmt` formats ordinary Rust. `cargo rahti fmt` formats the markup in
-`html!` invocations, including qualified invocations, without compiling or
-running the application. Its default scope is `src/` plus the configured
-`app.dir` when that directory is outside `src/`. Explicit paths select Rust
-files or directories recursively. Generated `routes.rs` and `mod.rs` files
-directly under `components`, `models`, or `migrations` are excluded, as are
-symlinks and `target`, `.git`, `.rahti`, `node_modules`, `dist`, and `native`
-directories. Use explicit paths for other workspace packages.
+`cargo rahti fmt` is the one formatting command. It formats ordinary Rust
+with rustfmt, then the markup in `html!` invocations, including qualified
+invocations, without compiling or running the application. With no paths it
+runs `cargo fmt` over the package and formats markup under `src/` plus the
+configured `app.dir` when that directory is outside `src/`. Explicit paths
+select Rust files or directories recursively, for both. Generated
+`routes.rs` and `mod.rs` files directly under `components`, `models`, or
+`migrations` are excluded, as are symlinks and `target`, `.git`, `.rahti`,
+`node_modules`, `dist`, and `native` directories. Use explicit paths for
+other workspace packages. It needs rustfmt: `rustup component add rustfmt`.
 
-`cargo fmt` reads every `mod` declaration and stops at one whose file is
-missing, and the generated `src/components/mod.rs` keeps naming a deleted
-component until a build rewrites it. `cargo rahti fmt` with no paths rewrites
-the generated component modules first, so after deleting a component run it
-before `cargo fmt` (or run `cargo check`, which rewrites them as part of the
-build).
+Every template is read before anything is written, so a malformed one
+leaves the project as it was. rustfmt reads every `mod` declaration and
+stops at one whose file is missing, and the generated
+`src/components/mod.rs` keeps naming a deleted component until a build
+rewrites it; `cargo rahti fmt` with no paths rewrites the generated
+component modules first.
 
 The formatter uses four spaces per nesting level. Nested elements and
 sibling elements occupy separate lines; short elements containing only text
@@ -1019,10 +1074,9 @@ inside a `macro_rules!` template that writes a metavariable in its markup —
 `<$el>`, `title=$label`, `$text` — is also left as authored: its markup is
 only complete once the macro expands.
 
-`--check` reports files that would change and exits unsuccessfully without
-writing. Invalid Rust tokenization or malformed supported markup is reported
-before any files are written. Ordinary Rust outside the macro is untouched;
-run both formatting commands before handing off an authored markup change.
+`--check` reports files that would change, Rust or markup, and exits
+unsuccessfully without writing. Invalid Rust tokenization or malformed
+supported markup is reported before any files are written.
 Formatting an already formatted file produces no changes. Embedded JavaScript
 and CSS use their authored formatting; no JavaScript tooling is required.
 
@@ -1039,19 +1093,57 @@ cargo rahti check [--json]
 cargo rahti docs [words...] [--in <document>] [--json]
 cargo rahti explain [<CODE>] [--json]
 cargo rahti generate page <route> [--rpc <name>]
+cargo rahti generate component <Name> [--field]
 cargo rahti generate job <name> [--params name:Type,...]
 cargo rahti generate job-store
 cargo rahti generate session-store
+cargo rahti generate native-routes
 cargo rahti native <command> [options]
 cargo rahti help | --help | -h
 cargo rahti --version | -V
 ```
 
-That is every command. An option a command does not list is an error, and
-`build` requires `--static`. A project `<name>` is ASCII letters, digits, `-`
+That is every command. `cargo rahti <command> --help` prints that command's
+part of the usage text. An option a command does not list is an error.
+`build` has one job, the static site, and is always written
+`cargo rahti build --static`; the server binary is cargo's own
+`cargo build --release`, and `cargo rahti build` alone says so.
+
+Each command has one job, and no two do the same one:
+
+| Command | Its job |
+| --- | --- |
+| `docs`, `explain` | answer a question: a section, a code |
+| `generate` | start new code in the shape the framework reads |
+| `fmt` | format Rust and markup |
+| `check` | judge the source: format, build, tests, script types, repeated code |
+| `restart` | apply the source to the running server |
+| `status` | judge the server: current, which routes loaded, what they reported |
+| `stop`, `clean` | end the server; remove stale build output |
+| `build --static` | render the site to files |
+
+The order for an edit is `check`, `restart`, load the routes, `status`. A project `<name>` is ASCII letters, digits, `-`
 and `_`, and does not start with a digit. `generate job` and
 `generate job-store` are covered in `background-jobs.md`, and
 `generate session-store` in `authentication.md`.
+
+`cargo rahti generate component <Name>` writes
+`src/components/<name>.rs` with a `#[component]` that takes typed props and
+children. With `--field` the component wraps a native `<input>` with its
+label and error, reads the caller's `value` and `error` as `{…}` props, and
+hands a change back through `on-change`; see "Wrapping a Native Input" in
+`rendering-and-components.md`. The build reports a component no template
+renders as never used, so render it before running `cargo rahti check`.
+
+```text
+cargo rahti generate component DateField --field
+```
+
+```text
+wrote src/components/date_field.rs: `DateField`
+Import it with `use crate::components::date_field::DateField;` and render it:
+    <DateField label="Email" name="email" value={email} error={errors.email?.[0]} on-change={setEmail} />
+```
 
 `cargo rahti generate page <route>` starts a page from code that already
 passes. It writes `page.rs` under the app directory at that route and

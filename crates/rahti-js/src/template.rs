@@ -157,6 +157,35 @@ pub fn is_native_event_name(name: &str) -> bool {
     lower.len() > 2 && lower.starts_with("on") && lower[2..].bytes().all(|b| b.is_ascii_lowercase())
 }
 
+/// The attribute a block's root carries a caller's `{…}` value under, for
+/// an element below the root of a block that has a `<script>`.
+///
+/// That element is evaluated in the block's own scope, where the caller's
+/// names do not exist, so the value travels on the root, which the runtime
+/// evaluates in the caller's scope: `pp-pass-value="{query}"`. The element
+/// names what it takes, `pp-pass="value"`, and the runtime binds each name
+/// there as an attribute the block had written itself. A passed value is
+/// not an attribute of the root, and the runtime never leaves one on it.
+///
+/// `None` for what is not a value an element takes this way: a native
+/// handler, which keeps its caller's scope wherever it lands, a component
+/// callback (`on-change`), a row `key`, and the runtime's `pp-*` attributes.
+pub fn forwarded(name: &str) -> Option<String> {
+    let lower = name.to_ascii_lowercase();
+    if is_native_event_name(&lower)
+        || lower.starts_with("on-")
+        || lower.starts_with("pp-")
+        || lower == "key"
+    {
+        return None;
+    }
+    Some(format!("{FORWARD_PREFIX}{lower}"))
+}
+
+/// What leads the name of an attribute [`forwarded`] writes on a root: the
+/// runtime's prefix for a value passed to an element below it.
+pub const FORWARD_PREFIX: &str = "pp-pass-";
+
 /// A root attribute the client runtime would evaluate in some scope: a `{…}`
 /// that is not an event handler (owned separately), not a runtime-managed
 /// `pp-*` attribute, and not JSON data (`data-config="{\"a\":1}"`).
@@ -353,6 +382,10 @@ pub enum Op {
     /// `<Card …>` — a call to the `#[component]` function of that name,
     /// rendered where the tag stands.
     Component(ComponentCall),
+    /// At the end of a root's open tag: the `{…}` values of each of these
+    /// spreads, written for the runtime to pass to the elements below the
+    /// root that spread them. See [`forwarded`].
+    ForwardProps(Vec<TokenStream>),
 }
 
 /// One attribute of an element whose open tag is built at runtime.
@@ -384,6 +417,15 @@ pub enum TagAttr {
     /// in the list of a root that carries both; see
     /// [`Parser::claim_root_events`].
     OwnsEvents,
+    /// Not an attribute: the element is evaluated in the scope of a block
+    /// that has a `<script>`, so a `{…}` value a spread brings from the
+    /// caller would read names that scope does not have. Put first in the
+    /// list of such an element; see [`settle_inner_spreads`].
+    OwnScope,
+    /// The same element, when the block's root carries the caller's values
+    /// ([`Op::ForwardProps`]): what the spread brings is written as the
+    /// names of the values the element takes. See [`forwarded`].
+    Forwarded,
 }
 
 /// A component tag: `<Card title="…">…</Card>`.
@@ -552,6 +594,8 @@ pub fn parse(input: TokenStream) -> Result<Parsed, Error> {
         tag_bindings: Vec::new(),
         root_close_at: None,
         inner_spread: false,
+        in_children: 0,
+        root_forward_at: None,
         root_attributes: None,
         root_element: None,
         client_code: Vec::new(),
@@ -573,6 +617,27 @@ pub fn parse(input: TokenStream) -> Result<Parsed, Error> {
     check_single_root(&parser.roots, call_site)?;
     check_one_component_script(&parser.component_scripts, None)?;
     let mut own_scope = parser.scripts > 0;
+    let mut forwards = Vec::new();
+    settle_inner_spreads(
+        &mut ops,
+        own_scope,
+        parser.root_forward_at.map(|_| &mut forwards),
+    );
+    if let Some((at, taken)) = parser.root_forward_at
+        && !forwards.is_empty()
+    {
+        // The root's open tag is split where its attributes end.
+        let rest = match ops.get_mut(at) {
+            Some(Op::Static(markup)) if taken > 0 => Some(markup.split_off(taken)),
+            _ => None,
+        };
+        let mut at = at;
+        if let Some(rest) = rest {
+            at += 1;
+            ops.insert(at, Op::Static(rest));
+        }
+        ops.insert(at, Op::ForwardProps(forwards));
+    }
     if forced_component.is_some() && !parser.declares_component {
         parser.reject_root_binding()?;
         own_scope |= parser.claim_scriptless_markup(&mut ops);
@@ -678,6 +743,83 @@ fn check_single_root(roots: &[Root], call_site: Span) -> Result<(), Error> {
 /// markup inside another component, run in that component's place. `children`
 /// names the component tag when the block is the children written between its
 /// tags.
+/// Keep [`TagAttr::OwnScope`] on the spread-carrying elements a script's
+/// scope evaluates, and take it off the rest.
+///
+/// A block without a script renders in the scope of the block around it, so
+/// a caller's `bindings` spread below its root still reads the caller's
+/// names. Once the block has a script the element reads the block's own, and
+/// a caller's value binding there fails in the browser with nothing said at
+/// compile time; the mark has the render refuse it instead. Children between
+/// component tags read their writer's scope, or their own when they carry a
+/// script.
+///
+/// Where the block's root is an element, the mark becomes
+/// [`TagAttr::Forwarded`] and the spread is added to `forwards`, for the
+/// root to carry: the runtime evaluates each value in the caller's scope
+/// and passes it to the element. That needs a spread that is a plain name,
+/// which the root can read a second time; children with a script or a
+/// fragment root of their own have no such root, and keep the refusal.
+fn settle_inner_spreads(ops: &mut [Op], scoped: bool, mut forwards: Option<&mut Vec<TokenStream>>) {
+    for op in ops {
+        match op {
+            Op::OpenTag(attrs) if !scoped => {
+                attrs.retain(|attr| !matches!(attr, TagAttr::OwnScope));
+            }
+            Op::OpenTag(attrs) => {
+                let Some(forwards) = forwards.as_deref_mut() else {
+                    continue;
+                };
+                if !matches!(attrs.first(), Some(TagAttr::OwnScope)) {
+                    continue;
+                }
+                let spreads: Vec<&TokenStream> = attrs
+                    .iter()
+                    .filter_map(|attr| match attr {
+                        TagAttr::Spread(expr) => Some(expr),
+                        _ => None,
+                    })
+                    .collect();
+                if !spreads.iter().all(|expr| is_plain_name(expr)) {
+                    continue;
+                }
+                for expr in spreads {
+                    let written = expr.to_string();
+                    if !forwards.iter().any(|had| had.to_string() == written) {
+                        forwards.push(expr.clone());
+                    }
+                }
+                attrs[0] = TagAttr::Forwarded;
+            }
+            Op::Component(ComponentCall {
+                children: Some(block),
+                ..
+            }) => {
+                // Element-rooted children without a script read this
+                // block's scope, so its root serves them too.
+                let same_scope = !block.has_script
+                    && matches!(block.component_slot, Some((_, _, SlotKind::Element)));
+                settle_inner_spreads(
+                    &mut block.ops,
+                    scoped || block.has_script,
+                    forwards.as_deref_mut().filter(|_| same_scope),
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Whether a spread's expression is one name, `bindings`: reading it twice
+/// costs nothing and moves nothing.
+fn is_plain_name(expr: &TokenStream) -> bool {
+    let mut tokens = expr.clone().into_iter();
+    matches!(
+        (tokens.next(), tokens.next()),
+        (Some(TokenTree::Ident(_)), None)
+    )
+}
+
 fn check_one_component_script(scripts: &[Span], children: Option<&str>) -> Result<(), Error> {
     let Some(second) = scripts.get(1) else {
         return Ok(());
@@ -800,6 +942,12 @@ struct Parser {
     /// A spread sits on an element below the root. What it brings is only
     /// known at render, and may be the caller's `bindings`.
     inner_spread: bool,
+    /// How many component tags' children the parser is inside.
+    in_children: usize,
+    /// Where the open tag of the template's root element ends: the op the
+    /// rest of the tag is written into, and how much of it the tag has
+    /// already taken. [`Op::ForwardProps`] goes there.
+    root_forward_at: Option<(usize, usize)>,
     /// See [`Parsed::root_attributes`].
     root_attributes: Option<Vec<String>>,
     /// See [`Parsed::root_element`].
@@ -1186,7 +1334,16 @@ impl Parser {
         } else if attrs.iter().any(|attr| matches!(attr, TagAttr::Spread(_))) {
             self.inner_spread = true;
         }
+        // Decided when the template is whole: a script may follow.
+        if (!is_root || self.in_children > 0)
+            && attrs.iter().any(|attr| matches!(attr, TagAttr::Spread(_)))
+        {
+            attrs.insert(0, TagAttr::OwnScope);
+        }
         emit_attributes(attrs, &mut markup, ops);
+        if is_root && self.in_children == 0 {
+            self.root_forward_at = Some((ops.len(), markup.len()));
+        }
 
         let void = VOID.contains(&name.as_str());
         let self_closing = self.is_punct(0, '/');
@@ -1588,7 +1745,9 @@ impl Parser {
 
         let mut child_ops = Vec::new();
         let first_child_code = self.client_code.len();
+        self.in_children += 1;
         let children = self.nodes(&mut child_ops);
+        self.in_children -= 1;
         // Fragment-rooted children read the component's scope, not this
         // block's: their names are not this block's names.
         if matches!(self.roots.as_slice(), [Root::Fragment(..)]) {
@@ -2213,7 +2372,7 @@ fn emit_attributes(attrs: Vec<TagAttr>, markup: &mut String, ops: &mut Vec<Op>) 
                 }
                 TagAttr::Spread(_) => unreachable!("checked above"),
                 // Only put in a list that carries a spread.
-                TagAttr::OwnsEvents => {}
+                TagAttr::OwnsEvents | TagAttr::OwnScope | TagAttr::Forwarded => {}
             }
         }
         return;

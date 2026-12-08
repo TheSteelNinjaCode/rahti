@@ -17,36 +17,107 @@ pub fn run(args: &[&str]) -> Result<(), String> {
     for arg in args {
         match *arg {
             "--check" => check = true,
-            "--help" | "-h" => {
-                println!(
-                    "cargo rahti fmt [--check] [path...]\nFormats html! markup; defaults to src/. Run cargo fmt for ordinary Rust."
-                );
-                return Ok(());
-            }
-            flag if flag.starts_with('-') => return Err(format!("unknown fmt option: {flag}")),
+            flag if flag.starts_with('-') => return Err(format!("unknown option `{flag}`")),
             path => paths.push(PathBuf::from(path)),
         }
     }
-    let changes = changes(paths, check)?;
+    // Every template is read before anything is written: a malformed file
+    // must not leave a partially formatted project. Then Rust: rustfmt leaves
+    // the inside of `html!` alone, and the markup formatter reads the text
+    // rustfmt wrote.
+    changes(paths.clone())?;
+    let rust = rustfmt(&paths, check)?;
+    for file in &rust {
+        println!("Would format {file}");
+    }
+    let changes = changes(paths)?;
     for (path, source) in &changes {
         if check {
-            println!("Would format {}", shown(path));
+            if !rust.contains(&shown(path)) {
+                println!("Would format {}", shown(path));
+            }
         } else {
             fs::write(path, source).map_err(|e| format!("{}: {e}", shown(path)))?;
             println!("Formatted {}", shown(path));
         }
     }
-    if check && !changes.is_empty() {
-        Err("html! formatting differs; run cargo rahti fmt".into())
+    if check && !(changes.is_empty() && rust.is_empty()) {
+        Err("formatting differs; run `cargo rahti fmt`".into())
     } else {
         Ok(())
     }
 }
 
+/// Run rustfmt over the project, or over the Rust files under `paths`.
+/// Writes them, or with `check` returns the files it would change.
+fn rustfmt(paths: &[PathBuf], check: bool) -> Result<Vec<String>, String> {
+    let mut command;
+    if paths.is_empty() {
+        // The component module list is what rustfmt resolves, and it names a
+        // deleted component until a build rewrites it.
+        if !check && Path::new("rahti.config.json").exists() {
+            rahti_build::write_component_modules();
+        }
+        command = std::process::Command::new(crate::dev_server::cargo_program());
+        command.arg("fmt");
+        if check {
+            command.args(["--", "--check", "--files-with-diff"]);
+        }
+    } else {
+        let mut files = BTreeSet::new();
+        for path in paths {
+            collect(path, &mut files)?;
+        }
+        if files.is_empty() {
+            return Ok(Vec::new());
+        }
+        command = std::process::Command::new("rustfmt");
+        let manifest = fs::read_to_string("Cargo.toml").unwrap_or_default();
+        command.args(["--edition", edition(&manifest)]);
+        if check {
+            command.args(["--check", "--files-with-diff"]);
+        }
+        command.args(
+            files
+                .iter()
+                .map(|file| without_verbatim(&file.display().to_string())),
+        );
+    }
+    let output = command.output().map_err(|error| {
+        format!("cannot run rustfmt: {error}. Install it with `rustup component add rustfmt`")
+    })?;
+    if output.status.success() {
+        return Ok(Vec::new());
+    }
+    let root = std::env::current_dir().unwrap_or_default();
+    let files = crate::check::rustfmt_files(&String::from_utf8_lossy(&output.stdout), &root);
+    if check && !files.is_empty() {
+        return Ok(files
+            .into_iter()
+            .map(|file| file.replace('/', std::path::MAIN_SEPARATOR_STR))
+            .collect());
+    }
+    Err(format!(
+        "rustfmt failed: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    ))
+}
+
+/// The edition a manifest names, which rustfmt needs when it is handed files
+/// rather than a package.
+fn edition(manifest: &str) -> &str {
+    manifest
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("edition"))
+        .filter_map(|rest| rest.trim_start().strip_prefix('='))
+        .find_map(|value| value.trim().strip_prefix('"')?.split('"').next())
+        .unwrap_or("2021")
+}
+
 /// The files whose `html!` markup is not formatted, as they would be typed.
 /// What `cargo rahti check` reports; nothing is written.
 pub(crate) fn unformatted() -> Result<Vec<String>, String> {
-    Ok(changes(Vec::new(), true)?
+    Ok(changes(Vec::new())?
         .iter()
         .map(|(path, _)| shown(path))
         .collect())
@@ -54,16 +125,10 @@ pub(crate) fn unformatted() -> Result<Vec<String>, String> {
 
 /// Each file under `paths` (the project's sources when empty) whose markup
 /// would change, with its formatted text.
-fn changes(mut paths: Vec<PathBuf>, check: bool) -> Result<Vec<(PathBuf, String)>, String> {
+fn changes(mut paths: Vec<PathBuf>) -> Result<Vec<(PathBuf, String)>, String> {
     if paths.is_empty() {
         paths.push(PathBuf::from("src"));
         if let Ok(config) = fs::read_to_string("rahti.config.json") {
-            // The component module list is what `cargo fmt` resolves, and it
-            // names a deleted component until a build rewrites it. Rewrite it
-            // now, so `cargo rahti fmt && cargo fmt` works after a deletion.
-            if !check {
-                rahti_build::write_component_modules();
-            }
             let config: serde_json::Value =
                 serde_json::from_str(&config).map_err(|e| format!("rahti.config.json: {e}"))?;
             if let Some(dir) = config.pointer("/app/dir").and_then(|v| v.as_str()) {

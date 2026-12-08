@@ -60,6 +60,8 @@ fn show(ops: &[Op]) -> String {
                         }
                         TagAttr::Spread(expr) => out.push_str(&format!(" @{{..{expr}}}")),
                         TagAttr::OwnsEvents => out.push_str(" @owns-events"),
+                        TagAttr::OwnScope => out.push_str(" @own-scope"),
+                        TagAttr::Forwarded => out.push_str(" @forwarded"),
                     }
                 }
             }
@@ -72,6 +74,11 @@ fn show(ops: &[Op]) -> String {
                 out.push_str("@{children}");
             }
             Op::DollarGuard => out.push_str("@dollar"),
+            Op::ForwardProps(spreads) => {
+                for spread in spreads {
+                    out.push_str(&format!(" @forward({spread})"));
+                }
+            }
             Op::Component(call) => {
                 out.push('<');
                 out.push_str(&call.name.to_string());
@@ -1949,4 +1956,18 @@ fn a_server_value_prop_may_start_with_on() {
     // On an element the same spelling is a handler, and is refused.
     let msg = error(r#"<div><button onclick=@{handler}>"x"</button></div>"#);
     assert!(msg.contains("onclick"), "{msg}");
+}
+
+/// A forwarded value travels on the root under the runtime's prefix for a
+/// value passed to an element below it.
+#[test]
+fn a_forwarded_value_is_carried_under_the_runtimes_prefix() {
+    let forwarded = |name: &str| crate::template::forwarded(name);
+    assert_eq!(forwarded("value"), Some("pp-pass-value".into()));
+    assert_eq!(forwarded("aria-label"), Some("pp-pass-aria-label".into()));
+    // HTML lower-cases an attribute's name.
+    assert_eq!(forwarded("viewBox"), Some("pp-pass-viewbox".into()));
+    for name in ["onclick", "on-change", "key", "pp-ref"] {
+        assert_eq!(forwarded(name), None, "{name}");
+    }
 }

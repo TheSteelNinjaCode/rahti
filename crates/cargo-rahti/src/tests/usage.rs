@@ -109,3 +109,29 @@ fn the_usage_lists_nothing_generate_does_not_write() {
         );
     }
 }
+
+/// `cargo rahti <command> --help` is that command's part of the usage text,
+/// for every command that reads its own arguments.
+#[test]
+fn every_command_answers_help_with_its_own_part() {
+    for (name, _) in COMMANDS {
+        if name.starts_with("__") {
+            continue;
+        }
+        let help = help_for(name);
+        assert!(
+            help.starts_with(&format!("cargo rahti {name}")),
+            "`{name}`: {help}"
+        );
+        assert!(help.lines().count() > 2, "`{name}` has no section: {help}");
+    }
+    let check = help_for("check");
+    assert!(check.contains("One verdict on the source"), "{check}");
+    assert!(
+        !check.contains("DOCS:") && !check.contains("Prints one section"),
+        "{check}"
+    );
+    let status = help_for("status");
+    assert!(status.contains("--json"), "{status}");
+    assert!(help_for("docs").contains("--in <document>"));
+}

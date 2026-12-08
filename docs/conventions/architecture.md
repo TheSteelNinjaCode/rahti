@@ -348,7 +348,8 @@ against it from the file the tag is written in.
 - `cargo rahti fmt [--check] [path...]` formats authored `html!` nesting and
   attribute lists while preserving expressions, raw strings, comments, and
   attribute order. It excludes generated sources and leaves blocks with
-  source-sensitive bare text untouched. Ordinary Rust uses `cargo fmt`.
+  source-sensitive bare text untouched. It runs rustfmt over the same
+  files first, so it is the one formatting command.
 
 - `cargo rahti restart`, `stop` and `status` are the agent's apply step:
   build beside the running server, stop it gracefully, start a detached
@@ -362,9 +363,12 @@ against it from the file the tag is written in.
 - `cargo rahti clean [--dry-run] [--older-than <days>] [--all]` runs that
   sweep on request; `--all` is `cargo clean`.
 - `cargo rahti check [--json]` is one verdict: `cargo check` over every
-  target with warnings as failures, both formatters in check mode,
-  `cargo test`, the script type-check, and the running server's status, as
-  one list of problems, each with a file and line, a code and a next step.
+  target with warnings as failures, the formatter in check mode,
+  `cargo test`, the script type-check, the search for a script function
+  or a block of markup with its handlers written in more than one place,
+  and what a running server's pages
+  reported, as one list of problems, each with a file and line, a code and
+  a next step. A server on older source is a note, which fails nothing.
 - `cargo rahti docs [words...] [--in <document>]` prints one section of the
   project's convention documents, by heading or by search
   (`rahti-build`'s `conventions.rs`); `cargo rahti explain <CODE>` prints a
@@ -444,8 +448,8 @@ against it from the file the tag is written in.
 The read-only MCP server uses the official Rust MCP SDK. Its tools are
 `project_summary`, `list_routes`, `list_components`, `list_rpcs`,
 `list_sockets`, `list_jobs`, `list_database_artifacts`, `site_info`,
-`validate_project`, `recent_diagnostics`, `server_status`, and
-`browser_status`. Local clients launch
+`validate_manifest`, `recent_diagnostics`, `server_status`,
+`browser_status`, `explain`, and `docs`. Local clients launch
 its stdio executable through `.mcp.json`; an opted-in application compiles the
 same tools behind bearer-protected Streamable HTTP at `/mcp/`. It reads
 `rahti.config.json`, generated `.rahti/manifest.json`, convention documents,
@@ -728,12 +732,20 @@ The current implementation covers:
   wrapper can live (`<select>`) — and single-component composition roots;
 - attribute presence from the value — `Option::None` and a `false` on an
   HTML boolean attribute write nothing — and `@{..expr}` attribute spreads;
-- `cargo rahti fmt` for authored `html!` markup, and `cargo rahti generate
-  page`, `generate job`, `generate job-store` and `generate session-store`;
+- `cargo rahti fmt` for Rust and authored `html!` markup, and
+  `cargo rahti generate page`, `generate component`, `generate job`,
+  `generate job-store` and `generate session-store`;
+- client code written once: `cargo rahti check` reports a script function
+  or a block of markup with its handlers written in more than one place
+  (`RAHTI_DUPLICATE_CLIENT_CODE`), a
+  caller's value binding spread below the root of a component that has a
+  script reaches the element as a prop its root carries, and shared
+  functions live in a typed module
+  under `public/js/`;
 - an agent's working loop in the CLI: `cargo rahti check` for one verdict
   with a next step per problem, `cargo rahti docs` for one section of the
   convention documents, and `cargo rahti explain` for a refusal's code, with
-  the MCP `convention` and `explain` tools giving the same answers;
+  the MCP `docs` and `explain` tools giving the same answers;
 - a code on every refusal: `html!`, `#[component]`, `#[rpc]`, `#[job]` and
   `#[socket]` report `rahti[RAHTI_…]` and end with the command that explains
   it, and a type that cannot stand where it was written is reported through
@@ -742,7 +754,7 @@ The current implementation covers:
   function and the error a `pp.rpc` call throws are typed by the script
   check, so neither is cast;
 - a short scaffold guide: `AGENTS.md` is the command loop, one page in one
-  file, the ten rules broken most often and a reading index, and the
+  file, the eleven rules broken most often and a reading index, and the
   complete rules are the project's `docs/conventions/rules.md`;
 - browser tests through `rahti::browser`, behind the `browser-test` cargo
   feature: the installed Chrome, Chromium or Edge driven headless over the

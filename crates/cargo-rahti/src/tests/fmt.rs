@@ -254,3 +254,36 @@ fn scaffold_teaches_the_formatting_commands_and_preservation_rules() {
         assert!(guide.contains(rule));
     }
 }
+
+/// rustfmt is handed files, not a package, when paths are named, so it is
+/// told the edition the manifest names.
+#[test]
+fn the_edition_is_read_from_the_manifest() {
+    assert_eq!(
+        edition("[package]\nname = \"app\"\nedition = \"2024\"\n"),
+        "2024"
+    );
+    assert_eq!(edition("[workspace.package]\nedition=\"2018\""), "2018");
+    assert_eq!(edition("[package]\nedition.workspace = true\n"), "2021");
+    assert_eq!(edition(""), "2021");
+}
+
+/// One command formats Rust and markup: an unformatted function around a
+/// formatted template is reported by `--check` and written without it.
+#[test]
+fn rust_and_markup_are_formatted_by_one_command() {
+    let root = std::env::temp_dir().join(format!("rahti-fmt-both-{}", std::process::id()));
+    fs::create_dir_all(&root).unwrap();
+    let page = root.join("page.rs");
+    let source = "fn   f( )  {\n    html! {\n        <main><p>\"Hi\"</p></main>\n    };\n}\n";
+    fs::write(&page, source).unwrap();
+    assert!(run(&["--check", root.to_str().unwrap()]).is_err());
+    assert_eq!(fs::read_to_string(&page).unwrap(), source);
+    run(&[root.to_str().unwrap()]).unwrap();
+    let written = fs::read_to_string(&page).unwrap();
+    assert!(written.starts_with("fn f() {\n"), "{written}");
+    assert!(written.contains("<main>\n"), "{written}");
+    run(&["--check", root.to_str().unwrap()]).unwrap();
+    fs::remove_file(&page).unwrap();
+    fs::remove_dir(&root).unwrap();
+}

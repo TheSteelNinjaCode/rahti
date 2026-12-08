@@ -1,17 +1,19 @@
 //! `cargo rahti check` — one verdict on the project as it stands.
 //!
-//! Five checks, in the order a failure in one makes the next pointless:
+//! Six checks, in the order a failure in one makes the next pointless:
 //! formatting, the build (a warning fails it), the tests, the template
-//! scripts' types, and, when a development server is running, whether it
-//! runs this source and what its pages reported. Every problem is one
-//! record: where it is, a code, what is wrong, and the next step to take.
-//! The exit status is zero only when every check that ran passed.
+//! scripts' types, script functions written in more than one template, and,
+//! when a development server is running, what its pages reported. Every
+//! problem is one record: where it is, a code, what is wrong, and the next
+//! step to take. A `note` is said and does not fail: a server that runs
+//! older source is one, because applying the edit is the step after this
+//! one. The exit status is zero only when every check that ran passed.
 
 use std::collections::HashSet;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use rahti_build::{dev_server, script_check};
+use rahti_build::{dev_server, duplicates, script_check};
 use serde_json::{Value, json};
 
 use crate::dev_server::{cargo_program, project_root};
@@ -23,16 +25,18 @@ mod tests;
 /// One thing that is wrong, and what to do about it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Problem {
-    /// The check that found it: `fmt`, `build`, `tests`, `scripts`, `server`.
+    /// The check that found it: `fmt`, `build`, `tests`, `scripts`, `reuse`,
+    /// `server`.
     pub step: &'static str,
-    /// `error`, or `warning` for a compiler warning. Both fail the check.
+    /// `error`, or `warning` for a compiler warning: both fail the check. A
+    /// `note` does not.
     pub severity: &'static str,
     /// Relative to the project root; empty when no file is to blame.
     pub file: String,
     pub line: u64,
     pub column: u64,
     /// `RAHTI_…`, a rustc error code or lint name, `TS…`, or the kind of
-    /// problem (`fmt`, `test`, `stale`, `browser`).
+    /// problem (`fmt`, `test`, `stale`, `browser`, `jobs`).
     pub code: String,
     pub message: String,
     /// The command to run or the edit to make.
@@ -40,6 +44,11 @@ pub(crate) struct Problem {
 }
 
 impl Problem {
+    /// Whether this fails the check. A note is said, and passes.
+    fn fails(&self) -> bool {
+        self.severity != "note"
+    }
+
     fn json(&self) -> Value {
         json!({
             "step": self.step,
@@ -89,19 +98,32 @@ pub(crate) struct Report {
 
 impl Report {
     pub(crate) fn ok(&self) -> bool {
-        self.problems.is_empty() && self.steps.iter().all(|s| s.outcome != Outcome::Failed)
+        !self.problems.iter().any(Problem::fails)
+            && self.steps.iter().all(|s| s.outcome != Outcome::Failed)
     }
 
+    /// How many problems of a check fail it.
     fn count(&self, step: &str) -> usize {
-        self.problems.iter().filter(|p| p.step == step).count()
+        self.problems
+            .iter()
+            .filter(|p| p.step == step && p.fails())
+            .count()
     }
 
-    /// Record a check: failed when it found a problem, passed otherwise.
-    fn finish(&mut self, name: &'static str, detail: String, problems: Vec<Problem>) {
-        let outcome = if problems.is_empty() {
-            Outcome::Passed
-        } else {
+    fn notes(&self, step: &str) -> usize {
+        self.problems
+            .iter()
+            .filter(|p| p.step == step && !p.fails())
+            .count()
+    }
+
+    /// Record a check: failed when it found a problem that fails, passed
+    /// otherwise.
+    pub(crate) fn finish(&mut self, name: &'static str, detail: String, problems: Vec<Problem>) {
+        let outcome = if problems.iter().any(Problem::fails) {
             Outcome::Failed
+        } else {
+            Outcome::Passed
         };
         self.problems.extend(problems);
         self.steps.push(Step {
@@ -133,6 +155,7 @@ impl Report {
                     "name": step.name,
                     "status": status,
                     "problems": self.count(step.name),
+                    "notes": self.notes(step.name),
                     "detail": step.detail,
                     "reason": reason,
                 })
@@ -140,7 +163,8 @@ impl Report {
             .collect();
         json!({
             "ok": self.ok(),
-            "problemCount": self.problems.len(),
+            "problemCount": self.problems.iter().filter(|p| p.fails()).count(),
+            "noteCount": self.problems.iter().filter(|p| !p.fails()).count(),
             "steps": steps,
             "problems": self.problems.iter().map(Problem::json).collect::<Vec<_>>(),
         })
@@ -152,6 +176,10 @@ impl Report {
         let mut out = String::new();
         for step in &self.steps {
             let state = match &step.outcome {
+                Outcome::Passed if self.notes(step.name) > 0 => match self.notes(step.name) {
+                    1 => format!("ok ({}; 1 note)", step.detail),
+                    n => format!("ok ({}; {n} notes)", step.detail),
+                },
                 Outcome::Passed if step.detail.is_empty() => "ok".to_string(),
                 Outcome::Passed => format!("ok ({})", step.detail),
                 Outcome::Failed => match self.count(step.name) {
@@ -180,7 +208,7 @@ impl Report {
         } else {
             out.push_str(&format!(
                 "FAILED: {} problem(s). Fix them and run `cargo rahti check` again.\n",
-                self.problems.len()
+                self.problems.iter().filter(|p| p.fails()).count()
             ));
         }
         out
@@ -191,14 +219,6 @@ pub fn run(args: &[&str]) -> Result<(), String> {
     let json_output = match args {
         [] => false,
         ["--json"] => true,
-        ["--help" | "-h"] => {
-            println!(
-                "cargo rahti check [--json]\nRuns the formatters' check, cargo check (a warning \
-                 fails), cargo test, the script type-check, and the development server's status \
-                 when one is running. Exits non-zero when anything failed."
-            );
-            return Ok(());
-        }
         [other, ..] => return Err(format!("unknown option `{other}`")),
     };
     let root = project_root()?;
@@ -237,6 +257,14 @@ pub fn run(args: &[&str]) -> Result<(), String> {
             script_problems(&scripts),
         ),
     }
+
+    progress("repeated client code");
+    let (read, duplicates) = duplicates::find(&root);
+    report.finish(
+        "reuse",
+        format!("{read} template script(s)"),
+        duplicate_problems(&duplicates),
+    );
 
     let status = dev_server::status(&root);
     if status["running"] == true {
@@ -280,7 +308,7 @@ pub(crate) fn relative(root: &Path, file: &str) -> String {
     }
 }
 
-const FMT_NEXT: &str = "cargo rahti fmt && cargo fmt";
+const FMT_NEXT: &str = "cargo rahti fmt";
 
 fn fmt_problems(root: &Path) -> Vec<Problem> {
     let problem = |file: String, message: String, next: &str| Problem {
@@ -623,12 +651,36 @@ pub(crate) fn script_problems(scripts: &Value) -> Vec<Problem> {
         .collect()
 }
 
-/// What a running development server has to say: old source, and the errors
-/// its pages reported under this boot.
+/// One problem per function written in more than one script, placed at its
+/// second copy: the first is the one to keep.
+pub(crate) fn duplicate_problems(found: &[duplicates::Duplicate]) -> Vec<Problem> {
+    found
+        .iter()
+        .map(|duplicate| {
+            let at = &duplicate.copies[1];
+            Problem {
+                step: "reuse",
+                severity: "error",
+                file: at.file.clone(),
+                line: at.line as u64,
+                column: at.column as u64,
+                code: duplicates::CODE.to_string(),
+                message: duplicate.message(),
+                next: format!(
+                    "write it once and use it in each place: cargo rahti explain {}",
+                    duplicates::CODE
+                ),
+            }
+        })
+        .collect()
+}
+
+/// What a running development server has to say: old source, as a note, and
+/// the errors its pages reported under this boot.
 pub(crate) fn server_problems(status: &Value) -> Vec<Problem> {
     let problem = |file: String, code: &str, message: String, next: &str| Problem {
         step: "server",
-        severity: "error",
+        severity: if code == "stale" { "note" } else { "error" },
         file,
         line: 0,
         column: 0,

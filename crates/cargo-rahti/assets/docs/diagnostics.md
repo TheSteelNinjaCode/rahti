@@ -71,7 +71,7 @@ Scripts: 1 type error(s)
 ```
 
 The result is kept in `.rahti/script-check.json`, which MCP `server_status`
-and `validate_project` read without running anything. In
+and `validate_manifest` read without running anything. In
 `cargo rahti status --json` it is the `scripts` object, so the fields below
 are `scripts.status`, `scripts.serverValues.open` and so on; none of them is
 at the top level of the report. An error found in a
@@ -221,7 +221,7 @@ network failure can lose its final batch.
 
 ## AI Debugging Workflow
 
-1. Start the application with `cargo dev` or another dev-enabled run.
+1. Apply the edit with `cargo rahti restart`.
 2. Reproduce the frontend behavior in a browser.
 3. Read `.rahti/dev.log` from the beginning of the current session.
 4. Group records by `boot`, URL, component, and message.

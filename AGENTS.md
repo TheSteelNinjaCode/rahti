@@ -107,7 +107,11 @@ preserve them, and documentation or scaffold changes must teach them.
 6. Runtime values are escaped, braces included (`&#123;`), so no value can
    open a PulsePoint expression; `Html::from_raw` is only for explicitly
    trusted markup, whose braces stay live. A component forwards its tag's
-   `{…}` props through a `bindings: Bindings` parameter. Client code is
+   `{…}` props through a `bindings: Bindings` parameter; spread below the
+   root of a block that has a `<script>`, a caller's value is passed by the
+   runtime — the root carries it as `pp-pass-*` and the element names what
+   it takes in `pp-pass` (`forwarded` in `crates/rahti-js/src/template.rs`).
+   Client code is
    written in `html!`, where it is compiled into the client registry; the
    browser compiles nothing. `Attrs::set` writes data, never JavaScript, and
    `Attrs::merge` and `Attrs::only` compose attribute sets.
@@ -181,8 +185,8 @@ preserve them, and documentation or scaffold changes must teach them.
 12. RPC parameters are owned, deserializable types (`String`, not `&str`).
     RPC return values must serialize. Failures go through `rahti::Result<T>`.
 13. PulsePoint's runtime-managed DOM attributes (`data-pp-*`, `pp-owner`,
-    `pp-ref-owner`, `pp-event-owner`, `pp-props-owner`, the root-layout
-    markers) are never written by hand —
+    `pp-ref-owner`, `pp-event-owner`, `pp-props-owner`, `pp-pass`,
+    `pp-pass-*`, the root-layout markers) are never written by hand —
     not in applications, not in scaffold templates, not in documentation
     examples.
 14. PulsePoint is a shipped binary asset. Its canonical copy in this
@@ -443,15 +447,18 @@ preserve them, and documentation or scaffold changes must teach them.
 - `crates/rahti-macros/` - `html!`, `#[component]`, `#[rpc]`, `#[job]`, `#[socket]`, and `shapes!`.
 - `crates/rahti-js/` - the template grammar (`template.rs`, with the
   refusals it words in `authoring.rs` and the entry for each refusal's code
-  in `explain.rs`) and the compile-time JavaScript
-  compiler, shared by `html!` and by the build's script check; the browser
-  compiles nothing.
+  in `explain.rs`), the compile-time JavaScript
+  compiler, shared by `html!` and by the build's script check, and the shape
+  of each function a script declares (`duplicates.rs`), which the duplicate
+  check compares; the browser compiles nothing.
 - `crates/rahti-build/` - configuration, filesystem scan, router/component
   generation, manifest, CSS, the template-script type-check, the sweep
-  of stale cargo build output, and the lookup of one convention section
+  of stale cargo build output, the search for client code written twice
+  (`duplicates.rs`), and the lookup of one convention section
   (`conventions.rs`) or one refusal code (`explain.rs`).
 - `crates/cargo-rahti/` - `cargo rahti new`, `upgrade`, `restart`, `status`,
-  `check`, `docs`, `explain`, `generate page`, `clean` and the rest of the
+  `check`, `fmt`, `docs`, `explain`, `generate page`, `generate component`,
+  `clean` and the rest of the
   CLI, plus
   the scaffold assets under `assets/` (documents, templates, the PulsePoint
   bundle). `cargo rahti native` is forwarded from here to a separately
@@ -476,12 +483,19 @@ cargo fmt --all -- --check
 During implementation, run the narrow package or test first, then the
 workspace suite before handing off a framework-wide change.
 
-After changing authored `html!` markup, run `cargo fmt` then `cargo rahti fmt`
-on the changed files. Keep four-space nesting, expand nested tags, and wrap
-long attribute lists. Preserve expressions and script/style raw strings;
-put visible spaces inside quoted text. See the formatting rules in
+After changing authored `html!` markup in an application, run the Rahti
+formatter, which runs rustfmt and then formats markup. Keep four-space
+nesting, expand nested tags, and wrap long attribute lists. Preserve
+expressions and script/style raw strings; put visible spaces inside quoted
+text. See the formatting rules in
 `docs/conventions/configuration-and-tooling.md`. Exercise this checkout's
-formatter with `cargo run -p cargo-rahti -- fmt [--check] <application-path>`.
+formatter with `cargo run -p cargo-rahti -- fmt [--check] <application-path>`;
+`cargo fmt --all` covers the framework crates.
+
+`cargo rahti check` is the one verdict an application gets: formatting, the
+build, the tests, script types, and client code written twice
+(`RAHTI_DUPLICATE_CLIENT_CODE`: a script function, or a block of markup with
+its handlers).
 
 The scaffold CLI is exercised from this checkout with:
 

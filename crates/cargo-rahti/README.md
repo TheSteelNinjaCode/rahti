@@ -71,6 +71,16 @@ cargo rahti status
 ## `cargo rahti generate`
 
 ```bash
+cargo rahti generate component DateField --field
+```
+
+Writes `src/components/date_field.rs`: with `--field`, a labelled input that
+follows its caller's `value` and reports changes through `on-change`; without
+it, a component that places its children. Markup or a script function needed
+in a second place goes here, because `cargo rahti check` fails on client code
+written twice.
+
+```bash
 cargo rahti generate job send_receipt --params order_id:i64
 ```
 
@@ -92,7 +102,6 @@ See `docs/conventions/native-packaging.md`.
 ## `cargo rahti fmt`
 
 ```bash
-cargo fmt
 cargo rahti fmt
 cargo rahti fmt --check
 cargo rahti fmt src/app/page.rs src/components
@@ -100,7 +109,8 @@ cargo rahti fmt src/app/page.rs src/components
 
 Formats authored `html!` markup with four-space nesting and wrapped long
 attribute lists. Expressions, quoted values, script/style raw strings,
-comments, and attribute order are preserved. Ordinary Rust uses `cargo fmt`.
+comments, and attribute order are preserved. The same command runs rustfmt
+first, so it is the only formatting command a project needs.
 The default scope is `src/` plus a configured `app.dir` outside it; explicit
 paths select Rust files or directories. Generated sources are excluded.
 Blocks with bare text are left untouched because their whitespace can affect
