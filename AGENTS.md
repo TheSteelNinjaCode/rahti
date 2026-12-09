@@ -113,7 +113,10 @@ preserve them, and documentation or scaffold changes must teach them.
    `{…}` props through a `bindings: Bindings` parameter; spread below the
    root of a block that has a `<script>`, a caller's binding is a prop the
    root carries (`pp-prop-*`, written by `html!` only) and the element is
-   given `pp.props.name`.
+   given `pp.props.name`. A handler on a tag is a prop too: in a component
+   with a `<script>`, `onclick={save()}` is the function `pp.props.onclick`
+   wherever `bindings` is spread, the root included, and a root's own
+   handler written beside the spread is last-wins with it.
    Client code is
    written in `html!`, where it is compiled into the client registry; the
    browser compiles nothing. `Attrs::set` writes data, never JavaScript, and

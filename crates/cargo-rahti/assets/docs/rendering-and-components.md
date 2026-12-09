@@ -229,7 +229,16 @@ Unsupported directives are refused on component tags too.
 Each binding keeps its authored expression. A native handler (`onclick`)
 travels in inert compiler-owned `pp-on*` metadata, which PulsePoint removes
 when it installs the registered event listener. Everything else — a value, `on-select`, a
-`pp-ref` — as an expression in braces. Only `html!` builds a `Bindings`,
+`pp-ref` — as an expression in braces.
+
+A handler on a tag is a prop of the component, as a value is. `Button`
+above has no script and no binding of its own, so it has no scope and
+renders in its caller's: the handler is written on the `<button>` as the
+caller's own. A component with a `<script>` is handed the handler as the
+function `pp.props.onclick`, and the element it spreads `bindings` on, its
+root included, is given a call of it, `pp.props.onclick?.(event)`. Either
+way a click runs what the caller wrote, with the caller's names; see
+"Events" in `pulsepoint.md`. Only `html!` builds a `Bindings`,
 from the source written at the tag, so its expressions stay live. A tag that
 writes a `{…}` prop on a component without a `bindings` parameter is a
 compile error naming the field.
@@ -845,6 +854,7 @@ written decides which block that is.
 | An element below the root, in a component with a `<script>` | the component | the component's |
 | An element below the root, in a component without a `<script>` and without a spread below the root | the component, which declares nothing | the component's |
 | A `{…}` prop on a component tag, spread on that component's root with `@{..bindings}` | the caller | the caller's |
+| A handler on a component tag, spread on the root of a component with a `<script>` | the caller: it is the function `pp.props.onclick`, and the root is given a call of it that the component owns | the caller's |
 | A `{…}` prop on a component tag, spread **below** the root of a component without a `<script>` | the caller | the caller's |
 | A `{…}` prop on a component tag, value or handler, spread **below** the root of a component with a `<script>`, as `@{..bindings}` | the caller: it is a prop, and the element is given `pp.props.name` | the caller's |
 | The same spread written as anything but a plain name (`@{..pick(bindings)}`), or in a block whose root is not an element | a value is refused at render: it would be the component's, where the caller's names do not exist | — |
@@ -921,8 +931,10 @@ How each part travels:
 - **A change going back** is a callback prop, written in kebab-case and
   starting `on-`: `on-change={setFrom}` is `pp.props.onChange`, and the
   component calls it from its own handler. `onchange={…}` on the tag is a
-  native handler instead: it lands on the root with the rest of `bindings`
-  and fires for whatever bubbles to it.
+  prop too, the function `pp.props.onchange`: the root, where `bindings` is
+  spread, calls it for whatever bubbles to it. Name a callback `on-change`
+  when the component decides when to call it and with what, and write the
+  native name when it is the element's own event passed through.
 - **The component's own behaviour** — `touched`, `changed` — lives in its
   script and is written on the inner elements. Each instance has its own
   state.

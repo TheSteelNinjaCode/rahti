@@ -766,6 +766,7 @@ fn emit_block(ops: Vec<Op>, mut tracked: Option<&mut usize>) -> TokenStream {
                         TagAttr::OwnsEvents => quote! { __rahti_attrs.own_events(); },
                         TagAttr::OwnScope => quote! { __rahti_attrs.own_scope(); },
                         TagAttr::Carried => quote! { __rahti_attrs.reads_props(); },
+                        TagAttr::RootProps => quote! { __rahti_attrs.props_root(); },
                     });
                 }
                 body.extend(quote! {

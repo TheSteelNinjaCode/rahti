@@ -16,6 +16,7 @@ fn show_tag_attr(attr: &parse::TagAttr) -> String {
         parse::TagAttr::OwnsEvents => " @owns-events".to_string(),
         parse::TagAttr::OwnScope => " @own-scope".to_string(),
         parse::TagAttr::Carried => " @reads-props".to_string(),
+        parse::TagAttr::RootProps => " @root-props".to_string(),
     }
 }
 
@@ -850,19 +851,30 @@ fn a_self_contained_child_block_owns_its_root_handler() {
     assert!(out.contains("<div pp-component="), "{out}");
 }
 
-/// A spread beside an owned handler is marked, so the tag built at runtime
-/// refuses a caller's handler the spread would bring.
+/// A root with a scope of its own owns every handler on it, so a spread
+/// there is marked: a caller's handler it brings is a prop the block calls.
 #[test]
-fn a_spread_beside_an_owned_handler_is_marked() {
+fn a_spread_on_a_scoped_root_is_marked() {
     let out = markup(
         r#"@component f_12345678 <form onsubmit={save(event)} @{..attrs}>"x"</form>"#,
         "src/components/f.rs",
     );
     assert!(out.contains("pp-event-owner=\"f_12345678\""), "{out}");
-    assert!(out.contains(" @owns-events"), "{out}");
+    assert!(out.contains(" @root-props"), "{out}");
+    assert!(!out.contains("@owns-events"), "{out}");
+
+    let scripted = markup(
+        r###"@component f_12345678 <label @{..bindings}><input /><script>r##"const a = 1;"##</script></label>"###,
+        "src/components/f.rs",
+    );
+    assert!(
+        scripted.contains("pp-event-owner=\"f_12345678\""),
+        "{scripted}"
+    );
+    assert!(scripted.contains(" @root-props"), "{scripted}");
 
     let plain = markup(r#"<div @{..attrs}>"x"</div>"#, "src/app/page.rs");
-    assert!(!plain.contains("@owns-events"), "{plain}");
+    assert!(!plain.contains("@root-props"), "{plain}");
     assert!(!plain.contains("pp-event-owner"), "{plain}");
 }
 

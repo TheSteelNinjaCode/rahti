@@ -331,6 +331,16 @@ impl Attributes for Bindings {
                     }
                     None => {}
                 }
+            } else if list.root_props && is_native_event_name(name) {
+                // A caller's handler on a root that has a scope of its own:
+                // the function prop, and the block's call of it.
+                match carried {
+                    Some((attribute, expression, element)) => {
+                        list.carry_prop(attribute, &format!("{{{expression}}}"));
+                        list.set_source(name, &format!("{{{element}}}"));
+                    }
+                    None => list.set_source(name, &format!("{{{source}}}")),
+                }
             } else if is_native_event_name(name)
                 || !list.own_scope
                 || !list.refuses_caller_value(name)
@@ -424,6 +434,9 @@ pub struct AttrList {
     /// The list is the props a root carries and takes nothing else. See
     /// [`AttrList::carry`].
     carrying: bool,
+    /// The element is the root of a block that has a scope of its own. See
+    /// [`AttrList::props_root`].
+    root_props: bool,
 }
 
 impl AttrList {
@@ -435,7 +448,21 @@ impl AttrList {
             own_scope: false,
             reads_props: false,
             carrying: false,
+            root_props: false,
         }
+    }
+
+    /// Mark this open tag as the root of a block that has a scope of its
+    /// own, where every native handler is the block's.
+    ///
+    /// Written by `html!` first. A caller's `onclick={save()}` spread here
+    /// is the prop it is on any component tag: the root carries it as the
+    /// function `pp.props.onclick`, in the caller's scope, and is given a
+    /// handler of the block's own that calls it. A value needs none of
+    /// this: the runtime evaluates a root's attributes in the caller's scope
+    /// and hands each to the block as a prop.
+    pub fn props_root(&mut self) {
+        self.root_props = true;
     }
 
     /// Mark this open tag as one a script's scope evaluates, in a block
@@ -503,10 +530,11 @@ impl AttrList {
 
     /// Mark this open tag as a root whose handlers belong to its own block.
     ///
-    /// Written by `html!` first, on a root that carries both a handler of
-    /// its own (`onsubmit={save(event)}`) and a spread. One element has one
-    /// event owner, so a handler the spread brings — a caller's, forwarded
-    /// through `bindings` — would run in the wrong scope. It is refused the
+    /// Written by `html!` first, on the root of children that carry their
+    /// own `<script>`, when it has both a handler of its own
+    /// (`onsubmit={save(event)}`) and a spread. Such a block has no props to
+    /// be handed a caller's handler as (see [`AttrList::props_root`]), so
+    /// one the spread brings would run in the wrong scope. It is refused the
     /// way a spread `pp-component` is: loudly in development, dropped in a
     /// release build rather than wired to the wrong function.
     pub fn own_events(&mut self) {

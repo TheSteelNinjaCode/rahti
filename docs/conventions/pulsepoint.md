@@ -83,6 +83,11 @@ markup breaks before changing anything else.
    the DOM where the component puts it, by spreading its `bindings` on an
    element or by reading `pp.props.name` in its own markup. A prop no element
    and no script of the component reads is refused (`RAHTI_PROP_NOT_READ`).
+   A handler is a prop like any other: `onclick={save()}` on a tag is the
+   function `pp.props.onclick`, which the element the component spreads its
+   `bindings` on calls, and which the component's own handler may call. A
+   native handler belongs to the element it is written on; a handler on a
+   tag belongs to the component.
    A literal or `@{…}` on a tag is different in kind: it is an argument of
    the Rust function, used while the server renders, and a client prop only
    where the component writes it on its root.
@@ -840,13 +845,33 @@ The runtime evaluates a root's attributes in the caller's scope, because that
 is where forwarded values come from, so `html!` names the block as the owner
 of the handlers written literally on its root: the tag ships with
 `pp-event-owner` beside `pp-component`. Each instance resolves to itself, even
-when several instances of one component share a `pp-component` name. A
-caller's handler forwarded through `bindings` keeps running in the caller's
-scope. One element has one event owner, so a root cannot combine its own
-handlers with a caller's: an `on…=@{…}` is a compile error on every element,
-and a spread that brings an event handler onto such a root is refused
-at render (a debug assertion; dropped in release). Put the caller's handler on
-an inner element, or call it from the block's own handler.
+when several instances of one component share a `pp-component` name.
+
+A handler a caller writes on the component's tag is a prop of the component,
+as in React: `<SubmitForm onsubmit={track()} />` hands the component the
+function `pp.props.onsubmit`, closed over the caller's names. Where the
+component spreads `bindings`, that element is given a call of it,
+`pp.props.onsubmit?.(event)`, and on a root that call is the component's own
+handler like the ones written beside it. A handler the component writes on
+the same element is last-wins with the caller's, as every spread is, and
+calls the caller's when both should run:
+
+```rust
+<form @{..bindings} onsubmit={handleSubmit(event)}>
+// in the script:
+// function handleSubmit(event) {
+//     event.preventDefault();
+//     pp.props.onsubmit?.(event);
+// }
+```
+
+A handler written as a function, `onclick={save}`, is called with the event
+whichever way it travels. An `on…=@{…}` is a compile error on every element.
+Two blocks keep a narrower rule. A component with no script and no binding
+of its own has no scope: it renders in its caller's, so the handler it
+spreads is the caller's own, written on that element. Children that carry
+their own `<script>` have no props, so a root of theirs that writes a
+handler refuses one a spread brings (a debug assertion; dropped in release).
 
 Handlers and `pp-ref` are the only client expressions a component writes on
 its own root: `<div pp-ref={view}>` binds the component's own `view` to its

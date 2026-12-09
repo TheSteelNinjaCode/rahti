@@ -478,6 +478,13 @@ pub enum TagAttr {
     /// ([`Op::CarryProps`]): what the spread brings is written as a read of
     /// the prop it is. See [`carried`].
     Carried,
+    /// Not an attribute: the element is the root of a block that has a
+    /// scope of its own, so a native handler a spread brings from the caller
+    /// is a prop of the block, as everything else on its tag is. The root
+    /// carries it as the function the block is handed and calls it from a
+    /// handler of the block's own. Put first in the list of such a root; see
+    /// [`settle_root_spread`].
+    RootProps,
 }
 
 /// A component tag: `<Card title="…">…</Card>`.
@@ -699,6 +706,12 @@ pub fn parse(input: TokenStream) -> Result<Parsed, Error> {
             code.own_scope = true;
         }
     }
+    if (own_scope || parser.root_owns_events)
+        && let Some((at, _)) = parser.root_carry_at
+        && settle_root_spread(&mut ops, at)
+    {
+        parser.root_owns_events = true;
+    }
     let renders_document = parser.roots.iter().any(
         |root| matches!(root, Root::Element(name, _) if name.eq_ignore_ascii_case(DOCUMENT_ROOT)),
     );
@@ -813,6 +826,29 @@ fn check_single_root(roots: &[Root], call_site: Span) -> Result<(), Error> {
 /// a spread that is a plain name,
 /// which the root can read a second time; children with a script or a
 /// fragment root of their own have no such root, and keep the refusal.
+/// Mark the root of a block that has a scope of its own as the owner of
+/// every native handler on it, a caller's included.
+///
+/// What a caller writes on a component's tag is a prop. A value spread on
+/// the root is one already: the runtime evaluates a root's attributes in the
+/// caller's scope and hands each to the block. A native handler is not read
+/// that way, so the root carries it as the function prop it is and calls it
+/// from a handler the block owns: `onclick={save()}` on the tag is
+/// `pp.props.onclick`, and the root runs `pp.props.onclick?.(event)`. A
+/// handler the component writes on the same root is last-wins with it, as
+/// every spread is.
+///
+/// `at` is where the root's open tag ended. Returns whether the root has a
+/// spread, and so owns its events from now on.
+fn settle_root_spread(ops: &mut [Op], at: usize) -> bool {
+    let Some(Op::OpenTag(attrs)) = at.checked_sub(1).and_then(|open| ops.get_mut(open)) else {
+        return false;
+    };
+    attrs.retain(|attr| !matches!(attr, TagAttr::OwnsEvents));
+    attrs.insert(0, TagAttr::RootProps);
+    true
+}
+
 fn settle_inner_spreads(ops: &mut [Op], scoped: bool, mut carries: Option<&mut Vec<TokenStream>>) {
     for op in ops {
         match op {
@@ -2081,10 +2117,12 @@ impl Parser {
     /// A handler written literally on the tag — `onsubmit={save(event)}` — is
     /// this block's source, so the block owns
     /// it. A caller's handler can only arrive at runtime, through a spread of
-    /// its `Bindings` (an `on…=@{expr}` is refused while parsing), and one
-    /// element has one event owner: a spread beside an owned handler is
-    /// marked, so the open tag built at runtime refuses an event handler the
-    /// spread brings (see `rahti::AttrList::own_events`).
+    /// its `Bindings` (an `on…=@{expr}` is refused while parsing). A spread
+    /// beside an owned handler is marked, so the open tag built at runtime
+    /// refuses a handler the spread brings (see
+    /// `rahti::AttrList::own_events`); on the root of a whole block the mark
+    /// becomes [`TagAttr::RootProps`], which takes that handler as a prop
+    /// (see [`settle_root_spread`]).
     fn claim_root_events(&mut self, attrs: &mut Vec<TagAttr>) {
         let owns = attrs.iter().any(
             |attr| matches!(attr, TagAttr::Literal { name, .. } if is_native_event_name(name)),
@@ -2474,7 +2512,8 @@ fn emit_attributes(attrs: Vec<TagAttr>, markup: &mut String, ops: &mut Vec<Op>) 
                 }
                 TagAttr::Spread(_) => unreachable!("checked above"),
                 // Only put in a list that carries a spread.
-                TagAttr::OwnsEvents | TagAttr::OwnScope | TagAttr::Carried => {}
+                TagAttr::OwnsEvents | TagAttr::OwnScope | TagAttr::Carried | TagAttr::RootProps => {
+                }
             }
         }
         return;

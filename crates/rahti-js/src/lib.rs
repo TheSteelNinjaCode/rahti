@@ -135,11 +135,17 @@ pub fn handler(source: &str) -> Result<String, Error> {
 /// prop: the function the component calls with the event, closed over the
 /// scope of whoever wrote the tag. Its key is
 /// [`template::handler_prop_source`].
+///
+/// A handler that evaluates to a function, `onclick={save}`, has that
+/// function called with the event, as the runtime does for a handler on an
+/// element: the component calls the prop and may ignore what it returns.
 pub fn handler_prop(source: &str) -> Result<String, Error> {
     let handler = handler(source)?;
     Ok(format!(
         "(__pp_scope) => {{ const __pp_handler = {handler}; return function (__pp_event) {{ \
-         return __pp_handler.call(this, __pp_scope, __pp_event); }}; }}"
+         const __pp_result = __pp_handler.call(this, __pp_scope, __pp_event); \
+         return typeof __pp_result === \"function\" ? __pp_result.call(this, __pp_event) : \
+         __pp_result; }}; }}"
     ))
 }
 

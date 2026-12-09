@@ -670,6 +670,49 @@ fn an_element_below_a_scripted_root_reads_the_props() {
     );
 }
 
+/// On the root of a block that has a scope of its own, a caller's handler
+/// is the prop it is everywhere else: the root carries the function and runs
+/// a call of it that the block owns. A value and a callback are written as
+/// they are, for the runtime to evaluate in the caller's scope and hand over.
+#[test]
+fn a_scoped_root_takes_a_callers_handler_as_a_prop() {
+    let out = list(|list| {
+        list.props_root();
+        list.spread(&CARRIED);
+    });
+    assert_eq!(
+        out,
+        " value=\"{query}\" pp-prop-oninput=\"{(event) =&gt; { setQuery(event) }}\" pp-oninput=\"{pp.props.oninput?.(event)}\" on-change=\"{setQuery}\" aria-label=\"{&quot;Search &quot; + scope}\" key=\"{row.id}\""
+    );
+}
+
+/// The root's own handler and a caller's are last-wins, as every spread is,
+/// and the caller's stays a prop the block's handler can call.
+#[test]
+fn a_scoped_roots_own_handler_and_a_callers_are_last_wins() {
+    let own_last = list(|list| {
+        list.props_root();
+        list.spread(&CARRIED);
+        list.set_source("oninput", "{counted(event)}");
+    });
+    assert!(
+        own_last.contains(" pp-oninput=\"{counted(event)}\""),
+        "{own_last}"
+    );
+    assert!(own_last.contains(" pp-prop-oninput="), "{own_last}");
+
+    let caller_last = list(|list| {
+        list.props_root();
+        list.set_source("oninput", "{counted(event)}");
+        list.spread(&CARRIED);
+    });
+    assert!(
+        caller_last.contains(" pp-oninput=\"{pp.props.oninput?.(event)}\""),
+        "{caller_last}"
+    );
+    assert!(!caller_last.contains("counted"), "{caller_last}");
+}
+
 /// A handler the block writes after the spread replaces the call of the
 /// caller's, as a later prop replaces a spread one in React.
 #[test]

@@ -62,6 +62,7 @@ fn show(ops: &[Op]) -> String {
                         TagAttr::OwnsEvents => out.push_str(" @owns-events"),
                         TagAttr::OwnScope => out.push_str(" @own-scope"),
                         TagAttr::Carried => out.push_str(" @reads-props"),
+                        TagAttr::RootProps => out.push_str(" @root-props"),
                     }
                 }
             }
@@ -383,11 +384,19 @@ fn a_spread_may_stand_alone_or_beside_a_binding() {
         render(r#"<div><button onclick={save()} @{..extra}>"x"</button></div>"#),
         "<div><button onclick=\"{save()}\" @{..extra}>x</button></div>"
     );
-    // As the block's root, the button owns its `onclick`, so the tag built at
-    // runtime is marked to refuse a handler the spread would bring.
+    // As the block's root, the button owns its `onclick`, and a handler the
+    // spread brings is a prop the block is handed.
     assert_eq!(
         render(r#"<button onclick={save()} @{..extra}>"x"</button>"#),
-        "<button @owns-events onclick=\"{save()}\" @{..extra}>x</button>"
+        "<button @root-props onclick=\"{save()}\" @{..extra}>x</button>"
+    );
+    // The same for a root with a spread and a script: the block has a scope.
+    assert_eq!(
+        render(r###"<label @{..extra}><input /><script>r##"const a = 1;"##</script></label>"###)
+            .split("<input")
+            .next()
+            .unwrap(),
+        "<label @root-props @{..extra}>"
     );
 }
 
@@ -2094,5 +2103,7 @@ fn a_handler_prop_closes_over_its_writers_scope() {
         js.contains("__pp_handler.call(this, __pp_scope, __pp_event)"),
         "{js}"
     );
+    // A handler written as a function, `onclick={save}`, is called too.
+    assert!(js.contains("__pp_result.call(this, __pp_event)"), "{js}");
     assert!(crate::handler_prop("not javascript (").is_err());
 }

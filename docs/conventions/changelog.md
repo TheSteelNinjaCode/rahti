@@ -17,6 +17,22 @@ project was last upgraded with and the tool's own, with the `file:line` of
 every place the project uses the construct; see "Scaffold CLI" in
 `configuration-and-tooling.md`.
 
+## 0.0.110
+
+### Changed
+
+- A handler on a component tag is a prop of that component wherever the
+  component spreads `bindings`. Spread on the root of a component that has a
+  `<script>`, `onclick={save()}` is the function `pp.props.onclick`, and the
+  root is given a call of it that the component owns; before, only a spread
+  below the root made it a prop, and the root took the caller's handler as
+  its own. A click runs what the caller wrote either way.
+- A component's root may write a handler beside `@{..bindings}`. The two are
+  last-wins, and the component's handler calls `pp.props.onclick?.(event)`
+  to run the caller's. The render refused a caller's handler there before.
+- A handler prop written as a function, `onclick={save}`, is called with the
+  event when the component calls the prop.
+
 ## 0.0.109
 
 ### Breaking
