@@ -36,6 +36,33 @@ mod tests;
 /// browser on the scaffold's address.
 pub const HOST: &str = "127.0.0.1:3000";
 
+/// An error Rahti found while rendering a page, in a build with debug
+/// assertions: a binding rendered in a block whose `<script>` does not
+/// declare the name it reads (`RAHTI_UNSCOPED_BINDING`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenderError {
+    /// The path of the request that rendered the page; empty outside one.
+    pub route: String,
+    /// The `file.rs:line` the binding is written at.
+    pub at: String,
+    pub message: String,
+}
+
+/// Every error Rahti has found while rendering in this process, each
+/// distinct one once. Tests share a process, so look for the route asked
+/// for:
+///
+/// ```ignore
+/// browser.get("/orders").await;
+/// let errors = rahti::testing::render_errors();
+/// assert!(errors.iter().all(|error| error.route != "/orders"), "{errors:?}");
+/// ```
+///
+/// Empty in a release build, which looks for none.
+pub fn render_errors() -> Vec<RenderError> {
+    crate::dev::render_errors()
+}
+
 /// One browser: a router, the cookies it has been handed, and the `Host` it
 /// sends.
 #[derive(Clone)]

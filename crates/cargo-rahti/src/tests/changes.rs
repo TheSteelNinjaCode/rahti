@@ -15,18 +15,138 @@ pub fn DateInput(name: &str, bindings: Bindings) -> Html {
 }
 "###;
 
+/// Only a spread that needs a look is listed: one beside a handler of the
+/// component's own, in a component whose own block has a `<script>`.
 #[test]
-fn a_spread_of_bindings_beside_a_script_is_found_at_its_line() {
-    assert_eq!(spreads_bindings_beside_a_script(WRAPPER), [6]);
+fn a_spread_beside_the_components_own_handler_is_found_at_its_line() {
+    assert_eq!(spreads_bindings_beside_its_own_handler(WRAPPER), [6]);
     // Under the name the component gave the parameter.
     let renamed = WRAPPER.replace("bindings", "caller");
-    assert_eq!(spreads_bindings_beside_a_script(&renamed), [6]);
-    // A block with no script renders in its caller's scope: nothing changed.
-    let plain = "pub fn Field(bindings: Bindings) -> Html { html! { <input @{..bindings} /> } }";
-    assert!(spreads_bindings_beside_a_script(plain).is_empty());
+    assert_eq!(spreads_bindings_beside_its_own_handler(&renamed), [6]);
+    // A spread that is not a plain name is refused at render.
+    let cloned = WRAPPER.replace(
+        "@{..bindings} onclick={toggle(event)}",
+        "@{..bindings.clone()}",
+    );
+    assert_eq!(spreads_bindings_beside_its_own_handler(&cloned), [6]);
     // An attribute set is data, not a caller's bindings.
     let attrs = "fn F(attrs: Attrs) { <input @{..attrs} /> <script>r##\"\"##</script> }";
-    assert!(spreads_bindings_beside_a_script(attrs).is_empty());
+    assert!(spreads_bindings_beside_its_own_handler(attrs).is_empty());
+}
+
+/// A spread that needs no edit is not listed, whatever else its file holds.
+#[test]
+fn a_spread_that_needs_no_edit_is_not_listed() {
+    // No handler of the component's own on the element: a click runs what
+    // the caller wrote, with nothing to change.
+    let plain = WRAPPER.replace(" onclick={toggle(event)}", "");
+    assert!(spreads_bindings_beside_its_own_handler(&plain).is_empty());
+    // A handler on another element of the same component is its own affair.
+    let elsewhere = WRAPPER.replace(
+        "@{..bindings} onclick={toggle(event)} />",
+        "@{..bindings} />\n            <button onclick={toggle(event)}>\"Open\"</button>",
+    );
+    assert!(spreads_bindings_beside_its_own_handler(&elsewhere).is_empty());
+    // A comparison inside a binding does not end the tag early.
+    let compared = WRAPPER.replace(
+        "@{..bindings} onclick",
+        "hidden={count > 1} @{..bindings} onclick",
+    );
+    assert_eq!(spreads_bindings_beside_its_own_handler(&compared), [6]);
+
+    // A component with no script renders in its caller's scope; a `<script>`
+    // in another component of the same file is not this one's.
+    let two = r###"
+#[component]
+pub fn Wrap(bindings: Bindings) -> Html {
+    html! {
+        <div @{..bindings} onclick={log()}></div>
+    }
+}
+
+#[component]
+pub fn Counter() -> Html {
+    html! {
+        <div>
+            <button onclick={add()}>"Add"</button>
+            <script>r##"
+                function add() {}
+            "##</script>
+        </div>
+    }
+}
+"###;
+    assert!(spreads_bindings_beside_its_own_handler(two).is_empty());
+}
+
+/// Fragment-rooted children are found where they are written between a
+/// component's tags and bind a client value; a root fragment is not children.
+#[test]
+fn fragment_children_that_bind_a_value_are_found() {
+    let source = r###"
+fn page() -> Html {
+    html! {
+        <>
+            <Panel title="One">
+                <>
+                    <span>{heading}</span>
+                </>
+            </Panel>
+            <Panel title="Two">
+                <>
+                    <span>@{server}</span>
+                </>
+            </Panel>
+            <Panel title="Three">
+                <span>{heading}</span>
+            </Panel>
+        </>
+    }
+}
+"###;
+    assert_eq!(fragment_children_with_a_binding(source), [6]);
+}
+
+/// A test that expects 404 is listed only in a project whose policy makes
+/// an unknown URL private.
+#[test]
+fn a_404_test_is_found_under_an_all_private_policy() {
+    let root = std::env::temp_dir().join(format!("rahti-changes-404-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.join("src/tests")).unwrap();
+    fs::write(
+        root.join("src/tests/pages.rs"),
+        "fn t() {\n    assert_eq!(status, StatusCode::NOT_FOUND);\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/app.rs"),
+        "const X: StatusCode = StatusCode::NOT_FOUND;",
+    )
+    .unwrap();
+
+    fs::write(root.join("src/auth.rs"), "    // all_private: true,\n").unwrap();
+    assert!(expects_a_404_under_a_private_policy(&root).is_empty());
+    fs::write(root.join("src/auth.rs"), "        all_private: true,\n").unwrap();
+    assert_eq!(
+        expects_a_404_under_a_private_policy(&root),
+        ["src/tests/pages.rs:2"]
+    );
+    let _ = fs::remove_dir_all(root);
+
+    // An image source that cannot load, and ones that can.
+    assert_eq!(
+        writes_an_image_that_cannot_load(
+            "<img src={avatar || null} />\n<img src={avatar || \"data:,\"} />\n\
+             <img src={avatar ? avatar : placeholder} />\n<a href={next || null}>\n\
+             <img src={avatar ?? \"\"} />"
+        ),
+        [1, 2, 5]
+    );
+    assert_eq!(
+        expects_method_not_allowed("a\nassert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);"),
+        [2]
+    );
 }
 
 #[test]
@@ -70,10 +190,13 @@ fn a_project_crosses_the_releases_after_its_own_and_up_to_this_one() {
     assert!(versions("0.0.99", "0.0.107").contains(&"0.0.107"));
     // A project that records no version is told everything.
     assert_eq!(
-        versions("an unknown version", "0.0.109").len(),
+        versions("an unknown version", "9.9.9").len(),
         BREAKING.len()
     );
     assert_eq!(versions("0.0.108", "0.0.109"), ["0.0.109", "0.0.109"]);
+    // The releases a 0.0.97 scaffold crosses include the oldest recorded.
+    assert!(versions("0.0.97", "0.0.110").contains(&"0.0.98"));
+    assert!(!versions("0.0.98", "0.0.110").contains(&"0.0.98"));
 }
 
 /// The report names the file and line, what to write, and where to read.
@@ -91,7 +214,7 @@ fn an_upgrade_names_each_file_that_uses_a_changed_construct() {
         "{said}"
     );
     assert!(
-        said.contains("  0.0.107  A `{…}` binding spread with `@{..bindings}`"),
+        said.contains("  0.0.107  A `{…}` binding spread with `@{..bindings}` in a block"),
         "{said}"
     );
     assert!(
@@ -118,6 +241,21 @@ fn an_upgrade_names_each_file_that_uses_a_changed_construct() {
         "{said}"
     );
     assert!(said.contains("`cargo rahti status` exits 1"), "{said}");
+    // A change that is not in source says where it is met, so no entry is
+    // left looking unsearched.
+    assert!(
+        said.contains("    Not in source: `cargo rahti status`, after the pages are loaded.\n"),
+        "{said}"
+    );
+    for entry in said
+        .split("\n\n")
+        .filter(|entry| entry.contains("    Now: "))
+    {
+        assert!(
+            entry.contains("    Used in: ") || entry.contains("    Not in source: "),
+            "{entry}"
+        );
+    }
 
     assert_eq!(report(&root, "0.0.108", "0.0.108"), "");
     let _ = fs::remove_dir_all(root);

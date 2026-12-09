@@ -67,8 +67,41 @@ dialects stand out from the HTML:
   `@@{` for a literal `@{`. A body written as tokens is a compile error.
 - **Comments** are Rust comments, `// …`, and are not sent to the browser.
 - **A template nested in `@{…}`** is another `html!`:
-  `@{Html::concat(items.iter().map(|i| html! { <li>@{i}</li> }))}`. Prefer a
-  component, or build the list in Rust above the template.
+  `@{Html::concat(items.iter().map(|i| html! { <li>@{i}</li> }))}`. Written
+  in a block's own markup it is part of that block: a `{…}` binding or
+  handler in it reads that block's scope and is checked against its script.
+  Prefer a component, or build a list with no client code in Rust above the
+  template. A template built above the template, or in a function, reads
+  the scope of the block that renders it; see "Names a Block Can Read" in
+  `pulsepoint.md`.
+- **A `macro_rules!` variable** substitutes wherever the markup is tokens: a
+  tag name (`<$tag>`), an attribute value (`title=$label`), text (`$text`),
+  inside `@{…}`, and inside a `{…}` binding, where the rest of the binding
+  stays as written:
+
+  ```rust
+  macro_rules! dot {
+      ($i:literal) => {
+          html! { <circle cx={points[$i]?.x} cy={points[$i]?.y} r="3"></circle> }
+      };
+  }
+
+  dot!(0) // <circle cx="{points[0]?.x}" cy="{points[0]?.y}" r="3"></circle>
+  ```
+
+  The `html!` a macro writes is a template built on its own, whatever
+  template the macro is called in: `points` is read in the block that
+  renders the circle.
+
+  Nothing is substituted inside a string, which is Rust's rule for every
+  macro: a `<script>` or `<style>` body, quoted text, and a quoted attribute
+  value keep `$i` as those two characters. To pass a value into a script,
+  bind it in the macro above the template, `let index = $i;`, and write the
+  server value in the script, `const index = @{index};`. A repetition `$(…)*`
+  inside a `{…}` binding is refused (`RAHTI_MACRO_VARIABLE`); pass the whole
+  binding, braces included, as one `tt` variable — `cx=$cx`, called as
+  `dot!({points[0]?.x})`. Prefer a component with typed props to a macro
+  whenever the variable is a value and not a piece of syntax.
 
 Compute values in plain Rust above the template and interpolate names
 (`@{title}`, not `@{user.profile().display_name()}`): the template stays
@@ -664,7 +697,14 @@ component that declares none, and a component that does declare one receives
 `Html::empty()`.
 
 Children built in Rust are handed in with `@{…}`, or passed positionally
-through the call form. For repeated children:
+through the call form. They are markup the component places in its own
+scope: a `{…}` binding or handler in them reads the writer's state only
+where the component has no scope of its own. Handed to a component with a
+`<script>`, a name of the writer's is a `ReferenceError` on the page, which
+Rahti reports in development as the page is rendered
+(`RAHTI_UNSCOPED_BINDING`). Children that read the writer's state are
+written as markup between the tags; see "Names a Block Can Read" in
+`pulsepoint.md`. For repeated children:
 
 ```rust
 let rows = Html::concat(items.iter().map(|item| html! {
@@ -731,7 +771,7 @@ serialization the children take is decided per child block:
 Two shapes read the scope of the component that places them instead:
 children rooted in `<>…</>` keep the fragment's own-block stamping even when
 they carry bindings, and `Html` built in Rust and handed over as `@{expr}` is
-opaque — the macro cannot see its bindings. Both render inside the boundary
+a value the writing template cannot see into. Both render inside the boundary
 of the component that places them, read its scope rather than the caller's,
 and re-render with its state. Handed on between another component's tags,
 they travel unwrapped, so the component that finally places them is the last
@@ -750,6 +790,22 @@ one in the chain:
 To read the writer's state through a handoff, write the children with a
 binding and no fragment: those ship wrapped for their owner and keep it at
 every level.
+
+`Html` built in Rust reads the scope of the block that renders it. What
+every scope has is the same wherever it lands: `pp.props.…` of the component
+that places it, loop rows of its own template, a handler's event, window
+names. Any other name a template with no `<script>` reads, built on its own
+in a `let` or a function, is that block's: the writer's while the writer's
+block renders it, directly or through components with no scope of their
+own, and a component's once it is handed to one that has a `<script>`. In
+development Rahti follows the value and reports a name the rendering block
+does not declare (`RAHTI_UNSCOPED_BINDING`, in `.rahti/dev.log` for the
+route, with the `file.rs:line` of the binding); see "Names a Block Can Read"
+in `pulsepoint.md` for what is and is not reported.
+Written inside a server value of a block's own markup,
+`@{if admin { html! { … } } else { Html::empty() }}`, a template is part of
+that block and reads its scope; inside a server value between a component's
+tags it is handed to that component like any other `Html`.
 
 State, functions, and the script that declares them still belong together: a
 reusable interactive child should be its own `#[component]` or carry its own
@@ -778,13 +834,42 @@ written; a shorter body of two statements or more counts the third time. A
 one-statement function every page has its own reason to write, such as
 `function close() { setOpen(false); }`, is never reported.
 
-A function that only passes values on is wiring, not a copy: every
-statement is one call of a named function with names and literals for
-arguments, as in `const commit = (next) => { setSelected(next);
-announce(next); }`. Two components arrive at the same wiring between their
-own state and their own functions without either copying the other, so its
-length never makes it a duplicate; with two statements it counts the third
-time, as any short body does.
+A function that only passes values on is wiring, not a copy, and its length
+never makes it a duplicate; with two statements it counts the third time, as
+any short body does. Two components arrive at the same wiring between their
+own state and their own functions without either copying the other. A body
+is wiring when every statement is one call that meets both of these:
+
+- **The function called is a bare name**: `setSelected(…)`, `announce(…)`,
+  also after `return` or `await`. A dotted call is not:
+  `window.format.money(…)`, `input.current.focus()`,
+  `event.preventDefault()`.
+- **Every argument is a name, a dotted path, a number or a plain string**:
+  `select(id, row.id, 2, "row")`. Anything computed is not: a call inside
+  the call (`setSorts(next(sorts))`), an operator (`setCount(count + 1)`), an
+  object, an array, an arrow function, a template literal.
+
+```javascript
+const commit = (next) => { setSelected(next); announce(next); };  // wiring
+const close = () => setOpen(false);                               // wiring
+const bump = () => { setCount(count + 1); };                      // computes: compared
+const sortBy = (key) => { setSorts(window.tables.next(sorts, key)); };  // computes: compared
+```
+
+The last line is the one to read twice. Moving a function into
+`window.tables` and then writing the same one-line wrapper around it in two
+scripts leaves a copy: the wrapper holds the state's name, the helper's name
+and how the two are joined, and that is what both scripts repeat. Do not
+rename a parameter, reorder statements or split the wrapper to get past the
+check; give the repeated thing its one home:
+
+- **The two blocks are the same control** (the same header that sorts, the
+  same toolbar): the element, its handler, the state and the wrapper move
+  into one `#[component]`, and each page passes its data as props.
+- **The two blocks are different** and only the call is alike: drop the
+  wrapper and write the call where it is used,
+  `onclick={setSorts(window.tables.next(sorts, "name"))}`. A handler or a
+  binding in markup is not compared as a function.
 
 Markup is compared the same way. An element is a block once it holds a
 handler and three client `{…}` expressions in all, its own and those of the
@@ -861,7 +946,8 @@ written decides which block that is.
 | Children written between component tags, without a `<script>` of their own | the block that wrote them | the writer's |
 | Children that carry their own `<script>` | the children's own block | none |
 | Children rooted in `<>…</>`, and `Html` built in Rust | the component that places them with `@{children}` | that component's |
-| A page, layout or block with no `<script>` | the block around it | that block's |
+| A template with no `<script>`, written inside a server value of a block's own markup (`@{if … { html! { … } } …}`) | the block it is written in | that block's |
+| A template with no `<script>` built on its own: in a `let`, in a function, or as the markup of a page or layout | the block that renders it: the writer's, or the component it was handed to when that component has a `<script>`. A name that block does not declare is reported in development as the page is rendered (`RAHTI_UNSCOPED_BINDING`) | that block's |
 
 An expression is evaluated by the block that wrote it, as in React: what a
 caller writes on a component's tag is evaluated in the caller's scope, and

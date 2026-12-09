@@ -260,6 +260,44 @@ fn an_error_in_a_templates_script_is_reported_on_the_rust_file() {
     assert_eq!(report(&root)["stale"], true);
 }
 
+/// A passed check lists each server value it could not type with its place
+/// and the reason, and a pass that is reused lists them again.
+#[test]
+fn an_open_server_value_is_recorded_with_its_place_and_reason() {
+    let root = project("open-values");
+    fs::write(
+        root.join(CONFIG_PATH),
+        r#"{ "include": ["public/js/**/*.js", ".rahti/check/*.js"] }"#,
+    )
+    .unwrap();
+    fs::create_dir_all(root.join("src/app")).unwrap();
+    fs::write(
+        root.join("src/app/page.rs"),
+        "pub fn page(session: Session, limit: u32) -> Html {\n    let rows = session.projects();\n    html! {\n        <div>\n            <script>r##\"\n                const limit = @{limit};\n                const rows = @{Json(&rows)};\n            \"##</script>\n        </div>\n    }\n}\n",
+    )
+    .unwrap();
+    fake_tsc(&root, "", 0);
+
+    for result in [run(&root), run(&root), report(&root)] {
+        assert_eq!(result["status"], "passed", "{result}");
+        assert_eq!(result["serverValues"]["typed"], 1);
+        assert_eq!(result["serverValues"]["open"], 1);
+        assert_eq!(
+            result["serverValues"]["openValues"],
+            json!([{
+                "file": "src/app/page.rs",
+                "line": 7,
+                "column": 30,
+                "expression": "Json(&rows)",
+                "name": "rows",
+                "boundLine": 2,
+                "reason": "`rows` is bound on line 2 from a method call, which states no type: \
+                           write `let rows: Type = …;`",
+            }])
+        );
+    }
+}
+
 #[test]
 fn templates_a_jsconfig_leaves_out_are_reported_rather_than_passed() {
     let root = template_project("left-out", r#"{ "include": ["public/js/**/*.js"] }"#);

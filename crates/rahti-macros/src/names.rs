@@ -18,10 +18,25 @@
 //!
 //! A script's names are certain whatever the block is: it runs as a function
 //! handed `pp`, and reads nothing else it does not declare. A binding's are
-//! certain only in a block that has one script of its own. A block with no
-//! script renders in the scope of the block around it, and fragment-rooted
+//! certain only in a block that has one script of its own. Fragment-rooted
 //! children read the component they are passed to, so their names are not
 //! looked at.
+//!
+//! A template with no script renders in the scope of whichever block places
+//! it, and `html!` sees one template at a time. Written inline in another
+//! template's markup, `@{if admin { html! { … } } else { Html::empty() }}`,
+//! it is part of that template's block, and its code is checked there with
+//! the rest. Built anywhere else — bound to a `let`, returned by a function —
+//! its block is known only when the page renders: it can be handed to a
+//! component, which then reads the name in its own scope. So the names it
+//! reads ([`unscoped`]) go with its markup in a build with debug assertions,
+//! and the block that renders them ([`placing_scope`]) answers for each as
+//! the page is rendered; see `rahti::unscoped`.
+//!
+//! ```ignore
+//! let shaped = html! { <p>"tick "{tick}</p> };             // whose `tick`?
+//! html! { <Frame>@{shaped}</Frame> … <script>…</script> }  // `Frame`'s
+//! ```
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -69,6 +84,11 @@ pub struct Unknown {
 }
 
 /// Refuses the first name the block's code reads that nothing supplies.
+///
+/// `sources` is the template's own code followed by the code of the
+/// script-less templates written inline in its markup
+/// (`Parsed::nested_code`), which reads this block's scope as the
+/// template's own does.
 pub fn check(sources: &[ClientSource]) -> Result<(), Error> {
     let Some(unknown) = unknown(sources).into_iter().next() else {
         return Ok(());
@@ -98,26 +118,7 @@ pub fn unknown_under(sources: &[ClientSource], engine: Option<&str>) -> Vec<Unkn
         return Vec::new();
     }
     let mut found = Vec::new();
-    // A binding reads the scope of the block it is written in: that block's
-    // one script. A block with a scope and no script source — an empty
-    // `<script>`, or a script-less component `html!` gave one — declares
-    // nothing. A block with no scope of its own reads the block around this
-    // template, which is not written here.
-    let mut scopes: HashMap<usize, Option<Vec<String>>> = HashMap::new();
-    for source in sources.iter().filter(|source| !source.foreign) {
-        scopes.entry(source.block).or_insert_with(|| {
-            let mut scripts = sources.iter().filter(|other| {
-                other.block == source.block && other.kind == ClientKind::Script && !other.foreign
-            });
-            match (scripts.next(), scripts.next()) {
-                (Some(script), None) => rahti_js::component_script(&script.source)
-                    .ok()
-                    .map(|script| script.bindings),
-                (None, _) if source.own_scope => Some(Vec::new()),
-                _ => None,
-            }
-        });
-    }
+    let scopes = scopes(sources);
 
     for (index, source) in sources.iter().enumerate() {
         if source.foreign {
@@ -147,25 +148,11 @@ pub fn unknown_under(sources: &[ClientSource], engine: Option<&str>) -> Vec<Unkn
                 if scope.is_empty() && source.on_root && source.kind == ClientKind::Expression {
                     continue;
                 }
-                let mut known: HashSet<&str> = scope.iter().map(String::as_str).collect();
-                known.insert("pp");
-                // Rows of the loops the code is written in.
-                let mut read = true;
-                for directive in &source.loops {
-                    match loop_names(directive) {
-                        Some(names) => known.extend(names),
-                        None => read = false,
-                    }
-                }
-                if !read {
+                let known: HashSet<&str> = scope.iter().map(String::as_str).collect();
+                let Some(read) = markup_code(source, known) else {
                     continue;
-                }
-                if source.kind == ClientKind::Handler {
-                    known.extend(EVENT_NAMES);
-                    (Code::Handler, "handler", known)
-                } else {
-                    (Code::Expression, "binding", known)
-                }
+                };
+                read
             }
         };
         known.extend(published);
@@ -189,6 +176,125 @@ pub fn unknown_under(sources: &[ClientSource], engine: Option<&str>) -> Vec<Unkn
         }
     }
     found
+}
+
+/// What each block of the template declares, by block. `None` is a block
+/// whose scope is not written in the template.
+///
+/// A binding reads the scope of the block it is written in: that block's one
+/// script. A block with a scope and no script source — an empty `<script>`,
+/// or a script-less component `html!` gave one — declares nothing. A block
+/// with no scope of its own reads the block that places this template.
+fn scopes(sources: &[ClientSource]) -> HashMap<usize, Option<Vec<String>>> {
+    let mut scopes = HashMap::new();
+    for source in sources.iter().filter(|source| !source.foreign) {
+        scopes.entry(source.block).or_insert_with(|| {
+            let mut scripts = sources.iter().filter(|other| {
+                other.block == source.block && other.kind == ClientKind::Script && !other.foreign
+            });
+            match (scripts.next(), scripts.next()) {
+                (Some(script), None) => rahti_js::component_script(&script.source)
+                    .ok()
+                    .map(|script| script.bindings),
+                (None, _) if source.own_scope => Some(Vec::new()),
+                _ => None,
+            }
+        });
+    }
+    scopes
+}
+
+/// How a binding or handler is read, and the names it can read: `scope`,
+/// `pp`, the rows of the loops it is written in, and a handler's event.
+/// `None` inside a `pp-for` written some other way than the two forms whose
+/// rows are known.
+fn markup_code<'a>(
+    source: &'a ClientSource,
+    mut known: HashSet<&'a str>,
+) -> Option<(Code, &'static str, HashSet<&'a str>)> {
+    known.insert("pp");
+    for directive in &source.loops {
+        known.extend(loop_names(directive)?);
+    }
+    Some(if source.kind == ClientKind::Handler {
+        known.extend(EVENT_NAMES);
+        (Code::Handler, "handler", known)
+    } else {
+        (Code::Expression, "binding", known)
+    })
+}
+
+/// Every name a binding or handler reads from a scope the template does not
+/// write, in source order: the code of a block with no `<script>` and no
+/// scope `html!` gave it, which renders in the scope of whichever block
+/// places the template.
+///
+/// `pp`, loop rows, a handler's event, the window and what `main.js`
+/// publishes are the same in every scope, so they are not among them.
+/// Neither is code written between a component's tags: it ships to the
+/// block that wrote it, or is the component's to read.
+pub fn unscoped(sources: &[ClientSource]) -> Vec<Unknown> {
+    let published = published(std::env::var(CSS_ENGINE_ENV).ok().as_deref());
+    let scopes = scopes(sources);
+    let mut found = Vec::new();
+    for (index, source) in sources.iter().enumerate() {
+        if source.foreign || source.in_children || source.kind == ClientKind::Script {
+            continue;
+        }
+        if let Some(Some(_)) = scopes.get(&source.block) {
+            continue;
+        }
+        let Some((code, place, known)) = markup_code(source, HashSet::new()) else {
+            continue;
+        };
+        for (name, span) in rahti_js::free_names(code, &source.source) {
+            if known.contains(name.as_str())
+                || published.contains(&name.as_str())
+                || rahti_js::is_global(&name)
+            {
+                continue;
+            }
+            found.push(Unknown {
+                source: index,
+                place,
+                name,
+                span,
+                known: Vec::new(),
+            });
+        }
+    }
+    found
+}
+
+/// What a value placed in the template's own block can read there: the
+/// names its script declares and the rows of its loops. `own_scope` is
+/// [`Parsed::own_scope`](crate::parse::Parsed) and `loops` its `pp-for`s.
+///
+/// `None` when the block has no scope of its own, so the value reads the
+/// block that places this template, and when its names are not certain: a
+/// script that does not compile, or a `pp-for` whose rows are not known.
+pub fn placing_scope(
+    sources: &[ClientSource],
+    loops: &[String],
+    own_scope: bool,
+) -> Option<Vec<String>> {
+    if !own_scope {
+        return None;
+    }
+    let mut scripts = sources
+        .iter()
+        .filter(|source| source.block == 0 && source.kind == ClientKind::Script && !source.foreign);
+    let mut names = match (scripts.next(), scripts.next()) {
+        (Some(script), None) => rahti_js::component_script(&script.source).ok()?.bindings,
+        (None, _) => Vec::new(),
+        _ => return None,
+    };
+    for directive in loops {
+        names.extend(loop_names(directive)?.into_iter().map(str::to_string));
+    }
+    names.sort();
+    names.dedup();
+    Some(names)
 }
 
 /// The names a `pp-for="item in items"` or `pp-for="(item, index) in items"`

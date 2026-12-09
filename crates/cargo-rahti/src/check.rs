@@ -37,7 +37,7 @@ pub(crate) struct Problem {
     pub line: u64,
     pub column: u64,
     /// `RAHTI_…`, a rustc error code or lint name, `TS…`, or the kind of
-    /// problem (`fmt`, `test`, `stale`, `browser`, `jobs`).
+    /// problem (`fmt`, `test`, `stale`, `browser`, `unresolved`, `jobs`).
     pub code: String,
     pub message: String,
     /// The command to run or the edit to make.
@@ -191,6 +191,29 @@ impl Report {
             };
             out.push_str(&format!("{:<8} {state}\n", step.name));
         }
+        out.push_str(&self.describe_problems());
+        out.push('\n');
+        if self.ok() {
+            out.push_str("OK: every check passed.\n");
+        } else {
+            out.push_str(&format!(
+                "FAILED: {} problem(s). Fix them and run `cargo rahti check` again.\n",
+                self.problems.iter().filter(|p| p.fails()).count()
+            ));
+        }
+        out
+    }
+}
+
+impl Report {
+    /// How many problems fail the report.
+    pub(crate) fn failing(&self) -> usize {
+        self.problems.iter().filter(|p| p.fails()).count()
+    }
+
+    /// Every problem with its place, its code and its next step.
+    pub(crate) fn describe_problems(&self) -> String {
+        let mut out = String::new();
         for problem in &self.problems {
             out.push('\n');
             let place = problem.place();
@@ -203,17 +226,117 @@ impl Report {
                 problem.next
             ));
         }
-        out.push('\n');
-        if self.ok() {
-            out.push_str("OK: every check passed.\n");
-        } else {
-            out.push_str(&format!(
-                "FAILED: {} problem(s). Fix them and run `cargo rahti check` again.\n",
-                self.problems.iter().filter(|p| p.fails()).count()
-            ));
-        }
         out
     }
+}
+
+/// The checks that need no server and run no test: the build with every
+/// target, formatting, script types, and client code written twice.
+///
+/// What `cargo rahti upgrade` ends with, so it never reports an upgrade on a
+/// project that then fails `check` for a reason these would have named.
+pub(crate) fn static_report(root: &Path) -> Result<Report, String> {
+    let mut report = Report::default();
+    let build = build_problems(root)?;
+    let built = !build.iter().any(|problem| problem.severity == "error");
+    report.finish("fmt", String::new(), fmt_problems(root));
+    report.finish("build", "no errors, no warnings".to_string(), build);
+    if built {
+        report.finish("tests", String::new(), orphan_tests(root));
+    }
+    let scripts = script_check::run(root);
+    if scripts["status"].as_str() != Some("skipped") {
+        report.finish("scripts", String::new(), script_problems(&scripts));
+    }
+    let (_, duplicates) = duplicates::find(root);
+    report.finish("reuse", String::new(), duplicate_problems(&duplicates));
+    Ok(report)
+}
+
+/// One problem per `.rs` file under `src/tests/` that no `mod` line
+/// declares.
+///
+/// Such a file is not part of the crate: rustc never reads it, its tests
+/// never run, and nothing says so — the suite passes with the same count as
+/// before the file was written. A test file an agent added and forgot to
+/// declare is a check that reports green on work it did not check.
+pub(crate) fn orphan_tests(root: &Path) -> Vec<Problem> {
+    let tests = root.join("src/tests");
+    let mut files = Vec::new();
+    rust_files(&tests, &mut files);
+    let sources: Vec<(std::path::PathBuf, String)> = files
+        .into_iter()
+        .filter_map(|file| {
+            let source = std::fs::read_to_string(&file).ok()?;
+            Some((file, source))
+        })
+        .collect();
+
+    let mut problems = Vec::new();
+    for (file, _) in &sources {
+        let stem = file
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or("");
+        // A directory's `mod.rs` is declared under the directory's name, and
+        // `src/tests/mod.rs` itself by `src/lib.rs`.
+        let (name, parent) = if stem == "mod" {
+            let directory = file.parent().unwrap_or(&tests);
+            if directory == tests {
+                continue;
+            }
+            (
+                directory
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or(""),
+                directory.parent().unwrap_or(&tests),
+            )
+        } else {
+            (stem, file.parent().unwrap_or(&tests))
+        };
+        // Declared by a file of the directory it sits in — that directory's
+        // `mod.rs`, or a sibling — or by the file named after the directory.
+        let named_after = parent.with_extension("rs");
+        let declared = sources.iter().any(|(other, source)| {
+            other != file
+                && (other.parent() == Some(parent) || *other == named_after)
+                && source.lines().any(|line| declares(line, name))
+        });
+        if !declared {
+            let shown = relative(root, &file.display().to_string());
+            problems.push(Problem {
+                step: "tests",
+                severity: "error",
+                file: shown,
+                line: 0,
+                column: 0,
+                code: "test-not-compiled".to_string(),
+                message: format!(
+                    "no `mod {name};` declares this file, so it is not compiled and its \
+                     tests never run"
+                ),
+                next: format!("add `mod {name};` to the `mod.rs` beside it, or delete the file"),
+            });
+        }
+    }
+    problems
+}
+
+/// Whether a line of Rust declares the module `name`: `mod name;` or
+/// `mod name {`, under any visibility or attribute-free prefix.
+fn declares(line: &str, name: &str) -> bool {
+    let line = line.trim();
+    let Some(at) = line.find("mod ") else {
+        return false;
+    };
+    let before = line[..at].trim_end();
+    if !(before.is_empty() || before.starts_with("pub")) {
+        return false;
+    }
+    let rest = line[at + 4..].trim_start();
+    rest.strip_prefix(name)
+        .is_some_and(|after| matches!(after.trim_start().chars().next(), Some(';' | '{')))
 }
 
 pub fn run(args: &[&str]) -> Result<(), String> {
@@ -240,6 +363,7 @@ pub fn run(args: &[&str]) -> Result<(), String> {
     if built {
         progress("cargo test");
         let (passed, mut problems) = test_problems(&root)?;
+        problems.extend(orphan_tests(&root));
         problems.extend(picker_notes(&root));
         report.finish("tests", format!("{passed} passed"), problems);
     } else {
@@ -459,6 +583,12 @@ pub(crate) fn compiler_problem(line: &str, root: &Path) -> Option<Problem> {
         ),
         None => (String::new(), 0, 0),
     };
+    // A warning in a crate outside the project — a path dependency, a
+    // checkout of the framework — is not the application's to fix, and
+    // cargo would not have shown it for a published dependency at all.
+    if severity == "warning" && outside(&file) {
+        return None;
+    }
 
     let children: Vec<&str> = diagnostic["children"]
         .as_array()
@@ -514,6 +644,15 @@ pub(crate) fn compiler_problem(line: &str, root: &Path) -> Option<Problem> {
         message: text.to_string(),
         next,
     })
+}
+
+/// Whether a path `relative` returned is outside the project: still
+/// absolute, or reached by leaving the root.
+fn outside(file: &str) -> bool {
+    file.starts_with('/')
+        || file.starts_with("../")
+        || file.as_bytes().get(1) == Some(&b':')
+        || file.starts_with("//")
 }
 
 /// The `RAHTI_…` code a message carries: `rahti[CODE]: …` at its start, or
@@ -700,13 +839,11 @@ fn rust_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
 
 /// One problem per type error the script check recorded.
 pub(crate) fn script_problems(scripts: &Value) -> Vec<Problem> {
-    if scripts["status"] != "failed" {
-        return Vec::new();
-    }
-    scripts["errors"]
+    let errors = scripts["errors"]
         .as_array()
         .into_iter()
         .flatten()
+        .filter(|_| scripts["status"] == "failed")
         .map(|error| {
             let code = error["code"].as_str().unwrap_or("");
             Problem {
@@ -725,8 +862,30 @@ pub(crate) fn script_problems(scripts: &Value) -> Vec<Problem> {
                         .to_string()
                 },
             }
-        })
-        .collect()
+        });
+    // A server value the check could not type is said, and fails nothing:
+    // it is `any`, so nothing made from it was checked.
+    let open = scripts["serverValues"]["openValues"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|value| Problem {
+            step: "scripts",
+            severity: "note",
+            file: value["file"].as_str().unwrap_or("").replace('\\', "/"),
+            line: value["line"].as_u64().unwrap_or(0),
+            column: value["column"].as_u64().unwrap_or(0),
+            code: "server-value-open".to_string(),
+            message: format!(
+                "`@{{{}}}` is not typed, so nothing the script makes from it is checked: {}",
+                value["expression"].as_str().unwrap_or(""),
+                value["reason"].as_str().unwrap_or("")
+            ),
+            next: "give the value a type in Rust; see \"Typed server values\" in \
+                   docs/conventions/pulsepoint.md"
+                .to_string(),
+        });
+    errors.chain(open).collect()
 }
 
 /// One problem per function written in more than one script, placed at its
@@ -753,13 +912,14 @@ pub(crate) fn duplicate_problems(found: &[duplicates::Duplicate]) -> Vec<Problem
         .collect()
 }
 
-/// What a running development server has to say: old source and a page that
-/// was not being painted, as notes, and the errors its pages reported under
-/// this boot.
+/// What a running development server has to say: old source, pages that
+/// were not painted and pages nothing loaded, as notes, and as errors what
+/// its pages reported under this boot and what a route reported before the
+/// last restart and has not answered since.
 pub(crate) fn server_problems(status: &Value) -> Vec<Problem> {
     let problem = |file: String, code: &str, message: String, next: &str| Problem {
         step: "server",
-        severity: if matches!(code, "browser" | "jobs") {
+        severity: if matches!(code, "browser" | "unresolved" | "jobs") {
             "error"
         } else {
             "note"
@@ -791,34 +951,68 @@ pub(crate) fn server_problems(status: &Value) -> Vec<Problem> {
         ));
     }
     // Everything a page reported but a warning: the same errors
-    // `cargo rahti status` fails on.
+    // `cargo rahti status` fails on, one per distinct error, at the Rust line
+    // its code was written on when the record names one.
     for entry in status["browser"]["problems"]
         .as_array()
         .into_iter()
         .flatten()
         .filter(|entry| entry["level"] != "warn")
     {
-        problems.push(problem(
-            String::new(),
+        let routes: Vec<&str> = entry["routes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        let count = match entry["count"].as_u64() {
+            Some(count) if count > 1 => format!(" ×{count}"),
+            _ => String::new(),
+        };
+        let (file, line) = entry["at"][0]
+            .as_str()
+            .and_then(|at| at.rsplit_once(':'))
+            .map_or((String::new(), 0), |(file, line)| {
+                (file.to_string(), line.parse().unwrap_or(0))
+            });
+        let mut found = problem(
+            file,
             "browser",
             format!(
-                "{} reported: {}",
-                entry["route"].as_str().unwrap_or("a page"),
+                "{} reported{count}: {}",
+                routes.join(", "),
                 entry["message"].as_str().unwrap_or("")
             ),
-            "read .rahti/dev.log, fix the cause, run `cargo rahti restart`, and load the \
-             route again",
+            "fix the cause, run `cargo rahti restart`, and load the route again; the whole \
+             record is in .rahti/dev.log",
+        );
+        // The record names a line and no column: the line's start.
+        found.line = line;
+        found.column = u64::from(line > 0);
+        problems.push(found);
+    }
+    for route in status["browser"]["unresolved"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        let first = &route["problems"][0];
+        problems.push(problem(
+            String::new(),
+            "unresolved",
+            format!(
+                "{} reported an error before the last restart and has not been loaded since: {}",
+                route["route"].as_str().unwrap_or("a page"),
+                first["message"].as_str().unwrap_or("")
+            ),
+            "load the route: it passes once it loads under this boot with no error",
         ));
     }
     for note in status["browser"]["notes"].as_array().into_iter().flatten() {
         problems.push(problem(
             String::new(),
-            note["code"].as_str().unwrap_or("hidden"),
-            format!(
-                "{}: {}",
-                note["route"].as_str().unwrap_or("a page"),
-                note["message"].as_str().unwrap_or("")
-            ),
+            note["code"].as_str().unwrap_or("no-frame"),
+            note["message"].as_str().unwrap_or("").to_string(),
             note["next"].as_str().unwrap_or(""),
         ));
     }

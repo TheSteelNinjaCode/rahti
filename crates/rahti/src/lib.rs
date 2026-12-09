@@ -48,6 +48,8 @@ mod static_export;
 mod statics;
 pub mod testing;
 pub mod time;
+#[doc(hidden)]
+pub mod unscoped;
 mod upload;
 pub mod validation;
 #[cfg(feature = "ws")]
@@ -115,8 +117,8 @@ pub use shutdown::{
     Shutdown, begin as begin_shutdown, signal as shutdown_signal, watch as watch_shutdown,
 };
 pub use static_export::{
-    StaticExportError, StaticExportReport, StaticExportSkip, StaticRoute, export_static,
-    static_output,
+    StaticExportError, StaticExportRedirect, StaticExportReport, StaticExportSkip, StaticRoute,
+    export_static, static_output,
 };
 pub use statics::{PUBLIC_DIR_ENV, public_dir};
 pub use upload::{

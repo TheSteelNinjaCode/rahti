@@ -75,6 +75,7 @@ impl Project {
         Ok(json!({
             "projectRoot": self.expose_root.then(|| self.root.display().to_string()),
             "createdWith": config.get("createdWith"),
+            "upgradedWith": config.get("upgradedWith"),
             "appDir": manifest.get("appDir"),
             "webSocketsEnabled": config.get("ws").and_then(Value::as_bool).unwrap_or(false),
             "database": manifest.get("db"),
@@ -671,6 +672,43 @@ mod tests {
         );
         assert!(fixture.project.browser_status()["notes"].is_array());
         assert_eq!(fixture.project.browser_status()["errors"], 0);
+    }
+
+    /// `server_status` carries the recorded script check whole: each open
+    /// server value with its place and reason.
+    #[test]
+    fn server_status_lists_each_open_server_value() {
+        let directory = env::temp_dir().join(format!("rahti-mcp-open-{}", std::process::id()));
+        fs::create_dir_all(directory.join(".rahti")).unwrap();
+        fs::write(directory.join(CONFIG_FILE), "{}").unwrap();
+        fs::write(directory.join("jsconfig.json"), "{}").unwrap();
+        fs::write(
+            directory.join(rahti_build::script_check::RECORD_PATH),
+            json!({
+                "status": "passed",
+                "checkedAtMs": 1,
+                "serverValues": {
+                    "typed": 7,
+                    "open": 1,
+                    "openValues": [{
+                        "file": "src/app/page.rs", "line": 40, "column": 30,
+                        "expression": "Json(&rows)", "name": "rows", "boundLine": 12,
+                        "reason": "`rows` is bound on line 12 from a method call",
+                    }],
+                },
+                "errorCount": 0,
+                "errors": [],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let project = Project::open(&directory).unwrap();
+        let values = &project.server_status()["scripts"]["serverValues"];
+        assert_eq!(values["open"], 1);
+        assert_eq!(values["openValues"][0]["file"], "src/app/page.rs");
+        assert_eq!(values["openValues"][0]["line"], 40);
+        assert_eq!(values["openValues"][0]["boundLine"], 12);
+        let _ = fs::remove_dir_all(&directory);
     }
 
     #[test]

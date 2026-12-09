@@ -520,6 +520,10 @@ async fn the_session_store_keeps_the_contract() {
 }
 ```
 
+The contract may share its table with tests that sign in at the same time:
+its rows expire in 2100, and its own purge runs at a time in 1970. A failure
+begins `session store contract:` and names the rule that broke.
+
 `rahti::auth::SessionStore` is a small trait, and `sessions` takes any
 implementation that is `Debug + Send + Sync + 'static`. Each method returns a
 `SessionStoreFuture`, a boxed future of `Result<T, SessionStoreError>`, and

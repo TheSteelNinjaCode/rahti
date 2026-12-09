@@ -82,10 +82,12 @@ including the locale, in `static_paths()`. See `localization.md`.
 
 ## What Is Exportable
 
-The exporter writes a response only when the router returns `200 OK` with a
-`text/html` content type. It reports and skips:
+The exporter writes a page's HTML when the router returns `200 OK` with a
+`text/html` content type. It reports and skips, each with the reason:
 
-- redirects, including authentication redirects;
+- a private route, which the session guard redirects to the sign-in page: a
+  static export has no session, so the page was never rendered;
+- a redirect it does not write (see "Redirects" below);
 - non-success responses and extractor rejections;
 - non-HTML responses;
 - responses larger than 32 MiB or not valid UTF-8;
@@ -93,6 +95,92 @@ The exporter writes a response only when the router returns `200 OK` with a
 - a path with a `.` or `..` segment, or a segment containing `\`, `:`, `*`,
   `"`, `<`, `>`, `|`, or a NUL byte;
 - two routes that would write the same HTML file.
+
+Read the `skipped` lines of the report after every export: a skipped route
+has no file in the output, and the build still exits `0`.
+
+```text
+  skipped 2 route(s):
+    /account — is a private route: without a session it redirects (HTTP 303) to /signin?next=/account, and a static export has no session
+    /go — redirects (HTTP 307) to https://example.com/, which is not a path on this site
+```
+
+## Redirects
+
+A file host sends no `Location` header, so the export writes a redirect as a
+document. A page that answers with a redirect is written when its `Location`
+is a path on this site (`/en`, with or without a query string or fragment)
+whose page this export also writes — as HTML, or as another redirect:
+
+```text
+/ -> 307 /en       dist/index.html      (redirect document to /en)
+/en -> 200         dist/en/index.html
+```
+
+```html
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Redirecting to /en</title>
+<meta http-equiv="refresh" content="0; url=/en">
+<link rel="canonical" href="/en">
+</head>
+<body>
+<p><a href="/en">/en</a></p>
+</body>
+</html>
+```
+
+The document carries no script, none of the application's layout, and the
+target exactly as the application wrote it, escaped. The report lists each
+one under `wrote N redirect page(s)` with its status and target.
+
+Every other redirect is skipped and named in the report with its status and
+target: one to another origin (`https://…`, `//host/…`), one to a relative
+path, one to a page this export does not write, and a private route's
+redirect to the sign-in page.
+
+A redirect is exported as the one the export's own request received. That
+request carries a `Host` header and nothing else — no `Accept-Language`, no
+cookie — so a page that negotiates a locale from request headers is exported
+as the redirect to its default locale, for every visitor. A browser's
+language is not read by a static site; link the other locales from the page.
+
+The document redirects with a `200` status. The status of the original
+redirect (301, 307, 308) is not carried, so a redirect that must be a real
+3xx for a crawler or an API client is configured on the static host.
+
+## What a Static Export Cannot Carry
+
+An export is files. What the application says outside a page's HTML, or
+decides per request, is not in them. Write the form on the right instead:
+
+| Not exported | Write instead |
+| --- | --- |
+| Response headers a handler or middleware sets: `Link` (hreflang, preload), `Cache-Control`, `Content-Language`, `Set-Cookie` | Put it in the document: `<link rel="alternate" hreflang="es" href="…">` elements in the root layout's `<head>`, the canonical URL through the page's `Metadata` (see `metadata-and-seo.md`). A header that must be a header is configured on the static host. |
+| A query-string variant, `/news?page=2`: one path writes one file, and `static_paths()` refuses a path with a query | A path segment: a `page/[n]/page.rs` route whose `static_paths()` lists `/news/page/2`, `/news/page/3`, … and whose links name those paths. |
+| A redirect from a URL no route's `static_paths()` lists, such as an old or non-canonical slug answered with a 308 | List the old path in `static_paths()` so the export requests it and writes its redirect document, or configure the redirect on the static host. |
+| A redirect to another origin, or one that depends on a header or cookie | Configure it on the static host, or link the target from a page. |
+| Anything decided per request: a session, a cookie, `Accept-Language`, a rate limit, request-time data | It needs the running Rahti server. |
+
+A paginated list exported by path:
+
+```rust
+// src/app/news/page/[n]/page.rs
+use axum::extract::Path;
+
+use crate::rahti::{Html, html};
+
+pub async fn static_paths() -> Vec<String> {
+    let pages = 12; // read the real count from the application's data
+    (2..=pages).map(|n| format!("/news/page/{n}")).collect()
+}
+
+pub async fn page(Path(n): Path<u32>) -> Html {
+    html! { <h1>"News, page " @{n}</h1> }
+}
+```
 
 A page containing PulsePoint RPC or WebSocket calls is still rendered, but
 the report warns that those interactions require a running Rahti server. The

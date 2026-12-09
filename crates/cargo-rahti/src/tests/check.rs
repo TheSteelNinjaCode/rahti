@@ -222,6 +222,42 @@ fn a_script_error_is_a_problem_at_its_template() {
     assert!(script_problems(&json!({ "status": "passed", "errors": [] })).is_empty());
 }
 
+/// A server value the check could not type is a note at its `@{…}` that
+/// names the binding to type, and fails nothing.
+#[test]
+fn an_open_server_value_is_a_note_at_its_place() {
+    let scripts = json!({
+        "status": "passed",
+        "errors": [],
+        "serverValues": {
+            "typed": 7,
+            "open": 1,
+            "openValues": [{
+                "file": "src/app/page.rs", "line": 40, "column": 30,
+                "expression": "Json(&rows)", "name": "rows", "boundLine": 12,
+                "reason": "`rows` is bound on line 12 from a method call, which states no \
+                           type: write `let rows: Type = …;`",
+            }],
+        },
+    });
+    let problems = script_problems(&scripts);
+    assert_eq!(problems.len(), 1);
+    assert_eq!(problems[0].severity, "note");
+    assert_eq!(problems[0].code, "server-value-open");
+    assert_eq!(problems[0].place(), "src/app/page.rs:40:30");
+    assert!(problems[0].message.contains("`@{Json(&rows)}`"));
+    assert!(
+        problems[0]
+            .message
+            .contains("bound on line 12 from a method call")
+    );
+    assert!(problems[0].next.contains("Typed server values"));
+
+    let mut report = Report::default();
+    report.finish("scripts", String::new(), problems);
+    assert!(report.ok(), "a note fails nothing");
+}
+
 /// A server on old source is a note whose next step is the restart: said,
 /// and not a failure, because applying the edit comes after the check. A
 /// page's error is a problem, and a warning is not.
@@ -232,8 +268,11 @@ fn a_stale_server_is_a_note_and_a_page_error_is_a_problem() {
         "stale": true,
         "changedFiles": ["src/app/page.rs", "src/lib.rs"],
         "browser": { "problems": [
-            { "level": "error", "route": "/board", "message": "save is not defined" },
-            { "level": "warn", "route": "/board", "message": "slow" },
+            {
+                "level": "error", "routes": ["/board", "/"], "count": 3,
+                "message": "save is not defined", "at": ["src/app/board/page.rs:14"],
+            },
+            { "level": "warn", "routes": ["/board"], "count": 1, "message": "slow" },
         ]},
         "jobs": null,
     });
@@ -245,41 +284,70 @@ fn a_stale_server_is_a_note_and_a_page_error_is_a_problem() {
     assert_eq!(problems[0].file, "src/app/page.rs");
     assert!(problems[0].next.starts_with("cargo rahti restart"));
     assert_eq!(problems[1].code, "browser");
-    assert_eq!(problems[1].message, "/board reported: save is not defined");
+    assert_eq!(
+        problems[1].message,
+        "/board, / reported ×3: save is not defined"
+    );
+    // The line the failing code was written on, as an editor links it.
+    assert_eq!(problems[1].place(), "src/app/board/page.rs:14:1");
 
     let current = json!({ "running": true, "stale": false, "changedFiles": [], "browser": { "problems": [] } });
     assert!(server_problems(&current).is_empty());
 }
 
-/// An uncaught error fails the check as a logged one does, and a page that
-/// was hidden while it was tested is said as a note.
+/// An uncaught error fails the check as a logged one does, and so does a
+/// route that still owes an answer for an error from before the last
+/// restart. A page that was not painted while it was tested, and the pages
+/// nothing loaded, are said as notes.
 #[test]
-fn an_uncaught_error_is_a_problem_and_a_hidden_page_is_a_note() {
+fn an_uncaught_error_is_a_problem_and_an_unpainted_page_is_a_note() {
     let status = json!({
         "running": true,
         "stale": false,
         "changedFiles": [],
         "browser": {
-            "problems": [{ "level": "uncaught", "route": "/board", "message": "boom" }],
-            "notes": [{
-                "code": "hidden",
-                "route": "/sales",
-                "message": "the page was hidden while loaded",
-                "next": "show the page, reload it, and test again",
+            "problems": [{ "level": "uncaught", "routes": ["/board"], "count": 1, "message": "boom" }],
+            "unresolved": [{
+                "route": "/todo",
+                "problems": [{ "level": "error", "message": "broken" }],
             }],
+            "notes": [
+                {
+                    "code": "untested",
+                    "routes": ["/a"],
+                    "message": "1 of 3 page route(s) were not loaded under this boot",
+                    "next": "load each route your change can reach",
+                },
+                {
+                    "code": "no-frame",
+                    "cause": "hidden",
+                    "routes": ["/sales"],
+                    "message": "no animation frame has run since the last load of 1 route(s): /sales",
+                    "next": "show the page, reload it, and test again",
+                },
+            ],
         },
     });
     let problems = server_problems(&status);
-    assert_eq!(problems.len(), 2);
+    assert_eq!(problems.len(), 4);
     assert_eq!(problems[0].code, "browser");
     assert_eq!(problems[0].severity, "error");
-    assert_eq!(problems[1].code, "hidden");
-    assert_eq!(problems[1].severity, "note");
+    assert_eq!(problems[0].message, "/board reported: boom");
+    assert_eq!(problems[1].code, "unresolved");
+    assert_eq!(problems[1].severity, "error");
     assert_eq!(
         problems[1].message,
-        "/sales: the page was hidden while loaded"
+        "/todo reported an error before the last restart and has not been loaded since: broken"
     );
-    assert_eq!(problems[1].next, "show the page, reload it, and test again");
+    assert_eq!(problems[2].code, "untested");
+    assert_eq!(problems[2].severity, "note");
+    assert_eq!(problems[3].code, "no-frame");
+    assert_eq!(problems[3].severity, "note");
+    assert_eq!(
+        problems[3].message,
+        "no animation frame has run since the last load of 1 route(s): /sales"
+    );
+    assert_eq!(problems[3].next, "show the page, reload it, and test again");
 }
 
 /// One line a check, every problem with its next step, one verdict; and the
@@ -481,4 +549,107 @@ fn picker_behaviour_with_no_browser_test_is_a_note() {
     .unwrap();
     assert!(picker_notes(&root).is_empty());
     let _ = std::fs::remove_dir_all(root);
+}
+
+/// A warning in a crate outside the project is not the application's to fix:
+/// a path dependency's deprecation must not fail the application's check.
+#[test]
+fn a_warning_outside_the_project_is_not_a_problem() {
+    let warning = |file: &str, level: &str| {
+        message(json!({
+            "level": level,
+            "code": { "code": "deprecated" },
+            "message": "use of deprecated function",
+            "spans": [{ "file_name": file, "line_start": 3, "column_start": 8, "is_primary": true }],
+            "children": [],
+        }))
+    };
+    for file in [
+        r"C:\checkouts\rahti\crates\rahti\src\a2a\client.rs",
+        "/home/me/rahti/crates/rahti/src/a2a/client.rs",
+        "../rahti/crates/rahti/src/a2a/client.rs",
+    ] {
+        assert_eq!(
+            compiler_problem(&warning(file, "warning"), root()),
+            None,
+            "{file}"
+        );
+        // An error there still stops the build, and is still said.
+        assert!(
+            compiler_problem(&warning(file, "error"), root()).is_some(),
+            "{file}"
+        );
+    }
+    assert!(compiler_problem(&warning(r"C:\work\app\src\lib.rs", "warning"), root()).is_some());
+    assert!(compiler_problem(&warning("src/lib.rs", "warning"), root()).is_some());
+}
+
+/// A test file no `mod` line declares is not compiled: its tests never run
+/// and the suite stays green, so the check says so.
+#[test]
+fn a_test_file_no_module_declares_is_a_problem() {
+    let root = std::env::temp_dir().join(format!("rahti-check-orphan-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("src/tests/admin/reports")).unwrap();
+    let write = |path: &str, text: &str| std::fs::write(root.join(path), text).unwrap();
+    write(
+        "src/tests/mod.rs",
+        "mod support;
+use support::*;
+
+mod pages;
+pub(crate) mod admin;
+// mod browser;
+",
+    );
+    write("src/tests/support.rs", "");
+    write("src/tests/pages.rs", "");
+    write("src/tests/browser.rs", "");
+    // A directory module, declared by the collector above it.
+    write(
+        "src/tests/admin/mod.rs",
+        "mod users;
+",
+    );
+    write(
+        "src/tests/admin/users.rs",
+        "mod inline { }
+",
+    );
+    write("src/tests/admin/orders.rs", "");
+    // A directory named after a sibling file, the other module layout.
+    write(
+        "src/tests/admin/reports.rs",
+        "mod weekly;
+",
+    );
+    write("src/tests/admin/reports/weekly.rs", "");
+
+    let problems = orphan_tests(&root);
+    let _ = std::fs::remove_dir_all(&root);
+    let files: Vec<&str> = problems.iter().map(|p| p.file.as_str()).collect();
+    assert_eq!(
+        files,
+        [
+            "src/tests/admin/orders.rs",
+            "src/tests/admin/reports.rs",
+            "src/tests/browser.rs"
+        ],
+        "{problems:?}"
+    );
+    assert_eq!(problems[2].code, "test-not-compiled");
+    assert!(
+        problems[2].message.contains("`mod browser;`"),
+        "{}",
+        problems[2].message
+    );
+    assert!(
+        problems[2].next.contains("add `mod browser;`"),
+        "{}",
+        problems[2].next
+    );
+
+    let mut report = Report::default();
+    report.finish("tests", "3 passed".to_string(), problems);
+    assert!(!report.ok(), "tests that never run fail the check");
 }

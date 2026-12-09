@@ -24,7 +24,9 @@
 //! template calls, has no values typed at all.
 //!
 //! An open value is `any` to the checker. `html!` still checks the fields
-//! read off it at compile time (see `rahti::shape`).
+//! read off it at compile time (see `rahti::shape`). Each one is reported
+//! with why it is open ([`Open`]): the line its name is bound on and which of
+//! the forms above that binding is not, so its `let` can be given a type.
 
 use crate::shapes::{Direction, Scope, Shape, Status};
 use proc_macro2::{TokenStream, TokenTree};
@@ -54,6 +56,25 @@ pub struct Context {
     /// The function the template is written in: a component's own name.
     pub function: String,
     bindings: HashMap<String, (usize, Binding)>,
+    /// Every line the function binds each name on, a parameter's included.
+    lines: HashMap<String, Vec<usize>>,
+    /// The names bound once by the function's own `let` or parameter in a
+    /// form that states no type: the line, and what the form is.
+    untyped: HashMap<String, (usize, &'static str)>,
+}
+
+/// What a parameter written as a pattern is called in [`Context::untyped`].
+const PARAMETER_PATTERN: &str = "a parameter pattern";
+
+/// Why a server value has no type, for the report of a check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Open {
+    /// The name the value is written with, when it is one.
+    pub name: Option<String>,
+    /// The line that name is bound on, when the function binds it once.
+    pub bound_line: Option<usize>,
+    /// What keeps the value open and what to write, as one sentence.
+    pub reason: String,
 }
 
 /// The context of every script written directly in a function's own
@@ -80,14 +101,21 @@ impl Functions {
             return;
         }
         let mut bound: HashMap<String, (usize, Binding)> = HashMap::new();
+        let mut untyped: HashMap<String, (usize, &'static str)> = HashMap::new();
         for input in &signature.inputs {
             let FnArg::Typed(input) = input else {
                 continue;
             };
             if let Pat::Ident(pattern) = &*input.pat {
                 let name = pattern.ident.to_string();
-                *body.counts.entry(name.clone()).or_default() += 1;
+                let line = pattern.ident.span().start().line;
+                body.lines.entry(name.clone()).or_default().push(line);
                 bound.insert(name, (0, Binding::Typed(input.ty.clone())));
+            } else {
+                // `Path(slug): Path<String>` types the pattern, not the name.
+                for (name, line) in names(&input.pat) {
+                    untyped.insert(name, (line, PARAMETER_PATTERN));
+                }
             }
         }
         for statement in &block.stmts {
@@ -115,22 +143,50 @@ impl Functions {
                         }
                         continue;
                     }
-                    _ => continue,
+                    _ => {
+                        for (name, line) in names(&local.pat) {
+                            untyped.insert(
+                                name,
+                                (
+                                    line,
+                                    "a pattern whose declared type is not a tuple of its names",
+                                ),
+                            );
+                        }
+                        continue;
+                    }
                 },
                 Pat::Ident(pattern) => (
                     pattern.ident.to_string(),
                     local.init.as_ref().and_then(|init| initial(&init.expr)),
                 ),
-                _ => continue,
+                _ => {
+                    for (name, line) in names(&local.pat) {
+                        untyped.insert(name, (line, "a pattern with no declared type"));
+                    }
+                    continue;
+                }
             };
-            if let Some(binding) = binding {
-                bound.insert(name, (line, binding));
+            match binding {
+                Some(binding) => {
+                    bound.insert(name, (line, binding));
+                }
+                None => {
+                    let form = local
+                        .init
+                        .as_ref()
+                        .map_or("a `let` with no value", |init| form(&init.expr));
+                    untyped.insert(name, (line, form));
+                }
             }
         }
-        bound.retain(|name, _| body.counts.get(name) == Some(&1));
+        let once = |name: &String| body.lines.get(name).is_some_and(|lines| lines.len() == 1);
+        bound.retain(|name, _| once(name));
         let context = Context {
             function: signature.ident.to_string(),
             bindings: bound,
+            lines: body.lines,
+            untyped,
         };
         for script in body.scripts {
             self.found.insert(script, context.clone());
@@ -151,17 +207,20 @@ impl<'ast> Visit<'ast> for Functions {
     }
 }
 
-/// Every name a function body binds, and the scripts written directly in a
-/// macro of its own.
+/// Every name a function body binds, with each line it binds it on, and the
+/// scripts written directly in a macro of its own.
 #[derive(Default)]
 struct Body {
-    counts: HashMap<String, usize>,
+    lines: HashMap<String, Vec<usize>>,
     scripts: Vec<(usize, usize)>,
 }
 
 impl<'ast> Visit<'ast> for Body {
     fn visit_pat_ident(&mut self, pattern: &'ast syn::PatIdent) {
-        *self.counts.entry(pattern.ident.to_string()).or_default() += 1;
+        self.lines
+            .entry(pattern.ident.to_string())
+            .or_default()
+            .push(pattern.ident.span().start().line);
         visit::visit_pat_ident(self, pattern);
     }
 
@@ -186,6 +245,43 @@ fn direct_scripts(tokens: TokenStream, out: &mut Vec<(usize, usize)>) {
             let start = literal.span().start();
             out.push((start.line, start.column));
         }
+    }
+}
+
+/// The names a pattern binds, each with its line.
+fn names(pattern: &Pat) -> Vec<(String, usize)> {
+    let mut found = Body::default();
+    found.visit_pat(pattern);
+    found
+        .lines
+        .into_iter()
+        .filter_map(|(name, lines)| Some((name, *lines.first()?)))
+        .collect()
+}
+
+/// What a `let`'s value is, when it is none of the forms [`initial`] reads.
+fn form(expr: &Expr) -> &'static str {
+    let mut expr = expr;
+    loop {
+        expr = match expr {
+            Expr::Try(inner) => &inner.expr,
+            Expr::Await(inner) => &inner.base,
+            Expr::Paren(inner) => &inner.expr,
+            Expr::Group(inner) => &inner.expr,
+            _ => break,
+        };
+    }
+    match expr {
+        Expr::MethodCall(_) => "a method call",
+        Expr::Field(_) => "a field",
+        Expr::Macro(_) => "a macro",
+        Expr::Call(_) => "a call the build cannot follow to one function's signature",
+        Expr::Closure(_) => "a closure",
+        Expr::If(_) | Expr::Match(_) | Expr::Block(_) => "a block",
+        Expr::Path(_) => "another name",
+        Expr::Reference(_) => "a reference",
+        Expr::Array(_) | Expr::Tuple(_) => "a list written out",
+        _ => "an expression",
     }
 }
 
@@ -233,54 +329,147 @@ fn initial(expr: &Expr) -> Option<Binding> {
     }
 }
 
-/// The JSON one `@{…}` of a script is, as a TypeScript type: `Some` only for
+/// The JSON one `@{…}` of a script is, as a TypeScript type: `Ok` only for
 /// `name`, `&name`, `Json(name)` and `Json(&name)` where the context knows
-/// `name` and it is bound above `line`.
+/// `name` and it is bound above `line`. Every other value is open, and the
+/// error says why.
 pub fn slot_type(
     expression: &str,
     line: usize,
-    context: &Context,
+    context: Option<&Context>,
     scope: &mut Scope,
-) -> Option<String> {
-    let parsed = syn::parse_str::<Expr>(expression).ok()?;
-    let mut expr = &parsed;
-    if let Expr::Call(call) = expr
-        && let Expr::Path(function) = &*call.func
-        && function.path.is_ident("Json")
-        && call.args.len() == 1
-    {
-        expr = &call.args[0];
-    }
-    loop {
-        expr = match expr {
-            Expr::Reference(inner) => &inner.expr,
-            Expr::Paren(inner) => &inner.expr,
-            _ => break,
-        };
-    }
-    let Expr::Path(name) = expr else {
-        return None;
+) -> Result<String, Open> {
+    let open = |name: Option<&str>, bound_line: Option<usize>, reason: String| Open {
+        name: name.map(str::to_string),
+        bound_line,
+        reason,
     };
-    let name = name.path.get_ident()?.to_string();
-    let (bound_on, binding) = context.bindings.get(&name)?;
+    let Some(context) = context else {
+        return Err(open(
+            None,
+            None,
+            "the script is not written directly in a function's own `html!` (it is inside a \
+             closure, a `@{…}` or a `macro_rules!`), so none of its values is typed"
+                .to_string(),
+        ));
+    };
+    let Some(name) = bound_name(expression) else {
+        return Err(open(
+            None,
+            None,
+            "it is an expression, not `name`, `&name`, `Json(name)` or `Json(&name)`: bind it \
+             above the template, `let value: Type = …;`, and write `@{Json(&value)}`"
+                .to_string(),
+        ));
+    };
+    let name = name.as_str();
+    let Some((bound_on, binding)) = context.bindings.get(name) else {
+        let lines = context.lines.get(name).map_or(&[][..], Vec::as_slice);
+        return Err(match (lines, context.untyped.get(name)) {
+            ([_, _, ..], _) => {
+                let listed: Vec<String> = lines.iter().map(usize::to_string).collect();
+                open(
+                    Some(name),
+                    None,
+                    format!(
+                        "`{name}` is bound {} times in this function (lines {}), so which one \
+                         the template reads is not certain: rename all but one",
+                        lines.len(),
+                        listed.join(", ")
+                    ),
+                )
+            }
+            (_, Some((bound, PARAMETER_PATTERN))) => open(
+                Some(name),
+                Some(*bound),
+                format!(
+                    "`{name}` is bound on line {bound} by a parameter pattern, which types the \
+                     pattern and not the name: write `let {name}: Type = {name};` above the \
+                     template"
+                ),
+            ),
+            (_, Some((bound, form))) => open(
+                Some(name),
+                Some(*bound),
+                format!(
+                    "`{name}` is bound on line {bound} from {form}, which states no type: \
+                     write `let {name}: Type = …;`"
+                ),
+            ),
+            ([bound], None) => open(
+                Some(name),
+                Some(*bound),
+                format!(
+                    "`{name}` is bound on line {bound} inside a block, closure or pattern, not \
+                     by a `let` of the function's own body: bind it there, \
+                     `let {name}: Type = …;`"
+                ),
+            ),
+            ([], None) => open(
+                Some(name),
+                None,
+                format!(
+                    "`{name}` is not bound in this function (a constant, a static or an item \
+                     from outside it): bind it above the template, `let value: Type = {name};`, \
+                     and write `@{{Json(&value)}}`"
+                ),
+            ),
+        });
+    };
     if *bound_on >= line {
-        return None;
+        return Err(open(
+            Some(name),
+            Some(*bound_on),
+            format!(
+                "`{name}` is bound on line {bound_on}, below the template: bind it above the \
+                 template"
+            ),
+        ));
     }
+    let unread = |what: String| {
+        open(
+            Some(name),
+            Some(*bound_on).filter(|line| *line > 0),
+            format!(
+                "`{name}` is {what} with a type that has no shape the build can read (a                  `serde_json::Value`, or a type it could not find in this crate): give it a                  struct type that derives `Serialize`"
+            ),
+        )
+    };
     let shape = match binding {
         Binding::Typed(ty) => scope.shape(ty, Direction::Send),
         Binding::Call {
             path,
             awaited,
             tried,
-        } => scope.call_shape(path, *awaited, *tried)?,
+        } => scope.call_shape(path, *awaited, *tried).ok_or_else(|| {
+            let path = path
+                .segments
+                .iter()
+                .map(|segment| segment.ident.to_string())
+                .collect::<Vec<_>>()
+                .join("::");
+            open(
+                Some(name),
+                Some(*bound_on),
+                format!(
+                    "`{name}` is bound on line {bound_on} from a call to `{path}`, whose \
+                     return type the build could not read: the function is generic, is not \
+                     declared in this crate, or is awaited or tried differently from its \
+                     signature: write `let {name}: Type = …;`"
+                ),
+            )
+        })?,
         Binding::Literal(ty) => Shape {
             typescript: ty.to_string(),
             status: Status::Resolved,
         },
     };
     match shape.status {
-        Status::Resolved | Status::Partial => Some(open(&shape.typescript)),
-        Status::Unresolved | Status::Dynamic => None,
+        Status::Resolved | Status::Partial => Ok(self::open(&shape.typescript)),
+        Status::Unresolved | Status::Dynamic if *bound_on == 0 => {
+            Err(unread("a parameter".to_string()))
+        }
+        Status::Unresolved | Status::Dynamic => Err(unread(format!("bound on line {bound_on}"))),
     }
 }
 
@@ -361,8 +550,12 @@ fn bound_name(expression: &str) -> Option<String> {
     {
         expr = &call.args[0];
     }
-    while let Expr::Reference(inner) = expr {
-        expr = &inner.expr;
+    loop {
+        expr = match expr {
+            Expr::Reference(inner) => &inner.expr,
+            Expr::Paren(inner) => &inner.expr,
+            _ => break,
+        };
     }
     let Expr::Path(name) = expr else {
         return None;

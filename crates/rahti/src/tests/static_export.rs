@@ -89,10 +89,8 @@ async fn unsafe_or_unavailable_routes_are_reported() {
     assert_eq!(report.exported.len(), 0);
     assert_eq!(report.skipped.len(), 5);
     assert!(
-        report
-            .skipped
-            .iter()
-            .any(|skip| skip.reason.contains("redirected"))
+        report.skipped.iter().any(|skip| skip.reason
+            == "redirects (HTTP 303) to /signin, a page this export does not write")
     );
     assert!(
         report
@@ -118,6 +116,206 @@ async fn unsafe_or_unavailable_routes_are_reported() {
             .iter()
             .any(|skip| skip.reason.contains("safely"))
     );
+}
+
+/// A page that redirects to a page the export writes is a document that
+/// sends the browser there; `/` negotiating a locale is the usual one.
+#[tokio::test]
+async fn a_redirect_to_an_exported_page_is_written_as_a_redirect_document() {
+    let tree = Tree::new("redirects");
+    let output = tree.0.join("dist");
+    let router = Router::new()
+        .route("/", get(|| async { Redirect::temporary("/en") }))
+        .route("/en", get(|| async { AxumHtml("english") }))
+        // A redirect to a redirect, listed before the one it names.
+        .route(
+            "/start",
+            get(|| async { Redirect::permanent("/old?from=start#top") }),
+        )
+        .route("/old", get(|| async { Redirect::permanent("/en") }));
+
+    let report = export_static(
+        router,
+        vec![
+            StaticRoute::fixed("/"),
+            StaticRoute::fixed("/start"),
+            StaticRoute::fixed("/old"),
+            StaticRoute::fixed("/en"),
+        ],
+        tree.0.join("public"),
+        &output,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(report.exported, ["/en"]);
+    assert!(report.skipped.is_empty(), "{:?}", report.skipped);
+    assert_eq!(
+        report.redirects,
+        [
+            StaticExportRedirect {
+                path: "/".to_string(),
+                status: 307,
+                target: "/en".to_string(),
+            },
+            StaticExportRedirect {
+                path: "/old".to_string(),
+                status: 308,
+                target: "/en".to_string(),
+            },
+            StaticExportRedirect {
+                path: "/start".to_string(),
+                status: 308,
+                target: "/old?from=start#top".to_string(),
+            },
+        ]
+    );
+    let home = fs::read_to_string(output.join("index.html")).unwrap();
+    assert!(
+        home.contains(r#"<meta http-equiv="refresh" content="0; url=/en">"#),
+        "{home}"
+    );
+    assert!(
+        home.contains(r#"<link rel="canonical" href="/en">"#),
+        "{home}"
+    );
+    assert!(home.contains(r#"<a href="/en">/en</a>"#), "{home}");
+    assert!(!home.contains("<script"), "{home}");
+    let start = fs::read_to_string(output.join("start/index.html")).unwrap();
+    assert!(start.contains(r#"href="/old?from=start#top""#), "{start}");
+    assert_eq!(
+        fs::read_to_string(output.join("en/index.html")).unwrap(),
+        "english"
+    );
+}
+
+/// Every redirect the export does not write says where it went and why that
+/// is not a page: none of them is called a session.
+#[tokio::test]
+async fn a_redirect_that_is_not_written_says_where_it_went() {
+    let tree = Tree::new("redirect-reasons");
+    let output = tree.0.join("dist");
+    let router = Router::new()
+        .route(
+            "/away",
+            get(|| async { Redirect::temporary("https://example.com/") }),
+        )
+        .route(
+            "/slashes",
+            get(|| async { Redirect::temporary("//example.com/") }),
+        )
+        .route(
+            "/missing",
+            get(|| async { Redirect::permanent("/nowhere") }),
+        )
+        .route("/loop", get(|| async { Redirect::temporary("/loop") }))
+        .route(
+            "/quoted",
+            get(|| async { Redirect::temporary("/en?a=\"><b>&c") }),
+        )
+        .route("/en", get(|| async { AxumHtml("english") }))
+        .route("/bare", get(|| async { StatusCode::MOVED_PERMANENTLY }));
+
+    let report = export_static(
+        router,
+        [
+            "/away", "/slashes", "/missing", "/loop", "/bare", "/quoted", "/en",
+        ]
+        .into_iter()
+        .map(StaticRoute::fixed)
+        .collect(),
+        tree.0.join("public"),
+        &output,
+    )
+    .await
+    .unwrap();
+
+    let reason = |path: &str| {
+        report
+            .skipped
+            .iter()
+            .find(|skip| skip.path == path)
+            .map(|skip| skip.reason.as_str())
+            .unwrap_or_else(|| panic!("{path} was not skipped: {report:?}"))
+    };
+    assert_eq!(
+        reason("/away"),
+        "redirects (HTTP 307) to https://example.com/, which is not a path on this site"
+    );
+    assert_eq!(
+        reason("/slashes"),
+        "redirects (HTTP 307) to //example.com/, which is not a path on this site"
+    );
+    assert_eq!(
+        reason("/missing"),
+        "redirects (HTTP 308) to /nowhere, a page this export does not write"
+    );
+    assert_eq!(
+        reason("/loop"),
+        "redirects (HTTP 307) to /loop, a page this export does not write"
+    );
+    assert_eq!(
+        reason("/bare"),
+        "returned HTTP 301 with no readable Location header"
+    );
+    assert!(
+        report
+            .skipped
+            .iter()
+            .all(|skip| !skip.reason.contains("session"))
+    );
+    for path in ["away", "slashes", "missing", "loop", "bare"] {
+        assert!(!output.join(path).exists(), "{path}");
+    }
+    // What the application wrote in `Location` is data in the document.
+    let quoted = fs::read_to_string(output.join("quoted/index.html")).unwrap();
+    assert!(!quoted.contains("<b>"), "{quoted}");
+    assert!(
+        quoted.contains("url=/en?a=&quot;&gt;&lt;b&gt;&amp;c\""),
+        "{quoted}"
+    );
+}
+
+/// The session guard's redirect is a private page, whatever it redirects to:
+/// the sign-in page being exported does not make the private page one.
+#[tokio::test]
+async fn a_private_route_says_it_is_private() {
+    let tree = Tree::new("private");
+    let output = tree.0.join("dist");
+    let router = Router::new()
+        .route(
+            "/account",
+            get(|| async { Redirect::to("/signin?next=/account") }),
+        )
+        .route("/signin", get(|| async { AxumHtml("sign in") }));
+    let mut auth = (*crate::auth::settings()).clone();
+    auth.private_routes = vec!["/account".to_string()];
+
+    let report = export(
+        router,
+        vec![
+            StaticRoute::fixed("/account"),
+            StaticRoute::fixed("/signin"),
+        ],
+        &tree.0.join("public"),
+        &output,
+        &auth,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(report.exported, ["/signin"]);
+    assert!(report.redirects.is_empty());
+    assert_eq!(
+        report.skipped,
+        [StaticExportSkip {
+            path: "/account".to_string(),
+            reason: "is a private route: without a session it redirects (HTTP 303) to \
+                     /signin?next=/account, and a static export has no session"
+                .to_string(),
+        }]
+    );
+    assert!(!output.join("account").exists());
 }
 
 #[tokio::test]

@@ -1453,10 +1453,12 @@ pub(super) use rahti::testing::Client;
 /// cannot forget it — and guarded, so the first request performs it and the
 /// rest wait.
 ///
-/// Once this project has private routes, install the auth policy here the
-/// way `initialize_application` does — the guard the generated router
-/// installs reads that policy on every request, and a suite that skips the
-/// line exercises private routes that nothing protects:
+/// Install here every process-wide policy `initialize_application` installs,
+/// or the suite tests an application that does not ship: the generated
+/// router reads each one on every request. Once this project has private
+/// routes, a security policy or middleware of its own, they land here the
+/// way they land in startup — see "Installing What Startup Installs" in
+/// docs/conventions/testing.md:
 ///
 /// ```ignore
 /// rahti::auth::configure(crate::auth::settings());
@@ -1467,12 +1469,16 @@ pub(super) async fn setup() {
 
     READY
         .get_or_init(|| async {
+            // The application calendar, as startup installs it.
+            let app_time = rahti::time::AppTime::from_env().expect("APP_TIMEZONE");
+            rahti::time::configure(app_time);
 "#,
     );
 
     if db {
         out.push_str(&format!(
-            r#"            // A real database for the whole test binary: SQLite in a
+            r#"
+            // A real database for the whole test binary: SQLite in a
             // file, with this application's own migrations run against it.
             // A file rather than `:memory:`, deleted on the way in —
             // docs/conventions/testing.md explains why both halves matter.
@@ -1487,12 +1493,6 @@ pub(super) async fn setup() {
             crate::db::migrate().await.expect("the migrations");
 "#
         ));
-    } else {
-        out.push_str(
-            r#"            // Nothing to install yet. The auth policy described above is
-            // the first thing that will land here.
-"#,
-        );
     }
 
     out.push_str(
@@ -1531,8 +1531,21 @@ pub(super) async fn rpc(url: &str, name: &str, payload: &str) -> (StatusCode, St
     let res = browser().await.rpc(url, name, payload).await;
     (res.status, res.body)
 }
+"#,
+    );
+    out.push('\n');
+    out.push_str(OPEN_HELPER);
 
-/// A real, headless browser with `url` loaded, for what only a browser
+    out
+}
+
+/// The `open()` helper of `src/tests/support.rs`: what a browser test starts
+/// from.
+///
+/// One text for both writers: the scaffold's `support.rs` above, and
+/// `upgrade`, which appends it to a `support.rs` the author has edited when
+/// the browser tests arrive in a project that had none.
+pub const OPEN_HELPER: &str = r#"/// A real, headless browser with `url` loaded, for what only a browser
 /// shows: a binding updating, a click, a typed field. The application is
 /// served on a loopback port of its own for the test.
 ///
@@ -1551,34 +1564,39 @@ pub(super) async fn open(url: &str) -> Option<rahti::browser::Browser> {
         .expect("the page loads");
     Some(browser)
 }
-"#,
-    );
-
-    out
-}
+"#;
 
 /// `src/tests/browser.rs` — the first browser test.
+///
+/// About nothing the starter page says, so it holds in a project whose pages
+/// are its own: `upgrade` adds this file to applications that have long since
+/// replaced `src/app/page.rs`.
 pub fn browser_tests_rs() -> String {
     String::from(
         r##"use super::*;
 
-// The page in a real browser, after PulsePoint has run. The test here drives
-// the starter page; when you replace src/app/page.rs, replace it with a
-// journey through your own page. Every test needs the multi-thread runtime:
-// the application is served beside the browser that loads it.
+// Pages in a real browser, after PulsePoint has run. Every test needs the
+// multi-thread runtime: the application is served beside the browser that
+// loads it. Add one test per journey through your own pages:
+//
+//     browser.fill("input[name=title]", "Write the report").await.unwrap();
+//     browser.click("button[type=submit]").await.unwrap();
+//     browser.wait_for_text("li:last-child", "Write the report").await.unwrap();
+//
+// and end each with `browser.errors()` empty. See "Browser Tests" in
+// docs/conventions/testing.md.
 
-/// The starter page's button calls the `hello` rpc and the page shows the
-/// answer: a click, the round trip, a state update and a binding, together.
+/// The home page loads, its scripts run and its bindings mount with nothing
+/// refused and nothing thrown. A signed-out visitor of a private application
+/// is sent to its sign-in page, and that page is then the one held to this.
 #[tokio::test(flavor = "multi_thread")]
-async fn the_button_shows_the_greeting() {
+async fn the_home_page_runs_in_a_browser() {
     let Some(mut browser) = open("/").await else {
         return; // no browser installed: skipped, with a note on stderr
     };
 
-    assert_eq!(browser.text("#greeting").await.unwrap(), "");
-    browser.click("button").await.unwrap();
     browser
-        .wait_for_text("#greeting", "Hello from Rust.")
+        .wait_for("document.readyState === \"complete\"")
         .await
         .unwrap();
 
@@ -1911,7 +1929,7 @@ pub fn agents_md(name: &str, db: bool, ws: bool, a2a: bool) -> String {
          \x20  it means, the wrong form and the right one.\n\
          4. **Apply it.** `cargo rahti restart`, full-load each changed route in a\n\
          \x20  page that is shown, then `cargo rahti status`, which exits 0 when nothing\n\
-         \x20  failed. A route it does not list was never opened; one it notes `hidden`\n\
+         \x20  failed. A route under `note[untested]` was never opened; one under `note[no-frame]`\n\
          \x20  was not painted: reload it shown. Never start a second server or force-kill one.\n\
          5. **Report** what you applied and saw: \"Restarted, loaded `/notes`, added\n\
          \x20  a note; check OK, browser clean.\" With no browser, say so.\n\n\
@@ -2040,8 +2058,11 @@ pub fn rules_md(name: &str, db: bool, ws: bool, a2a: bool) -> String {
             opened, so it proves nothing.\n\n\
          `status` exits `0` exactly when nothing failed, and its `Result:` line\n\
          says the same: read that, or `ok` and `failures` in `status --json`.\n\
-         A `note[…]` fails nothing and is still for you. `note[hidden]` or\n\
-         `note[no-frame]` on a route means the page was not being painted while\n\
+         A route that reported an error before the last restart stays a failure,\n\
+         `unresolved`, until it is loaded again: reload it, never avoid it.\n\
+         A `note[…]` fails nothing and is still for you. `note[untested]` lists\n\
+         the pages nothing loaded under this boot, which the verdict does not\n\
+         cover. `note[no-frame]` on a route means the page was not being painted while\n\
          you tested it, so nothing scheduled on an animation frame ran: show\n\
          the page, reload it, and test again before you report that route as\n\
          working. No console error and an empty `.rahti/dev.log` only mean that\n\
@@ -2388,7 +2409,12 @@ pub fn rules_md(name: &str, db: bool, ws: bool, a2a: bool) -> String {
          `<template pp-owner=\"…\">`, the React children semantics.\n\
          Fragment-rooted (`<>…</>`) and `@{expr}`-built children read the\n\
          scope of the component that finally places them with\n\
-         `@{children}`, and follow its state. Children that carry their own\n\
+         `@{children}`, and follow its state. So write client code in the\n\
+         template of the block whose `<script>` declares its names, not in\n\
+         a `let` or a helper function above it: handed to a component with\n\
+         a `<script>`, such a template reads that component's scope, and\n\
+         `cargo rahti status` fails on the route\n\
+         (`RAHTI_UNSCOPED_BINDING`). Children that carry their own\n\
          `<script>` are a block of their own: one parent element with the\n\
          `<script>` inside it, as in\n\
          `<Shell><div>…<script>r##\"…\"##</script></div></Shell>`. `html!`\n\
@@ -2441,8 +2467,12 @@ pub fn rules_md(name: &str, db: bool, ws: bool, a2a: bool) -> String {
     rules.push(
         "`cargo rahti build --static` renders the real application router.\n\
          Static pages are automatic; a dynamic page exports exact concrete\n\
-         URLs from `pub async fn static_paths()`. Keep `dist/` generated and\n\
-         do not remove the export ownership marker by hand."
+         URLs from `pub async fn static_paths()`. A page that redirects to\n\
+         a page the export writes is written as a redirect document; every\n\
+         other redirect and every private route is skipped with its reason.\n\
+         Response headers and query-string variants are not exported. Keep\n\
+         `dist/` generated and do not remove the export ownership marker by\n\
+         hand."
             .to_string(),
     );
     rules.push(
@@ -2711,7 +2741,8 @@ pub fn rules_md(name: &str, db: bool, ws: bool, a2a: bool) -> String {
         "Test a page that is shown. A hidden page (a background tab, a pane\n\
          that is not on screen) gets no animation frames, so nothing scheduled\n\
          on one runs, and it reports no error either. `cargo rahti status`\n\
-         marks such a route `note[hidden]` or `note[no-frame]`: show the page,\n\
+         marks such a route `note[no-frame]`, also when the page said it was\n\
+         visible, as a tab behind another tab does: bring it to the front,\n\
          reload it and test again, and never file a runtime bug from a page\n\
          that carries the note. A `rahti::browser` test fails on it with the\n\
          reason."

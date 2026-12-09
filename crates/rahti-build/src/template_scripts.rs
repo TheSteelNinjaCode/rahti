@@ -45,6 +45,17 @@ use std::str::FromStr;
 /// Where the files are written, one per script.
 pub const DIR: &str = ".rahti/check";
 
+/// A server value the check could not type: where its `@{…}` is written in
+/// the Rust file — line and column, both from 1 — and why it is open.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenValue {
+    pub line: usize,
+    pub column: usize,
+    /// What is written between `@{` and `}`.
+    pub expression: String,
+    pub why: crate::server_values::Open,
+}
+
 /// One `<script>` of one template.
 #[derive(Debug)]
 pub struct Script {
@@ -54,10 +65,10 @@ pub struct Script {
     pub generated: String,
     /// What that file holds.
     pub text: String,
-    /// How many of its `@{…}` server values have a type, and how many are
-    /// `any` because the source does not say plainly what they are.
+    /// How many of its `@{…}` server values have a type, and the ones that
+    /// are `any` because the source does not say plainly what they are.
     pub typed_values: usize,
-    pub open_values: usize,
+    pub open_values: Vec<OpenValue>,
     /// How many bindings and handlers of the block's markup were written
     /// after it.
     pub markup: usize,
@@ -573,13 +584,25 @@ fn project(
     // Each server value's type, where the function around the template says
     // plainly what the value is.
     let context = values.contexts.get(&(literal.line, literal.column));
-    let types: Vec<Option<String>> = server_values(body)
-        .iter()
-        .map(|expression| {
-            crate::server_values::slot_type(expression, literal.line, context?, &mut values.scope)
-        })
-        .collect();
+    let expressions = server_values(body);
+    let (types, reasons): (Vec<Option<String>>, Vec<Option<crate::server_values::Open>>) =
+        expressions
+            .iter()
+            .map(|expression| {
+                match crate::server_values::slot_type(
+                    expression,
+                    literal.line,
+                    context,
+                    &mut values.scope,
+                ) {
+                    Ok(ty) => (Some(ty), None),
+                    Err(why) => (None, Some(why)),
+                }
+            })
+            .unzip();
     let typed_values = types.iter().flatten().count();
+    // Where each `@{` is written, in the order the values are.
+    let mut written_at = Vec::with_capacity(expressions.len());
     let server = if typed_values == 0 {
         "any[]".to_string()
     } else {
@@ -685,6 +708,7 @@ fn project(
             ));
         } else if characters[at..].starts_with(&['@', '{']) {
             let end = closing(&characters, at);
+            written_at.push((literal.line + shifts.len() - 1, source_column + 1));
             let value = format!("(__s[{slot}])");
             slot += 1;
             out.push_str(&value);
@@ -755,12 +779,25 @@ fn project(
         }
     }
     out.push_str("\n}\n");
+    let open_values = reasons
+        .into_iter()
+        .zip(expressions)
+        .zip(written_at)
+        .filter_map(|((why, expression), (line, column))| {
+            Some(OpenValue {
+                line,
+                column,
+                expression: expression.trim().to_string(),
+                why: why?,
+            })
+        })
+        .collect();
     Some(Script {
         file: file.to_string(),
         generated,
         text: out,
         typed_values,
-        open_values: types.len() - typed_values,
+        open_values,
         markup: markup_lines.len() - checked_props,
         checked_props,
         declares_props: props,

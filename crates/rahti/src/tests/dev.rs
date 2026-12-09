@@ -287,3 +287,280 @@ fn the_native_command_list_is_spelled_like_the_bridge() {
         assert!(only.is_none_or(|only| ["android", "windows"].contains(&only)));
     }
 }
+
+// ------------------------------------------------- where client code is from
+
+static WRITTEN: [crate::client::ClientOrigin; 5] = {
+    use crate::client::{ClientKind, ClientOrigin};
+    [
+        ClientOrigin {
+            kind: ClientKind::Expression,
+            key: "team.name",
+            file: "src/app/teams/page.rs",
+            line: 42,
+        },
+        ClientOrigin {
+            kind: ClientKind::Expression,
+            key: "team.name",
+            file: "src/components/team_card.rs",
+            line: 9,
+        },
+        ClientOrigin {
+            kind: ClientKind::Expression,
+            key: "label(\"a\")",
+            file: "src/app/page.rs",
+            line: 7,
+        },
+        ClientOrigin {
+            kind: ClientKind::Handler,
+            key: "save()",
+            file: "src/app/page.rs",
+            line: 12,
+        },
+        ClientOrigin {
+            kind: ClientKind::Script,
+            key: "page_1",
+            file: "src/app/page.rs",
+            line: 20,
+        },
+    ]
+};
+
+/// The registry those origins belong to. Its module puts `label("a")` on
+/// line 6, `team.name` on line 7, `save()` on line 10, and the script on
+/// lines 13 to 18, with the script's own first line on 14.
+fn origins() -> crate::client::Origins {
+    use crate::client::{ClientCode, ClientKind};
+    crate::client::Origins::of(
+        &[
+            ClientCode {
+                kind: ClientKind::Expression,
+                key: "team.name",
+                js: "(__pp_scope) => 1",
+            },
+            ClientCode {
+                kind: ClientKind::Expression,
+                key: "label(\"a\")",
+                js: "(__pp_scope) => 2",
+            },
+            ClientCode {
+                kind: ClientKind::Handler,
+                key: "save()",
+                js: "function (__pp_scope, __pp_event) {}",
+            },
+            ClientCode {
+                kind: ClientKind::Script,
+                key: "page_1",
+                js: "function page_1(pp, __pp_server) {\n\nconst a = 1;\nboom();\nreturn { pp };\n}",
+            },
+        ],
+        &WRITTEN,
+    )
+}
+
+fn located(entry: Value, files: &[(&str, &str)]) -> Value {
+    let Value::Object(mut entry) = entry else {
+        panic!("an object")
+    };
+    let files = files
+        .iter()
+        .map(|(id, file)| (id.to_string(), file.to_string()))
+        .collect();
+    locate(&mut entry, &origins(), &files);
+    Value::Object(entry)
+}
+
+/// The record the runtime writes today: the expression is quoted in the
+/// message and the frame that threw is in the client registry.
+#[test]
+fn a_failed_binding_names_the_lines_it_was_written_on() {
+    let entry = located(
+        json!({
+            "level": "error",
+            "component": "",
+            "message": "[PP-ERROR] Template Expression Failed: \"team.name\" TypeError: Cannot read properties of undefined (reading 'name')\nTypeError: Cannot read properties of undefined (reading 'name')\n    at team.name (http://localhost:3113/_rahti/client.js:7:6)\n    at Array.t (http://localhost:3113/js/pp-reactive-v2.min.js:2:28653)",
+        }),
+        &[],
+    );
+    assert_eq!(entry["expression"], "team.name");
+    assert_eq!(
+        entry["at"],
+        json!(["src/app/teams/page.rs:42", "src/components/team_card.rs:9"])
+    );
+    assert_eq!(entry["file"], "src/app/teams/page.rs");
+}
+
+/// A name nothing declares fails inside the runtime, with no frame in the
+/// registry: the quoted source alone finds the line, quotes of its own
+/// included.
+#[test]
+fn a_quoted_source_finds_the_line_without_a_frame() {
+    let entry = located(
+        json!({
+            "message": "[PP-ERROR] Template Expression Failed: \"label(\"a\")\" ReferenceError: label is not defined\n    at et (http://x/js/pp-reactive-v2.min.js:2:28246)",
+        }),
+        &[],
+    );
+    assert_eq!(entry["expression"], "label(\"a\")");
+    assert_eq!(entry["at"], json!(["src/app/page.rs:7"]));
+
+    // What the runtime logs after `Handler failed:`.
+    let code = located(json!({ "message": "Code: save()" }), &[]);
+    assert_eq!(code["at"], json!(["src/app/page.rs:12"]));
+
+    // Source nothing registered is still said, with no place to name.
+    let unknown = located(
+        json!({ "message": "[PP-ERROR] Template Expression Failed: \"nope\" ReferenceError" }),
+        &[],
+    );
+    assert_eq!(unknown["expression"], "nope");
+    assert_eq!(unknown.get("at"), None);
+}
+
+/// The fields the runtime's structured report arrives in: `expression` is
+/// the failing source, and `reportedComponent` narrows a source written in
+/// several templates to the one that failed.
+#[test]
+fn a_reported_expression_and_component_name_one_line() {
+    let entry = located(
+        json!({
+            "message": "[PP-ERROR] a binding failed",
+            "expression": "team.name",
+            "reportedComponent": "team_card_1 (div)",
+        }),
+        &[("team_card_1", "src/components/team_card.rs")],
+    );
+    assert_eq!(entry["at"], json!(["src/components/team_card.rs:9"]));
+    assert_eq!(entry["file"], "src/components/team_card.rs");
+
+    // A component the message names does the same, and names the file when
+    // no code is known.
+    let named = located(
+        json!({ "message": "[PP-ERROR] effect failed for component \"team_card_1\"" }),
+        &[("team_card_1", "src/components/team_card.rs")],
+    );
+    assert_eq!(named["file"], "src/components/team_card.rs");
+    assert_eq!(named.get("at"), None);
+}
+
+/// A frame inside a component script names the line of the script it is on,
+/// from the stack of an uncaught error or from its `source` and `line`.
+#[test]
+fn a_frame_in_a_script_names_the_line_it_threw_on() {
+    let entry = located(
+        json!({
+            "level": "uncaught",
+            "message": "ReferenceError: boom is not defined",
+            "stack": "ReferenceError: boom is not defined\n    at page_1 (http://x/_rahti/client.js:16:1)",
+        }),
+        &[],
+    );
+    assert_eq!(entry["at"], json!(["src/app/page.rs:22"]));
+    assert_eq!(entry.get("expression"), None);
+
+    let by_source = located(
+        json!({ "message": "boom", "source": "http://x/_rahti/client.js", "line": 16 }),
+        &[],
+    );
+    assert_eq!(by_source["at"], json!(["src/app/page.rs:22"]));
+
+    let handler = located(
+        json!({ "message": "[PP-ERROR] Handler failed: Error: x\n    at save() (http://x/_rahti/client.js?v=1:10:3)" }),
+        &[],
+    );
+    assert_eq!(handler["expression"], "save()");
+    assert_eq!(handler["at"], json!(["src/app/page.rs:12"]));
+}
+
+// ------------------------------------------------ what a restart carries
+
+fn carried_routes(records: &[Value]) -> Vec<&str> {
+    records
+        .iter()
+        .map(|record| record["route"].as_str().unwrap())
+        .collect()
+}
+
+/// An error a page reported outlives the restart that truncates the log,
+/// until the route loads again; a route that loaded since answers for
+/// itself.
+#[test]
+fn a_restart_carries_the_errors_no_load_has_answered() {
+    let earlier = [
+        json!({"kind":"session","boot":"old"}),
+        // Carried into the old boot and never loaded under it: carried on.
+        json!({"kind":"carried","boot":"old","fromBoot":"older","route":"/waiting","level":"error","message":"still unknown"}),
+        // Carried into the old boot and loaded cleanly under it: answered.
+        json!({"kind":"carried","boot":"old","fromBoot":"older","route":"/fixed","level":"error","message":"was broken"}),
+        json!({"kind":"browser","boot":"old","level":"load","url":"http://x/fixed"}),
+        // Reported under the old boot.
+        json!({"kind":"browser","boot":"old","level":"load","url":"http://x/todo?a=1"}),
+        json!({"kind":"browser","boot":"old","level":"error","url":"http://x/todo?a=1","message":"broken","stack":"Error\n at x","at":["src/app/todo/page.rs:3"]}),
+        json!({"kind":"browser","boot":"old","level":"warn","url":"http://x/quiet","message":"odd"}),
+        json!({"kind":"server","boot":"old","level":"error","message":"not a page"}),
+    ]
+    .map(|line| line.to_string())
+    .join("\n");
+
+    let records = carry_over(&earlier, None, "new");
+    assert_eq!(carried_routes(&records), ["/waiting", "/todo"]);
+    assert_eq!(records[0]["boot"], "new");
+    assert_eq!(records[0]["fromBoot"], "older");
+    let todo = &records[1];
+    assert_eq!(todo["kind"], "carried");
+    assert_eq!(todo["boot"], "new");
+    assert_eq!(todo["fromBoot"], "old");
+    assert_eq!(todo["message"], "broken");
+    assert_eq!(todo["at"], json!(["src/app/todo/page.rs:3"]));
+    assert_eq!(todo.get("stack"), None);
+}
+
+/// An error Rahti found while it rendered a page is carried as one a page
+/// reported is: the route answers for it once it loads under the new boot.
+#[test]
+fn a_restart_carries_an_error_found_while_rendering() {
+    let earlier = json!({
+        "kind": "render", "boot": "old", "level": "error", "url": "/orders",
+        "at": ["src/app/orders/page.rs:12"], "expression": "tick",
+        "message": "rahti[RAHTI_UNSCOPED_BINDING]: `tick`, read at src/app/orders/page.rs:12",
+    })
+    .to_string();
+
+    let records = carry_over(&earlier, None, "new");
+    assert_eq!(carried_routes(&records), ["/orders"]);
+    assert_eq!(records[0]["kind"], "carried");
+    assert_eq!(records[0]["fromBoot"], "old");
+    assert_eq!(records[0]["at"], json!(["src/app/orders/page.rs:12"]));
+}
+
+/// A page that was deleted cannot load again, so its error is not carried;
+/// a dynamic route is matched by its pattern, and a route keeps few records.
+#[test]
+fn a_route_that_is_no_longer_a_page_is_not_carried() {
+    let error = |url: &str| {
+        json!({"kind":"browser","boot":"old","level":"uncaught","url":url,"message":"boom"})
+            .to_string()
+    };
+    let mut lines = vec![error("http://x/repro"), error("http://x/customers/7")];
+    lines.extend((0..9).map(|_| error("http://x/")));
+    let pages = pages_from_manifest(
+        r#"{"routes":[{"url":"/","kind":"page"},{"url":"/customers/{id}","kind":"page"},{"url":"/api","kind":"route"}]}"#,
+    )
+    .unwrap();
+    assert_eq!(pages, ["/", "/customers/{id}"]);
+
+    let records = carry_over(&lines.join("\n"), Some(&pages), "new");
+    let routes = carried_routes(&records);
+    assert!(!routes.contains(&"/repro"), "{routes:?}");
+    assert!(routes.contains(&"/customers/7"), "{routes:?}");
+    assert_eq!(
+        routes.iter().filter(|route| **route == "/").count(),
+        MAX_CARRIED_PER_ROUTE
+    );
+
+    assert!(route_matches("/docs/{*slug}", "/docs/a/b"));
+    assert!(!route_matches("/docs/{*slug}", "/docs"));
+    assert!(!route_matches("/customers/{id}", "/customers/7/edit"));
+    assert!(route_matches("/", "/"));
+    assert!(pages_from_manifest("not json").is_none());
+}

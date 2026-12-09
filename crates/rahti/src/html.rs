@@ -4,6 +4,7 @@ use axum::http::{HeaderValue, header};
 use axum::response::{IntoResponse, Response};
 
 use crate::attrs::Presence;
+use crate::unscoped::Carried;
 
 #[cfg(test)]
 #[path = "tests/html.rs"]
@@ -15,8 +16,26 @@ mod tests;
 /// everything interpolated into it. Building one from an untrusted string
 /// means going through [`Html::from_raw`], and that is the only place raw
 /// markup can enter.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Html(String);
+///
+/// In a build with debug assertions it also carries the names a script-less
+/// template in it reads, until a block with a scope places it; see
+/// [`crate::unscoped`]. They are not part of the value.
+#[derive(Clone, Default)]
+pub struct Html(String, Carried);
+
+impl std::fmt::Debug for Html {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Html").field(&self.0).finish()
+    }
+}
+
+impl PartialEq for Html {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+
+impl Eq for Html {}
 
 impl Html {
     /// Take a string as markup, unescaped.
@@ -24,7 +43,14 @@ impl Html {
     /// Callers are responsible for the contents. `html!` uses this after it
     /// has escaped every interpolated value.
     pub fn from_raw(raw: String) -> Self {
-        Html(raw)
+        Html(raw, Carried::none())
+    }
+
+    /// The same markup, carrying `carried` as well.
+    #[cfg(debug_assertions)]
+    pub(crate) fn carrying(mut self, carried: Carried) -> Self {
+        self.1.join(&carried);
+        self
     }
 
     /// Nothing at all — what a caller passes for `children` it has no content
@@ -35,7 +61,7 @@ impl Html {
     /// `<Card title="…"></Card>` both arrive here. A component checks for it
     /// with [`Html::is_empty`] when it wants to render a fallback instead.
     pub fn empty() -> Self {
-        Html(String::new())
+        Html(String::new(), Carried::none())
     }
 
     /// Join several fragments into one value.
@@ -47,7 +73,7 @@ impl Html {
     /// wraps them in.
     pub fn concat<I: IntoIterator<Item = Html>>(parts: I) -> Self {
         let mut parts = parts.into_iter();
-        let Some(Html(mut out)) = parts.next() else {
+        let Some(Html(mut out, mut carried)) = parts.next() else {
             return Html::empty();
         };
         // A list's rows are about the same size, so the first one and the
@@ -61,15 +87,16 @@ impl Html {
         out.reserve(rest.saturating_add(rest / 8));
         for part in parts {
             out.push_str(&part.0);
+            carried.join(&part.1);
         }
-        Html(out)
+        Html(out, carried)
     }
 
     /// Escape a string and wrap the result, for markup built by hand.
     pub fn escape(text: &str) -> Self {
         let mut out = String::with_capacity(text.len());
         escape_text_into(text, &mut out);
-        Html(out)
+        Html(out, Carried::none())
     }
 
     pub fn as_str(&self) -> &str {
@@ -172,6 +199,13 @@ pub trait Render {
     fn is_markup(&self) -> bool {
         true
     }
+
+    /// The bindings this value carries from a script-less template, which
+    /// the block that places it answers for. Only markup carries any.
+    #[doc(hidden)]
+    fn carried(&self) -> Option<&Carried> {
+        None
+    }
 }
 
 impl Render for Html {
@@ -184,6 +218,10 @@ impl Render for Html {
 
     fn is_markup(&self) -> bool {
         !self.0.is_empty()
+    }
+
+    fn carried(&self) -> Option<&Carried> {
+        Some(&self.1)
     }
 }
 
@@ -231,6 +269,10 @@ impl<T: Render + ?Sized> Render for &T {
     fn is_markup(&self) -> bool {
         (**self).is_markup()
     }
+
+    fn carried(&self) -> Option<&Carried> {
+        (**self).carried()
+    }
 }
 
 /// A value on its way into a block that asks whether it was handed markup:
@@ -272,6 +314,10 @@ impl<T: Render> Render for Option<T> {
 
     fn is_markup(&self) -> bool {
         self.as_ref().is_some_and(Render::is_markup)
+    }
+
+    fn carried(&self) -> Option<&Carried> {
+        self.as_ref().and_then(Render::carried)
     }
 }
 

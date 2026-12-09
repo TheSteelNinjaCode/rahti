@@ -55,6 +55,26 @@
     return name ? `${name} (${element})` : element;
   };
 
+  // The runtime's own account of a failure. A value it hands to the console
+  // or throws may carry `expression`, the exact source of the binding or
+  // handler that failed, and `component`, the boundary it failed in; the
+  // server resolves the first to the Rust line it was written on. The
+  // focused element's boundary stays in `component`, which says where the
+  // user was.
+  const reported = (values) => {
+    const found = {};
+    for (const value of values) {
+      if (!value || typeof value !== "object") continue;
+      if (typeof value.expression === "string" && !found.expression) {
+        found.expression = limit(value.expression);
+      }
+      if (typeof value.component === "string" && !found.reportedComponent) {
+        found.reportedComponent = limit(value.component);
+      }
+    }
+    return found;
+  };
+
   const flush = () => {
     flushTimer = null;
     if (queue.length === 0) return;
@@ -95,6 +115,7 @@
         level,
         message: args.map(describe).join(" "),
         stack: trace,
+        ...reported(args),
       });
     };
   }
@@ -116,6 +137,7 @@
       source: event.filename || "",
       line: event.lineno || 0,
       column: event.colno || 0,
+      ...reported([event.error]),
     });
   }, true);
 
@@ -124,6 +146,7 @@
       level: "unhandledrejection",
       message: describe(event.reason),
       stack: event.reason?.stack || "",
+      ...reported([event.reason]),
     });
   });
 

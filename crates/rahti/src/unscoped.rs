@@ -1,0 +1,189 @@
+//! Bindings that read a scope their template does not write, followed to
+//! the block that renders them.
+//!
+//! A template with no `<script>` renders in the scope of whichever block
+//! places it, and `html!` sees one template at a time:
+//!
+//! ```ignore
+//! let shaped = html! { <p>"tick "{tick}</p> };             // whose `tick`?
+//! html! { <Frame>@{shaped}</Frame> … <script>…</script> }  // `Frame`'s
+//! ```
+//!
+//! Which block that is, is known when the page renders. In a build with
+//! debug assertions the `Html` such a template makes carries each name it
+//! reads with the `file.rs:line` that wrote it, every block that writes the
+//! value into markup of its own passes them on, and the block whose scope
+//! the markup lands in — one with a `<script>` — answers for them: a name
+//! its script does not declare is a `ReferenceError` on the page, and is
+//! reported as a development diagnostic. A release build keeps none of
+//! this: [`Carried`] and [`Seen`] hold nothing there and every function
+//! here is empty.
+
+use crate::Render;
+
+#[cfg(test)]
+#[path = "tests/unscoped.rs"]
+mod tests;
+
+/// One name a script-less template reads, and where it is written.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct Binding {
+    pub name: &'static str,
+    pub file: &'static str,
+    pub line: u32,
+}
+
+/// A block with a scope of its own, which answers for what it places.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct Placer {
+    /// The block's `pp-component` name, when it has one.
+    pub block: Option<&'static str>,
+    pub file: &'static str,
+    pub line: u32,
+    /// What a binding rendered in the block can read: the names its script
+    /// declares and the rows of its loops.
+    pub names: &'static [&'static str],
+}
+
+/// The bindings an `Html` value carries until a block with a scope places
+/// it. Not part of the value: two values with the same markup are equal.
+#[doc(hidden)]
+#[derive(Clone, Default)]
+pub struct Carried {
+    #[cfg(debug_assertions)]
+    bindings: Vec<&'static Binding>,
+}
+
+impl Carried {
+    #[inline(always)]
+    pub(crate) const fn none() -> Self {
+        Carried {
+            #[cfg(debug_assertions)]
+            bindings: Vec::new(),
+        }
+    }
+
+    /// Take on what `other` carries.
+    #[inline(always)]
+    pub(crate) fn join(&mut self, other: &Carried) {
+        #[cfg(debug_assertions)]
+        add(&mut self.bindings, &other.bindings);
+        #[cfg(not(debug_assertions))]
+        let _ = other;
+    }
+}
+
+#[cfg(debug_assertions)]
+fn add(into: &mut Vec<&'static Binding>, bindings: &[&'static Binding]) {
+    for binding in bindings {
+        if !into.iter().any(|known| std::ptr::eq(*known, *binding)) {
+            into.push(binding);
+        }
+    }
+}
+
+/// What the values a block has written carry between them.
+#[doc(hidden)]
+pub struct Seen {
+    #[cfg(debug_assertions)]
+    bindings: Vec<&'static Binding>,
+}
+
+impl Seen {
+    #[inline(always)]
+    pub const fn new() -> Self {
+        Seen {
+            #[cfg(debug_assertions)]
+            bindings: Vec::new(),
+        }
+    }
+}
+
+impl Default for Seen {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// A value on its way into a block's markup: what it carries is noted in
+/// `seen`, and the value goes on to be written.
+#[doc(hidden)]
+#[inline(always)]
+pub fn see<'a, T: Render + ?Sized>(value: &'a T, seen: &mut Seen) -> &'a T {
+    #[cfg(debug_assertions)]
+    if let Some(carried) = value.carried() {
+        add(&mut seen.bindings, &carried.bindings);
+    }
+    #[cfg(not(debug_assertions))]
+    let _ = seen;
+    value
+}
+
+/// The markup of a block with no scope of its own: what the values written
+/// into it carry goes on with it, to the block that places it.
+#[doc(hidden)]
+#[inline(always)]
+pub fn carry(html: crate::Html, seen: Seen) -> crate::Html {
+    #[cfg(debug_assertions)]
+    let html = html.carrying(Carried {
+        bindings: seen.bindings,
+    });
+    #[cfg(not(debug_assertions))]
+    let _ = seen;
+    html
+}
+
+/// The markup of a script-less template that reads `bindings` itself.
+#[doc(hidden)]
+#[inline(always)]
+pub fn bind(html: crate::Html, bindings: &'static [Binding]) -> crate::Html {
+    #[cfg(debug_assertions)]
+    let html = {
+        html.carrying(Carried {
+            bindings: bindings.iter().collect(),
+        })
+    };
+    #[cfg(not(debug_assertions))]
+    let _ = bindings;
+    html
+}
+
+/// The values a block with a scope wrote into its markup land in that
+/// scope: each name one of them reads and the block does not declare is
+/// reported.
+#[doc(hidden)]
+#[inline(always)]
+pub fn settle(seen: Seen, placer: &'static Placer) {
+    #[cfg(debug_assertions)]
+    for binding in seen.bindings {
+        if !placer.names.contains(&binding.name) {
+            crate::dev::record_unscoped(binding, placer);
+        }
+    }
+    #[cfg(not(debug_assertions))]
+    let _ = (seen, placer);
+}
+
+/// What a report says: the name, the place that wrote it, the block that
+/// renders it, and the forms that give the name a scope.
+#[cfg(debug_assertions)]
+pub(crate) fn message(binding: &Binding, placer: &Placer) -> String {
+    let Binding { name, file, line } = binding;
+    let block = match placer.block {
+        Some(block) => format!("`{block}`, written at {}:{}", placer.file, placer.line),
+        None => format!("the block written at {}:{}", placer.file, placer.line),
+    };
+    format!(
+        "rahti[RAHTI_UNSCOPED_BINDING]: `{name}`, read at {file}:{line}, is not declared by \
+         the block that renders it: {block}.\n  A template with no `<script>` reads the scope \
+         of whichever block places it. This one was built on its own — bound to a `let`, or \
+         returned by a function — and placed in a block whose `<script>` declares no \
+         `{name}`, so the binding throws a ReferenceError on the page.\n  Write the markup \
+         where its scope is written. For a component, between its tags, \
+         `<Card><p>{{{name}}}</p></Card>`, which reads the writer's state; or pass the value \
+         as a prop, `<Card {name}={{{name}}} />`, and read `pp.props.{name}` in the \
+         component.\n  run: cargo rahti explain RAHTI_UNSCOPED_BINDING"
+    )
+}

@@ -101,7 +101,9 @@ preserve them, and documentation or scaffold changes must teach them.
    markup write `"Hello "{name}` as text and `title={"Hello " + name}` in an
    attribute (a backtick there is rustc's `unknown start of token`). Rust tooling
    reads every token: errors land on the token that caused them, and
-   `macro_rules!` variables substitute into markup. `html!` has one authored
+   a `macro_rules!` variable substitutes wherever markup is tokens, inside
+   a `{…}` binding included, but never inside a string; a repetition
+   `$(…)*` inside a binding is refused (`RAHTI_MACRO_VARIABLE`). `html!` has one authored
    root: a literal element, a single component tag, or a `<>…</>` fragment.
    The root layout is the exception: it writes a literal `<html>` root,
    optionally preceded by a doctype.
@@ -157,7 +159,13 @@ preserve them, and documentation or scaffold changes must teach them.
     and keeps that owner when a component hands them on by writing
     `@{children}` between another component's tags. Fragment-rooted
     (`<>…</>`) children and `Html` built in Rust read the scope of the
-    component that finally places them, and follow its state. Children that carry their own `<script>` are
+    component that finally places them, so a template with no `<script>`
+    built on its own reads the block that renders it. It compiles; in
+    development the block that renders it reports a name its script does
+    not declare (`RAHTI_UNSCOPED_BINDING`, in `.rahti/dev.log`, `status`
+    and `rahti::testing::render_errors()`). A template written inside a
+    server value of a block's own markup is part of that block and is
+    name-checked against its script. Children that carry their own `<script>` are
     a block of their own: one parent element (or a `<>…</>` fragment) with
     the `<script>` inside it. `html!` refuses the `<script>` beside that
     element or as the only child (`RAHTI_LOOSE_CHILD_SCRIPT`): there it would
@@ -307,7 +315,9 @@ preserve them, and documentation or scaffold changes must teach them.
     to Rahti rather than page markup.
 32. `cargo rahti build --static` renders the real application router. Fixed
     pages are automatic; dynamic pages export concrete URLs through async
-    `static_paths()`. Static output is generated and ownership-guarded.
+    `static_paths()`. A page that redirects to an exported page is written
+    as a redirect document; every other redirect and every private route is
+    skipped with its reason. Static output is generated and ownership-guarded.
 33. `rahti::cache` stores derived data, never authority. Page caching is an
     explicit `cache() -> PageCache` export on a public deterministic page and
     is limited to anonymous complete-document responses. Revalidate only
@@ -453,15 +463,18 @@ preserve them, and documentation or scaffold changes must teach them.
 50. `cargo rahti status` exits `0` exactly when its report is `ok`, which
     `rahti_build::dev_server::judge` decides and nothing else does: a failure
     is no server, stale source, a script type error, an error a loaded page
-    reported, or a failed job store. A note (`notes`, printed `note[code]`)
+    reported, a route that reported an error before the last restart and has
+    not been loaded since (`unresolved`), or a failed job store. The verdict
+    says how many page routes it covers, and `note[untested]` lists the
+    rest. A note (`notes`, printed `note[code]`)
     never changes the code; a new condition is one or the other on purpose
     and lands with a test of the exit code. See "What `status` Exits With" in
     `docs/conventions/diagnostics.md`.
 
 51. A page that is not shown gets no animation frames. The dev client
     records each load's `visibility` and a `frame` entry, `status`, `check`
-    and MCP `browser_status` note a route whose last load had none (`hidden`,
-    `no-frame`), and `rahti::browser`'s `goto` fails on such a page with the
+    and MCP `browser_status` note a route whose last load had none (`no-frame`,
+    with the cause `hidden` or `visible`), and `rahti::browser`'s `goto` fails on such a page with the
     reason. See "A Hidden Page Runs No Animation Frames" in
     `docs/conventions/diagnostics.md`.
 

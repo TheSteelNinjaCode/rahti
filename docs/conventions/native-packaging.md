@@ -225,6 +225,67 @@ exist outside development mode, a release build and a static export never
 contain it, and it never replaces a real bridge, so a package under `native
 dev` keeps its own. `version` reads `simulated`.
 
+### Touch is not simulated
+
+`?rahti-native=android` simulates the bridge and nothing about input. The
+desktop browser is still a mouse browser: a press produces `pointer…` and
+`mouse…` events and never `touchstart`, `touchmove` or `touchend`. A swipe, a
+drag or a long press written with `ontouchstart={…}` therefore does nothing
+in that tab, with no error and nothing in `.rahti/dev.log`: the code is not
+wrong, no touch arrives. Do not debug the handler; change how the gesture is
+written or how the page is opened.
+
+- **Write gestures with pointer events**: `onpointerdown`, `onpointermove`,
+  `onpointerup`, `onpointercancel`. A finger, a pen and a mouse all produce
+  them, so one handler runs in the desktop browser, the emulator and the
+  device. Give the element `touch-action` for the direction the page may
+  still scroll (`pan-y` for a horizontal swipe, `none` for a free drag): a
+  finger that the browser takes for scrolling ends the gesture with
+  `pointercancel`. `setPointerCapture` keeps the moves coming after the
+  pointer leaves the element.
+
+  ```rust
+  html! {
+      <div class="row-wrap">
+          <div
+              class="row"
+              style={"touch-action: pan-y; transform: translateX(" + dx + "px)"}
+              onpointerdown={press(event)}
+              onpointermove={drag(event)}
+              onpointerup={release()}
+              onpointercancel={release()}
+          >
+              "Swipe to archive"
+          </div>
+          <script>r##"
+              const [dx, setDx] = pp.state(0);
+              const from = pp.ref(/** @type {number | null} */ (null));
+
+              function press(event) {
+                  from.current = event.clientX;
+                  event.currentTarget.setPointerCapture(event.pointerId);
+              }
+              function drag(event) {
+                  if (from.current !== null) setDx(event.clientX - from.current);
+              }
+              function release() {
+                  from.current = null;
+                  setDx(0);
+              }
+          "##</script>
+      </div>
+  }
+  ```
+
+- **To exercise code that needs real touch events** (a library that listens
+  for them, multi-touch), turn on the browser's device emulation — the
+  device toolbar of its developer tools, or the mobile viewport preset of a
+  browser an agent drives — and reload the page, so that it loads as a touch
+  device. A press then produces touch events as well as pointer events.
+- **The emulator and a device** are where a gesture is finally proved: its
+  feel under a finger, the system's own edge gestures, and scrolling against
+  it.
+
 Where each kind of change is checked:
 
 | The change touches | Check it in | Why |
@@ -232,6 +293,8 @@ Where each kind of change is checked:
 | Layout, styling, components, a screen at phone or desktop size | The browser, at that size | Same HTML and CSS as the WebView |
 | RPCs, validation, the database, auth, jobs | The browser and the test suite | The same router answers in a package |
 | Forms, lists, state, navigation inside a tree | The browser | PulsePoint behaves the same in the WebView |
+| A swipe, drag or long press written with pointer events | The browser, then the emulator | A mouse produces pointer events; see "Touch is not simulated" |
+| A handler that listens for `touch…` events | The browser with device emulation on, or the emulator | A mouse produces no touch events, with or without `?rahti-native=android` |
 | `NativeNavigation`, anything that reads `platform` or `has(...)` | The browser with `?rahti-native=…` | The simulated bridge answers as the package's would |
 | What a native call is given | The browser with `?rahti-native=…`, then `native` entries in `cargo rahti status` | The call and its payload are recorded |
 | The dialog, notification, haptic, toast or share sheet itself | A device or the emulator | Drawn by the operating system |

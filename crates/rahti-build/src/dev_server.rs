@@ -30,7 +30,14 @@ const SHUTDOWN_PATH: &str = "/__rahti/dev/shutdown";
 const TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_RESPONSE: u64 = 1024 * 1024;
 const MAX_CHANGED_FILES: usize = 20;
+/// The most distinct errors, and the most distinct warnings, a report lists.
 const MAX_BROWSER_PROBLEMS: usize = 20;
+/// The longest headline a problem is listed with.
+const MAX_HEADLINE: usize = 400;
+/// The most stack frames a problem is listed with.
+const MAX_FRAMES: usize = 3;
+/// The most routes a note names before it counts the rest.
+const MAX_LISTED_ROUTES: usize = 12;
 /// The most recent calls a simulated native bridge recorded, kept.
 const MAX_NATIVE_CALLS: usize = 20;
 
@@ -119,7 +126,8 @@ fn request(info: &ServerInfo, method: &str, path: &str) -> Result<(u16, String),
 }
 
 /// Source files edited since `since_ms`, newest first. `public/` is absent on
-/// purpose: a running server serves those files live.
+/// purpose: a running server serves those files live. So is the test suite,
+/// `src/tests/` and `src/tests.rs`, which is compiled into no server.
 pub fn changed_since(root: &Path, since_ms: u64) -> Vec<String> {
     let mut changed = Vec::new();
     collect_changed(root, &root.join("src"), since_ms, &mut changed);
@@ -146,6 +154,9 @@ fn collect_changed(root: &Path, dir: &Path, since_ms: u64, out: &mut Vec<(u64, S
     };
     for entry in entries.flatten() {
         let path: PathBuf = entry.path();
+        if is_test_suite(root, &path) {
+            continue;
+        }
         if path.is_dir() {
             collect_changed(root, &path, since_ms, out);
         } else if let Some(modified) = modified_ms(&path)
@@ -155,6 +166,13 @@ fn collect_changed(root: &Path, dir: &Path, since_ms: u64, out: &mut Vec<(u64, S
             out.push((modified, relative.to_string_lossy().replace('\\', "/")));
         }
     }
+}
+
+/// The application's test suite: `src/tests/` or `src/tests.rs`, which only
+/// a test build compiles. A `tests` directory anywhere else is not one: under
+/// the application directory it is a route.
+fn is_test_suite(root: &Path, path: &Path) -> bool {
+    path == root.join("src").join("tests") || path == root.join("src").join("tests.rs")
 }
 
 fn modified_ms(path: &Path) -> Option<u64> {
@@ -176,21 +194,59 @@ struct RouteSeen {
     frame: bool,
 }
 
+/// One distinct problem pages reported: the same level, message and place,
+/// however many times and on however many routes it was written.
+struct Problem {
+    warning: bool,
+    level: String,
+    message: String,
+    at: Value,
+    expression: Value,
+    file: Value,
+    frames: Vec<String>,
+    count: u64,
+    routes: Vec<String>,
+    last_at_ms: u64,
+}
+
+impl Problem {
+    fn json(&self) -> Value {
+        json!({
+            "level": self.level,
+            "message": self.message,
+            "count": self.count,
+            "routes": self.routes,
+            "at": self.at,
+            "expression": self.expression,
+            "file": self.file,
+            "frames": self.frames,
+            "lastAtMs": self.last_at_ms,
+        })
+    }
+}
+
 /// What browsers reported to this boot: which routes really loaded, whether
-/// each was shown, and what went wrong on each. Only entries from `boot`
-/// count, so an old error cannot fail a new server and an old load cannot
-/// prove one.
+/// each was painted, what went wrong on each, which pages of the application
+/// nothing loaded, and which routes still owe an answer for an error an
+/// earlier boot recorded.
+///
+/// Only entries from `boot` count, so an old load cannot prove a new server.
+/// An old error is not forgotten either: the server carries the errors of a
+/// route forward across a restart as `carried` records, and such a route is
+/// `unresolved` until it loads under this boot.
 pub fn browser_report(root: &Path, boot: Option<&str>) -> Value {
     let text = fs::read_to_string(root.join(LOG_PATH)).unwrap_or_default();
 
     let mut routes: BTreeMap<String, RouteSeen> = BTreeMap::new();
-    let mut problems = Vec::new();
+    let mut problems: Vec<Problem> = Vec::new();
+    let mut carried: BTreeMap<String, Vec<Value>> = BTreeMap::new();
     let mut native = Vec::new();
     for line in text.lines() {
         let Ok(entry) = serde_json::from_str::<Value>(line) else {
             continue;
         };
-        if entry.get("kind").and_then(Value::as_str) != Some("browser")
+        let kind = entry.get("kind").and_then(Value::as_str).unwrap_or("");
+        if !matches!(kind, "browser" | "render" | "carried")
             || boot.is_some_and(|boot| entry.get("boot").and_then(Value::as_str) != Some(boot))
         {
             continue;
@@ -204,6 +260,21 @@ pub fn browser_report(root: &Path, boot: Option<&str>) -> Value {
             .get("receivedAtMs")
             .and_then(Value::as_u64)
             .unwrap_or(0);
+        let message = entry.get("message").and_then(Value::as_str).unwrap_or("");
+        if kind == "carried" {
+            let route = entry
+                .get("route")
+                .and_then(Value::as_str)
+                .unwrap_or_else(|| route_of(url));
+            carried.entry(route.to_string()).or_default().push(json!({
+                "level": level,
+                "message": headline(message),
+                "at": entry.get("at"),
+                "expression": entry.get("expression"),
+                "fromBoot": entry.get("fromBoot"),
+            }));
+            continue;
+        }
         // What a page asked a simulated native bridge for: evidence, like a
         // load, and never a problem.
         if level == "native" {
@@ -214,7 +285,8 @@ pub fn browser_report(root: &Path, boot: Option<&str>) -> Value {
             }));
             continue;
         }
-        let route = routes.entry(route_of(url).to_string()).or_default();
+        let path = route_of(url);
+        let route = routes.entry(path.to_string()).or_default();
         match level {
             "load" => {
                 route.loads += 1;
@@ -224,29 +296,72 @@ pub fn browser_report(root: &Path, boot: Option<&str>) -> Value {
                     .and_then(Value::as_str)
                     .map(str::to_string);
                 route.frame = false;
+                continue;
             }
-            "frame" => route.frame = true,
+            "frame" => {
+                route.frame = true;
+                continue;
+            }
             "warn" => route.warnings += 1,
             _ => route.errors += 1,
         }
-        if level != "load" && level != "frame" {
-            problems.push(json!({
-                "level": level,
-                "route": route_of(url),
-                "message": entry.get("message"),
-                "file": entry.get("file"),
-                "atMs": at,
-            }));
+
+        let headline = headline(message);
+        let place = entry.get("at").cloned().unwrap_or(Value::Null);
+        let known = problems.iter_mut().find(|problem| {
+            problem.level == level && problem.message == headline && problem.at == place
+        });
+        let problem = match known {
+            Some(problem) => problem,
+            None => {
+                problems.push(Problem {
+                    warning: level == "warn",
+                    level: level.to_string(),
+                    message: headline,
+                    at: place,
+                    expression: entry.get("expression").cloned().unwrap_or(Value::Null),
+                    file: entry.get("file").cloned().unwrap_or(Value::Null),
+                    frames: frames(&entry),
+                    count: 0,
+                    routes: Vec::new(),
+                    last_at_ms: 0,
+                });
+                problems.last_mut().expect("just pushed")
+            }
+        };
+        problem.count += 1;
+        problem.last_at_ms = problem.last_at_ms.max(at);
+        if !problem.routes.iter().any(|route| route == path) {
+            problem.routes.push(path.to_string());
         }
     }
 
     let errors: u64 = routes.values().map(|route| route.errors).sum();
     let warnings: u64 = routes.values().map(|route| route.warnings).sum();
-    let skipped = problems.len().saturating_sub(MAX_BROWSER_PROBLEMS);
-    let notes: Vec<Value> = routes
-        .iter()
-        .filter_map(|(path, route)| unpainted_note(path, route))
+
+    // Errors first, so a page of warnings cannot push one off the list, and
+    // within each the most recent distinct problems.
+    let (failed, warned): (Vec<Problem>, Vec<Problem>) =
+        problems.into_iter().partition(|problem| !problem.warning);
+    let mut omitted = [0_u64; 2];
+    let mut listed = Vec::new();
+    for (group, omitted) in [failed, warned].into_iter().zip(&mut omitted) {
+        let skipped = group.len().saturating_sub(MAX_BROWSER_PROBLEMS);
+        *omitted = group[..skipped].iter().map(|problem| problem.count).sum();
+        listed.extend(group[skipped..].iter().map(Problem::json));
+    }
+
+    // A route loaded under this boot answers for itself.
+    let unresolved: Vec<Value> = carried
+        .into_iter()
+        .filter(|(route, _)| routes.get(route).is_none_or(|seen| seen.loads == 0))
+        .map(|(route, problems)| json!({ "route": route, "problems": problems }))
         .collect();
+
+    let coverage = coverage(root, &routes);
+    let mut notes: Vec<Value> = Vec::new();
+    notes.extend(untested_note(&coverage));
+    notes.extend(unpainted_notes(&routes));
     json!({
         "boot": boot,
         "routes": routes
@@ -263,40 +378,213 @@ pub fn browser_report(root: &Path, boot: Option<&str>) -> Value {
             .collect::<Vec<_>>(),
         "errors": errors,
         "warnings": warnings,
-        "problems": problems.split_off(skipped),
+        "problems": listed,
+        "omitted": { "errors": omitted[0], "warnings": omitted[1] },
+        "unresolved": unresolved,
+        "coverage": coverage,
         "notes": notes,
         "native": native.split_off(native.len().saturating_sub(MAX_NATIVE_CALLS)),
-        "note": "A route that is not listed was never opened under this boot: no errors there proves nothing.",
     })
 }
 
-/// The note for a route whose last load has had no animation frame: the page
-/// was not being painted, so what was tested there was not what a person sees.
-/// A load that did not say whether it was visible is not judged.
-fn unpainted_note(path: &str, route: &RouteSeen) -> Option<Value> {
-    let visibility = route.visibility.as_deref()?;
-    if route.frame {
+/// What a message says before its stack: the lines ahead of the first frame,
+/// without a line that only repeats the end of the one before it, as the
+/// runtime's `… TypeError: x` followed by the error's own `TypeError: x` is.
+fn headline(message: &str) -> String {
+    let mut lines: Vec<&str> = Vec::new();
+    for line in message.lines().map(str::trim) {
+        if is_frame(line) {
+            break;
+        }
+        if line.is_empty() || lines.last().is_some_and(|before| before.ends_with(line)) {
+            continue;
+        }
+        lines.push(line);
+    }
+    let mut headline = lines.join(" / ");
+    if headline.len() > MAX_HEADLINE {
+        let mut end = MAX_HEADLINE;
+        while !headline.is_char_boundary(end) {
+            end -= 1;
+        }
+        headline.truncate(end);
+        headline.push('…');
+    }
+    headline
+}
+
+fn is_frame(line: &str) -> bool {
+    line.starts_with("at ")
+}
+
+/// The useful head of a record's stack: its first frames outside the
+/// PulsePoint bundle and the development client, which are minified or not
+/// the application's, each without the server's address.
+fn frames(entry: &Value) -> Vec<String> {
+    let mut frames: Vec<String> = Vec::new();
+    for field in ["message", "stack"] {
+        let text = entry.get(field).and_then(Value::as_str).unwrap_or("");
+        for line in text.lines().map(str::trim).filter(|line| is_frame(line)) {
+            if line.contains("pp-reactive-v2") || line.contains("/__rahti/dev.js") {
+                continue;
+            }
+            let frame = match line.split_once("://") {
+                Some((before, rest)) => {
+                    let scheme = before.rfind(['(', ' ']).map_or(0, |at| at + 1);
+                    let path = rest.find('/').map_or("", |at| &rest[at..]);
+                    format!("{}{path}", &before[..scheme])
+                }
+                None => line.to_string(),
+            };
+            if !frames.contains(&frame) {
+                frames.push(frame);
+            }
+            if frames.len() == MAX_FRAMES {
+                return frames;
+            }
+        }
+    }
+    frames
+}
+
+/// Which pages of the application a load under this boot reached, from the
+/// build manifest's page routes. `Null` when there is no manifest to read:
+/// then nothing is known about what was not loaded.
+fn coverage(root: &Path, routes: &BTreeMap<String, RouteSeen>) -> Value {
+    let Some(pages) = manifest_pages(root) else {
+        return Value::Null;
+    };
+    let loaded = |page: &str| {
+        routes
+            .iter()
+            .any(|(path, seen)| seen.loads > 0 && route_matches(page, path))
+    };
+    let untested: Vec<&String> = pages.iter().filter(|page| !loaded(page)).collect();
+    json!({
+        "pages": pages.len(),
+        "loaded": pages.len() - untested.len(),
+        "untested": untested,
+    })
+}
+
+/// The URL pattern of every page in the build manifest.
+fn manifest_pages(root: &Path) -> Option<Vec<String>> {
+    let text = fs::read_to_string(root.join(".rahti/manifest.json")).ok()?;
+    let manifest: Value = serde_json::from_str(&text).ok()?;
+    Some(
+        manifest
+            .get("routes")?
+            .as_array()?
+            .iter()
+            .filter(|route| route.get("kind").and_then(Value::as_str) == Some("page"))
+            .filter_map(|route| route.get("url").and_then(Value::as_str))
+            .map(str::to_string)
+            .collect(),
+    )
+}
+
+/// Whether `path` is a URL of the manifest route `pattern`, in which
+/// `{name}` is one segment and `{*name}` is the rest of the path.
+fn route_matches(pattern: &str, path: &str) -> bool {
+    let mut pattern = pattern.split('/').filter(|segment| !segment.is_empty());
+    let mut path = path.split('/').filter(|segment| !segment.is_empty());
+    loop {
+        match (pattern.next(), path.next()) {
+            (None, None) => return true,
+            (Some(wanted), Some(_)) if wanted.starts_with("{*") => return true,
+            (Some(wanted), Some(given)) if wanted.starts_with('{') || wanted == given => {}
+            _ => return false,
+        }
+    }
+}
+
+/// The note that says what an `ok` does not cover: the pages nothing loaded
+/// under this boot.
+fn untested_note(coverage: &Value) -> Option<Value> {
+    let untested = coverage["untested"].as_array()?;
+    if untested.is_empty() {
         return None;
     }
-    let (code, message) = if visibility == "hidden" {
-        (
-            "hidden",
-            "the page was hidden while loaded, and no animation frame has run since: nothing \
-             scheduled on a frame ran, so what was tested here is not what a visitor sees",
-        )
-    } else {
-        (
-            "no-frame",
-            "no animation frame has run since the page loaded: it is not being painted, so \
-             nothing scheduled on a frame ran",
-        )
-    };
     Some(json!({
-        "code": code,
-        "route": path,
-        "message": message,
-        "next": "show the page, reload it, and test again",
+        "code": "untested",
+        "routes": untested,
+        "message": format!(
+            "{} of {} page route(s) were not loaded under this boot, so nothing is known \
+             about them: {}",
+            untested.len(),
+            coverage["pages"],
+            listed_routes(untested),
+        ),
+        "next": "load each route your change can reach, then run `cargo rahti status` again",
     }))
+}
+
+/// Routes as a note lists them: the first few, and how many more there are.
+fn listed_routes(routes: &[Value]) -> String {
+    let mut listed: Vec<&str> = routes
+        .iter()
+        .filter_map(Value::as_str)
+        .take(MAX_LISTED_ROUTES)
+        .collect();
+    let more = format!("and {} more", routes.len().saturating_sub(listed.len()));
+    if routes.len() > listed.len() {
+        listed.push(&more);
+    }
+    listed.join(", ")
+}
+
+/// The notes for routes whose last load has had no animation frame: the page
+/// was not being painted, so what was tested there was not what a person
+/// sees. `no-frame` is that fact, and `cause` is what the page said about
+/// itself: `hidden`, or `visible`, which a tab behind another tab in a
+/// window that is shown also says. A load that did not say is not judged.
+fn unpainted_notes(routes: &BTreeMap<String, RouteSeen>) -> Vec<Value> {
+    let unpainted = |cause: &str| -> Vec<Value> {
+        routes
+            .iter()
+            .filter(|(_, route)| !route.frame)
+            .filter(|(_, route)| {
+                route
+                    .visibility
+                    .as_deref()
+                    .is_some_and(|visibility| (visibility == "hidden") == (cause == "hidden"))
+            })
+            .map(|(path, _)| json!(path))
+            .collect()
+    };
+    let note = |cause: &str, said: &str, next: &str| {
+        let routes = unpainted(cause);
+        (!routes.is_empty()).then(|| {
+            json!({
+                "code": "no-frame",
+                "cause": cause,
+                "message": format!(
+                    "no animation frame has run since the last load of {} route(s), so they \
+                     were not painted and nothing scheduled on a frame ran; {said}: {}",
+                    routes.len(),
+                    listed_routes(&routes),
+                ),
+                "routes": routes,
+                "next": next,
+            })
+        })
+    };
+    [
+        note(
+            "hidden",
+            "each page said it was hidden",
+            "show the page, reload it, and test again",
+        ),
+        note(
+            "visible",
+            "each page said it was visible, which a tab behind another tab says too",
+            "bring the page's own tab to the front of a window that is on screen, reload it, \
+             and test again",
+        ),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
 }
 
 /// `http://localhost:3000/todo?x=1#y` to `/todo`.
@@ -363,8 +651,13 @@ pub fn status(root: &Path) -> Value {
         }
         Some("browser") => {
             "The server is running the current source, and a page it served reported an error \
-             (see `browser.problems`). Fix the cause, run `cargo rahti restart`, and load the \
-             route again."
+             (see `browser.problems`, each with the `file.rs:line` it was written at when that \
+             is known). Fix the cause, run `cargo rahti restart`, and load the route again."
+        }
+        Some("unresolved") => {
+            "The server is running the current source, but a route that reported an error \
+             before the last restart has not been loaded since (see `browser.unresolved`). \
+             Load each such route: it passes once it loads under this boot with no error."
         }
         Some("jobs") => {
             "The server is running the current source, but its job store failed (see \
@@ -381,8 +674,10 @@ pub fn status(root: &Path) -> Value {
 ///
 /// This is the whole exit-code contract of `cargo rahti status`. A failure is
 /// no server, a server running older source, a script type error, an error a
-/// loaded page reported under this boot, or a job store that failed. A note —
-/// the size of the build output, a page that was hidden — is never one.
+/// loaded page reported under this boot, a route that reported one before
+/// the last restart and has not been loaded since, or a job store that
+/// failed. A note — the size of the build output, a page that was not
+/// painted, the pages nothing loaded — is never one.
 pub fn judge(report: &mut Value) {
     let mut failures = Vec::new();
     let mut fail = |code: &str, message: String| {
@@ -414,6 +709,23 @@ pub fn judge(report: &mut Value) {
         fail(
             "browser",
             format!("{errors} error(s) reported by pages loaded under this boot"),
+        );
+    }
+    let unresolved: Vec<&str> = report["browser"]["unresolved"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|route| route["route"].as_str())
+        .collect();
+    if !unresolved.is_empty() {
+        fail(
+            "unresolved",
+            format!(
+                "{} route(s) reported an error before the last restart and have not been \
+                 loaded since: {}",
+                unresolved.len(),
+                unresolved.join(", ")
+            ),
         );
     }
     if let Some(error) = report["jobs"]["storeError"].as_str() {

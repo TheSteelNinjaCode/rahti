@@ -22,7 +22,7 @@ fn types(
     let mut scope = Scope::new(&mut sources, &file.to_string_lossy());
     expressions
         .iter()
-        .map(|expression| slot_type(expression, *line, context, &mut scope))
+        .map(|expression| slot_type(expression, *line, Some(context), &mut scope).ok())
         .collect()
 }
 
@@ -64,7 +64,7 @@ pub async fn page(owner: String, limit: u32) -> rahti::Result<Html> {
     let ((line, _), context) = found.iter().next().unwrap();
     let mut sources = Sources::default();
     let mut scope = Scope::new(&mut sources, &file.to_string_lossy());
-    let mut ty = |expression: &str| slot_type(expression, *line, context, &mut scope);
+    let mut ty = |expression: &str| slot_type(expression, *line, Some(context), &mut scope).ok();
 
     // A function's declared return type, through `.await` and `?`.
     assert_eq!(ty("Json(&rows)").as_deref(), Some("Project[]"));
@@ -134,6 +134,134 @@ pub async fn page(session: Session) -> rahti::Result<Html> {
         ],
     );
     assert!(found.iter().all(Option::is_none), "{found:?}");
+}
+
+/// Each open value says which of the plainly bound forms it is not, with the
+/// line of the binding to change.
+#[test]
+fn an_open_value_says_why_it_is_open() {
+    let tree = crate::tree::Tree::new("server-values-reasons");
+    tree.file("lib.rs", LIB);
+    tree.file("store.rs", "pub fn pick<T>() -> T { todo!() }\n");
+    let page = r###"use crate::store;
+const LIMIT: u32 = 20;
+pub async fn page(session: Session, Path(slug): Path<String>, extra: Option<u8>) -> Html {
+    let method = session.projects();
+    let field = session.user;
+    let made = vec![1, 2];
+    let generic = store::pick::<Project>();
+    let (left, right) = store::pair();
+    let hidden: serde_json::Value = load();
+    let twice: u32 = 1;
+    let twice = twice + 1;
+    if let Some(inner) = extra {
+        drop(inner);
+    }
+    let view = html! { <section><script>r##"const a = @{method};"##</script></section> };
+    let later: u32 = 1;
+    view
+}
+"###;
+    tree.file("app/page.rs", page);
+    let file = tree.path().join("app/page.rs");
+    let found = contexts(page);
+    let ((line, _), context) = found.iter().next().unwrap();
+    let mut sources = Sources::default();
+    let mut scope = Scope::new(&mut sources, &file.to_string_lossy());
+    let mut why = |expression: &str| {
+        slot_type(expression, *line, Some(context), &mut scope).expect_err(expression)
+    };
+
+    let open = why("Json(&method)");
+    assert_eq!(open.name.as_deref(), Some("method"));
+    assert_eq!(open.bound_line, Some(4));
+    assert_eq!(
+        open.reason,
+        "`method` is bound on line 4 from a method call, which states no type: write \
+         `let method: Type = …;`"
+    );
+    assert_eq!(
+        why("field").reason,
+        "`field` is bound on line 5 from a field, which states no type: write \
+         `let field: Type = …;`"
+    );
+    assert!(why("made").reason.contains("on line 6 from a macro"));
+    let open = why("generic");
+    assert_eq!(open.bound_line, Some(7));
+    assert!(
+        open.reason
+            .starts_with("`generic` is bound on line 7 from a call to `store::pick`, whose"),
+        "{}",
+        open.reason
+    );
+    assert!(
+        why("left")
+            .reason
+            .contains("on line 8 from a pattern with no declared type")
+    );
+    let open = why("Json(&hidden)");
+    assert_eq!(open.bound_line, Some(9));
+    assert!(
+        open.reason.starts_with(
+            "`hidden` is bound on line 9 with a type that has no shape the build can read"
+        ),
+        "{}",
+        open.reason
+    );
+    let open = why("twice");
+    assert_eq!(open.bound_line, None);
+    assert!(
+        open.reason
+            .starts_with("`twice` is bound 2 times in this function (lines 10, 11)"),
+        "{}",
+        open.reason
+    );
+    let open = why("slug");
+    assert_eq!(open.bound_line, Some(3));
+    assert!(
+        open.reason
+            .contains("by a parameter pattern, which types the pattern and not the name: write `let slug: Type = slug;`"),
+        "{}",
+        open.reason
+    );
+    assert!(
+        why("inner")
+            .reason
+            .contains("on line 12 inside a block, closure or pattern")
+    );
+    let open = why("later");
+    assert_eq!(open.bound_line, Some(16));
+    assert!(open.reason.contains("on line 16, below the template"));
+    let open = why("Json(&LIMIT)");
+    assert_eq!(
+        (open.name.as_deref(), open.bound_line),
+        (Some("LIMIT"), None)
+    );
+    assert!(
+        open.reason
+            .starts_with("`LIMIT` is not bound in this function")
+    );
+    let open = why("method.len()");
+    assert_eq!(open.name, None);
+    assert!(open.reason.starts_with("it is an expression, not `name`"));
+
+    // A script with no function of its own around it has no value typed.
+    let open = slot_type("rows", 1, None, &mut scope).unwrap_err();
+    assert!(
+        open.reason
+            .contains("not written directly in a function's own `html!`")
+    );
+}
+
+/// A parameter written as a pattern is typed once a `let` names it.
+#[test]
+fn a_destructured_parameter_is_typed_by_a_let_of_its_own() {
+    let page = "pub fn page(Path(slug): Path<String>) -> Html {\n    let slug: String = slug;\n    \
+                html! { <section><script>r##\"const a = @{slug};\"##</script></section> }\n}\n";
+    assert_eq!(
+        types("server-values-pattern", "", "", page, &["slug"]),
+        [Some("string".to_string())]
+    );
 }
 
 #[test]

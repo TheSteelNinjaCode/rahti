@@ -343,6 +343,11 @@ compile. Add it beside `a2a`:
 rahti = { version = "…", features = ["a2a", "a2a-client"] }
 ```
 
+Its TLS is rustls with the `aws-lc-rs` provider, which compiles C: the
+machine that builds the application needs a C compiler (MSVC build tools on
+Windows, `cc` elsewhere). An application without `a2a-client` compiles none
+of it.
+
 ```rust
 use rahti::a2a::{Client, Outgoing};
 

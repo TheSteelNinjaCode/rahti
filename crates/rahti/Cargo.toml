@@ -30,7 +30,7 @@ a2a = ["dep:subtle"]
 # The outbound half: `rahti::a2a::Client`, for an application that calls
 # other agents. Separate because it brings an HTTP client and TLS with it,
 # which an application that only answers agents should not compile.
-a2a-client = ["a2a", "dep:reqwest", "dep:rustls"]
+a2a-client = ["a2a", "dep:reqwest"]
 
 # The `public/` filesystem watcher behind live reload — the half of dev mode
 # that pushes a CSS swap without a rebuild. On by default, because every web
@@ -103,10 +103,10 @@ percent-encoding = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 subtle = { version = "2.6", optional = true }
-# The A2A client's transport. rustls with the `ring` provider, the TLS stack
-# a database project already builds, so no C toolchain is needed.
-reqwest = { version = "0.13", optional = true, default-features = false, features = ["json", "rustls-no-provider"] }
-rustls = { version = "0.23", optional = true, default-features = false, features = ["ring", "std"] }
+# The A2A client's transport: rustls with `aws-lc-rs`, the provider rustls
+# supports and reqwest installs. It compiles C, so this feature needs a C
+# compiler where the application is built.
+reqwest = { version = "0.13", optional = true, default-features = false, features = ["json", "rustls"] }
 rahti-macros.workspace = true
 rahti-mcp = { workspace = true, optional = true, default-features = false, features = ["http"] }
 # `fs` and `io-util` are the upload spool: a part past the threshold is

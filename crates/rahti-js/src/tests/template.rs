@@ -1544,6 +1544,81 @@ fn the_component_directive_names_the_block() {
     assert_eq!(show(&parsed.ops), "<article>x</article>");
 }
 
+/// `html!` writes `@inline` in front of a template it finds in a server
+/// value of the block's own markup, and reads that template's code with the
+/// block's; nobody types the directive.
+#[test]
+fn a_template_in_a_server_value_of_the_blocks_markup_is_marked_inline() {
+    let written = |parsed: &Parsed| show(&parsed.ops).replace(' ', "");
+    let parsed = parse_ok(
+        r#"<ul>@{if admin { html! { <li onclick={pick()}>{tick}</li> } } else { Html::empty() }}</ul>"#,
+    );
+    assert!(
+        written(&parsed).contains("html!{@inline<li"),
+        "{}",
+        written(&parsed)
+    );
+    let read: Vec<&str> = parsed
+        .nested_code
+        .iter()
+        .map(|code| code.source.as_str())
+        .collect();
+    assert_eq!(read, ["pick()", "tick"]);
+    // The block's own code is its own: nothing the page runs is added.
+    assert!(parsed.client_code.is_empty());
+    assert!(!parsed.has_client_code);
+
+    // The loops the value is written in come before the template's own.
+    let parsed = parse_ok(
+        r#"<ul><template pp-for="row in rows"><li key={row.id}>@{html! { <template pp-for="cell in row.cells"><b key={cell.id}>{cell.v}</b></template> }}</li></template></ul>"#,
+    );
+    let cell = parsed
+        .nested_code
+        .iter()
+        .find(|code| code.source == "cell.v")
+        .expect("the nested binding is read");
+    assert_eq!(cell.loops, ["row in rows", "cell in row.cells"]);
+
+    // A template with a script is a block of its own: marked, not read.
+    let parsed = parse_ok(
+        r####"<div>@{html! { <p>{own}<script>r##"const own = 1;"##</script></p> }}</div>"####,
+    );
+    assert!(
+        written(&parsed).contains("html!{@inline<p"),
+        "{}",
+        written(&parsed)
+    );
+    assert!(parsed.nested_code.is_empty());
+
+    // Handed to a component, between its tags or as a prop, the template is
+    // not this block's, and is left as written.
+    for src in [
+        r#"<div><Frame>@{html! { <p>{tick}</p> }}</Frame></div>"#,
+        r#"<div><Frame body=@{html! { <p>{tick}</p> }} /></div>"#,
+        r#"<div title=@{html! { <p>{tick}</p> }}></div>"#,
+    ] {
+        let parsed = parse_ok(src);
+        assert!(parsed.nested_code.is_empty(), "{src}");
+    }
+    let parsed = parse_ok(r#"<div><Frame>@{html! { <p>{tick}</p> }}</Frame></div>"#);
+    let Some(Op::Component(call)) = parsed.ops.iter().find(|op| matches!(op, Op::Component(_)))
+    else {
+        panic!("the block calls a component");
+    };
+    let children = show(&call.children.as_ref().expect("the tag has children").ops);
+    assert!(!children.contains("inline"), "{children}");
+}
+
+#[test]
+fn the_inline_directive_is_read_before_the_markup() {
+    let parsed = parse(TokenStream::from_str("@inline <p>{tick}</p>").unwrap())
+        .ok()
+        .expect("the template parses");
+    assert!(parsed.inline);
+    assert_eq!(show(&parsed.ops), "<p>{tick}</p>");
+    assert!(!parse_ok("<p>{tick}</p>").inline);
+}
+
 #[test]
 fn the_root_element_offers_a_slot_for_its_name() {
     let parsed = parse_ok(r#"<article class="card">"x"</article>"#);
@@ -2106,4 +2181,82 @@ fn a_handler_prop_closes_over_its_writers_scope() {
     // A handler written as a function, `onclick={save}`, is called too.
     assert!(js.contains("__pp_result.call(this, __pp_event)"), "{js}");
     assert!(crate::handler_prop("not javascript (").is_err());
+}
+
+/// The pieces of a binding's tokens, as `token_pieces` lists them.
+fn pieces(tokens: &str) -> Vec<String> {
+    let group = proc_macro2::Group::new(Delimiter::Brace, TokenStream::from_str(tokens).unwrap());
+    let mut out = Vec::new();
+    token_pieces(TokenTree::Group(group), &mut out);
+    out
+}
+
+/// A binding written in a `macro_rules!` template keeps the template's source
+/// text, `$i` included, while its tokens hold what the macro substituted. The
+/// binding is the text with each variable replaced, spaced as it was written:
+/// the tokens no longer say that `?.` is one operator.
+#[test]
+fn a_macro_variable_in_a_binding_is_what_the_macro_substituted() {
+    let cases = [
+        ("{points[$i]?.x}", "points[0]?.x", "{points[0]?.x}"),
+        ("{ row.$field }", "row.name", "{ row.name }"),
+        (
+            "{$label + \" \" + points[$i]?.name}",
+            "\"Save\" + \" \" + points[11]?.name",
+            "{\"Save\" + \" \" + points[11]?.name}",
+        ),
+        // Two variables side by side, and the same one twice.
+        ("{$a + $b}", "1 + 2", "{1 + 2}"),
+        (
+            "{rows[$i] === rows[$i]}",
+            "rows[2] === rows[2]",
+            "{rows[2] === rows[2]}",
+        ),
+        // A variable holding more than one token: an expression, a path.
+        ("{total > $limit}", "total > 2 * 5", "{total > 2 * 5}"),
+        (
+            "{select($row)}",
+            "select(rows[0]?.id)",
+            "{select(rows [ 0 ] ?. id)}",
+        ),
+        // A JavaScript `$` name beside a variable stays a name.
+        ("{$el.at($i)}", "$el.at(4)", "{$el.at(4)}"),
+    ];
+    for (written, tokens, expected) in cases {
+        assert_eq!(
+            expanded(written, &pieces(tokens)).as_deref(),
+            Some(expected),
+            "{written}"
+        );
+    }
+}
+
+/// What cannot be laid beside its tokens is refused, never guessed: a
+/// repetition, and a variable that only a comment mentions.
+#[test]
+fn a_binding_a_macro_cannot_be_placed_in_is_refused() {
+    assert_eq!(expanded("{sum($($n),*)}", &pieces("sum(1, 2)")), None);
+    assert_eq!(expanded("{count /* $i */}", &pieces("count")), None);
+    assert_eq!(expanded("{points[$i]}", &pieces("rows[0]")), None);
+}
+
+/// `macro_rules!` hands a `$label:literal` over inside a group without
+/// delimiters. Where markup is read, that group is the token it holds.
+#[test]
+fn a_substituted_literal_is_the_token_it_holds() {
+    let wrapped = |source: &str| {
+        TokenTree::Group(proc_macro2::Group::new(
+            Delimiter::None,
+            TokenStream::from_str(source).unwrap(),
+        ))
+    };
+    let mut tokens: Vec<TokenTree> = template("<p title=></p>").unwrap().into_iter().collect();
+    tokens.insert(4, wrapped("\"Totals\""));
+    tokens.insert(6, wrapped("\"Sum\""));
+    let parsed = parse(tokens.into_iter().collect()).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert_eq!(show(&parsed.ops), "<p title=\"Totals\">Sum</p>");
+
+    // An expression keeps its group: it is one value, for `@{…}` to read.
+    let sum = wrapped("1 + 1");
+    assert!(matches!(substituted_token(sum), TokenTree::Group(_)));
 }

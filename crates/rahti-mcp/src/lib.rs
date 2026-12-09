@@ -114,14 +114,14 @@ impl RahtiMcp {
     }
 
     #[tool(
-        description = "Is the dev server running the current source? Answers `ok` (what `cargo rahti status` exits with) and `failures`, running, url, stale, changedFiles, the browser report, job health and recent job failures, the size of cargo's build output as last measured, `notes` that fail nothing (a page that was hidden while tested, a large build output), and what to do next. Run `cargo rahti restart` when stale"
+        description = "Is the dev server running the current source? Answers `ok` (what `cargo rahti status` exits with) and `failures`, running, url, stale, changedFiles, the browser report, job health and recent job failures, the size of cargo's build output as last measured, `notes` that fail nothing (pages nothing loaded under this boot, a page that was not painted while tested, a large build output), and what to do next. Run `cargo rahti restart` when stale"
     )]
     fn server_status(&self) -> Result<Json<Value>, ErrorData> {
         Ok(Json(self.project.server_status()))
     }
 
     #[tool(
-        description = "What browsers reported to the current server boot: routes that really loaded, with error and warning counts, each route's `visibility` and whether an animation frame has run (`animationFrame`), `notes` for a route tested on a page that was hidden or not being painted, and the calls a page made through a simulated native bridge (`?rahti-native=android`). A route not listed was never opened, which proves nothing"
+        description = "What browsers reported to the current server boot: routes that really loaded, with error and warning counts, each route's `visibility` and whether an animation frame has run (`animationFrame`); `problems`, one per distinct error (errors first) with its `count`, `routes`, the `file.rs:line` its code was written at (`at`) and the failing `expression`; `unresolved`, routes that reported an error before the last restart and have not been loaded since; `coverage`, the manifest's pages with those nothing loaded under this boot (`untested`), which proves nothing about them; `notes` (`untested`, and `no-frame` for a route that was not painted while tested); and the calls a page made through a simulated native bridge (`?rahti-native=android`)"
     )]
     fn browser_status(&self) -> Result<Json<Value>, ErrorData> {
         Ok(Json(self.project.browser_status()))

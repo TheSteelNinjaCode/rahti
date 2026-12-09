@@ -57,7 +57,7 @@ fn component_code(id: &str, src: &str) -> String {
     let tokens = template(src, "src/components/widget.rs", Some(id)).unwrap();
     let parsed = parse::parse(tokens).unwrap_or_else(|e| panic!("{}", e.msg));
     let (ops, late) = stamp(parsed, "src/components/widget.rs");
-    emit(ops, late.as_ref()).to_string()
+    emit(ops, late.as_ref(), Finish::Carry(Vec::new(), String::new())).to_string()
 }
 
 fn markup(src: &str, file: &str) -> String {
@@ -288,7 +288,7 @@ fn markup_outside_the_app_directory_is_left_alone() {
 #[test]
 fn static_markup_folds_into_one_write() {
     let ops = ops_of(r#"<main><p>"hello"</p></main>"#, "src/lib/widgets.rs");
-    let out = emit(ops, None).to_string();
+    let out = emit(ops, None, Finish::Carry(Vec::new(), String::new())).to_string();
     assert_eq!(out.matches("push_str").count(), 1, "{out}");
     assert!(out.contains("with_capacity (25usize)"), "{out}");
     assert!(out.contains("Html :: from_raw"), "{out}");
@@ -298,9 +298,12 @@ fn static_markup_folds_into_one_write() {
 #[test]
 fn interpolation_splits_the_static_runs() {
     let ops = ops_of(r#"<h1>@{title}</h1>"#, "src/lib/widgets.rs");
-    let out = emit(ops, None).to_string();
+    let out = emit(ops, None, Finish::Carry(Vec::new(), String::new())).to_string();
     assert_eq!(out.matches("push_str").count(), 2, "{out}");
-    assert!(out.contains("render_into (& (title)"), "{out}");
+    assert!(
+        out.contains("render_into (:: rahti :: unscoped :: see (& (title) , & mut __rahti_seen)"),
+        "{out}"
+    );
 }
 
 /// The name goes into the call with the value, because the value is what
@@ -308,7 +311,7 @@ fn interpolation_splits_the_static_runs() {
 #[test]
 fn an_attribute_expression_writes_the_whole_attribute() {
     let ops = ops_of(r#"<a href=@{url}>"x"</a>"#, "src/lib/widgets.rs");
-    let out = emit(ops, None).to_string();
+    let out = emit(ops, None, Finish::Carry(Vec::new(), String::new())).to_string();
     assert!(
         out.contains("attribute (\" href\" , & (url) , false ,"),
         "{out}"
@@ -324,7 +327,7 @@ fn an_attribute_expression_writes_the_whole_attribute() {
 #[test]
 fn a_boolean_attribute_expression_is_marked_as_one() {
     let ops = ops_of(r#"<input disabled=@{off} />"#, "src/lib/widgets.rs");
-    let out = emit(ops, None).to_string();
+    let out = emit(ops, None, Finish::Carry(Vec::new(), String::new())).to_string();
     assert!(
         out.contains("attribute (\" disabled\" , & (off) , true ,"),
         "{out}"
@@ -339,7 +342,7 @@ fn a_spread_builds_the_open_tag() {
         r#"<div class="a" @{..extra}>"x"</div>"#,
         "src/lib/widgets.rs",
     );
-    let out = emit(ops, None).to_string();
+    let out = emit(ops, None, Finish::Carry(Vec::new(), String::new())).to_string();
     assert!(out.contains("AttrList :: new ()"), "{out}");
     assert!(out.contains("set_source (\"class\" , \"a\")"), "{out}");
     assert!(
@@ -354,7 +357,7 @@ fn a_spread_builds_the_open_tag() {
 #[test]
 fn a_tag_without_a_spread_still_folds_into_static_markup() {
     let ops = ops_of(r#"<div class="a" id="b">"x"</div>"#, "src/lib/widgets.rs");
-    let out = emit(ops, None).to_string();
+    let out = emit(ops, None, Finish::Carry(Vec::new(), String::new())).to_string();
     assert!(!out.contains("AttrList"), "{out}");
     assert_eq!(out.matches("push_str").count(), 1, "{out}");
 }
@@ -364,8 +367,144 @@ fn a_tag_without_a_spread_still_folds_into_static_markup() {
 #[test]
 fn children_render_the_children_binding() {
     let ops = ops_of(r#"<main>@{children}</main>"#, "src/lib/widgets.rs");
-    let out = emit(ops, None).to_string();
-    assert!(out.contains("render_into (& children"), "{out}");
+    let out = emit(ops, None, Finish::Carry(Vec::new(), String::new())).to_string();
+    assert!(
+        out.contains("render_into (:: rahti :: unscoped :: see (& children , & mut __rahti_seen)"),
+        "{out}"
+    );
+}
+
+// ------------------------------------------------------ unscoped bindings
+
+/// The code `html!` writes for the template `src` of `file`, with what
+/// becomes of the bindings its values carry.
+fn traced(src: &str, file: &str) -> String {
+    let (component, src) = match src.strip_prefix("@component ") {
+        Some(rest) => {
+            let end = rest.find(' ').unwrap_or(rest.len());
+            (Some(&rest[..end]), &rest[end..])
+        }
+        None => (None, src),
+    };
+    let tokens = template(src, file, component).unwrap_or_else(|msg| panic!("{msg}"));
+    let parsed = parse::parse(tokens).unwrap_or_else(|e| panic!("{}", e.msg));
+    let read = [parsed.client_code.as_slice(), parsed.nested_code.as_slice()].concat();
+    let finish = Finish::of(&parsed, &read, component, file);
+    let (ops, late) = stamp(parsed, file);
+    emit(ops, late.as_ref(), finish).to_string()
+}
+
+const SETTLE: &str =
+    ":: rahti :: unscoped :: settle (__rahti_seen , & :: rahti :: unscoped :: Placer {";
+const CARRY: &str = ":: rahti :: unscoped :: carry (__rahti_html , __rahti_seen)";
+const BIND: &str = ":: rahti :: unscoped :: bind (__rahti_html , & [";
+
+/// A script-less template built on its own hands the block that places it
+/// the names its bindings read, and what its values carry.
+#[test]
+fn a_script_less_template_carries_its_names_and_its_values() {
+    let out = traced(r#"<p>{tick}</p>"#, "src/lib/widgets.rs");
+    assert!(
+        out.contains(
+            ":: rahti :: unscoped :: Binding { name : \"tick\" , file : \"src/lib/widgets.rs\" , line :"
+        ),
+        "{out}"
+    );
+    assert!(out.contains(BIND), "{out}");
+    // No value is written, so there is nothing to pass on.
+    assert!(!out.contains("Seen"), "{out}");
+
+    let out = traced(r#"<p>@{body}{tick}</p>"#, "src/lib/widgets.rs");
+    assert!(out.contains(CARRY) && out.contains(BIND), "{out}");
+
+    // A template with nothing to pass on and no name of its own is its
+    // block and nothing else.
+    let out = traced(r#"<p>"Hello"</p>"#, "src/lib/widgets.rs");
+    assert!(!out.contains("unscoped"), "{out}");
+}
+
+/// A `#[component]`'s markup and a template written inline carry what
+/// their values carry, and no name of their own.
+#[test]
+fn a_placed_template_carries_its_values_only() {
+    for src in [
+        r#"@component card <section>@{children}</section>"#,
+        r#"@inline <p>@{body}{tick}</p>"#,
+    ] {
+        let out = traced(src, "src/lib/widgets.rs");
+        assert!(out.contains(CARRY), "{out}");
+        assert!(!out.contains("Binding"), "{out}");
+        assert!(!out.contains("settle"), "{out}");
+    }
+}
+
+/// A block with a script answers for the values it writes, with the names
+/// a binding rendered there can read; nothing goes on with its markup.
+#[test]
+fn a_block_with_a_script_settles_the_values_it_places() {
+    let out = traced(
+        r####"@component frame <div>@{children}<script>r##"const [inner] = pp.state(1);"##</script></div>"####,
+        "src/components/frame.rs",
+    );
+    assert!(out.contains(SETTLE), "{out}");
+    assert!(
+        out.contains("block : :: core :: option :: Option :: Some (\"frame\") , file : \"src/components/frame.rs\""),
+        "{out}"
+    );
+    assert!(out.contains("names : & [\"inner\"]"), "{out}");
+    assert!(!out.contains("carry") && !out.contains("bind"), "{out}");
+
+    // With no value to answer for, nothing is asked.
+    let out = traced(
+        r####"<div><b>{inner}</b><script>r##"const [inner] = pp.state(1);"##</script></div>"####,
+        "src/lib/widgets.rs",
+    );
+    assert!(!out.contains("unscoped"), "{out}");
+}
+
+/// What children place follows where they are rendered: owner-scoped
+/// children in the block that wrote them, any others in the component.
+#[test]
+fn children_note_their_values_for_the_block_that_renders_them() {
+    let script = r####"<script>r##"const [tick] = pp.state(0);"##</script>"####;
+    // Handed to the component: carried there with the children.
+    let out = traced(
+        &format!("<main><Frame><Card>@{{shaped}}</Card></Frame>{script}</main>"),
+        "src/app/page.rs",
+    );
+    assert!(
+        out.contains("see (& (shaped) , & mut __rahti_seen_2)"),
+        "{out}"
+    );
+    assert!(
+        out.contains(":: rahti :: unscoped :: carry (__rahti_children , __rahti_seen_2)"),
+        "{out}"
+    );
+    assert!(
+        out.contains(":: rahti :: unscoped :: carry (__rahti_children , __rahti_seen_1)"),
+        "{out}"
+    );
+    // Shipped to this block, which answers for it.
+    let out = traced(
+        &format!("<main><Frame><em>{{tick}}</em>@{{shaped}}</Frame>{script}</main>"),
+        "src/app/page.rs",
+    );
+    assert!(
+        out.contains("see (& (shaped) , & mut __rahti_seen)"),
+        "{out}"
+    );
+    assert!(!out.contains("__rahti_children"), "{out}");
+    assert!(out.contains(SETTLE), "{out}");
+    // Shipped to a block this template does not write: nobody is asked.
+    let out = traced(
+        "<section><Frame><em>{tick}</em>@{shaped}</Frame></section>",
+        "src/app/page.rs",
+    );
+    assert!(
+        out.contains("see (& (shaped) , & mut __rahti_seen_1)"),
+        "{out}"
+    );
+    assert!(!out.contains("__rahti_children"), "{out}");
 }
 
 // -------------------------------------------------------------- components
@@ -381,7 +520,7 @@ fn a_component_tag_calls_through_its_companion() {
         r#"<main><Card title="Profile" count=@{n} /></main>"#,
         "src/lib/widgets.rs",
     );
-    let out = emit(ops, None).to_string();
+    let out = emit(ops, None, Finish::Carry(Vec::new(), String::new())).to_string();
     assert!(out.contains("Card {"), "{out}");
     assert!(out.contains("Card :: __rahti_call (Card , Card {"), "{out}");
     assert!(out.contains("title : \"Profile\""), "{out}");
@@ -402,14 +541,14 @@ fn a_component_tag_allows_a_needless_update() {
         r#"<main><Card title="Profile" /></main>"#,
         "src/lib/widgets.rs",
     );
-    let out = emit(ops, None).to_string();
+    let out = emit(ops, None, Finish::Carry(Vec::new(), String::new())).to_string();
     assert!(
         out.contains(".. :: core :: default :: Default :: default ()"),
         "{out}"
     );
     assert!(
         out.contains(
-            "# [allow (clippy :: needless_update)] :: rahti :: Render :: render_into (& Card :: __rahti_call (Card , Card {"
+            "# [allow (clippy :: needless_update)] :: rahti :: Render :: render_into (:: rahti :: unscoped :: see (& Card :: __rahti_call (Card , Card {"
         ),
         "{out}"
     );
@@ -423,7 +562,7 @@ fn component_children_become_the_children_field() {
         r#"<main><Card title="x"><p>"hi"</p></Card></main>"#,
         "src/lib/widgets.rs",
     );
-    let out = emit(ops, None).to_string();
+    let out = emit(ops, None, Finish::Carry(Vec::new(), String::new())).to_string();
     assert!(out.contains("children : {"), "{out}");
     assert!(out.contains("<p>hi</p>"), "{out}");
 }
@@ -536,7 +675,7 @@ fn nested_component_children_are_stamped_too() {
 #[test]
 fn a_composition_root_dissolves_the_page_stamp() {
     let ops = ops_of(r#"<Card title="x" />"#, "src/app/users/page.rs");
-    let out = emit(ops, None).to_string();
+    let out = emit(ops, None, Finish::Carry(Vec::new(), String::new())).to_string();
     assert!(!out.contains("pp-component"), "{out}");
     assert!(out.contains("Card :: __rahti_call (Card , Card {"), "{out}");
 }
@@ -1177,4 +1316,23 @@ fn a_spread_below_a_scripted_root_is_marked() {
     );
     assert!(own.contains(" @own-scope"), "{own}");
     assert!(!own.contains("@carry"), "{own}");
+}
+
+/// Where a binding was written is recorded for development diagnostics, and
+/// only in a build with debug assertions: a release binary carries none.
+#[test]
+fn an_origin_names_the_file_and_line_and_is_left_out_of_a_release_build() {
+    let tokens = template(
+        r###"<section><p>{team.name}</p></section>"###,
+        "src/app/page.rs",
+        None,
+    )
+    .unwrap_or_else(|msg| panic!("{msg}"));
+    let parsed = parse::parse(tokens).unwrap_or_else(|e| panic!("{}", e.msg));
+    let out = origin(&parsed.client_code[0], "src/app/teams/page.rs", 42).to_string();
+    assert!(out.contains("# [cfg (debug_assertions)]"), "{out}");
+    assert!(out.contains("ClientOrigin"), "{out}");
+    assert!(out.contains("key : \"team.name\""), "{out}");
+    assert!(out.contains("file : \"src/app/teams/page.rs\""), "{out}");
+    assert!(out.contains("line : 42u32"), "{out}");
 }

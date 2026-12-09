@@ -585,6 +585,10 @@ enum Pending {
 struct Context {
     session: Mutex<Option<Session>>,
     pending: Mutex<Option<Pending>>,
+    /// The path asked for, which a development diagnostic found while the
+    /// page renders is filed under.
+    #[cfg(debug_assertions)]
+    path: String,
 }
 
 tokio::task_local! {
@@ -647,8 +651,16 @@ pub(crate) async fn scope_session<F: std::future::Future>(
     let context = Arc::new(Context {
         session: Mutex::new(session),
         pending: Mutex::new(None),
+        #[cfg(debug_assertions)]
+        path: String::new(),
     });
     CONTEXT.scope(context, fut).await
+}
+
+/// The path of the request being served, for a development diagnostic.
+#[cfg(debug_assertions)]
+pub(crate) fn request_path() -> Option<String> {
+    with_context(|ctx| ctx.path.clone())
 }
 
 /// The current session, or `None` for an anonymous request.
@@ -901,10 +913,14 @@ fn admit(
         Some(refreshed) => Context {
             session: Mutex::new(Some(refreshed.clone())),
             pending: Mutex::new(Some(Pending::Set(refreshed))),
+            #[cfg(debug_assertions)]
+            path: path.to_string(),
         },
         None => Context {
             session: Mutex::new(session),
             pending: Mutex::new(None),
+            #[cfg(debug_assertions)]
+            path: path.to_string(),
         },
     });
     Ok(Admitted {

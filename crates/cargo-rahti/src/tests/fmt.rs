@@ -303,3 +303,47 @@ fn rust_and_markup_are_formatted_by_one_command() {
     fs::remove_file(&page).unwrap();
     fs::remove_dir(&root).unwrap();
 }
+
+/// A template the markup formatter spreads over several lines is Rust that
+/// rustfmt then lays out differently, which moves the template again. One
+/// run ends where neither formatter has anything left to change.
+#[test]
+fn one_run_reaches_the_layout_a_second_run_keeps() {
+    let root = std::env::temp_dir().join(format!("rahti-fmt-settle-{}", std::process::id()));
+    fs::create_dir_all(&root).unwrap();
+    let page = root.join("page.rs");
+    let source = "\
+fn list(items: &[String]) -> Html {
+    let rows = Html::concat(items.iter().map(|item| html! { <li>@{item}</li> }));
+    let state = if items.is_empty() { html! { <p>\"None\"</p> } } else { html! { <p>\"Some\"</p> } };
+    html! { <ul>@{rows}@{state}</ul> }
+}
+";
+    fs::write(&page, source).unwrap();
+    // Each formatter alone leaves work for the other, in either order.
+    let markup_only = format_source(source).unwrap();
+    assert_ne!(markup_only, source);
+    assert!(run(&["--check", root.to_str().unwrap()]).is_err());
+
+    run(&[root.to_str().unwrap()]).unwrap();
+    let once = fs::read_to_string(&page).unwrap();
+    // rustfmt wrapped the closure's body in a block once the template in it
+    // took several lines, and the markup followed it in.
+    assert!(
+        once.contains(
+            ".map(|item| {\n        html! {\n            <li>@{item}</li>\n        }\n    })"
+        ),
+        "{once}"
+    );
+    assert_eq!(format_source(&once).unwrap(), once, "markup is settled");
+    run(&["--check", root.to_str().unwrap()]).unwrap();
+
+    run(&[root.to_str().unwrap()]).unwrap();
+    assert_eq!(
+        fs::read_to_string(&page).unwrap(),
+        once,
+        "a second run changed the file"
+    );
+    fs::remove_file(&page).unwrap();
+    fs::remove_dir(&root).unwrap();
+}

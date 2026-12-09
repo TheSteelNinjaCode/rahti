@@ -22,7 +22,8 @@ mod wiring;
 
 use std::process::ExitCode;
 
-/// Written into `createdWith`, so a project records the version that made it.
+/// Written into `createdWith` by `new` and into `upgradedWith` by `upgrade`, so
+/// a project records the version that made it and the one it was brought to.
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn main() -> ExitCode {

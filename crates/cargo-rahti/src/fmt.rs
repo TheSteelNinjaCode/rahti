@@ -22,30 +22,68 @@ pub fn run(args: &[&str]) -> Result<(), String> {
         }
     }
     // Every template is read before anything is written: a malformed file
-    // must not leave a partially formatted project. Then Rust: rustfmt leaves
-    // the inside of `html!` alone, and the markup formatter reads the text
-    // rustfmt wrote.
+    // must not leave a partially formatted project.
     changes(paths.clone())?;
-    let rust = rustfmt(&paths, check)?;
-    for file in &rust {
-        println!("Would format {file}");
-    }
-    let changes = changes(paths)?;
-    for (path, source) in &changes {
-        if check {
-            if !rust.contains(&shown(path)) {
-                println!("Would format {}", shown(path));
+    if check {
+        // Formatted means that neither formatter would write: rustfmt has
+        // nothing to change, and the markup of the text as it stands is
+        // already laid out.
+        let mut differs = rustfmt(&paths, true)?;
+        for (path, _) in changes(paths)? {
+            if !differs.contains(&shown(&path)) {
+                differs.push(shown(&path));
             }
+        }
+        for file in &differs {
+            println!("Would format {file}");
+        }
+        return if differs.is_empty() {
+            Ok(())
         } else {
+            Err("formatting differs; run `cargo rahti fmt`".into())
+        };
+    }
+    for file in settle(&paths)? {
+        println!("Formatted {file}");
+    }
+    Ok(())
+}
+
+/// How many times Rust and markup are formatted in turn before the two are
+/// taken to disagree. A template that reaches its layout does so in two.
+const ROUNDS: usize = 6;
+
+/// Format Rust, then markup, until neither changes what the other wrote,
+/// returning the files whose markup was written.
+///
+/// One pass of each is not the end. rustfmt leaves the inside of `html!`
+/// alone, and the markup formatter reads the text rustfmt wrote; but a
+/// template the markup formatter spreads over several lines is Rust that
+/// rustfmt lays out differently (a closure whose body it now wraps in a
+/// block, an `if` it now breaks), and that moves the template to an
+/// indentation its markup has to follow.
+fn settle(paths: &[PathBuf]) -> Result<Vec<String>, String> {
+    let mut written = Vec::new();
+    for _ in 0..ROUNDS {
+        rustfmt(paths, false)?;
+        let changes = changes(paths.to_vec())?;
+        if changes.is_empty() {
+            return Ok(written);
+        }
+        for (path, source) in &changes {
             fs::write(path, source).map_err(|e| format!("{}: {e}", shown(path)))?;
-            println!("Formatted {}", shown(path));
+            if !written.contains(&shown(path)) {
+                written.push(shown(path));
+            }
         }
     }
-    if check && !(changes.is_empty() && rust.is_empty()) {
-        Err("formatting differs; run `cargo rahti fmt`".into())
-    } else {
-        Ok(())
-    }
+    // The last round wrote markup, so what is unsettled is what rustfmt
+    // would now change.
+    Err(format!(
+        "rustfmt and the markup formatter still change each other's output after {ROUNDS} \
+         rounds in {}; this is a defect in `cargo rahti fmt`, so report the file",
+        rustfmt(paths, true)?.join(", ")
+    ))
 }
 
 /// Run rustfmt over the project, or over the Rust files under `paths`.

@@ -21,6 +21,9 @@ counterpart is `testing.md`, which teaches a scaffolded application's suite.
   `#[rpc]`, `#[job]` or `#[socket]` signature. It compiles a crate of
   mistakes under `target/ui-diagnostics/` with `cargo check --offline` and
   reads what rustc printed; a new trait diagnostic adds its case there.
+- `crates/rahti/tests/client_origins.rs` - the file and line `html!` records
+  for each binding, handler and script of a real template, which a
+  development diagnostic names; none is recorded in a release build.
 
 The workspace has no JavaScript test suite; the browser runtime is a prebuilt
 asset, tested in its own repository. Rahti's browser-test driver,

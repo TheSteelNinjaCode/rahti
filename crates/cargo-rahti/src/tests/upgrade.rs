@@ -400,7 +400,7 @@ fn an_edited_config_survives_the_rewrite() {
     fs::write(&path, &edited).expect("an edited config");
 
     ledger.insert("build.rs".to_string(), sha256::hex(b"new"));
-    rewrite_config(&root, &ledger, None, false, false, false).expect("a rewritten config");
+    rewrite_config(&root, &ledger, "0.0.1", None, false, false, false).expect("a rewritten config");
 
     let raw = fs::read_to_string(&path).expect("the rewritten config");
     let _ = fs::remove_dir_all(&root);
@@ -413,10 +413,25 @@ fn an_edited_config_survives_the_rewrite() {
         raw.contains("\"minify\": true"),
         "the author's css key was dropped"
     );
+    // The scaffold's version is provenance and stays; the version the
+    // project was brought to is recorded beside it.
     assert!(
-        raw.contains(&format!("\"createdWith\": \"{VERSION}\"")),
-        "createdWith did not move with the tool"
+        raw.contains(&format!(
+            "  \"createdWith\": \"0.0.1\",\n  \"upgradedWith\": \"{VERSION}\",\n"
+        )),
+        "{raw}"
     );
+    let value: serde_json::Value = serde_json::from_str(&raw).expect("still JSON");
+    assert_eq!(value["upgradedWith"], VERSION);
+
+    // The next upgrade measures from `upgradedWith`, and moves only it.
+    let moved = record_upgrade(raw.replace(VERSION, "0.0.2"), "0.0.2");
+    assert!(moved.contains("\"createdWith\": \"0.0.1\""), "{moved}");
+    assert!(
+        moved.contains(&format!("\"upgradedWith\": \"{VERSION}\"")),
+        "{moved}"
+    );
+    assert_eq!(moved.matches("upgradedWith").count(), 1, "{moved}");
     assert!(raw.contains(&sha256::hex(b"new")));
     assert!(!raw.contains(&sha256::hex(b"old")));
 }
@@ -433,7 +448,7 @@ fn an_untouched_config_round_trips_byte_identically() {
     let path = root.join("rahti.config.json");
     let before = fs::read_to_string(&path).expect("the written config");
 
-    rewrite_config(&root, &ledger, None, false, false, false).expect("a rewritten config");
+    rewrite_config(&root, &ledger, VERSION, None, false, false, false).expect("a rewritten config");
 
     let after = fs::read_to_string(&path).expect("the rewritten config");
     let _ = fs::remove_dir_all(&root);
@@ -598,7 +613,7 @@ fn the_manifest_and_env_are_wired_to_the_config() {
     // A dry run computes the same answer and writes none of it. Four lines:
     // the sea-orm pair for the database, and the test suite's two
     // dev-dependencies, which every project is brought up to.
-    let previewed = wire(&root, &config, true).expect("a preview");
+    let previewed = wire(&root, &config, &Plan::default(), true).expect("a preview");
     assert_eq!(previewed.dependencies.len(), 4);
     assert!(previewed.ws_feature);
     assert_eq!(previewed.env, vec![".env".to_string()]);
@@ -613,7 +628,7 @@ fn the_manifest_and_env_are_wired_to_the_config() {
     // command's own edit as the author's.
     assert!(previewed.manifest.is_some());
 
-    let wiring = wire(&root, &config, false).expect("a wired project");
+    let wiring = wire(&root, &config, &Plan::default(), false).expect("a wired project");
     assert!(wiring.manual.is_empty());
 
     let manifest = fs::read_to_string(root.join("Cargo.toml")).expect("the manifest");
@@ -629,7 +644,7 @@ fn the_manifest_and_env_are_wired_to_the_config() {
     assert!(env.contains("AUTH_SECRET=\"abc\""), "{env}");
 
     // Running it again is a no-op, which is what makes it safe to run at all.
-    let again = wire(&root, &config, false).expect("a second run");
+    let again = wire(&root, &config, &Plan::default(), false).expect("a second run");
     assert!(again.is_empty(), "a second run changed something");
     assert!(again.manifest.is_none());
     assert_eq!(
@@ -704,4 +719,158 @@ fn a2a_enables_the_existing_top_level_key_without_enabling_mcp() {
         r#"{"custom":{"a2a":false},"a2a" : true,"scaffold":{}}"#
     );
     assert!(!updated.contains("mcp"));
+}
+
+// ------------------------------------------------------ the framework's own
+
+/// The PulsePoint bundle is the framework's in every project. Bytes the
+/// ledger does not recognise are an old runtime, not an edit, and keeping
+/// them as "yours" leaves a page running a runtime `html!` no longer
+/// compiles for.
+#[test]
+fn a_bundle_the_ledger_does_not_recognise_is_replaced() {
+    const BUNDLE: &str = "public/js/pp-reactive-v2.min.js";
+    const TYPES: &str = "public/js/pp.d.ts";
+    let files = vec![
+        (BUNDLE.to_string(), b"the current runtime".to_vec()),
+        (TYPES.to_string(), b"the current types".to_vec()),
+        ("public/js/main.js".to_string(), b"the template".to_vec()),
+    ];
+    let root = project_with(&[
+        (BUNDLE, "an older runtime"),
+        (TYPES, "older types"),
+        ("public/js/main.js", "the author's entry"),
+    ]);
+    // The bundle is recorded under a hash it no longer has; the types were
+    // never recorded at all.
+    let mut recorded = Ledger::new();
+    recorded.insert(BUNDLE.to_string(), sha256::hex(b"a third runtime"));
+    recorded.insert("public/js/main.js".to_string(), sha256::hex(b"scaffolded"));
+
+    let options = Options::parse(&[]).expect("no options");
+    let (plan, ledger) = plan(&root, &files, &recorded, &options);
+    let _ = fs::remove_dir_all(&root);
+
+    assert_eq!(plan.updated, [BUNDLE, TYPES], "{:?}", plan.yours);
+    assert!(plan.forced.is_empty(), "nothing of the author's was taken");
+    assert_eq!(ledger[BUNDLE], sha256::hex(b"the current runtime"));
+    assert_eq!(ledger[TYPES], sha256::hex(b"the current types"));
+    // An edited file that is the author's to edit is still the author's.
+    assert_eq!(plan.yours, ["public/js/main.js"]);
+}
+
+// ------------------------------------------------------- the browser tests
+
+/// A project whose tests are its own gains `src/tests/browser.rs`, and with
+/// it everything that file needs to be compiled and to compile: the feature
+/// on the dev-dependency, the `mod` line, and the `open()` helper.
+#[test]
+fn an_added_browser_test_is_wired_into_the_authors_suite() {
+    let root = project_with(&[
+        (
+            "Cargo.toml",
+            "[package]\nname = \"demo\"\n\n[dependencies]\n\
+             rahti = { version = \"0.0.7\", features = [\"ws\"] }\n\n\
+             [dev-dependencies]\ntower = \"0.5\"\nhttp-body-util = \"0.1\"\n",
+        ),
+        (
+            "src/tests/mod.rs",
+            "mod support;\nuse support::*;\n\nmod pages;\nmod rpc;\n",
+        ),
+        ("src/tests/support.rs", "pub(super) async fn setup() {}\n"),
+    ]);
+    let mut ledger = Ledger::new();
+    ledger.insert("build.rs".to_string(), sha256::hex(b""));
+    crate::new::write_config(&root, true, None, false, false, false, &ledger)
+        .expect("a written config");
+    let config = Config::read(&root).expect("a readable project");
+    let plan = Plan {
+        added: vec![BROWSER_TESTS.to_string()],
+        yours: vec![TESTS_MOD.to_string(), TESTS_SUPPORT.to_string()],
+        ..Plan::default()
+    };
+
+    // A dry run says all of it and writes none of it.
+    let previewed = wire(&root, &config, &plan, true).expect("a preview");
+    assert!(previewed.browser_feature);
+    assert_eq!(previewed.tests.len(), 2, "{:?}", previewed.tests);
+    assert!(
+        !fs::read_to_string(root.join(TESTS_MOD))
+            .unwrap()
+            .contains("mod browser;")
+    );
+
+    let wiring = wire(&root, &config, &plan, false).expect("a wired project");
+    assert!(wiring.manual.is_empty());
+    let manifest = fs::read_to_string(root.join("Cargo.toml")).unwrap();
+    assert!(
+        manifest.contains(&format!(
+            "[dev-dependencies]\ntower = \"0.5\"\nhttp-body-util = \"0.1\"\n\
+             rahti = {{ version = \"{VERSION}\", features = [\"browser-test\", \"ws\"] }}\n"
+        )),
+        "{manifest}"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join(TESTS_MOD)).unwrap(),
+        "mod support;
+use support::*;
+
+mod browser;
+mod pages;
+mod rpc;
+",
+        "in the order rustfmt keeps, so the file stays formatted"
+    );
+    let support = fs::read_to_string(root.join(TESTS_SUPPORT)).unwrap();
+    assert!(
+        support.starts_with("pub(super) async fn setup() {}\n\n/// A real, headless browser"),
+        "{support}"
+    );
+    assert!(
+        support.contains("pub(super) async fn open(url: &str)"),
+        "{support}"
+    );
+
+    // Wired once: a second run finds nothing to do.
+    let again = wire(&root, &config, &plan, false).expect("a second run");
+    assert!(again.is_empty(), "a second run changed something");
+    assert_eq!(
+        fs::read_to_string(root.join(TESTS_SUPPORT)).unwrap(),
+        support
+    );
+
+    // A suite with no `setup()` is not one `open()` can be added to, and a
+    // project with no collector compiles no test file: both are said, with
+    // the lines, and neither is guessed at.
+    fs::write(root.join(TESTS_SUPPORT), "// my own harness\n").unwrap();
+    fs::remove_file(root.join(TESTS_MOD)).unwrap();
+    let wiring = wire(&root, &config, &plan, false).expect("a wired project");
+    let _ = fs::remove_dir_all(&root);
+    assert_eq!(wiring.manual.len(), 2);
+    assert!(wiring.manual[0].line.contains("mod browser;"));
+    assert!(wiring.manual[1].line.contains("async fn open("));
+}
+
+/// A project without browser tests is given no browser driver to compile.
+#[test]
+fn a_project_without_browser_tests_gains_no_driver() {
+    let root = project_with(&[(
+        "Cargo.toml",
+        "[package]\nname = \"demo\"\n\n[dependencies]\nrahti = \"0.0.7\"\n",
+    )]);
+    let mut ledger = Ledger::new();
+    ledger.insert("build.rs".to_string(), sha256::hex(b""));
+    crate::new::write_config(&root, true, None, false, false, false, &ledger)
+        .expect("a written config");
+    let config = Config::read(&root).expect("a readable project");
+    // The author deleted the file: recorded, and gone.
+    let plan = Plan {
+        deleted: vec![BROWSER_TESTS.to_string()],
+        ..Plan::default()
+    };
+    let wiring = wire(&root, &config, &plan, false).expect("a wired project");
+    let manifest = fs::read_to_string(root.join("Cargo.toml")).unwrap();
+    let _ = fs::remove_dir_all(&root);
+    assert!(!wiring.browser_feature);
+    assert!(!manifest.contains("browser-test"), "{manifest}");
 }

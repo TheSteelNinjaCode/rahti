@@ -669,6 +669,15 @@ impl AttrList {
             .iter_mut()
             .find(|(existing, _)| existing == name)
         {
+            // A root has its own ref and the one its caller forwarded, and
+            // the runtime binds each in the scope that has the name.
+            Some(entry)
+                if name == "pp-ref" && entry.1.starts_with('{') && value.starts_with('{') =>
+            {
+                if entry.1 != value {
+                    entry.1.push_str(&value);
+                }
+            }
             Some(entry) => entry.1 = value,
             None => self.entries.push((name.to_string(), value)),
         }

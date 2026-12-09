@@ -434,3 +434,57 @@ fn upgrading_to_a2a_adds_the_requested_feature_without_adding_mcp() {
     let with_both = with_rahti_feature(&with_mcp, "a2a").unwrap().unwrap();
     assert!(with_both.contains("features = [\"a2a\", \"mcp\"]"));
 }
+
+// ------------------------------------------------------------ browser tests
+
+/// The browser tests compile against a feature only the tests need, so it
+/// goes on a `rahti` line of `[dev-dependencies]`: the one the manifest has,
+/// or the `[dependencies]` value written there with the feature beside its
+/// own.
+#[test]
+fn the_browser_test_feature_lands_on_the_dev_dependency() {
+    // No `rahti` among the dev-dependencies: the line `new` writes.
+    let out = with_browser_test(MANIFEST).unwrap().expect("an amendment");
+    assert!(
+        out.contains(
+            "[dev-dependencies]\nrahti = { version = \"0.1\", features = [\"browser-test\"] }"
+        ),
+        "{out}"
+    );
+    assert!(out.contains("[dependencies]\naxum = \"0.8.9\"\nrahti = \"0.1\"\n"));
+    assert_eq!(
+        with_browser_test(&out),
+        Ok(None),
+        "a second run adds nothing"
+    );
+
+    // A checkout stays a checkout, and keeps the features it has.
+    let local = "[dependencies]\nrahti = { path = \"../rahti/crates/rahti\", features = [\"ws\"] }\n\n\
+                 [dev-dependencies]\ntower = \"0.5\"\n";
+    let out = with_browser_test(local).unwrap().expect("an amendment");
+    assert!(
+        out.ends_with(
+            "tower = \"0.5\"\nrahti = { path = \"../rahti/crates/rahti\", \
+             features = [\"browser-test\", \"ws\"] }\n"
+        ),
+        "{out}"
+    );
+
+    // A dev-dependency that is already there gains the feature where it is.
+    let declared = "[dependencies]\nrahti = \"0.1\"\n\n[dev-dependencies]\nrahti = \"0.1\"\n";
+    let out = with_browser_test(declared).unwrap().expect("an amendment");
+    assert!(
+        out.ends_with("rahti = { version = \"0.1\", features = [\"browser-test\"] }\n"),
+        "{out}"
+    );
+    assert_eq!(out.matches("browser-test").count(), 1);
+
+    // A shape this will not guess at is refused by name.
+    let table = "[dependencies.rahti]\nversion = \"0.1\"\n";
+    assert!(
+        with_browser_test(table)
+            .unwrap_err()
+            .contains("[dependencies.rahti]")
+    );
+    assert!(with_browser_test("[package]\nname = \"x\"\n").is_err());
+}

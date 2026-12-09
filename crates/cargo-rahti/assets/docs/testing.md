@@ -36,6 +36,11 @@ cargo test
   └── database.rs  # only when the project has a database
   ```
 
+  A file under `src/tests/` runs only when a `mod` line declares it: one
+  that no module declares is not compiled, its tests never run, and the
+  suite passes with the count it had before. `cargo rahti check` fails on
+  such a file (`test-not-compiled`) and names the `mod` line to add.
+
   The files remain modules in one library test binary. They retain
   crate-private access, share one-time setup, and do not relink the
   application once per area. Keep feature-specific helpers in their area
@@ -122,6 +127,109 @@ Call it from the request helpers rather than from each test: a page is
 often reached by tests that are not about what the setup installs, and a
 handler that panicked for want of it would fail them for the wrong reason.
 
+## Installing What Startup Installs
+
+The suite builds `crate::routes::router()` itself and never calls
+`initialize_application`. Whatever that function installs for the whole
+process is therefore missing from every test unless `setup()` installs it
+too, and nothing says so: the router runs on the framework's defaults, the
+tests pass, and they tested a different application from the one that ships.
+
+| Installed at startup with | Without it, a test runs with |
+| --- | --- |
+| `rahti::auth::configure` | no private routes: every page loads signed out |
+| `rahti::authorization::configure` | no abilities: every `authorize` call is refused |
+| `rahti::security::configure` | the default headers and Content Security Policy |
+| `rahti::request_pipeline::configure` | no application middleware |
+| `rahti::rate_limit::configure` | the default request budget |
+| `rahti::observability::configure` | the default logging, and no readiness checks of the application's |
+| `rahti::cache::configure` | the in-memory cache store |
+| `rahti::time::configure` | UTC, whatever `APP_TIMEZONE` says |
+
+A browser test is usually the first to notice. An application that widened
+its Content Security Policy for a worker or a vendor SDK, and tests under
+the default one, fails there with the browser's own words:
+
+```text
+Creating a TrustedTypePolicy named 'workers' violates the following Content
+Security Policy directive: "trusted-types pulsepoint".
+```
+
+The rule: **`setup()` installs every process-wide policy
+`initialize_application` installs.** Keep the two from drifting by writing
+those installs once, in a function of `src/lib.rs` that both call:
+
+```rust
+// src/lib.rs
+
+/// Every process-wide policy this application installs. Called by
+/// `initialize_application` and by the test suite's `setup()`.
+pub(crate) fn install_policies() -> Result<(), StartupError> {
+    let app_time = rahti::time::AppTime::from_env()
+        .map_err(|error| StartupError::new("timezone", error.to_string()))?;
+    rahti::time::configure(app_time);
+
+    rahti::auth::configure(auth::settings());
+    rahti::authorization::configure(auth::authorization());
+    // `security_headers()` is this application's own function: the
+    // `SecurityHeaders` it serves, built as `security-middleware.md` shows.
+    rahti::security::configure(security_headers());
+    Ok(())
+}
+
+pub async fn initialize_application() -> Result<ApplicationRuntime, StartupError> {
+    // The database connection goes here, when the project has one.
+
+    install_policies()?;
+    rahti::jobs::Jobs::new().install();
+
+    Ok(ApplicationRuntime {
+        router: routes::router(),
+        host: routes::HOST,
+        port: routes::PORT,
+    })
+}
+```
+
+```rust
+// src/tests/support.rs
+
+pub(super) async fn setup() {
+    static READY: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+
+    READY
+        .get_or_init(|| async {
+            // The test database goes here, when the project has one; see
+            // "Testing Against the Database".
+
+            crate::install_policies().expect("the application's policies");
+        })
+        .await;
+}
+```
+
+List in `install_policies` only what the application installs: a project
+with no `src/auth.rs` has no auth lines, and one that keeps the default
+headers has no `security::configure`. When a later change adds a `configure`
+call to startup, add it to this function and the tests have it.
+
+Three things stay out of the shared function, because a test wants its own:
+
+- **The database connection.** The application connects to `DATABASE_URL`;
+  the suite connects to a file it deletes on the way in.
+- **The job queue.** `Jobs::install` starts its workers on the runtime that
+  calls it, and every `#[tokio::test]` has a runtime of its own. A test of a
+  job calls the job function directly, or installs a queue inside that test.
+- **The router.** Each helper builds one after `setup()` has run, which is
+  the order the request pipeline needs: a router reads the installed
+  middleware when it is built.
+
+Every `configure` replaces what was installed before it, so a test that
+needs a different policy, such as a rate limit of two requests, installs
+its own and then affects every test running beside it in the same binary.
+Give such a test a policy that harms nothing else, or restore the
+application's with `crate::install_policies()` before it ends.
+
 ## Testing a Page
 
 Assert the status and a fragment the page must render, not the whole
@@ -140,6 +248,27 @@ async fn the_dashboard_renders() {
 A URL no `page.rs` claims answers with the 404 page and
 `StatusCode::NOT_FOUND`; that is worth one test so a routing mistake is
 caught as a wrong status rather than a missing page.
+
+Rendering a page also tells whether a binding in it will throw in the
+browser for want of its name. A template built on its own, in a `let` or a
+function, reads the scope of the block that renders it, and Rahti follows it
+there in a test build; `rahti::testing::render_errors()` lists what it
+found, each with the `route`, the `file.rs:line` the binding is written
+`at`, and the `message` (`RAHTI_UNSCOPED_BINDING`). Tests share a process,
+so read the route the test asked for:
+
+```rust
+#[tokio::test]
+async fn the_dashboard_binds_only_names_it_can_read() {
+    get("/dashboard").await;
+
+    let errors = rahti::testing::render_errors();
+    assert!(errors.iter().all(|error| error.route != "/dashboard"), "{errors:#?}");
+}
+```
+
+The list is empty under `cargo test --release`, which follows nothing. See
+"Names a Block Can Read" in `pulsepoint.md` for what is reported.
 
 ## Testing an RPC
 
@@ -188,7 +317,9 @@ rahti::authorization::configure(crate::auth::authorization());
 
 A suite that skips these lines exercises private routes that nothing
 protects — every test passes, and the protection was never tested. The
-scaffolded `setup()` marks where the lines go.
+scaffolded `setup()` marks where the lines go. They are two of the installs
+"Installing What Startup Installs" above moves into one function shared with
+`initialize_application`; write them there once the application has one.
 
 With the policy installed, a private route with no session answers
 `StatusCode::SEE_OTHER` with a `location` header pointing at the sign-in
@@ -351,6 +482,10 @@ application is served beside the browser that loads it.
   for a stable, unobstructed centre across animation frames before sending
   input. This lets SPA scroll restoration finish without invalidating the
   click position. `click_at` uses the exact coordinates supplied by the test.
+  Only the first match is tried. When it is hidden, has no size, or stays
+  covered or moving, the error says how many elements the selector matches
+  and, for the first three, which element each is and why it cannot be
+  clicked, so narrow the selector to the one meant.
 - `fill(selector, text)` clicks a field and replaces what it holds, typed as
   an input method would, so the field's `oninput` handler runs.
 - `text(selector)` is the trimmed text an element shows now, and
@@ -376,6 +511,62 @@ application is served beside the browser that loads it.
   so the suite still passes on a machine that has none. Set
   `RAHTI_BROWSER_REQUIRED=1` where the browser suite must run (CI, a release
   check): a missing browser then fails the test instead of skipping it.
+
+### Adding Browser Tests to a Project That Has None
+
+A browser test needs five things, and a project missing one of them either
+does not compile or, worse, compiles and runs no browser test at all. Check
+each line:
+
+1. **The `browser-test` feature, in `[dev-dependencies]`.** Write `rahti`
+   there with the same source the `[dependencies]` line uses, a version or
+   a path, and the one feature:
+
+   ```toml
+   [dependencies]
+   rahti = { version = "…", features = ["ws"] }
+
+   [dev-dependencies]
+   rahti = { version = "…", features = ["browser-test"] }
+   ```
+
+   ```toml
+   [dependencies]
+   rahti = { path = "../rahti/crates/rahti" }
+
+   [dev-dependencies]
+   rahti = { path = "../rahti/crates/rahti", features = ["browser-test"] }
+   ```
+
+   Cargo builds one `rahti` for the tests with the features of both lines,
+   so `ws`, `mcp` or `a2a` need not be repeated. Without the feature the
+   suite fails to compile with an `E0433` that cannot find `browser` in
+   `rahti`.
+2. **`mod browser;` in `src/tests/mod.rs`**, beside the other areas. Without
+   it `src/tests/browser.rs` is a file nothing compiles: no error, and the
+   test count does not change.
+3. **The `open()` helper in `src/tests/support.rs`**, as written above. It
+   calls `setup()`, so the page is served under the policies the
+   application installs.
+4. **`src/tests/browser.rs`**, starting with `use super::*;`, every test
+   marked `#[tokio::test(flavor = "multi_thread")]` and starting with
+   `let Some(mut browser) = open("/…").await else { return; };`.
+5. **A browser on the machine**: an installed Chrome, Chromium or Edge.
+   Nothing is downloaded. `RAHTI_BROWSER` names an executable the search
+   does not find.
+
+Then run the area with the browser required, and read the count:
+
+```text
+RAHTI_BROWSER_REQUIRED=1 cargo test --lib app_tests::browser
+```
+
+In PowerShell, set `$env:RAHTI_BROWSER_REQUIRED = "1"` first. `running 0
+tests` means step 2 is missing; a pass without `RAHTI_BROWSER_REQUIRED` may
+be a skip, which prints `rahti browser test skipped` on stderr. When the
+first page fails with a Content Security Policy error the application does
+not show in an ordinary browser, `setup()` is missing a policy: see
+"Installing What Startup Installs".
 
 ### A Hidden Page Runs No Animation Frames
 

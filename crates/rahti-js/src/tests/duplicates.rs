@@ -81,3 +81,32 @@ fn a_body_of_plain_calls_is_a_relay() {
         "const send = (text) => sock.current.send({ text });"
     ));
 }
+
+/// The relay rule as the documents state it: a bare-named callee, also
+/// behind `return` or `await`, and arguments that are names, dotted paths,
+/// numbers or plain strings. A dotted callee or a call inside the call
+/// computes, so a one-line wrapper around a `window` helper is compared.
+#[test]
+fn a_relay_calls_bare_names_with_plain_arguments() {
+    let relay = |source: &str| declared_functions(source)[0].relay;
+    assert!(relay("const close = () => setOpen(false);"));
+    assert!(relay(
+        "const pick = (id, row) => { select(id, row.id, 2, \"row\"); };"
+    ));
+    assert!(relay("function load(id) { return fetchRow(id); }"));
+    assert!(relay("async function save(id) { await store(id); }"));
+
+    assert!(!relay(
+        "const sortBy = (key) => { setSorts(window.tables.next(sorts, key)); };"
+    ));
+    assert!(!relay(
+        "const money = (value) => window.format.money(value);"
+    ));
+    assert!(!relay("const focus = () => { input.current.focus(); };"));
+    assert!(!relay(
+        "const stop = (event) => { event.preventDefault(); };"
+    ));
+    assert!(!relay("const add = (row) => { setRows([...rows, row]); };"));
+    assert!(!relay("const patch = (id) => { update({ id }); };"));
+    assert!(!relay("const later = (id) => { defer(() => open(id)); };"));
+}

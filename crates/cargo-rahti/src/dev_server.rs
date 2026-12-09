@@ -236,8 +236,10 @@ pub fn run_stop(args: &[&str]) -> Result<(), String> {
 /// without reading the words: the report's `ok`, which
 /// `rahti_build::dev_server::judge` decides. A failure is no server, a server
 /// running older source, a script type error, an error a loaded page
-/// reported, or a failed job store, and exits `1`. A note — a large build
-/// output, a page that was hidden — never changes the code.
+/// reported, a route that reported one before the last restart and has not
+/// been loaded since, or a failed job store, and exits `1`. A note — a large
+/// build output, a page that was not painted, the pages nothing loaded —
+/// never changes the code.
 pub fn run_status(args: &[&str]) -> Result<(), String> {
     let root = project_root()?;
     let json_output = match args {
@@ -362,7 +364,10 @@ pub(crate) fn describe(report: &Value) -> String {
             &mut out,
             format!(
                 "Browser: {} route(s) loaded, {} error(s), {} warning(s)",
-                routes.len(),
+                routes
+                    .iter()
+                    .filter(|route| route["loads"].as_u64().unwrap_or(0) > 0)
+                    .count(),
                 browser["errors"],
                 browser["warnings"]
             ),
@@ -380,13 +385,35 @@ pub(crate) fn describe(report: &Value) -> String {
             );
         }
         for problem in browser["problems"].as_array().into_iter().flatten() {
+            out.push_str(&describe_problem(problem));
+        }
+        let omitted = &browser["omitted"];
+        if omitted["errors"].as_u64().unwrap_or(0) + omitted["warnings"].as_u64().unwrap_or(0) > 0 {
             line(
                 &mut out,
                 format!(
-                    "  {} on {}: {}",
+                    "  not listed: {} older error(s), {} older warning(s); see .rahti/dev.log",
+                    omitted["errors"], omitted["warnings"]
+                ),
+            );
+        }
+    }
+    for route in browser["unresolved"].as_array().into_iter().flatten() {
+        line(
+            &mut out,
+            format!(
+                "  unresolved {}: reported before the last restart, not loaded since",
+                text(route, "route")
+            ),
+        );
+        for problem in route["problems"].as_array().into_iter().flatten() {
+            line(
+                &mut out,
+                format!(
+                    "      {}: {}{}",
                     text(problem, "level"),
-                    text(problem, "route"),
-                    text(problem, "message")
+                    text(problem, "message"),
+                    written_at(problem)
                 ),
             );
         }
@@ -459,7 +486,14 @@ pub(crate) fn describe_verdict(report: &Value) -> String {
         out.push_str(&describe_note(note));
     }
     match report["ok"].as_bool() {
-        Some(true) => out.push_str("Result: ok\n"),
+        // An `ok` says what it is about: the pages loaded under this boot.
+        Some(true) => match &report["browser"]["coverage"] {
+            coverage if coverage.is_object() => out.push_str(&format!(
+                "Result: ok, for the {} of {} page route(s) loaded under this boot\n",
+                coverage["loaded"], coverage["pages"]
+            )),
+            _ => out.push_str("Result: ok\n"),
+        },
         Some(false) => {
             let failures: Vec<&str> = report["failures"]
                 .as_array()
@@ -474,17 +508,49 @@ pub(crate) fn describe_verdict(report: &Value) -> String {
     out
 }
 
-/// One note: what it is about, its code, what was seen, and the next step.
-/// A note is said and fails nothing.
+/// One note: its code, what was seen, and the next step. A note is said and
+/// fails nothing.
 pub(crate) fn describe_note(note: &Value) -> String {
-    let route = text(note, "route");
     format!(
-        "{route}{}note[{}] {}\n    next: {}\n",
-        if route.is_empty() { "" } else { " " },
+        "note[{}] {}\n    next: {}\n",
         text(note, "code"),
         text(note, "message"),
         text(note, "next")
     )
+}
+
+/// One distinct problem pages reported: how often and on which routes, what
+/// it said, the Rust line its code was written on, and the frames of its
+/// stack that are the application's.
+fn describe_problem(problem: &Value) -> String {
+    let count = match problem["count"].as_u64() {
+        Some(count) if count > 1 => format!(" ×{count}"),
+        _ => String::new(),
+    };
+    let mut out = format!(
+        "  {}{count} on {}: {}\n",
+        text(problem, "level"),
+        list(&problem["routes"]).join(", "),
+        text(problem, "message")
+    );
+    let at = written_at(problem);
+    if !at.is_empty() {
+        out.push_str(&format!("     {at}\n"));
+    }
+    for frame in list(&problem["frames"]) {
+        out.push_str(&format!("      {frame}\n"));
+    }
+    out
+}
+
+/// ` at src/app/page.rs:12`, with each further place the same code was
+/// written; empty when the record names none.
+fn written_at(problem: &Value) -> String {
+    let places = list(&problem["at"]);
+    if places.is_empty() {
+        return String::new();
+    }
+    format!(" at {}", places.join(", "))
 }
 
 /// The `Scripts:` line and one line per type error, each written the way an
@@ -494,15 +560,7 @@ pub(crate) fn describe_scripts(scripts: &Value) -> String {
     match scripts["status"].as_str() {
         Some("passed") => {
             out.push_str("Scripts: type-check clean\n");
-            // How much of the scripts' input the check could follow: an open
-            // server value is `any`, and nothing made from it was checked.
-            let open = scripts["serverValues"]["open"].as_u64().unwrap_or(0);
-            if open > 0 {
-                out.push_str(&format!(
-                    "  {} template script(s); server values: {} typed, {open} open (unchecked)\n",
-                    scripts["templateScripts"], scripts["serverValues"]["typed"]
-                ));
-            }
+            out.push_str(&describe_open_values(scripts));
         }
         Some("failed") => {
             out.push_str(&format!(
@@ -527,6 +585,7 @@ pub(crate) fn describe_scripts(scripts: &Value) -> String {
             if total > listed {
                 out.push_str(&format!("  … and {} more\n", total - listed));
             }
+            out.push_str(&describe_open_values(scripts));
         }
         Some("skipped") => out.push_str(&format!(
             "Scripts: not checked. {}\n",
@@ -537,6 +596,33 @@ pub(crate) fn describe_scripts(scripts: &Value) -> String {
     }
     if scripts["stale"] == true && scripts["status"] != "unchecked" {
         out.push_str("  (a script changed after this check)\n");
+    }
+    out
+}
+
+/// How much of the scripts' input the check could follow, and each server
+/// value it could not: an open one is `any`, and nothing made from it was
+/// checked. One line per value, `file:line:column` first as an editor links
+/// it, then the `@{…}` and why it is open, which names the `let` to type.
+fn describe_open_values(scripts: &Value) -> String {
+    let values = &scripts["serverValues"];
+    let open = values["open"].as_u64().unwrap_or(0);
+    if open == 0 {
+        return String::new();
+    }
+    let mut out = format!(
+        "  {} template script(s); server values: {} typed, {open} open (unchecked):\n",
+        scripts["templateScripts"], values["typed"]
+    );
+    for value in values["openValues"].as_array().into_iter().flatten() {
+        out.push_str(&format!(
+            "    {}:{}:{} @{{{}}} is open: {}\n",
+            text(value, "file"),
+            value["line"],
+            value["column"],
+            text(value, "expression"),
+            text(value, "reason")
+        ));
     }
     out
 }

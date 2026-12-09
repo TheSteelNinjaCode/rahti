@@ -73,6 +73,12 @@ const TOKEN_HEADER: &str = "x-rahti-dev-token";
 const MAX_LOG_BODY: usize = 128 * 1024;
 const MAX_LOG_ENTRIES: usize = 50;
 const MAX_LOG_FIELD: usize = 16 * 1024;
+/// The most places one diagnostic names for code written in several.
+const MAX_ORIGINS: usize = 5;
+/// The most error records one route carries into the next boot, and the most
+/// routes that carry any.
+const MAX_CARRIED_PER_ROUTE: usize = 5;
+const MAX_CARRIED_ROUTES: usize = 50;
 
 static LOG_WRITE: Mutex<()> = Mutex::new(());
 /// Whether this process writes `.rahti/dev.log`.
@@ -475,11 +481,15 @@ async fn browser_log(body: Bytes) -> Response {
             format!(" — {url}")
         };
 
-        let file = entry
-            .get("file")
-            .and_then(Value::as_str)
-            .map(|file| format!(" ({file})"))
-            .unwrap_or_default();
+        // The line the failing code was written on says more than the file.
+        let file = match entry["at"][0].as_str() {
+            Some(at) => format!(" ({at})"),
+            None => entry
+                .get("file")
+                .and_then(Value::as_str)
+                .map(|file| format!(" ({file})"))
+                .unwrap_or_default(),
+        };
 
         // A page load, and the animation frame that follows one, are evidence
         // for tooling, not a problem to report.
@@ -520,6 +530,8 @@ fn browser_entries(body: &[u8]) -> Result<Vec<Value>, &'static str> {
             "url",
             "source",
             "component",
+            "reportedComponent",
+            "expression",
             "timestamp",
             "visibility",
         ] {
@@ -536,6 +548,11 @@ fn browser_entries(body: &[u8]) -> Result<Vec<Value>, &'static str> {
         if let Some(file) = source_file(&entry, component_files()) {
             entry.insert("file".into(), Value::String(file));
         }
+        locate(
+            &mut entry,
+            crate::client::Origins::linked(),
+            component_files(),
+        );
 
         entry
             .entry("level")
@@ -580,6 +597,140 @@ fn source_file(
         .filter_map(|line| line.trim().strip_prefix("at "))
         .filter_map(|frame| frame.split(" (").next())
         .find_map(|id| files.get(id).cloned())
+}
+
+/// Name the Rust lines the failing client code of a browser diagnostic was
+/// written on, as `at`, and the code itself, as `expression`.
+///
+/// `html!` records where it compiled each binding, handler and script, so
+/// three things in a record find the place, tried in this order:
+///
+/// 1. a stack frame in the client registry (`/_rahti/client.js:373:6`), in
+///    `message`, then `stack`, then an `uncaught` record's `source` and
+///    `line` — the code that threw, and inside a script the line it threw on;
+/// 2. `expression`, the failing code's source as the runtime reported it;
+/// 3. the source the runtime quotes in its message: `Template Expression
+///    Failed: "…"`, `Failed to eval "…"`, and the `Code: …` line it logs
+///    after a handler failed.
+///
+/// One source written in several templates has several places. They are
+/// narrowed to the component the runtime named — `reportedComponent`, or
+/// `component "…"` in its message — when that leaves any.
+fn locate(
+    entry: &mut Map<String, Value>,
+    origins: &crate::client::Origins,
+    files: &std::collections::HashMap<String, String>,
+) {
+    let text = |field: &str| entry.get(field).and_then(Value::as_str).unwrap_or("");
+    let framed = [text("message"), text("stack")]
+        .iter()
+        .flat_map(|text| text.lines())
+        .find_map(registry_line)
+        .or_else(|| {
+            text("source")
+                .contains(crate::client::PATH)
+                .then(|| entry.get("line").and_then(Value::as_u64))
+                .flatten()
+                .and_then(|line| usize::try_from(line).ok())
+        })
+        .and_then(|line| origins.of_module_line(line));
+    let reported = (!text("expression").is_empty())
+        .then(|| text("expression").to_string())
+        .or_else(|| quoted_source(text("message"), origins));
+    let (expression, mut places) = match framed {
+        Some((source, places)) => (source.map(str::to_string).or(reported), places),
+        None => {
+            let places = reported
+                .as_deref()
+                .map(|source| origins.of_source(source))
+                .unwrap_or_default();
+            (reported, places)
+        }
+    };
+
+    let component_file = reported_component(entry)
+        .and_then(|id| files.get(&id))
+        .cloned();
+    if let Some(file) = &component_file {
+        let prefix = format!("{file}:");
+        if places.iter().any(|place| place.starts_with(&prefix)) {
+            places.retain(|place| place.starts_with(&prefix));
+        }
+    }
+
+    if let Some(expression) = expression {
+        entry.insert("expression".into(), Value::String(expression));
+    }
+    let file = places
+        .first()
+        .and_then(|place| place.rsplit_once(':'))
+        .map(|(file, _)| file.to_string())
+        .or(component_file);
+    if let Some(file) = file {
+        entry.insert("file".into(), Value::String(file));
+    }
+    if places.len() > MAX_ORIGINS {
+        entry.insert("atOthers".into(), json!(places.len() - MAX_ORIGINS));
+        places.truncate(MAX_ORIGINS);
+    }
+    if !places.is_empty() {
+        entry.insert("at".into(), json!(places));
+    }
+}
+
+/// The line of the client registry a stack frame is on:
+/// `at team.name (http://localhost:3000/_rahti/client.js:373:6)` is 373.
+fn registry_line(frame: &str) -> Option<usize> {
+    let (_, after) = frame.split_once(crate::client::PATH)?;
+    let after = after.strip_prefix(':').or_else(|| {
+        // A query the page added to the module's address.
+        after
+            .strip_prefix('?')
+            .and_then(|query| query.split_once(':'))
+            .map(|(_, rest)| rest)
+    })?;
+    let digits = after
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(after.len());
+    after[..digits].parse().ok()
+}
+
+/// The source the runtime quotes in a failure's message. The quoted code can
+/// hold quotes of its own, so the longest candidate that is registered code
+/// wins, and the first closing quote is the fallback.
+fn quoted_source(message: &str, origins: &crate::client::Origins) -> Option<String> {
+    for marker in ["Template Expression Failed: \"", "Failed to eval \""] {
+        let Some((_, rest)) = message.split_once(marker) else {
+            continue;
+        };
+        let ends: Vec<usize> = rest.match_indices('"').map(|(at, _)| at).collect();
+        return ends
+            .iter()
+            .rev()
+            .map(|end| &rest[..*end])
+            .find(|candidate| origins.knows(candidate))
+            .or_else(|| ends.first().map(|end| &rest[..*end]))
+            .map(str::to_string);
+    }
+    message
+        .strip_prefix("Code: ")
+        .filter(|code| origins.knows(code))
+        .map(str::to_string)
+}
+
+/// The component boundary the runtime named for a failure: the record's
+/// `reportedComponent`, or the `component "…"` its message carries.
+fn reported_component(entry: &Map<String, Value>) -> Option<String> {
+    let text = |field: &str| entry.get(field).and_then(Value::as_str).unwrap_or("");
+    let named = match text("reportedComponent") {
+        "" => text("message")
+            .split_once("component \"")?
+            .1
+            .split('"')
+            .next()?,
+        named => named,
+    };
+    named.split_whitespace().next().map(str::to_string)
 }
 
 /// Boundary id → source file, from `.rahti/manifest.json`, read once. Empty
@@ -672,6 +823,69 @@ pub(crate) fn record_server(level: &str, target: &str, message: &str) {
     }));
 }
 
+/// What [`record_unscoped`] has reported in this process, once each.
+#[cfg(debug_assertions)]
+static UNSCOPED: Mutex<Vec<crate::testing::RenderError>> = Mutex::new(Vec::new());
+
+/// The most distinct render errors a process keeps for a test to read.
+#[cfg(debug_assertions)]
+const MAX_RENDER_ERRORS: usize = 1024;
+
+/// Report a binding that was rendered in a block whose script does not
+/// declare the name it reads, once per route and place.
+///
+/// The page still renders: the binding throws in the browser. Written here,
+/// as the page is rendered, the error reaches `.rahti/dev.log` without a
+/// browser having to load the route, as a `render` record
+/// `cargo rahti status` reads beside what pages report.
+#[cfg(debug_assertions)]
+pub(crate) fn record_unscoped(
+    binding: &crate::unscoped::Binding,
+    placer: &crate::unscoped::Placer,
+) {
+    if !enabled() {
+        return;
+    }
+    let error = crate::testing::RenderError {
+        route: crate::auth::request_path().unwrap_or_default(),
+        at: format!("{}:{}", binding.file, binding.line),
+        message: crate::unscoped::message(binding, placer),
+    };
+    {
+        let Ok(mut reported) = UNSCOPED.lock() else {
+            return;
+        };
+        if reported.contains(&error) || reported.len() >= MAX_RENDER_ERRORS {
+            return;
+        }
+        reported.push(error.clone());
+    }
+    eprintln!("{}", error.message);
+    append_diagnostic(json!({
+        "kind": "render",
+        "receivedAtMs": now_millis(),
+        "boot": boot_id(),
+        "level": "error",
+        "url": error.route,
+        "at": [error.at],
+        "file": binding.file,
+        "expression": binding.name,
+        "message": limit(&error.message, MAX_LOG_FIELD),
+    }));
+}
+
+/// Every render error this process has reported.
+pub(crate) fn render_errors() -> Vec<crate::testing::RenderError> {
+    #[cfg(debug_assertions)]
+    let errors = UNSCOPED
+        .lock()
+        .map(|reported| reported.clone())
+        .unwrap_or_default();
+    #[cfg(not(debug_assertions))]
+    let errors = Vec::new();
+    errors
+}
+
 fn init_diagnostics() {
     if cfg!(test) {
         return;
@@ -691,11 +905,135 @@ fn init_diagnostics() {
             "boot": boot_id(),
             "message": "Rahti development diagnostics started",
         });
-        let contents = format!("{session}\n");
+        let mut contents = format!("{session}\n");
+        // What the last session left unanswered goes into this one.
+        let pages = std::fs::read_to_string(Path::new(".rahti").join("manifest.json"))
+            .ok()
+            .and_then(|json| pages_from_manifest(&json));
+        let earlier = std::fs::read_to_string(LOG_PATH).unwrap_or_default();
+        for record in carry_over(&earlier, pages.as_deref(), boot_id()) {
+            contents.push_str(&format!("{record}\n"));
+        }
         if let Err(error) = std::fs::write(LOG_PATH, contents) {
             eprintln!("rahti dev: cannot initialize {LOG_PATH}: {error}");
         }
     });
+}
+
+/// The errors a new session inherits from the log of the one before it, as
+/// `carried` records.
+///
+/// A restart truncates the log, and an error a page reported would vanish
+/// with it although nothing showed the page working since. So each route
+/// that reported an error under the earlier boot is carried forward with its
+/// first few error records, and a route that was carried into that boot and
+/// never loaded under it is carried again. A route that loaded under the
+/// earlier boot answers for itself: its carried records are dropped, and
+/// only the errors that boot recorded count. `status` holds a carried route
+/// as a failure until the route loads under the new boot.
+///
+/// A route that is no longer a page of the application (`pages`, the
+/// manifest's page URLs) is dropped: nothing can load it again.
+fn carry_over(earlier: &str, pages: Option<&[String]>, boot: &str) -> Vec<Value> {
+    let mut loaded = std::collections::HashSet::new();
+    let mut order: Vec<String> = Vec::new();
+    let mut reported: std::collections::HashMap<String, Vec<Value>> = Default::default();
+    let mut inherited: std::collections::HashMap<String, Vec<Value>> = Default::default();
+    for line in earlier.lines() {
+        let Ok(Value::Object(mut entry)) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let kind = entry.get("kind").and_then(Value::as_str).unwrap_or("");
+        let level = entry.get("level").and_then(Value::as_str).unwrap_or("");
+        let route = entry
+            .get("route")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                route_of(entry.get("url").and_then(Value::as_str).unwrap_or("")).to_string()
+            });
+        let records = match (kind, level) {
+            ("browser", "load") => {
+                loaded.insert(route);
+                continue;
+            }
+            ("browser", "frame" | "warn" | "native") => continue,
+            ("browser" | "render", _) => {
+                let from = entry.remove("boot").unwrap_or(Value::Null);
+                entry.insert("fromBoot".into(), from);
+                entry.insert("kind".into(), json!("carried"));
+                // The message says what failed; the console's call stack
+                // would only grow the file each restart.
+                entry.remove("stack");
+                &mut reported
+            }
+            ("carried", _) => &mut inherited,
+            _ => continue,
+        };
+        entry.insert("route".into(), json!(route));
+        entry.insert("boot".into(), json!(boot));
+        if !order.contains(&route) {
+            order.push(route.clone());
+        }
+        let records = records.entry(route).or_default();
+        if records.len() < MAX_CARRIED_PER_ROUTE {
+            records.push(Value::Object(entry));
+        }
+    }
+
+    order
+        .into_iter()
+        .filter(|route| {
+            pages.is_none_or(|pages| pages.iter().any(|page| route_matches(page, route)))
+        })
+        .filter_map(|route| match reported.remove(&route) {
+            Some(records) => Some(records),
+            None if loaded.contains(&route) => None,
+            None => inherited.remove(&route),
+        })
+        .take(MAX_CARRIED_ROUTES)
+        .flatten()
+        .collect()
+}
+
+/// `http://localhost:3000/todo?x=1#y` to `/todo`.
+fn route_of(url: &str) -> &str {
+    let path = url
+        .split_once("://")
+        .map(|(_, rest)| rest.find('/').map_or("/", |at| &rest[at..]))
+        .unwrap_or(url);
+    path.split(['?', '#']).next().unwrap_or(path)
+}
+
+/// Whether `path` is a URL of the manifest route `pattern`, in which
+/// `{name}` is one segment and `{*name}` is the rest of the path.
+fn route_matches(pattern: &str, path: &str) -> bool {
+    let mut pattern = pattern.split('/').filter(|segment| !segment.is_empty());
+    let mut path = path.split('/').filter(|segment| !segment.is_empty());
+    loop {
+        match (pattern.next(), path.next()) {
+            (None, None) => return true,
+            (Some(wanted), Some(_)) if wanted.starts_with("{*") => return true,
+            (Some(wanted), Some(given)) if wanted.starts_with('{') || wanted == given => {}
+            _ => return false,
+        }
+    }
+}
+
+/// The URL pattern of every page in a build manifest, or `None` when it
+/// cannot be read as one.
+fn pages_from_manifest(json: &str) -> Option<Vec<String>> {
+    let manifest = serde_json::from_str::<Value>(json).ok()?;
+    Some(
+        manifest
+            .get("routes")?
+            .as_array()?
+            .iter()
+            .filter(|route| route.get("kind").and_then(Value::as_str) == Some("page"))
+            .filter_map(|route| route.get("url").and_then(Value::as_str))
+            .map(str::to_string)
+            .collect(),
+    )
 }
 
 fn append_diagnostic(value: Value) {

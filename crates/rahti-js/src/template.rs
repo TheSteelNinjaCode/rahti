@@ -19,7 +19,8 @@
 //! block   := '@' '{' expr '}'        // server-side; a Rust expression
 //! raw     := raw-string-literal      // a `<script>` / `<style>` body;
 //!            // `@{expr}` is lifted in `<script>` — see [`Parser::raw_text`]
-//! directive := '@component' string   // written by `#[component]`, not by hand
+//! directive := '@inline'? ('@component' string)?
+//!            // written by `html!` and `#[component]`, not by hand
 //! ```
 //!
 //! `{…}` belongs to the client runtime, which reads it back out of the DOM and
@@ -112,6 +113,8 @@ pub struct ClientSource {
     /// The component whose tag the attribute is written on (`Picker`): the
     /// binding is a prop handed to it.
     pub component: Option<String>,
+    /// Written between a component's tags, at any depth.
+    pub in_children: bool,
 }
 
 /// What a binding is written on.
@@ -556,6 +559,10 @@ pub struct ChildBlock {
     /// included: a binding, a handler, a `pp-for`, a script. A fragment root
     /// with none is grouping only and ships unnamed.
     pub has_client_code: bool,
+    /// The block ships inside `<template pp-owner="…">`: what it places
+    /// renders in the scope of the block that wrote it. Set when the block
+    /// is stamped; see `stamp_component_children` in `lib.rs`.
+    pub owned: bool,
 }
 
 /// Where a block's name lands, which decides how it is written there.
@@ -624,6 +631,21 @@ pub struct Parsed {
     pub children_at: Option<usize>,
     /// Every piece of client code in the block, children included.
     pub client_code: Vec<ClientSource>,
+    /// The template was written inline in another template's markup, which
+    /// says so with a leading `@inline`: it renders in that template's block,
+    /// and that template reads its code. See [`place_inline`].
+    pub inline: bool,
+    /// The bindings and handlers of the script-less templates written inline
+    /// in this block's own markup, `@{if admin { html! { … } } else { … }}`.
+    /// They render in this block and read its scope, so they are checked
+    /// with its code; each is compiled and registered by its own `html!`.
+    pub nested_code: Vec<ClientSource>,
+    /// The template's own block has a scope: it carries a `<script>`, an
+    /// empty one included, or is a script-less component `html!` gave one.
+    pub own_scope: bool,
+    /// The `pp-for` directive of every `<template>` in the block, children
+    /// included: the rows a value placed in one of them can read.
+    pub loops: Vec<String>,
     /// [`Parsed::client_code`] is not empty. Kept apart because the macro
     /// takes the code for compiling before it names the block, and a
     /// fragment root with no client code ships unnamed.
@@ -633,10 +655,28 @@ pub struct Parsed {
 /// The element a block has to render to count as a document.
 const DOCUMENT_ROOT: &str = "html";
 
+/// The token a `macro_rules!` variable was replaced by.
+///
+/// A `$label:literal` reaches a macro inside a group without delimiters, so
+/// `title=$label` would be an attribute whose value is a group. A group that
+/// holds one token is that token; one that holds an expression is left for
+/// `@{…}`, where its grouping is its precedence.
+fn substituted_token(tt: TokenTree) -> TokenTree {
+    if let TokenTree::Group(group) = &tt
+        && group.delimiter() == Delimiter::None
+    {
+        let mut inner = group.stream().into_iter();
+        if let (Some(only), None) = (inner.next(), inner.next()) {
+            return substituted_token(only);
+        }
+    }
+    tt
+}
+
 pub fn parse(input: TokenStream) -> Result<Parsed, Error> {
     let call_site = Span::call_site();
     let mut parser = Parser {
-        toks: input.into_iter().collect(),
+        toks: input.into_iter().map(substituted_token).collect(),
         pos: 0,
         last: call_site,
         depth: 0,
@@ -658,9 +698,12 @@ pub fn parse(input: TokenStream) -> Result<Parsed, Error> {
         root_attributes: None,
         root_element: None,
         client_code: Vec::new(),
+        nested_code: Vec::new(),
         loops: Vec::new(),
+        all_loops: Vec::new(),
         next_block: 1,
     };
+    let inline = parser.inline_directive();
     let forced_component = parser.component_directive();
     parser.refuse_string_template()?;
     let mut ops = Vec::new();
@@ -727,7 +770,87 @@ pub fn parse(input: TokenStream) -> Result<Parsed, Error> {
         children_at: parser.children_at,
         has_client_code: !parser.client_code.is_empty(),
         client_code: parser.client_code,
+        inline,
+        nested_code: parser.nested_code,
+        own_scope,
+        loops: parser.all_loops,
     })
+}
+
+/// What `html!` writes in front of a template written inline in another
+/// template's markup.
+const INLINE_DIRECTIVE: &str = "inline";
+
+/// Tell each `html! { … }` written in a server value that it renders where
+/// the value stands, and collect the code it reads this block's scope with.
+///
+/// A template with no `<script>` renders in the scope of whichever block
+/// places it. `html!` sees one template at a time, so a template built on
+/// its own cannot know that block; one written inside `@{…}` in a block's
+/// own markup is placed by that block:
+///
+/// ```ignore
+/// <ul>@{if admin { html! { <li><button onclick={remove()}>"Remove"</button></li> } } else { Html::empty() }}</ul>
+/// ```
+///
+/// Each such template is handed on with `@inline` in front, and its bindings
+/// and handlers come back in `code`, with the `pp-for`s the value is written
+/// in, to be checked against this block's script. A template with a script
+/// is a block of its own and reads nothing of this one.
+fn place_inline(
+    stream: TokenStream,
+    loops: &[String],
+    code: &mut Vec<ClientSource>,
+) -> TokenStream {
+    let toks: Vec<TokenTree> = stream.into_iter().collect();
+    let mut out = TokenStream::new();
+    let mut at = 0;
+    while at < toks.len() {
+        let is_template = matches!(&toks[at], TokenTree::Ident(ident) if ident == "html")
+            && matches!(toks.get(at + 1), Some(TokenTree::Punct(p)) if p.as_char() == '!');
+        if is_template && let Some(TokenTree::Group(markup)) = toks.get(at + 2) {
+            // Markup that does not parse is reported by its own `html!`.
+            if let Ok(parsed) = parse(markup.stream()) {
+                let scoped = parsed.forced_component.is_some()
+                    || parsed.client_code.iter().any(|code| {
+                        code.block == 0 && (code.own_scope || code.kind == ClientKind::Script)
+                    });
+                if !scoped {
+                    let own = parsed
+                        .client_code
+                        .into_iter()
+                        .filter(|code| code.block == 0 && !code.foreign);
+                    for mut read in own.chain(parsed.nested_code) {
+                        read.loops = loops.iter().chain(&read.loops).cloned().collect();
+                        read.on_root = false;
+                        code.push(read);
+                    }
+                }
+            }
+            let directive = proc_macro2::Ident::new(INLINE_DIRECTIVE, markup.span());
+            let mut marked = quote::quote! { @ #directive };
+            marked.extend(markup.stream());
+            let mut marked = proc_macro2::Group::new(markup.delimiter(), marked);
+            marked.set_span(markup.span());
+            out.extend(toks[at..at + 2].iter().cloned());
+            out.extend([TokenTree::Group(marked)]);
+            at += 3;
+            continue;
+        }
+        match &toks[at] {
+            TokenTree::Group(group) => {
+                let mut inner = proc_macro2::Group::new(
+                    group.delimiter(),
+                    place_inline(group.stream(), loops, code),
+                );
+                inner.set_span(group.span());
+                out.extend([TokenTree::Group(inner)]);
+            }
+            other => out.extend([other.clone()]),
+        }
+        at += 1;
+    }
+    out
 }
 
 /// Exactly one parent, optionally preceded by a doctype.
@@ -1043,8 +1166,12 @@ struct Parser {
     root_element: Option<(Vec<String>, Vec<String>)>,
     /// See [`Parsed::client_code`].
     client_code: Vec<ClientSource>,
+    /// See [`Parsed::nested_code`].
+    nested_code: Vec<ClientSource>,
     /// The `pp-for` of each `<template>` being parsed, outermost first.
     loops: Vec<String>,
+    /// See [`Parsed::loops`].
+    all_loops: Vec<String>,
     /// The number the next scripted child block takes; see
     /// [`ClientSource::block`].
     next_block: usize,
@@ -1077,6 +1204,20 @@ impl Parser {
 
     fn is_punct(&self, n: usize, c: char) -> bool {
         matches!(self.peek_at(n), Some(TokenTree::Punct(p)) if p.as_char() == c)
+    }
+
+    /// Read a leading `@inline`, if there is one.
+    ///
+    /// `html!` writes it in front of a template it finds inside a server
+    /// value of its own markup; see [`place_inline`].
+    fn inline_directive(&mut self) -> bool {
+        let written = self.is_punct(0, '@')
+            && matches!(self.peek_at(1), Some(TokenTree::Ident(id)) if id == INLINE_DIRECTIVE);
+        if written {
+            self.next();
+            self.next();
+        }
+        written
     }
 
     /// Read a leading `@component "name"`, if there is one.
@@ -1150,14 +1291,21 @@ impl Parser {
                     if children {
                         self.children_at.get_or_insert(ops.len());
                         ops.push(Op::Children);
+                    } else if self.in_children == 0 {
+                        // Written in this block's own markup: a template
+                        // inside the value renders in this block.
+                        let value = place_inline(g.stream(), &self.loops, &mut self.nested_code);
+                        ops.push(Op::Text(value));
                     } else {
+                        // Between a component's tags the value is handed to
+                        // that component, which places it in its own scope.
                         ops.push(Op::Text(g.stream()));
                     }
                 }
                 // `{expr}` — the client runtime's, copied through untouched.
                 Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Brace => {
                     let g = g.clone();
-                    let source = binding_source(&g);
+                    let source = binding_source(&g)?;
                     let span = g.span();
                     if let Some(msg) = crate::authoring::binding_mistake(None, &source) {
                         return Err(Error { span, msg });
@@ -1476,6 +1624,7 @@ impl Parser {
         } else {
             self.depth += 1;
             if let Some(directive) = looped {
+                self.all_loops.push(directive.clone());
                 self.loops.push(directive);
                 let nodes = self.nodes(ops);
                 self.loops.pop();
@@ -1631,6 +1780,7 @@ impl Parser {
             attribute: None,
             element: None,
             component: None,
+            in_children: self.in_children > 0,
         });
         Ok(())
     }
@@ -1680,6 +1830,7 @@ impl Parser {
                 On::Component(name) => Some(name.to_string()),
                 _ => None,
             },
+            in_children: self.in_children > 0,
         });
     }
 
@@ -1925,6 +2076,7 @@ impl Parser {
                 has_script: child_scripts > 0,
                 root_owns_events: child_owns_events && single_root,
                 has_client_code: child_client_code,
+                owned: false,
             }),
         }));
         Ok(())
@@ -2086,7 +2238,7 @@ impl Parser {
                     // an element. Uncounted, `<Card><Input value={q} /></Card>`
                     // passes for static children and loses its owner.
                     self.client_bindings += 1;
-                    let source = binding_source(&g);
+                    let source = binding_source(&g)?;
                     if let Some(msg) = crate::authoring::binding_mistake(Some(&html_name), &source)
                     {
                         return Err(Error {
@@ -2312,6 +2464,7 @@ impl Parser {
                             attribute: None,
                             element: None,
                             component: None,
+                            in_children: self.in_children > 0,
                         });
                     }
                     if name == COMPONENT_ATTR && !crate::is_valid_js_identifier(&value) {
@@ -2354,7 +2507,7 @@ impl Parser {
                 }
                 // `{expr}` — the client runtime binds this attribute.
                 Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Brace => {
-                    let source = binding_source(&g);
+                    let source = binding_source(&g)?;
                     if let Some(msg) = crate::authoring::binding_mistake(Some(&name), &source) {
                         return Err(Error {
                             span: g.span(),
@@ -2550,7 +2703,7 @@ fn client_spread_source(g: &proc_macro2::Group) -> Result<String, Error> {
                     .into(),
         });
     }
-    Ok(binding_source(g))
+    binding_source(g)
 }
 
 /// The expression inside `@{..expr}`, or an error explaining what was meant.
@@ -2924,10 +3077,119 @@ fn suggest_identifier(name: &str) -> String {
 /// The macro has no opinion on what is inside — that is the client runtime's
 /// expression, in its language, and it gets copied through. The source text
 /// is the token's own; `to_string` is only the fallback, because it respaces.
-fn binding_source(g: &proc_macro2::Group) -> String {
-    g.span()
-        .source_text()
-        .unwrap_or_else(|| format!("{{{}}}", g.stream()))
+///
+/// A binding written in a `macro_rules!` template is the one whose source
+/// text is not what it holds: the braces keep the template's span, so the
+/// text still reads `{points[$i]?.x}` after the macro put `0` where `$i`
+/// stood. [`expanded`] writes what was substituted into that text.
+fn binding_source(g: &proc_macro2::Group) -> Result<String, Error> {
+    let Some(written) = g.span().source_text() else {
+        return Ok(format!("{{{}}}", g.stream()));
+    };
+    if !written.contains('$') {
+        return Ok(written);
+    }
+    let mut pieces = Vec::new();
+    token_pieces(TokenTree::Group(g.clone()), &mut pieces);
+    let dollars = |text: &str| text.matches('$').count();
+    if dollars(&written) == pieces.iter().map(|piece| dollars(piece)).sum::<usize>() {
+        // Every `$` written is still there: a JavaScript name, or a string.
+        return Ok(written);
+    }
+    expanded(&written, &pieces).ok_or_else(|| Error {
+        span: g.span(),
+        msg: "rahti[RAHTI_MACRO_VARIABLE]: this `{…}` binding is written in a `macro_rules!` \
+              template, and what the macro substituted could not be placed in it.\n  A \
+              variable that stands for one value substitutes inside a binding, \
+              `cx={points[$i]?.x}`; a repetition `$(…)*` does not, and neither does a \
+              binding with a comment in it.\n  Pass the whole binding as one variable \
+              instead: `cx=$cx` with `$cx:tt`, called as `dot!({points[0]?.x})`."
+            .into(),
+    })
+}
+
+/// The tokens of a binding as the text each was written as, groups opened.
+///
+/// A group without delimiters is what `macro_rules!` wraps a substituted
+/// expression in, so only what it holds is listed.
+fn token_pieces(tt: TokenTree, out: &mut Vec<String>) {
+    match tt {
+        TokenTree::Group(group) => {
+            let (open, close) = match group.delimiter() {
+                Delimiter::Parenthesis => ("(", ")"),
+                Delimiter::Brace => ("{", "}"),
+                Delimiter::Bracket => ("[", "]"),
+                Delimiter::None => ("", ""),
+            };
+            if !open.is_empty() {
+                out.push(open.to_string());
+            }
+            for inner in group.stream() {
+                token_pieces(inner, out);
+            }
+            if !close.is_empty() {
+                out.push(close.to_string());
+            }
+        }
+        other => out.push(other.to_string()),
+    }
+}
+
+/// `written` with each `$name` replaced by the tokens that took its place.
+///
+/// `pieces` are the binding's tokens after the macro substituted its
+/// variables. Everything the template wrote is kept with its own spacing,
+/// which JavaScript reads and the tokens no longer carry: `?.` arrives as two
+/// separate tokens. `None` when the two cannot be laid side by side.
+fn expanded(written: &str, pieces: &[String]) -> Option<String> {
+    let text = written.trim_start();
+    let space = &written[..written.len() - text.len()];
+    let Some(piece) = pieces.first() else {
+        return text.is_empty().then(String::new);
+    };
+
+    // The token the template wrote here.
+    if let Some(rest) = text.strip_prefix(piece.as_str()) {
+        let word = |c: char| c.is_alphanumeric() || c == '_';
+        let runs_on = piece.ends_with(word) && rest.starts_with(word);
+        if !runs_on && let Some(tail) = expanded(rest, &pieces[1..]) {
+            return Some(format!("{space}{piece}{tail}"));
+        }
+    }
+
+    // A variable: the shortest run of tokens after which the rest fits.
+    let name = text.strip_prefix('$')?;
+    let end = name
+        .find(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .unwrap_or(name.len());
+    if end == 0 {
+        return None;
+    }
+    (1..=pieces.len()).find_map(|count| {
+        let tail = expanded(&name[end..], &pieces[count..])?;
+        Some(format!("{space}{}{tail}", substituted(&pieces[..count])))
+    })
+}
+
+/// The tokens a variable was replaced by, as JavaScript.
+///
+/// One token is itself. Several are separated by a space, except `?.`, which
+/// is one operator in JavaScript and two tokens here.
+fn substituted(pieces: &[String]) -> String {
+    let mut out = String::new();
+    for (index, piece) in pieces.iter().enumerate() {
+        let chained = index > 0
+            && piece == "."
+            && pieces[index - 1] == "?"
+            && !pieces
+                .get(index + 1)
+                .is_some_and(|next| next.starts_with(|c: char| c.is_ascii_digit()));
+        if index > 0 && !chained {
+            out.push(' ');
+        }
+        out.push_str(piece);
+    }
+    out
 }
 
 /// The source a token was written as.

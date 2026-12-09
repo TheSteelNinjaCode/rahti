@@ -62,11 +62,24 @@ pub struct StaticExportSkip {
     pub reason: String,
 }
 
+/// A page that answered with a redirect to a page the export wrote, and is
+/// written as a document that sends the browser there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StaticExportRedirect {
+    pub path: String,
+    /// The HTTP status the application answered with.
+    pub status: u16,
+    /// The `Location` it named, as the application wrote it.
+    pub target: String,
+}
+
 /// What a completed static export produced.
 #[derive(Debug, Default)]
 pub struct StaticExportReport {
     pub output: PathBuf,
     pub exported: Vec<String>,
+    /// Pages written as a redirect document rather than as their own HTML.
+    pub redirects: Vec<StaticExportRedirect>,
     pub skipped: Vec<StaticExportSkip>,
     /// Pages that render, but whose HTML appears to call a backend-only API.
     pub runtime_dependencies: Vec<String>,
@@ -80,6 +93,15 @@ impl StaticExportReport {
         println!("  exported {} page(s)", self.exported.len());
         for path in &self.exported {
             println!("    {path}");
+        }
+        if !self.redirects.is_empty() {
+            println!("  wrote {} redirect page(s):", self.redirects.len());
+            for redirect in &self.redirects {
+                println!(
+                    "    {} -> {} (HTTP {})",
+                    redirect.path, redirect.target, redirect.status
+                );
+            }
         }
         println!("  copied {} public asset(s)", self.assets);
         if !self.runtime_dependencies.is_empty() {
@@ -128,8 +150,27 @@ pub async fn export_static(
     public_dir: impl AsRef<Path>,
     output_dir: impl AsRef<Path>,
 ) -> Result<StaticExportReport, StaticExportError> {
-    let public_dir = absolute(public_dir.as_ref())?;
-    let output_dir = absolute(output_dir.as_ref())?;
+    export(
+        router,
+        routes,
+        public_dir.as_ref(),
+        output_dir.as_ref(),
+        &crate::auth::settings(),
+    )
+    .await
+}
+
+/// The export under one auth policy: a redirect the session guard answers is
+/// a private page, not a page that moved.
+async fn export(
+    router: Router,
+    routes: Vec<StaticRoute>,
+    public_dir: &Path,
+    output_dir: &Path,
+    auth: &crate::auth::AuthSettings,
+) -> Result<StaticExportReport, StaticExportError> {
+    let public_dir = absolute(public_dir)?;
+    let output_dir = absolute(output_dir)?;
     guard_output(&public_dir, &output_dir)?;
     // A file host answers no versioned prefix: pages name assets plainly.
     let _plain_assets = PlainAssets::hold();
@@ -145,6 +186,10 @@ pub async fn export_static(
     report.assets += write_client_registry(&output_dir)?;
 
     let mut written = HashSet::new();
+    // The output files that hold a page, and the redirects waiting to learn
+    // whether the page they name is one of them.
+    let mut pages: HashSet<PathBuf> = HashSet::new();
+    let mut redirects: Vec<(PathBuf, StaticExportRedirect)> = Vec::new();
     for route in routes {
         let label = route.label();
         let Some(paths) = route.paths else {
@@ -201,15 +246,39 @@ pub async fn export_static(
             })?;
 
             if response.status().is_redirection() {
-                let location = response
+                let status = response.status().as_u16();
+                let Some(target) = response
                     .headers()
                     .get(header::LOCATION)
                     .and_then(|value| value.to_str().ok())
-                    .unwrap_or("an unnamed location");
-                report.skipped.push(StaticExportSkip {
-                    path,
-                    reason: format!("redirected to {location}; it may require a session"),
-                });
+                    .map(str::to_string)
+                else {
+                    report.skipped.push(StaticExportSkip {
+                        path,
+                        reason: format!("returned HTTP {status} with no readable Location header"),
+                    });
+                    continue;
+                };
+                // The session guard's answer, not the page's: the page was
+                // never rendered, and a file host has no session to give it.
+                if auth.is_private_route(&path) {
+                    report.skipped.push(StaticExportSkip {
+                        path,
+                        reason: format!(
+                            "is a private route: without a session it redirects (HTTP {status}) \
+                             to {target}, and a static export has no session"
+                        ),
+                    });
+                    continue;
+                }
+                redirects.push((
+                    relative,
+                    StaticExportRedirect {
+                        path,
+                        status,
+                        target,
+                    },
+                ));
                 continue;
             }
             if response.status() != StatusCode::OK {
@@ -256,20 +325,86 @@ pub async fn export_static(
                 report.runtime_dependencies.push(path.clone());
             }
 
-            let target = output_dir.join(&relative);
-            if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent).map_err(|error| {
-                    StaticExportError(format!("cannot create {}: {error}", parent.display()))
-                })?;
-            }
-            fs::write(&target, html).map_err(|error| {
-                StaticExportError(format!("cannot write {}: {error}", target.display()))
-            })?;
+            write_page(&output_dir.join(&relative), &html)?;
+            pages.insert(relative);
             report.exported.push(path);
         }
     }
 
+    // A redirect to a redirect is written once the one it names is: each
+    // pass settles the redirects whose target the last pass wrote.
+    loop {
+        let (ready, waiting): (Vec<_>, Vec<_>) =
+            redirects.into_iter().partition(|(_, redirect)| {
+                redirect_file(&redirect.target).is_ok_and(|file| pages.contains(&file))
+            });
+        redirects = waiting;
+        if ready.is_empty() {
+            break;
+        }
+        for (relative, redirect) in ready {
+            write_page(
+                &output_dir.join(&relative),
+                &redirect_document(&redirect.target),
+            )?;
+            pages.insert(relative);
+            report.redirects.push(redirect);
+        }
+    }
+    for (_, redirect) in redirects {
+        let StaticExportRedirect {
+            path,
+            status,
+            target,
+        } = redirect;
+        let why = match redirect_file(&target) {
+            Ok(_) => "a page this export does not write".to_string(),
+            Err(why) => why,
+        };
+        report.skipped.push(StaticExportSkip {
+            path,
+            reason: format!("redirects (HTTP {status}) to {target}, {why}"),
+        });
+    }
+
     Ok(report)
+}
+
+fn write_page(target: &Path, html: &str) -> Result<(), StaticExportError> {
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent).map_err(|error| {
+            StaticExportError(format!("cannot create {}: {error}", parent.display()))
+        })?;
+    }
+    fs::write(target, html)
+        .map_err(|error| StaticExportError(format!("cannot write {}: {error}", target.display())))
+}
+
+/// The output file of the page a `Location` names, or why it names none: only
+/// a path on this site — `/en`, with or without a query or fragment — is a
+/// page an export can have written.
+fn redirect_file(target: &str) -> Result<PathBuf, String> {
+    if !target.starts_with('/') || target.starts_with("//") || target.starts_with("/\\") {
+        return Err("which is not a path on this site".to_string());
+    }
+    let path = target.split(['?', '#']).next().unwrap_or(target);
+    output_path(path).map_err(|_| "a path this export cannot write".to_string())
+}
+
+/// The page written where a redirect was answered: a file host sends no
+/// `Location`, so the document itself sends the browser on, names the target
+/// as the canonical URL, and links it for a reader whose browser does not
+/// follow.
+fn redirect_document(target: &str) -> String {
+    let mut url = String::new();
+    crate::html::escape_attr_into(target, &mut url);
+    format!(
+        "<!doctype html>\n<html>\n<head>\n<meta charset=\"utf-8\">\n\
+         <title>Redirecting to {url}</title>\n\
+         <meta http-equiv=\"refresh\" content=\"0; url={url}\">\n\
+         <link rel=\"canonical\" href=\"{url}\">\n</head>\n<body>\n\
+         <p><a href=\"{url}\">{url}</a></p>\n</body>\n</html>\n"
+    )
 }
 
 fn absolute(path: &Path) -> Result<PathBuf, StaticExportError> {

@@ -214,7 +214,7 @@ fn a_server_value_the_function_types_is_typed_in_the_written_file() {
     fs::write(root.join("src/lib.rs"), "pub mod app { pub mod page; }\n").unwrap();
     fs::write(root.join("src/app/page.rs"), TYPED_PAGE).unwrap();
     let script = &collect(&root)[0];
-    assert_eq!((script.typed_values, script.open_values), (2, 1));
+    assert_eq!((script.typed_values, script.open_values.len()), (2, 1));
     assert!(script.text.starts_with(
         "// @ts-check\n/** @typedef {{ id: number; label: string | null }} Row */\n/** @param {"
     ));
@@ -227,6 +227,40 @@ fn a_server_value_the_function_types_is_typed_in_the_written_file() {
         at(TYPED_PAGE, source_line, source_column).starts_with("rows[0].lable"),
         "placed at {source_line}:{source_column}"
     );
+}
+
+const OPEN_PAGE: &str = "pub fn page(session: Session) -> Html {\n    let rows = session.projects();\n    let limit: u32 = 20;\n    html! {\n        <section>\n            <script>r##\"const limit = @{limit};\n                const literal = \"@@{not a value}\";\n                const rows = @{\n                    Json(&rows)\n                }; const size = @{ rows.len() };\n            \"##</script>\n        </section>\n    }\n}\n";
+
+/// An open value is placed where its `@{` is written: on the script's first
+/// line, after a value that spans lines, and after a literal `@@{`.
+#[test]
+fn an_open_server_value_is_placed_where_it_is_written() {
+    let root = project("open-values");
+    fs::write(root.join("src/lib.rs"), "pub mod app { pub mod page; }\n").unwrap();
+    fs::write(root.join("src/app/page.rs"), OPEN_PAGE).unwrap();
+    let script = &collect(&root)[0];
+    assert_eq!(script.typed_values, 1);
+    let open = &script.open_values;
+    assert_eq!(open.len(), 2, "{open:?}");
+    for value in open {
+        assert!(
+            at(OPEN_PAGE, value.line as u64, value.column as u64).starts_with("@{"),
+            "{value:?}"
+        );
+    }
+    assert_eq!(
+        (open[0].line, open[0].expression.as_str()),
+        (8, "Json(&rows)")
+    );
+    assert_eq!(open[0].why.name.as_deref(), Some("rows"));
+    assert_eq!(open[0].why.bound_line, Some(2));
+    assert!(open[0].why.reason.contains("on line 2 from a method call"));
+    assert_eq!(
+        (open[1].line, open[1].expression.as_str()),
+        (10, "rows.len()")
+    );
+    assert!(at(OPEN_PAGE, 10, open[1].column as u64).starts_with("@{ rows.len() }"));
+    assert_eq!(open[1].why.name, None);
 }
 
 const MARKUP_PAGE: &str = "pub fn page() -> Html {\n    html! {\n        <section>\n            <p hidden={rows.lenght > 0}>\"Empty\"</p>\n            <template pp-for=\"row in rows\">\n                <button onclick={pick(row.idd)}>{row.name}</button>\n            </template>\n            <script>r##\"\n                const [rows, setRows] = pp.state([]);\n                function pick(id) {}\n            \"##</script>\n        </section>\n    }\n}\n";

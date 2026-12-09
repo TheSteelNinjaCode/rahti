@@ -11,8 +11,9 @@ tools that can read the workspace but cannot see browser DevTools:
 
 The file is newline-delimited JSON (JSONL): one complete JSON object per line.
 It is truncated when a new development server process initializes, so it
-describes the current server session. The scaffold's `.gitignore` ignores
-`/.rahti`.
+describes the current server session; the one thing kept from the session
+before is the errors of routes nothing has loaded since (see "Carried
+Record"). The scaffold's `.gitignore` ignores `/.rahti`.
 
 While a development server is running, the file is that server's alone. A
 `cargo test` run builds the same router in its own process, and that process
@@ -34,12 +35,17 @@ It reports whether the server is running, whether source files changed since it
 booted, which routes really loaded under this boot with their browser errors
 and warnings, how background jobs are doing, and whether the scripts in
 templates and in `public/js/` type-check. It then lists its notes, gives its
-verdict as `Result: ok` or `Result: FAILED: …`, and says what to do next.
+verdict as `Result: ok, for the 3 of 17 page route(s) loaded under this boot`
+or `Result: FAILED: …`, and says what to do next.
 `--json` prints the same report as JSON, and MCP `server_status` and
 `browser_status` return it too. An `MCP:` line names each command `.mcp.json`
 starts that is not on `PATH`, and a `Build output:` line gives the size of
 cargo's build directories as the last restart or `cargo rahti clean` measured
 them; see "Build output" in `configuration-and-tooling.md`.
+
+A source file is one under `src/`, `Cargo.toml`, `rahti.config.json`, `.env`
+or `build.rs`. The test suite, `src/tests/` and `src/tests.rs`, is compiled
+into no server, so an edit there leaves the server current.
 
 ### What `status` Exits With
 
@@ -52,7 +58,8 @@ is false, each with a `code` and a `message`:
 | `not-running` | No development server answers for this project. |
 | `stale` | A source file changed after the server booted. |
 | `scripts` | The script type-check found an error. |
-| `browser` | A page loaded under this boot reported an error: a `console.error`, an uncaught exception, a rejected promise, or a resource that failed to load. A `console.warn` is counted and fails nothing. |
+| `browser` | A page loaded under this boot reported an error: a `console.error`, an uncaught exception, a rejected promise, or a resource that failed to load. A `console.warn` is counted and fails nothing. An error Rahti found while it rendered a page under this boot counts the same, whether or not a browser loaded the page; see "Render Record". |
+| `unresolved` | A route reported an error before the last restart and has not been loaded under this boot. |
 | `jobs` | The durable job store failed. |
 
 A note never changes the code. `notes` lists each one with a `code`, a
@@ -60,15 +67,75 @@ A note never changes the code. `notes` lists each one with a `code`, a
 `note[code] message` with `next:` on the line below:
 
 ```text
-/dashboard/sales note[hidden] the page was hidden while loaded, and no animation frame has run since: …
+note[untested] 14 of 17 page route(s) were not loaded under this boot, so nothing is known about them: /account, /billing, …
+    next: load each route your change can reach, then run `cargo rahti status` again
+note[no-frame] no animation frame has run since the last load of 1 route(s), …; each page said it was hidden: /dashboard/sales
     next: show the page, reload it, and test again
 note[build-output] target/ is 11.8 GiB; 7.2 GiB is from replaced versions
     next: cargo rahti clean
 ```
 
-Branch a script on the exit code or on `ok`, never on the words. A browser
-error stays counted until the server restarts, because the record is of this
-boot: fix the cause, run `cargo rahti restart`, and load the route again.
+Branch a script on the exit code or on `ok`, never on the words.
+
+### What the Verdict Covers
+
+A page that nobody opened reports nothing, so `ok` is a statement about the
+pages that loaded and about no other. The report says which those are:
+
+- `browser.routes` lists each route that loaded under this boot. The
+  injected client records every full page load and every client navigation
+  to a new path;
+- `browser.coverage` counts the application's pages (`pages`), those a load
+  reached (`loaded`), and lists the rest as `untested`, each by its route
+  pattern (`/customers/{id}` is loaded once any customer page is). The same
+  list is `note[untested]`, and the `Result: ok, for the …` line carries the
+  two counts.
+
+Load every route a change can reach before reading `ok` as "it works".
+
+An error does not go away because the page was not opened again:
+
+- under the boot that recorded it, a browser error, or one found while a
+  page was rendered, stays counted until the server restarts. Fix the cause, run `cargo rahti restart`, and load the
+  route again;
+- across a restart, the new server carries each route's errors forward. The
+  route is listed under `browser.unresolved` and fails `status` as
+  `unresolved` until it loads under the new boot; from then on only what
+  that load reports counts. An open tab reloads by itself when the server
+  restarts, which is such a load;
+- a route whose page file was deleted is dropped, because nothing can load
+  it again. Delete a reproduction page, or fix it and load it; leaving it
+  unopened does not pass.
+
+### How Problems Are Listed
+
+`status` lists one entry per distinct problem, errors before warnings:
+
+```text
+Browser: 2 route(s) loaded, 10 error(s), 1 warning(s)
+  /teams loads=3 errors=9 warnings=1
+  /teams/7 loads=1 errors=1 warnings=0
+  error ×10 on /teams, /teams/7: [PP-ERROR] Template Expression Failed: "team.name" TypeError: Cannot read properties of undefined (reading 'name')
+      at src/app/teams/page.rs:42
+      at team.name (/_rahti/client.js:373:6)
+  warn on /teams: slow render
+```
+
+In `--json` each entry of `browser.problems` has:
+
+- `level`, and `message`: what the record said ahead of its stack;
+- `count`: how many records said it, and `routes`: where;
+- `at`: the `file.rs:line` places the failing code was written (see "Where
+  the Failing Code Was Written"), and `expression`, its source;
+- `frames`: the first stack frames that are the application's, without the
+  minified runtime's;
+- `lastAtMs`: when it was last recorded.
+
+`browser.errors` and `browser.warnings` count records, and the `count`s of
+the listed entries add up to them. The list holds the twenty most recent
+distinct errors and the twenty most recent distinct warnings;
+`browser.omitted` counts the records of any older ones. The whole record of
+each, stack included, is in `.rahti/dev.log`.
 
 ### A Hidden Page Runs No Animation Frames
 
@@ -85,15 +152,21 @@ Each page therefore says whether it was shown. A `load` record carries
 `visibility`, the document's `visibilityState` at that moment, and a `frame`
 record follows once an animation frame has run. `cargo rahti status`,
 `status --json` and MCP `browser_status` give every loaded route its
-`visibility` and `animationFrame`, and add a note for a route whose last load
-has had no frame:
+`visibility` and `animationFrame`, and add `note[no-frame]` for the routes
+whose last load has had no frame. `animationFrame: false` is the fact: the
+page was not painted. `visibility` is only what the page said about itself,
+and the note's `cause` repeats it:
 
-- `note[hidden]`: the page was hidden while loaded;
-- `note[no-frame]`: the page said it was visible and still got no frame, as a
-  covered or throttled window does.
+- `cause: "hidden"`: the page said it was hidden. Show it, reload it, and
+  test again;
+- `cause: "visible"`: the page said it was visible and still got no frame. A
+  tab behind another tab says `visible` whenever its window or pane is on
+  screen, and so does a covered or throttled window. Bring the page's own
+  tab to the front of a window that is on screen, reload it, and test again.
 
-Either means the route's "0 errors" was earned on a page that was not being
-painted. Show the page, reload it, and test again; the note goes once a
+Never read `visibility: visible` as "this page was tested": read
+`animationFrame`. A route under the note earned its "0 errors" on a page
+that was not being painted. The note names its `routes` and goes once a
 frame has run. `cargo rahti check` repeats it under its `server` step. A
 browser test fails on the same condition with the reason: see "A Hidden Page
 Runs No Animation Frames" in `testing.md`.
@@ -135,8 +208,20 @@ template carries `checked`, the file under `.rahti/check/` the compiler read;
 `templateScripts` counts the scripts that were written, and `serverValues`
 counts their `@{…}` values as `typed` or `open`: an open one is `any` to the
 check, so nothing made from it was checked (see "Typed server values" in
-`pulsepoint.md`). A clean result with open values prints both counts under
-`Scripts:`. `markupBindings` counts the bindings and handlers checked with
+`pulsepoint.md`). `serverValues.openValues` lists each open value: `file`,
+`line` and `column` of its `@{…}`, the `expression`, the `name` it reads and
+the `boundLine` that name is bound on (each `null` when there is none), and
+the `reason` it is open, which says what to write. A result with open values
+prints both counts under `Scripts:` and one line per open value:
+
+```text
+Scripts: type-check clean
+  31 template script(s); server values: 7 typed, 1 open (unchecked):
+    src/app/news/page.rs:40:30 @{Json(&rows)} is open: `rows` is bound on line 12 from a method call, which states no type: write `let rows: Type = …;`
+```
+
+`cargo rahti check` reports each as `note[server-value-open]`; a note never
+changes an exit code. `markupBindings` counts the bindings and handlers checked with
 their scripts; an error in one names the Rust line and column of the
 binding. `componentProps` counts the components that declare a `Props` type
 and the props checked against one (see "Typed props" in `pulsepoint.md`). A `jsconfig.json`
@@ -152,12 +237,6 @@ The compiler is the project's `node_modules/.bin/tsc`, otherwise a `tsc` on
 error on `jsconfig.json` saying how to install it
 (`npm install --global typescript`): scripts nothing looked at are not
 scripts that passed. It is tried again on the next `cargo rahti status`.
-
-Only entries from the current boot count, so an old error cannot fail a new
-server and an old page load cannot prove one. The injected client records each
-page load and each client navigation to a new path for this reason: a route
-the report does not list was never opened, and its lack of errors proves
-nothing.
 
 ## What Is Captured
 
@@ -182,6 +261,11 @@ Rahti also records framework-handled backend failures:
   authorization policies that failed closed, page-cache failures, and
   background job and schedule failures.
 
+And it records what it finds wrong with a page while it renders it: a
+binding of a template built on its own, rendered in a block whose `<script>`
+does not declare the name it reads (`RAHTI_UNSCOPED_BINDING`). See "Render
+Record".
+
 Arbitrary application `println!`, `eprintln!`, or third-party Rust logging is
 not intercepted. Those remain terminal output. Production request records,
 correlation ids, health probes, process metrics, and application events use the
@@ -192,7 +276,7 @@ separate contract in `production-observability.md`.
 Example:
 
 ```json
-{"kind":"browser","receivedAtMs":1785300000000,"boot":"...","level":"error","message":"[PP-ERROR] Handler failed: ...","stack":"Error: console.error\n ...","url":"http://127.0.0.1:3000/dashboard","component":"page_7db1cef0 (section)","timestamp":"2026-07-29T12:00:00.000Z"}
+{"kind":"browser","receivedAtMs":1785300000000,"boot":"...","level":"error","message":"[PP-ERROR] Handler failed: ...","stack":"Error: console.error\n ...","url":"http://127.0.0.1:3000/dashboard","component":"page_7db1cef0 (section)","expression":"save()","at":["src/app/dashboard/page.rs:31"],"file":"src/app/dashboard/page.rs","timestamp":"2026-07-29T12:00:00.000Z"}
 ```
 
 Fields:
@@ -225,23 +309,86 @@ Fields:
 - `component`: the `pp-component` boundary that holds the focused element
   when the record was captured, `""` when nothing inside a boundary has
   focus. It says where the user was, not where the failure is;
-- `file`: an application file (`src/app/page.rs`), when the build manifest
-  knows it — resolved from `component` first, and from a
-  `/_rahti/client.js` frame in the stack only when there is no component.
-  Confirm it against `stack` before trusting it;
+- `reportedComponent`: the boundary the runtime itself named for the
+  failure, when its report carries one;
+- `expression`: the source of the binding or handler that failed, as it is
+  written in the template, when the record says which;
+- `at`: the places that code was written, each `file.rs:line`, at most five,
+  with `atOthers` counting the rest;
+- `file`: an application file (`src/app/page.rs`): the file of the first
+  `at` place, otherwise the file of the component the runtime named,
+  otherwise the file of `component` or of a `/_rahti/client.js` frame;
 - `timestamp`: browser capture time.
 
-Console APIs do not expose their call-site filename separately. Their captured
-stack is therefore the source-location evidence. The PulsePoint bundle ships
-minified and without a source map, so a stack that lands inside it gives a
-bundle line/column and nothing more readable. Identify such a record by its
-message text, which names the component the runtime detected the condition
-in.
+### Where the Failing Code Was Written
 
-Code that runs in a component's own `<script>` is different: it runs as a
-function in `/_rahti/client.js` named after its boundary, so its frames read
-`at page_33bf1147 (…/_rahti/client.js:12:5)` — the component boundary and
-the position inside the client registry.
+`html!` records the Rust file and line of every binding, handler and script
+it compiles, in a development build only. A browser record that identifies
+its code is given `at` from that record, by the first of these that it has:
+
+1. a stack frame in the client registry, `…/_rahti/client.js:373:6`. Every
+   binding and handler is a function there, so a failure inside one names
+   it, and a frame inside a component's `<script>` names the line of the
+   script it is on;
+2. the `expression` the runtime reported;
+3. the source the runtime quotes in its message, as in
+   `[PP-ERROR] Template Expression Failed: "team.name" …`.
+
+```json
+{"kind":"browser","level":"error","message":"[PP-ERROR] Template Expression Failed: \"team.name\" TypeError: …","expression":"team.name","at":["src/app/teams/page.rs:42"],"file":"src/app/teams/page.rs","url":"http://127.0.0.1:3000/teams","component":""}
+```
+
+Open `at` first. The same source written in several templates
+(`{open}`, `{item.name}`) has several places: `at` lists them, narrowed to
+the component the runtime named when it named one. A script's place is its
+`<script>` line plus the frame's line inside the script, which is exact for
+a script whose `@{…}` values each sit on one line.
+
+A record has no `at` when nothing identifies its code: a `console.error` the
+application wrote itself, a failure inside a library, or a runtime message
+about something other than one binding. Read its `stack`: a frame in
+`/_rahti/client.js` is named after the component boundary its script runs
+in, `at page_33bf1147 (…/_rahti/client.js:12:5)`. The PulsePoint bundle
+ships minified and without a source map, so a frame inside it gives a
+bundle line and column and nothing more readable.
+
+## Carried Record
+
+When a server starts it truncates the log, and first reads what the last
+session left: each route that reported an error keeps up to five of those
+records, rewritten as `carried`, at the top of the new log.
+
+```json
+{"kind":"carried","boot":"...","fromBoot":"...","route":"/teams","level":"error","message":"[PP-ERROR] Template Expression Failed: …","at":["src/app/teams/page.rs:42"],"url":"http://127.0.0.1:3000/teams"}
+```
+
+`boot` is the server that carried it, `fromBoot` the one that recorded it,
+and `route` the path it happened on; the console's own `stack` is left out.
+A route that loaded under the earlier boot and reported nothing is not
+carried, a route that is carried and still not loaded is carried again, and
+a route that is no longer a page is dropped. `status` reports carried routes
+as `browser.unresolved`; see "What the Verdict Covers".
+
+## Render Record
+
+An error Rahti finds while it renders a page, in a build with debug
+assertions, is written as the page is rendered. No browser has to load it:
+
+```json
+{"kind":"render","receivedAtMs":1785300000000,"boot":"...","level":"error","url":"/orders","at":["src/app/orders/page.rs:12"],"file":"src/app/orders/page.rs","expression":"tick","message":"rahti[RAHTI_UNSCOPED_BINDING]: `tick`, read at src/app/orders/page.rs:12, is not declared by the block that renders it: `frame_3b91f0ae`, written at src/components/frame.rs:9.
+  …
+  run: cargo rahti explain RAHTI_UNSCOPED_BINDING"}
+```
+
+`url` is the path of the request that rendered the page, `at` the
+`file.rs:line` the binding is written at, and `expression` the name it
+reads. The message names the block that rendered it and the forms to write.
+Each place is written once per route for the life of the server. `status`,
+`check` and MCP `browser_status` count it as an error of that route beside
+what pages report, list it under `browser.problems` with its `at`, and a
+restart carries it like a browser error. The one such error is
+`RAHTI_UNSCOPED_BINDING`; "Names a Block Can Read" in `pulsepoint.md` says
+what is and is not reported.
 
 ## Server Record
 
@@ -284,19 +431,24 @@ network failure can lose its final batch.
 
 1. Apply the edit with `cargo rahti restart`.
 2. Reproduce the frontend behavior in a browser whose page is shown, then
-   run `cargo rahti status`: a `note[hidden]` or `note[no-frame]` on the
-   route means the reproduction ran on a page that was not being painted.
-3. Read `.rahti/dev.log` from the beginning of the current session.
-4. Group records by `boot`, URL, component, and message.
-5. Read `stack` first: a `/_rahti/client.js` frame names the component
-   boundary the code ran in. Use `source`/line/column on an `uncaught`
-   record. The record's `file` and `component` follow the focused element,
-   so treat them as a hint and confirm them against the stack.
-6. A message from the runtime itself names the condition it detected and the
+   run `cargo rahti status`: a `note[no-frame]` naming the route means the
+   reproduction ran on a page that was not being painted.
+3. Read the problems `status` lists: each distinct error once, with its
+   count, its routes and the `file.rs:line` it was written at. Open that
+   line.
+4. For a problem with no `at`, read its whole record in `.rahti/dev.log`:
+   `stack` first, where a `/_rahti/client.js` frame names the component
+   boundary the code ran in, and `source`/line/column on an `uncaught`
+   record. `component` follows the focused element, so treat it as a hint.
+5. A message from the runtime itself names the condition it detected and the
    component it detected it in — read it against that block's markup and
    script.
-7. Fix the smallest owning block and rerun the reproduction.
-8. Confirm no new matching record appears after the server restarts.
+6. Fix the smallest owning block, run `cargo rahti restart`, and load the
+   route again in a page that is shown.
+7. Run `cargo rahti status`: the route is listed as loaded under the new
+   boot with no error, and it is no longer under `unresolved`.
 
-Do not treat an old record as proof that the current code still fails. The
-session header and `boot` field identify the server instance that received it.
+A `carried` record says a route failed under an earlier server and has not
+been loaded since. It does not say the current code still fails: load the
+route to find out. The `boot` field identifies the server that wrote each
+record.

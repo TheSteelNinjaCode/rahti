@@ -64,7 +64,7 @@ fn refused(markup: &str, script: &str) -> bool {
             return true;
         }
     }
-    crate::names::check(&parsed.client_code).is_err()
+    crate::names::check(&[parsed.client_code.clone(), parsed.nested_code].concat()).is_err()
         || crate::state_types::check_against(&parsed.client_code, &shapes, None).is_err()
 }
 

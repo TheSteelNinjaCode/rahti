@@ -101,9 +101,6 @@ impl Client {
             )));
         }
         let origin = origin.trim_end_matches('/');
-        // A second install is refused, which is the answer wanted: one is in
-        // place.
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(60))

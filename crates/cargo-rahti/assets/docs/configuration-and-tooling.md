@@ -34,7 +34,10 @@ schema its `$schema` key names documents and validates its shape.
 ```
 
 - `schema` is the format version; a newer unsupported value stops the build.
-- `createdWith` records scaffold provenance, not the active dependency version.
+- `createdWith` records scaffold provenance, not the active dependency version,
+  and is never rewritten. `upgradedWith`, written by `cargo rahti upgrade`, is
+  the version the project was last brought to; a project no upgrade has
+  touched has only `createdWith`.
 - `scaffold` maps scaffold-owned files to hashes for safe upgrades.
 - `buildOutput.warnAtGiB` is the size of cargo's build directories past which
   `cargo rahti restart` and `status` add a note; it defaults to `5`, and `0`
@@ -696,7 +699,8 @@ FAILED: 1 problem(s). Fix them and run `cargo rahti check` again.
 Every problem is one record: where it is, a code, the message, and `next`,
 the command to run or the edit to make. The code is a `RAHTI_…` refusal, a
 rustc error code or lint name, a TypeScript `TS…` code, or the kind of
-problem (`fmt`, `test`, `stale`, `browser`, `jobs`). The exit status is zero
+problem (`fmt`, `test`, `stale`, `browser`, `unresolved`, `jobs`). The exit
+status is zero
 only when every check that ran passed; a skipped check is not a failure.
 
 A problem's severity is `error`, `warning` or `note`. An error and a
@@ -708,9 +712,12 @@ command that fails on a stale server.
 
 A note is also how the check says what it could not cover:
 
-- `hidden` and `no-frame`, under `server`: a route was loaded on a page that
-  was not being painted, so its clean record proves less than it reads. See
-  "A Hidden Page Runs No Animation Frames" in `diagnostics.md`.
+- `untested`, under `server`: the pages nothing loaded under the running
+  server, about which the check knows nothing. See "What the Verdict Covers"
+  in `diagnostics.md`.
+- `no-frame`, under `server`: a route was loaded on a page that was not
+  being painted, so its clean record proves less than it reads. See "A
+  Hidden Page Runs No Animation Frames" in `diagnostics.md`.
 - `picker-untested`, under `tests`: a template changes how a native picker
   opens or closes and no test reads a picker's state. See "Testing a Picker"
   in `pulsepoint-web-apis.md`.
@@ -1085,8 +1092,10 @@ cargo rahti fmt src/app/page.rs src/components
 ```
 
 `cargo rahti fmt` is the one formatting command. It formats ordinary Rust
-with rustfmt, then the markup in `html!` invocations, including qualified
-invocations, without compiling or running the application. With no paths it
+with rustfmt and the markup in `html!` invocations, including qualified
+invocations, in turn until neither changes the other's output, without
+compiling or running the application. One run reaches that layout, so
+`cargo rahti fmt --check` passes right after `cargo rahti fmt`. With no paths it
 runs `cargo fmt` over the package and formats markup under `src/` plus the
 configured `app.dir` when that directory is outside `src/`. Explicit paths
 select Rust files or directories recursively, for both. Generated
@@ -1322,6 +1331,16 @@ the render contract and output safety rules.
   scaffold ledger. Edited files are preserved and reported. Line endings are
   not an edit: a file git checked out with CRLF still matches the LF hash the
   scaffold recorded, so a Windows clone keeps receiving fixes.
+- `public/js/pp-reactive-v2.min.js` and `public/js/pp.d.ts` are the
+  framework's in every project and are always replaced, whatever the ledger
+  says: a bundle that matches no recorded hash is an older runtime, and
+  `html!` compiles for the current one. Never edit either file.
+- `upgrade` finishes what it adds. When `src/tests/browser.rs` arrives in a
+  project, `Cargo.toml` gains the `browser-test` feature on a `rahti` line of
+  `[dev-dependencies]`, an edited `src/tests/mod.rs` gains `mod browser;`,
+  and an edited `src/tests/support.rs` gains the `open()` helper. Each is
+  reported as `wired`. What it cannot add — a `support.rs` with no `setup()`,
+  a project with no `src/tests/mod.rs` — it prints with the exact lines.
 - `--force` takes edited files back anyway, which is how a project that
   diverged from the scaffold rejoins it. Bare, it takes the framework's own
   files — `src/main.rs`, `src/lib.rs`, `build.rs`, `.cargo/config.toml`, the
@@ -1346,27 +1365,43 @@ the render contract and output safety rules.
   passes it by — it may be your own file under a name a newer template took.
   Name it to take it: `--force docs/conventions/localization.md` writes the
   template and records it, or only records it when the text already matches.
-- In `rahti.config.json`, `upgrade` rewrites only what it owns: `createdWith`
-  and the `scaffold` ledger. Everything else — the port, the app directory,
-  any CSS setting — stays exactly as you wrote it.
-- `upgrade` and `upgrade --dry-run` end with the changes to act on between
-  the version in `createdWith` and the tool's own: each release that changed
-  what a construct means, the `file:line` of every place the project uses
-  it, what to write, and the section that teaches it.
+- In `rahti.config.json`, `upgrade` rewrites only what it owns:
+  `upgradedWith` and the `scaffold` ledger. Everything else — the port, the
+  app directory, any CSS setting, `createdWith` — stays exactly as it was.
+- `upgrade` and `upgrade --dry-run` print the changes to act on between the
+  version the project was last at (`upgradedWith`, or `createdWith` in a
+  project no upgrade has touched) and the tool's own: each release that
+  changed what a construct means, where the project meets it, what to
+  write, and the section that teaches it.
 
   ```text
   Changes to act on since cargo-rahti 0.0.105:
 
-  0.0.107  A `{…}` binding spread with `@{..bindings}` below the root of a block that has a `<script>` is a prop of the component.
+  0.0.108  `cargo rahti status` exits 1 when a page loaded under this boot reported an error …
+    Not in source: `cargo rahti status`, after the pages are loaded.
+    Now: A script that branches on the exit code reads it as the report's `ok`; …
+    Read: "What `status` Exits With" in docs/conventions/diagnostics.md
+
+  0.0.107  A `{…}` binding spread with `@{..bindings}` in a block that has a `<script>` is a prop of the component.
     Used in: src/components/date_input.rs:27
-    Now: The caller's scope evaluates it, the element is given `pp.props.name`, …
+    Now: Nothing to edit where the element that spreads writes no handler of its own: …
     Read: "Passing everything to the input" in docs/conventions/rendering-and-components.md
   ```
 
-  Read each named place against that section before building. A line it
-  names uses the construct; whether it needs an edit is what the section
-  decides. Rahti keeps no replaced form working, so write only the form
-  that section teaches; `stability.md` says what an application builds on.
+  Every entry says where the project meets it. `Used in:` lists the places
+  to open and edit, found by the construct and not by the text around it;
+  `Used in: no file of this project.` means the source was searched and
+  holds none. `Not in source:` names where else the change shows: a
+  command's output, a file `upgrade` wrote, or the checks below. Rahti
+  keeps no replaced form working, so write only the form the section
+  teaches; `stability.md` says what an application builds on.
+- `upgrade` ends by checking the project it upgraded: the build with every
+  target, formatting, script types, and client code written twice — the
+  checks of `cargo rahti check` that need no server and run no test. Each
+  problem is printed with its `file:line`, its code and a `next:` step, and
+  the command exits 1 when there is one. The files are written either way:
+  exit 1 means "applied, with problems to fix", so fix what it names and run
+  `cargo rahti check`; do not run `upgrade` again to clear it.
 - When an upgrade moves the `rahti` version, the build output of the old
   version stays in `target/` until the next `cargo rahti restart`, whose
   sweep removes it. See "Build output" above.

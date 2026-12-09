@@ -185,117 +185,183 @@ impl SessionStore for MemorySessionStore {
 }
 
 /// Prove that `store` keeps the [`SessionStore`] contract, panicking on the
-/// first broken rule. Run it from a test. It uses ids and subjects that begin
-/// `rahti.conformance` and removes every row it writes.
+/// first broken rule with a message that names it. Run it from a test. It
+/// uses ids and subjects that begin `rahti.conformance` and removes every row
+/// it writes.
+///
+/// The store may be the one other tests sign in through, at the same time.
+/// Every row the suite expects to find again expires in the year 2100, so no
+/// purge run with the real clock can take it, and the suite's own purge is
+/// run at a time in 1970, so it takes no session another test holds.
 pub async fn conformance<S: SessionStore>(store: &S) {
-    const NOW: u64 = 1_000_000;
+    /// 2100-01-01: later than any clock a concurrent purge reads.
+    const NOW: u64 = 4_102_444_800;
+    /// 1970-01-12: earlier than the expiry of any session a test starts.
+    const LONG_AGO: u64 = 1_000_000;
+    /// How often an expired row is written and purged before a purge that
+    /// counted none is a broken store rather than a row something else took.
+    const PURGE_ATTEMPTS: usize = 5;
+
+    fn name(id: &str) -> String {
+        format!("rahti.conformance.{id}")
+    }
     fn record(id: &str, subject: Option<&str>, expires: u64) -> SessionRecord {
         SessionRecord {
-            id: format!("rahti.conformance.{id}"),
-            subject: subject.map(|subject| format!("rahti.conformance.{subject}")),
+            id: name(id),
+            subject: subject.map(name),
             expires,
-            created: NOW,
+            created: expires.saturating_sub(60),
+        }
+    }
+    async fn insert<S: SessionStore>(store: &S, id: &str, subject: Option<&str>, expires: u64) {
+        if let Err(error) = store.insert(record(id, subject, expires)).await {
+            panic!("session store contract: `insert` of session `{id}` failed: {error}");
         }
     }
     async fn live<S: SessionStore>(store: &S, id: &str, now: u64) -> bool {
-        store
-            .is_live(&format!("rahti.conformance.{id}"), now)
-            .await
-            .expect("is_live")
+        match store.is_live(&name(id), now).await {
+            Ok(live) => live,
+            Err(error) => panic!("session store contract: `is_live` of `{id}` failed: {error}"),
+        }
+    }
+    async fn extend<S: SessionStore>(store: &S, id: &str, expires: u64) {
+        if let Err(error) = store.extend(&name(id), expires).await {
+            panic!("session store contract: `extend` of `{id}` failed: {error}");
+        }
+    }
+    async fn revoke<S: SessionStore>(store: &S, id: &str) {
+        if let Err(error) = store.revoke(&name(id)).await {
+            panic!("session store contract: `revoke` of `{id}` failed: {error}");
+        }
+    }
+    async fn revoke_subject<S: SessionStore>(store: &S, subject: &str) -> u64 {
+        match store.revoke_subject(&name(subject)).await {
+            Ok(gone) => gone,
+            Err(error) => {
+                panic!("session store contract: `revoke_subject` of `{subject}` failed: {error}")
+            }
+        }
+    }
+    async fn purge<S: SessionStore>(store: &S, now: u64) -> u64 {
+        match store.purge(now).await {
+            Ok(gone) => gone,
+            Err(error) => panic!("session store contract: `purge` failed: {error}"),
+        }
     }
 
     // Left over from a run that panicked part way.
     for subject in ["ada", "grace"] {
-        store
-            .revoke_subject(&format!("rahti.conformance.{subject}"))
-            .await
-            .expect("revoke_subject");
+        revoke_subject(store, subject).await;
     }
-    for id in ["a", "b", "c", "anonymous"] {
-        store
-            .revoke(&format!("rahti.conformance.{id}"))
-            .await
-            .expect("revoke");
+    for id in ["a", "b", "c", "anonymous", "expired"] {
+        revoke(store, id).await;
     }
 
     // Liveness: recorded, and before its expiry.
     assert!(
         !live(store, "a", NOW).await,
-        "an unrecorded id is no session"
+        "session store contract: `is_live` is true for an id that was never inserted; \
+         only a recorded session is live"
     );
-    store
-        .insert(record("a", Some("ada"), NOW + 60))
-        .await
-        .expect("insert");
-    assert!(live(store, "a", NOW).await);
-    assert!(live(store, "a", NOW + 59).await);
+    insert(store, "a", Some("ada"), NOW + 60).await;
+    assert!(
+        live(store, "a", NOW).await,
+        "session store contract: `is_live` is false for a session that was just inserted, \
+         asked 60 seconds before its expiry; `insert` did not record it, `is_live` did not \
+         find it, or something else deleted the `rahti.conformance.a` row"
+    );
+    assert!(
+        live(store, "a", NOW + 59).await,
+        "session store contract: `is_live` is false one second before the expiry; a \
+         session is live while `now < expires`"
+    );
     assert!(
         !live(store, "a", NOW + 60).await,
-        "a session ends at its expiry, not after it"
+        "session store contract: `is_live` is true at the expiry itself; a session ends \
+         at its expiry (`now < expires`), not after it"
     );
 
     // Sliding: the expiry moves, and only for a session that is recorded.
-    store
-        .extend("rahti.conformance.a", NOW + 120)
-        .await
-        .expect("extend");
-    assert!(live(store, "a", NOW + 60).await);
-    store
-        .extend("rahti.conformance.missing", NOW + 120)
-        .await
-        .expect("extend");
+    extend(store, "a", NOW + 120).await;
+    assert!(
+        live(store, "a", NOW + 60).await,
+        "session store contract: `extend` did not move the expiry of a recorded session; \
+         it is not live at a time before its new expiry"
+    );
+    extend(store, "missing", NOW + 120).await;
     assert!(
         !live(store, "missing", NOW).await,
-        "extending records nothing"
+        "session store contract: `extend` recorded a session that was never inserted; it \
+         moves the expiry of a recorded session and records nothing"
     );
 
     // Revoking one session leaves the rest of that subject's alone.
-    store
-        .insert(record("b", Some("ada"), NOW + 60))
-        .await
-        .expect("insert");
-    store
-        .insert(record("c", Some("grace"), NOW + 60))
-        .await
-        .expect("insert");
-    store
-        .insert(record("anonymous", None, NOW + 60))
-        .await
-        .expect("insert");
-    store.revoke("rahti.conformance.a").await.expect("revoke");
-    assert!(!live(store, "a", NOW).await);
-    assert!(live(store, "b", NOW).await);
-
-    // Revoking a subject takes every session of theirs and nobody else's.
-    store
-        .insert(record("a", Some("ada"), NOW + 60))
-        .await
-        .expect("insert");
-    let gone = store
-        .revoke_subject("rahti.conformance.ada")
-        .await
-        .expect("revoke_subject");
-    assert_eq!(gone, 2);
-    assert!(!live(store, "a", NOW).await);
-    assert!(!live(store, "b", NOW).await);
-    assert!(live(store, "c", NOW).await);
+    insert(store, "b", Some("ada"), NOW + 60).await;
+    insert(store, "c", Some("grace"), NOW + 60).await;
+    insert(store, "anonymous", None, NOW + 60).await;
+    revoke(store, "a").await;
     assert!(
-        live(store, "anonymous", NOW).await,
-        "a session with no subject belongs to no subject"
+        !live(store, "a", NOW).await,
+        "session store contract: a session is still live after `revoke` of its id"
+    );
+    assert!(
+        live(store, "b", NOW).await,
+        "session store contract: `revoke` of one session ended another session of the \
+         same subject; it forgets the one id it is given"
     );
 
-    // Purging reclaims what has expired and nothing that has not.
-    store
-        .extend("rahti.conformance.c", NOW + 10)
-        .await
-        .expect("extend");
-    assert!(store.purge(NOW + 10).await.expect("purge") >= 1);
-    assert!(!live(store, "c", NOW).await, "a purged row is gone");
-    assert!(live(store, "anonymous", NOW + 10).await);
-    store
-        .revoke("rahti.conformance.anonymous")
-        .await
-        .expect("revoke");
+    // Revoking a subject takes every session of theirs and nobody else's.
+    insert(store, "a", Some("ada"), NOW + 60).await;
+    let gone = revoke_subject(store, "ada").await;
+    assert!(
+        gone == 2,
+        "session store contract: `revoke_subject` returned {gone} for a subject with two \
+         recorded sessions; it returns how many sessions it forgot"
+    );
+    assert!(
+        !live(store, "a", NOW).await && !live(store, "b", NOW).await,
+        "session store contract: a session is still live after `revoke_subject` of its \
+         subject; every session of that subject is forgotten"
+    );
+    assert!(
+        live(store, "c", NOW).await,
+        "session store contract: `revoke_subject` ended a session of another subject"
+    );
+    assert!(
+        live(store, "anonymous", NOW).await,
+        "session store contract: `revoke_subject` ended a session that has no subject; a \
+         session with no subject belongs to no subject"
+    );
+
+    // Purging reclaims what has expired, counts it, and takes nothing else.
+    // A row that expired in 1970 is one a purge elsewhere may delete first, a
+    // sign-in in a parallel test for one, so a count of none is only a broken
+    // rule once it has happened to every row written.
+    let mut counted = 0;
+    for _ in 0..PURGE_ATTEMPTS {
+        insert(store, "expired", None, LONG_AGO).await;
+        counted = purge(store, LONG_AGO).await;
+        assert!(
+            !live(store, "expired", 0).await,
+            "session store contract: a row whose expiry is at `now` is still recorded \
+             after `purge(now)`; it deletes every row with `expires <= now`"
+        );
+        if counted > 0 {
+            break;
+        }
+    }
+    assert!(
+        counted > 0,
+        "session store contract: `purge` returned 0 each of the {PURGE_ATTEMPTS} times an \
+         expired row was written and purged; it returns how many rows it deleted"
+    );
+    assert!(
+        live(store, "c", NOW).await && live(store, "anonymous", NOW).await,
+        "session store contract: `purge` deleted a session that had not expired; it \
+         deletes only rows with `expires <= now`"
+    );
+    revoke(store, "c").await;
+    revoke(store, "anonymous").await;
 }
 
 #[cfg(test)]
@@ -307,5 +373,175 @@ mod tests {
         let store = MemorySessionStore::new();
         conformance(&store).await;
         assert!(store.is_empty());
+    }
+
+    /// What a sign-in does in a parallel test: reclaim, by the real clock,
+    /// every row that has expired. The contract holds whenever that runs.
+    #[derive(Debug, Default)]
+    struct PurgedByTheClock {
+        rows: MemorySessionStore,
+        calls: std::sync::atomic::AtomicU64,
+    }
+
+    impl PurgedByTheClock {
+        async fn sign_in_elsewhere(&self) {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            self.rows.purge(now).await.unwrap();
+        }
+
+        /// After every call but each fourth: between an insert and the read
+        /// or purge that follows it, as often as that can happen.
+        async fn around<T>(&self, call: SessionStoreFuture<'_, T>) -> Result<T, SessionStoreError> {
+            let answer = call.await;
+            let calls = self
+                .calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if !calls.is_multiple_of(4) {
+                self.sign_in_elsewhere().await;
+            }
+            answer
+        }
+    }
+
+    impl SessionStore for PurgedByTheClock {
+        fn insert(&self, session: SessionRecord) -> SessionStoreFuture<'_, ()> {
+            Box::pin(self.around(self.rows.insert(session)))
+        }
+        fn is_live<'a>(&'a self, id: &'a str, now: u64) -> SessionStoreFuture<'a, bool> {
+            Box::pin(self.around(self.rows.is_live(id, now)))
+        }
+        fn extend<'a>(&'a self, id: &'a str, expires: u64) -> SessionStoreFuture<'a, ()> {
+            Box::pin(self.around(self.rows.extend(id, expires)))
+        }
+        fn revoke<'a>(&'a self, id: &'a str) -> SessionStoreFuture<'a, ()> {
+            Box::pin(self.around(self.rows.revoke(id)))
+        }
+        fn revoke_subject<'a>(&'a self, subject: &'a str) -> SessionStoreFuture<'a, u64> {
+            Box::pin(self.around(self.rows.revoke_subject(subject)))
+        }
+        fn purge(&self, now: u64) -> SessionStoreFuture<'_, u64> {
+            Box::pin(self.around(self.rows.purge(now)))
+        }
+    }
+
+    #[tokio::test]
+    async fn the_contract_holds_while_another_test_purges_by_the_real_clock() {
+        let store = PurgedByTheClock::default();
+        conformance(&store).await;
+        assert!(store.rows.is_empty());
+    }
+
+    /// The contract's own purge is run at a time in 1970, so a session
+    /// another test started is still there afterwards.
+    #[tokio::test]
+    async fn the_contract_leaves_another_tests_session_alone() {
+        let store = MemorySessionStore::new();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        store
+            .insert(SessionRecord {
+                id: "someone-elses".into(),
+                subject: Some("ada".into()),
+                expires: now + 3600,
+                created: now,
+            })
+            .await
+            .unwrap();
+        conformance(&store).await;
+        assert!(store.is_live("someone-elses", now).await.unwrap());
+        assert_eq!(store.len(), 1);
+    }
+
+    /// A store that keeps the rows but breaks one rule, so that the panic
+    /// each broken rule ends in can be read.
+    #[derive(Debug, Default)]
+    struct Broken {
+        rows: MemorySessionStore,
+        rule: &'static str,
+    }
+
+    impl SessionStore for Broken {
+        fn insert(&self, session: SessionRecord) -> SessionStoreFuture<'_, ()> {
+            if self.rule == "insert" {
+                return Box::pin(async { Ok(()) });
+            }
+            self.rows.insert(session)
+        }
+        fn is_live<'a>(&'a self, id: &'a str, now: u64) -> SessionStoreFuture<'a, bool> {
+            if self.rule == "expiry" {
+                // Live at the expiry itself: `<=` where the contract says `<`.
+                return self.rows.is_live(id, now.saturating_sub(1));
+            }
+            self.rows.is_live(id, now)
+        }
+        fn extend<'a>(&'a self, id: &'a str, expires: u64) -> SessionStoreFuture<'a, ()> {
+            self.rows.extend(id, expires)
+        }
+        fn revoke<'a>(&'a self, id: &'a str) -> SessionStoreFuture<'a, ()> {
+            self.rows.revoke(id)
+        }
+        fn revoke_subject<'a>(&'a self, subject: &'a str) -> SessionStoreFuture<'a, u64> {
+            if self.rule == "subject count" {
+                return Box::pin(async move {
+                    self.rows.revoke_subject(subject).await?;
+                    Ok(0)
+                });
+            }
+            self.rows.revoke_subject(subject)
+        }
+        fn purge(&self, now: u64) -> SessionStoreFuture<'_, u64> {
+            match self.rule {
+                "purge count" => Box::pin(async move {
+                    self.rows.purge(now).await?;
+                    Ok(0)
+                }),
+                "purge" => Box::pin(async { Ok(1) }),
+                _ => self.rows.purge(now),
+            }
+        }
+    }
+
+    async fn broken(rule: &'static str) -> String {
+        let store = Broken {
+            rule,
+            ..Broken::default()
+        };
+        let panic = tokio::spawn(async move { conformance(&store).await })
+            .await
+            .expect_err("a broken store fails the contract")
+            .into_panic();
+        panic
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| panic.downcast_ref::<&str>().map(|text| text.to_string()))
+            .expect("the panic carries a message")
+    }
+
+    #[tokio::test]
+    async fn a_broken_rule_is_named_in_the_failure() {
+        for (rule, said) in [
+            (
+                "insert",
+                "`is_live` is false for a session that was just inserted",
+            ),
+            ("expiry", "`is_live` is true at the expiry itself"),
+            (
+                "subject count",
+                "`revoke_subject` returned 0 for a subject with two",
+            ),
+            ("purge count", "`purge` returned 0 each of the 5 times"),
+            ("purge", "is still recorded after `purge(now)`"),
+        ] {
+            let message = broken(rule).await;
+            assert!(
+                message.starts_with("session store contract: ") && message.contains(said),
+                "{rule}: {message}"
+            );
+        }
     }
 }

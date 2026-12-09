@@ -439,6 +439,30 @@ fn a_spread_handler_is_kept_on_a_root_that_does_not_own_its_events() {
     );
 }
 
+/// A root keeps its own `pp-ref` beside the one its caller forwards: both
+/// names are written, and each is bound in the scope that has it. Data is
+/// never a ref, and replaces as any attribute does.
+#[test]
+fn a_root_keeps_its_own_ref_beside_the_one_a_spread_brings() {
+    let own_first = list(|list| {
+        list.set_source("pp-ref", "{own}");
+        list.spread(&Bindings::__from_html(&[("pp-ref", "box")]));
+    });
+    assert_eq!(own_first, " pp-ref=\"{own}{box}\"");
+
+    let same = list(|list| {
+        list.set_source("pp-ref", "{own}");
+        list.spread(&Bindings::__from_html(&[("pp-ref", "own")]));
+    });
+    assert_eq!(same, " pp-ref=\"{own}\"");
+
+    let data = list(|list| {
+        list.set_source("pp-ref", "{own}");
+        list.spread(&Attrs::new().set("pp-ref", "{other}"));
+    });
+    assert_eq!(data, " pp-ref=\"&#123;other&#125;\"");
+}
+
 // ------------------------------------------------------------ braces
 
 /// A spread's values are data, like every `@{…}` value: their braces are

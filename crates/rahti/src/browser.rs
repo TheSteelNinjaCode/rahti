@@ -73,6 +73,147 @@ impl std::error::Error for BrowserError {}
 
 pub type BrowserResult<T> = Result<T, BrowserError>;
 
+/// How many of a selector's matches a failed click describes.
+const DESCRIBED: usize = 3;
+
+/// Finds where to click `__SELECTOR__`: `{ point: [x, y] }`, or
+/// `{ matched, waited, refused: [{ element, why }] }` for the first
+/// [`DESCRIBED`] matches, where a `why` of `null` is a match that could have
+/// been clicked.
+const CENTER_OF: &str = r#"(async () => {
+    const selector = __SELECTOR__;
+    const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
+    const show = (el) => el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+    const describe = (el) => {
+        const tag = el.cloneNode(false).outerHTML.split('>')[0];
+        const text = (el.textContent || '').trim().replace(/\s+/g, ' ');
+        return (tag.length > 80 ? tag.slice(0, 79) + '…' : tag) + '>'
+            + (text ? ' "' + (text.length > 40 ? text.slice(0, 39) + '…' : text) + '"' : '');
+    };
+    const hidden = (el) => {
+        if (!el.isConnected) return 'it is no longer in the document';
+        for (let node = el; node; node = node.parentElement) {
+            if (getComputedStyle(node).display !== 'none') continue;
+            const what = node.hidden ? 'the `hidden` attribute' : '`display: none`';
+            return 'it is not displayed: '
+                + (node === el ? 'it has ' : 'its ancestor ' + describe(node) + ' has ') + what;
+        }
+        const style = getComputedStyle(el);
+        if (style.visibility !== 'visible') return 'it has `visibility: ' + style.visibility + '`';
+        const box = el.getBoundingClientRect();
+        if (!box.width || !box.height) {
+            return 'it has no size: ' + Math.round(box.width) + ' by ' + Math.round(box.height) + ' pixels';
+        }
+        return null;
+    };
+    const covered = (el) => {
+        const box = el.getBoundingClientRect();
+        const x = box.left + box.width / 2;
+        const y = box.top + box.height / 2;
+        const hit = document.elementFromPoint(x, y);
+        if (hit && el.contains(hit)) return null;
+        const at = 'its centre (' + Math.round(x) + ', ' + Math.round(y) + ')';
+        if (!hit) return at + ' is outside the viewport after scrolling to it';
+        if (getComputedStyle(el).pointerEvents === 'none') {
+            return 'it has `pointer-events: none`, so a click at ' + at + ' lands on ' + describe(hit);
+        }
+        return at + ' is covered by ' + describe(hit);
+    };
+    const refused = (waited, unsettled) => {
+        const all = [...document.querySelectorAll(selector)];
+        return {
+            matched: all.length,
+            waited,
+            refused: all.slice(0, __DESCRIBED__).map((el, index) => {
+                let why = hidden(el) || (index === 0 ? unsettled : null);
+                if (!why) {
+                    show(el);
+                    why = covered(el);
+                }
+                return { element: describe(el), why };
+            }),
+        };
+    };
+    let unsettled = null;
+    const deadline = performance.now() + __TIMEOUT__;
+    while (performance.now() < deadline) {
+        const el = document.querySelector(selector);
+        if (!el) return refused(false, null);
+        show(el);
+        const before = el.getBoundingClientRect();
+        if (!before.width || !before.height) return refused(false, null);
+        await frame();
+        await frame();
+        if (!el.isConnected || document.querySelector(selector) !== el) {
+            unsettled = 'the page kept replacing it: two animation frames later the first match was another element';
+            continue;
+        }
+        const after = el.getBoundingClientRect();
+        if (['x', 'y', 'width', 'height'].some(key => Math.abs(before[key] - after[key]) > 0.5)) {
+            unsettled = 'it kept moving or changing size from one animation frame to the next';
+            continue;
+        }
+        unsettled = null;
+        const x = after.left + after.width / 2;
+        const y = after.top + after.height / 2;
+        const hit = document.elementFromPoint(x, y);
+        if (hit && el.contains(hit)) return { point: [x, y] };
+    }
+    return refused(true, unsettled);
+})()"#;
+
+/// Why `selector` could not be clicked, from what [`CENTER_OF`] found: how
+/// many elements it matches, and for the first of them what was wrong, so
+/// that the selector can be corrected from the message.
+fn refusal(selector: &str, found: &Value, waited: Duration) -> String {
+    let matched = found["matched"].as_u64().unwrap_or_default();
+    let refused = found["refused"].as_array().map_or(&[][..], Vec::as_slice);
+    if matched == 0 || refused.is_empty() {
+        return format!("no element matches `{selector}`");
+    }
+    let why = |entry: &Value| entry["why"].as_str().map(str::to_string);
+    let within = if found["waited"] == true {
+        format!(" after waiting {waited:?}")
+    } else {
+        String::new()
+    };
+    let mut message = if matched == 1 {
+        format!("`{selector}` matches 1 element, which cannot be clicked{within}:")
+    } else {
+        format!(
+            "`{selector}` matches {matched} elements; the first is the one clicked, and it \
+             cannot be clicked{within}:"
+        )
+    };
+    for (index, entry) in refused.iter().enumerate() {
+        message.push_str(&format!(
+            "\n  {}. {}: {}",
+            index + 1,
+            entry["element"].as_str().unwrap_or("an element"),
+            why(entry).unwrap_or_else(|| "visible and not covered".to_string()),
+        ));
+    }
+    let more = matched as usize - refused.len();
+    if more > 0 {
+        message.push_str(&format!("\n  and {more} more"));
+    }
+    if why(&refused[0]).is_none() {
+        // Nothing is wrong with it now: it settled as the wait ran out.
+        message
+            .push_str("\n  the first match was not ready in time; wait for the page, then click");
+    } else if let Some(usable) = refused
+        .iter()
+        .skip(1)
+        .position(|entry| why(entry).is_none())
+    {
+        message.push_str(&format!(
+            "\n  match {} can be clicked: write a selector that matches it and not match 1",
+            usable + 2
+        ));
+    }
+    message
+}
+
 fn fail<T>(message: impl Into<String>) -> BrowserResult<T> {
     Err(BrowserError(message.into()))
 }
@@ -436,7 +577,10 @@ impl Browser {
     }
 
     /// Scroll the first matching element into view and click its stable,
-    /// unobstructed centre after layout and scroll restoration settle.
+    /// unobstructed centre after layout and scroll restoration settle. Only
+    /// the first match is tried: when it is hidden, has no size, or stays
+    /// covered or moving, the failure says how many elements matched and what
+    /// was wrong with each of the first few.
     pub async fn click(&mut self, selector: &str) -> BrowserResult<()> {
         let (x, y) = self.center_of(selector).await?;
         self.click_at(x, y, 1).await
@@ -655,41 +799,34 @@ impl Browser {
             .collect()
     }
 
+    /// The centre of the first element matching a selector, once it holds
+    /// still and nothing covers it. The failure says how many elements
+    /// matched and why the first ones cannot be clicked.
     async fn center_of(&mut self, selector: &str) -> BrowserResult<(f64, f64)> {
-        let selector_js = serde_json::to_string(selector).unwrap_or_default();
-        let point: Option<(f64, f64)> = self
-            .eval(&format!(
-                "(async () => {{
-                    const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
-                    const deadline = performance.now() + {timeout};
-                    while (performance.now() < deadline) {{
-                        const el = document.querySelector({selector_js});
-                        if (!el) return null;
-                        el.scrollIntoView({{ block: 'center', inline: 'center', behavior: 'instant' }});
-                        const before = el.getBoundingClientRect();
-                        if (!before.width || !before.height) return null;
-                        await frame();
-                        await frame();
-                        if (!el.isConnected || document.querySelector({selector_js}) !== el) continue;
-                        const after = el.getBoundingClientRect();
-                        if (['x', 'y', 'width', 'height'].some(key => Math.abs(before[key] - after[key]) > 0.5)) continue;
-                        const x = after.left + after.width / 2;
-                        const y = after.top + after.height / 2;
-                        const hit = document.elementFromPoint(x, y);
-                        if (hit && el.contains(hit)) return [x, y];
-                    }}
-                    return null;
-                }})()",
-                timeout = TIMEOUT.as_millis().saturating_sub(1000),
-            ))
+        self.center_within(selector, TIMEOUT.saturating_sub(Duration::from_secs(1)))
+            .await
+    }
+
+    async fn center_within(&mut self, selector: &str, wait: Duration) -> BrowserResult<(f64, f64)> {
+        let found: Value = self
+            .eval(
+                &CENTER_OF
+                    .replace("__DESCRIBED__", &DESCRIBED.to_string())
+                    .replace("__TIMEOUT__", &wait.as_millis().to_string())
+                    .replace("__SELECTOR__", &js_string(selector)),
+            )
             .await?;
-        match point {
-            Some(point) => Ok(point),
-            None => fail(format!(
-                "no stable, unobstructed visible element matches `{selector}`{}",
-                self.errors_suffix()
-            )),
+        if let Some(point) = found.get("point") {
+            return Ok((
+                point[0].as_f64().unwrap_or_default(),
+                point[1].as_f64().unwrap_or_default(),
+            ));
         }
+        fail(format!(
+            "{}{}",
+            refusal(selector, &found, wait),
+            self.errors_suffix()
+        ))
     }
 
     fn errors_suffix(&self) -> String {

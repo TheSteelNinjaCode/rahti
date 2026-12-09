@@ -346,3 +346,133 @@ async fn the_state_of_a_native_picker_is_read() {
     let plain = browser.show_picker("#plain").await.unwrap_err().to_string();
     assert!(plain.contains("has no native picker"), "{plain}");
 }
+
+/// A click goes to the first match. When that one cannot be clicked the
+/// failure counts the matches and says what is wrong with each of the first
+/// few, which is what corrects the selector.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_click_says_how_many_matched_and_why_each_was_refused() {
+    let app = Router::new().route(
+        "/",
+        get(|| async {
+            Html(
+                r#"<!doctype html><html><body>
+                <form hidden><button type="submit">Sign out</button></form>
+                <button type="submit" style="display:none">Never</button>
+                <button type="submit" id="in" style="position:relative;z-index:1">Sign in</button>
+                <button type="submit">Fourth</button>
+                <p id="empty"></p>
+                <a id="faint" style="visibility:hidden">Faint</a>
+                <button id="under" style="position:absolute;top:300px;left:300px">Under</button>
+                <div id="veil" style="position:fixed;inset:0">Veil</div>
+                <button id="through" style="position:fixed;top:0;left:0;z-index:2;pointer-events:none">Through</button>
+                <button id="sliding" style="position:fixed;top:200px;left:0;z-index:2">Sliding</button>
+                <script>
+                    let left = 0;
+                    const slide = () => {
+                        left = (left + 7) % 200;
+                        document.getElementById('sliding').style.left = left + 'px';
+                        requestAnimationFrame(slide);
+                    };
+                    requestAnimationFrame(slide);
+                </script>
+                </body></html>"#,
+            )
+        }),
+    );
+    let address = serve(app).await;
+    let Some(mut browser) = Browser::launch().await.unwrap() else {
+        return;
+    };
+    browser.goto(&format!("http://{address}/")).await.unwrap();
+
+    // The first of four is inside a hidden form: reported at once, with the
+    // match that could have been clicked.
+    let started = std::time::Instant::now();
+    let hidden = browser.click("button[type=submit]").await.unwrap_err().0;
+    assert!(started.elapsed() < Duration::from_secs(5), "{hidden}");
+    for said in [
+        "`button[type=submit]` matches 4 elements; the first is the one clicked",
+        "1. <button type=\"submit\"> \"Sign out\": it is not displayed: its ancestor \
+         <form hidden=\"\"> \"Sign out\" has the `hidden` attribute",
+        "2. <button type=\"submit\" style=\"display:none\"> \"Never\": it is not displayed: \
+         it has `display: none`",
+        "3. <button type=\"submit\" id=\"in\"",
+        "and 1 more",
+        "match 3 can be clicked: write a selector that matches it and not match 1",
+    ] {
+        assert!(hidden.contains(said), "missing {said:?} in:\n{hidden}");
+    }
+    assert!(!hidden.contains("after waiting"), "{hidden}");
+
+    let empty = browser.click("#empty").await.unwrap_err().0;
+    assert!(
+        empty.contains("`#empty` matches 1 element, which cannot be clicked:")
+            && empty.contains("it has no size:"),
+        "{empty}"
+    );
+
+    let missing = browser.fill("#nothing-here", "x").await.unwrap_err().0;
+    assert_eq!(missing, "no element matches `#nothing-here`");
+
+    // These wait for the page to change, so the failure says how long.
+    let wait = Duration::from_millis(400);
+    let faint = browser.center_within("#faint", wait).await.unwrap_err().0;
+    assert!(
+        faint.contains("cannot be clicked after waiting 400ms:")
+            && faint.contains("it has `visibility: hidden`"),
+        "{faint}"
+    );
+    let under = browser.center_within("#under", wait).await.unwrap_err().0;
+    assert!(
+        under.contains("is covered by <div id=\"veil\" style=\"position:fixed;inset:0\"> \"Veil\""),
+        "{under}"
+    );
+    let through = browser.center_within("#through", wait).await.unwrap_err().0;
+    assert!(
+        through.contains("it has `pointer-events: none`, so a click at its centre")
+            && through.contains(") lands on <"),
+        "{through}"
+    );
+    let sliding = browser.center_within("#sliding", wait).await.unwrap_err().0;
+    assert!(
+        sliding.contains("it kept moving or changing size from one animation frame to the next"),
+        "{sliding}"
+    );
+}
+
+/// The message is built from what the page answered, with no browser.
+#[test]
+fn a_refusal_reads_as_a_list_of_matches() {
+    let wait = Duration::from_secs(29);
+    assert_eq!(
+        refusal(
+            "#x",
+            &json!({ "matched": 0, "waited": false, "refused": [] }),
+            wait
+        ),
+        "no element matches `#x`"
+    );
+    let settled_late = refusal(
+        "#x",
+        &json!({ "matched": 1, "waited": true,
+            "refused": [{ "element": "<p id=\"x\">", "why": null }] }),
+        wait,
+    );
+    assert_eq!(
+        settled_late,
+        "`#x` matches 1 element, which cannot be clicked after waiting 29s:\n  \
+         1. <p id=\"x\">: visible and not covered\n  \
+         the first match was not ready in time; wait for the page, then click"
+    );
+    let none_usable = refusal(
+        "a",
+        &json!({ "matched": 2, "waited": false, "refused": [
+            { "element": "<a>", "why": "it has no size: 0 by 0 pixels" },
+            { "element": "<a>", "why": "it has `visibility: hidden`" },
+        ] }),
+        wait,
+    );
+    assert!(!none_usable.contains("can be clicked:"), "{none_usable}");
+    assert!(!none_usable.contains("more"), "{none_usable}");
+}

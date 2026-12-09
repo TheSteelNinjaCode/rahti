@@ -241,14 +241,24 @@ pub const ENTRIES: &[Entry] = &[
         meaning: "Client code is written once. `cargo rahti check` reports two things written \
                   the same in more than one place. A script function: its parameters and body \
                   match, whatever each copy is called, with a body of 32 characters or more \
-                  written twice, or a shorter one of two statements written three times; a \
-                  body that only calls named functions with names and literals is wiring and \
-                  is never long. A block of markup: an element that holds a handler and three client `{…}` \
-                  expressions in all, written twice. Markup with its handlers, the state they \
-                  change and the functions they call moves into a `#[component]`. A function \
-                  that renders nothing — a formatter, a slice of a list — moves into a module \
-                  under `public/js/` that publishes it on the window; see \"Shared Client \
-                  Helpers\" in pulsepoint.md.",
+                  written twice, or a shorter one of two statements written three times. A \
+                  body is wiring, and never long, when every statement is one call of a \
+                  bare-named function (`setOpen(false)`, not `window.format.money(…)` or \
+                  `input.current.focus()`) whose arguments are names, dotted paths, numbers \
+                  or plain strings; a call inside the call, as in \
+                  `setSorts(window.tables.next(sorts, key))`, or an operator, as in \
+                  `setCount(count + 1)`, computes, and is compared. A block of markup: an \
+                  element that holds a handler and three client `{…}` expressions in all, \
+                  written twice. Markup with its handlers, the state they change and the \
+                  functions they call moves into a `#[component]`. A function that renders \
+                  nothing — a formatter, a slice of a list — moves into a module under \
+                  `public/js/` that publishes it on the window; see \"Shared Client \
+                  Helpers\" in pulsepoint.md. The same one-line wrapper around such a helper \
+                  in two scripts is still a copy: when both blocks are the same control, the \
+                  element, its state and the wrapper become one `#[component]`; when they \
+                  differ, drop the wrapper and write the call in the handler, \
+                  `onclick={setSorts(window.tables.next(sorts, \"name\"))}`. Never rename or \
+                  reshape a function to get past the check.",
         wrong: "// src/app/sales/page.rs and src/app/users/page.rs, each:
 <script>r##\"
     function money(value) {
@@ -288,6 +298,20 @@ window.format = {
         right: "<div @{..attrs}></div>\n<div {...object}></div>",
         document: RENDER,
         section: "Spreading Attributes",
+    },
+    Entry {
+        code: "RAHTI_MACRO_VARIABLE",
+        meaning: "A `macro_rules!` variable that stands for one value substitutes inside a                   `{…}` binding, as it does in the rest of the markup. A repetition                   `$(…)*` inside a binding does not, and neither does a binding with a                   comment in it: `html!` cannot place what the macro substituted. Pass the                   whole binding, braces included, as one `tt` variable. Nothing is                   substituted inside a string: a `<script>` body, quoted text, a quoted                   attribute value.",
+        wrong: "macro_rules! total {
+    ($($n:literal),*) => { html! { <p title={sum($($n),*)}></p> } };
+}
+total!(1, 2)",
+        right: "macro_rules! total {
+    ($title:tt) => { html! { <p title=$title></p> } };
+}
+total!({sum(1, 2)})",
+        document: RENDER,
+        section: "Templates",
     },
     Entry {
         code: "RAHTI_SPREAD_ON_COMPONENT",
@@ -486,6 +510,38 @@ window.format = {
                   published is read as `window.name`.",
         wrong: "<p>{total}</p>\n<script>r##\"\n    const [count, setCount] = pp.state(0);\n\"##</script>",
         right: "<p>{total}</p>\n<script>r##\"\n    const [count, setCount] = pp.state(0);\n    const total = count * 2;\n\"##</script>",
+        document: PP,
+        section: "Names a Block Can Read",
+    },
+    Entry {
+        code: "RAHTI_UNSCOPED_BINDING",
+        meaning: "A binding was rendered in a block whose `<script>` does not declare the \
+                  name it reads, so it throws a ReferenceError on the page. A template with \
+                  no `<script>` renders in the scope of whichever block places it. Built on \
+                  its own, in a `let` or a function, and handed to a component that has a \
+                  `<script>`, between its tags or as a prop, it reads that component's \
+                  scope, not the block that wrote it. `html!` compiles such a template; in \
+                  development Rahti follows it and reports the name while the page is \
+                  rendered, in `.rahti/dev.log` for the route, with the `file.rs:line` of \
+                  the binding and the block that rendered it. Write the markup between the \
+                  component's tags, where it reads the writer's state, or pass the value as \
+                  a prop and read `pp.props.name`. `pp.props`, loop rows, a handler's event \
+                  and the window are the same in every scope and are never reported.",
+        wrong: "let shaped = html! { <p>\"tick \"{tick}</p> };\n\
+                html! {\n    \
+                    <main>\n        \
+                        <Frame>@{shaped}</Frame>\n        \
+                        <script>r##\"const [tick, setTick] = pp.state(0);\"##</script>\n    \
+                    </main>\n\
+                }",
+        right: "html! {\n    \
+                    <main>\n        \
+                        <Frame>\n            \
+                            <p>\"tick \"{tick}</p>\n        \
+                        </Frame>\n        \
+                        <script>r##\"const [tick, setTick] = pp.state(0);\"##</script>\n    \
+                    </main>\n\
+                }",
         document: PP,
         section: "Names a Block Can Read",
     },

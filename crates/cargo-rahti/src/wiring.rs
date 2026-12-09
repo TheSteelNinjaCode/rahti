@@ -185,6 +185,80 @@ pub(crate) fn with_rahti_feature(manifest: &str, feature: &str) -> Result<Option
     Ok(Some(out))
 }
 
+/// The manifest with the `browser-test` feature on a `rahti` line of
+/// `[dev-dependencies]`, which is what `src/tests/browser.rs` and the `open()`
+/// helper compile against.
+///
+/// A manifest that declares `rahti` there already gains the feature on that
+/// line. One that does not gains the line `cargo rahti new` writes: the
+/// `[dependencies]` value — the same version or the same checkout, with the
+/// features it has — and `browser-test` beside them. `Ok(None)` when the
+/// feature is already there; `Err` names a shape this will not guess at.
+pub fn with_browser_test(manifest: &str) -> Result<Option<String>, String> {
+    const FEATURE: &str = "browser-test";
+
+    let mut lines: Vec<String> = manifest.lines().map(str::to_string).collect();
+    let mut table = String::new();
+    let mut runtime: Option<String> = None;
+    let mut test: Option<usize> = None;
+
+    for (at, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            table = trimmed.trim_matches(|c| c == '[' || c == ']').to_string();
+            if table == "dependencies.rahti" || table == "dev-dependencies.rahti" {
+                return Err(format!("`rahti` is declared as a [{table}] table"));
+            }
+            continue;
+        }
+        let Some(value) = trimmed
+            .strip_prefix("rahti")
+            .and_then(|rest| rest.trim_start().strip_prefix('='))
+        else {
+            continue;
+        };
+        let value = value.trim();
+        if value.starts_with('{') && !value.ends_with('}') {
+            return Err(format!(
+                "the `rahti` dependency in [{table}] spans more than one line"
+            ));
+        }
+        match table.as_str() {
+            "dependencies" => runtime = Some(value.to_string()),
+            "dev-dependencies" => test = Some(at),
+            _ => {}
+        }
+    }
+
+    let amended = match test {
+        Some(at) => {
+            let (key, value) = lines[at]
+                .split_once('=')
+                .map(|(key, value)| (key.to_string(), value.trim().to_string()))
+                .expect("the line was found by its `=`");
+            if declares_feature(&value, FEATURE) {
+                return Ok(None);
+            }
+            lines[at] = format!("{key}= {}", t::with_feature(&value, FEATURE));
+            let mut out = lines.join("\n");
+            if manifest.ends_with('\n') {
+                out.push('\n');
+            }
+            out
+        }
+        None => {
+            let runtime =
+                runtime.ok_or_else(|| "Cargo.toml has no `rahti` dependency".to_string())?;
+            append_to_table(
+                manifest,
+                "[dev-dependencies]",
+                &format!("rahti = {}", t::with_feature(&runtime, FEATURE)),
+            )
+        }
+    };
+    Ok(Some(amended))
+}
+
 /// Whether a dependency value already lists the `ws` feature. Quoted, so a
 /// path with `ws` in it — or the `tokio/time` a feature enables — is not read
 /// as the feature itself.

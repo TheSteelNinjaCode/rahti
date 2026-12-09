@@ -119,10 +119,14 @@ pub fn html(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
                 Ok(registrations) => registrations,
                 Err(error) => return error.into(),
             };
-            // A name the block's code reads and nothing supplies.
-            if let Err(error) = names::check(&sources) {
+            // A name the block's code reads and nothing supplies. The
+            // templates written inline in this one's markup read this
+            // block's scope too.
+            let read = [sources.as_slice(), parsed.nested_code.as_slice()].concat();
+            if let Err(error) = names::check(&read) {
                 return error.to_compile_error().into();
             }
+            let finish = Finish::of(&parsed, &read, block.as_deref(), &file);
             locate_script_values(&mut parsed.ops);
             match state_types::check(&sources) {
                 Ok(probes) => ask_about_seeds(&mut parsed.ops, &probes),
@@ -148,7 +152,7 @@ pub fn html(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
             }
             state_types::report(&sources);
             let (ops, late) = stamp(parsed, &file);
-            let block = emit(ops, late.as_ref());
+            let block = emit(ops, late.as_ref(), finish);
             quote! {{ #registrations #block }}.into()
         }
         Err(err) => err.to_compile_error().into(),
@@ -625,6 +629,7 @@ fn stamp_component_children(ops: &mut [Op], file_id: Option<&str>, owner_id: Opt
                 Op::Static(format!("<template {OWNER_ATTR}=\"{owner}\">")),
             );
             child.ops.push(Op::Static("</template>".into()));
+            child.owned = true;
             continue;
         }
 
@@ -648,30 +653,161 @@ fn stamp_component_children(ops: &mut [Op], file_id: Option<&str>, owner_id: Opt
     }
 }
 
+/// What becomes of the bindings a template's values carry from script-less
+/// templates, and of the ones it reads itself; see `rahti::unscoped`.
+enum Finish {
+    /// The template's block has a scope, and these are the names a value
+    /// rendered in it can read: it answers for what it places.
+    Settle(TokenStream),
+    /// The block has no scope of its own. What it places goes on with its
+    /// markup, with the names its own bindings read, each with its line.
+    Carry(Vec<(String, u32)>, String),
+    /// The block has a scope whose names are not certain: nothing is asked.
+    Leave,
+}
+
+impl Finish {
+    /// `read` is the template's code and that of the templates written
+    /// inline in it; `block` the name its block is given, when it has one.
+    fn of(parsed: &Parsed, read: &[parse::ClientSource], block: Option<&str>, file: &str) -> Self {
+        let file = rpc_shapes::current_file().unwrap_or_else(|| file.replace('\\', "/"));
+        if parsed.own_scope {
+            let Some(names) = names::placing_scope(read, &parsed.loops, true) else {
+                return Finish::Leave;
+            };
+            let block = match block {
+                Some(block) => quote! { ::core::option::Option::Some(#block) },
+                None => quote! { ::core::option::Option::None },
+            };
+            let line = u32::try_from(proc_macro2::Span::call_site().start().line).unwrap_or(0);
+            return Finish::Settle(quote! {
+                &::rahti::unscoped::Placer {
+                    block: #block,
+                    file: #file,
+                    line: #line,
+                    names: &[#(#names),*],
+                }
+            });
+        }
+        // A `#[component]`'s markup renders in its caller's block by design,
+        // and a template written inline is read by the one it is written in.
+        let mut bindings = Vec::new();
+        if !(parsed.inline || parsed.forced_component.is_some() || parsed.declares_component) {
+            for unknown in names::unscoped(read) {
+                let span = rpc_calls::Locator::new(&read[unknown.source]).span(&unknown.span);
+                let found = (unknown.name, u32::try_from(span.start().line).unwrap_or(0));
+                if !bindings.contains(&found) {
+                    bindings.push(found);
+                }
+            }
+        }
+        Finish::Carry(bindings, file)
+    }
+
+    /// Whether a value written into the template's own block is rendered in
+    /// a scope the template writes.
+    fn own_scope(&self) -> bool {
+        !matches!(self, Finish::Carry(..))
+    }
+}
+
+/// The values a template writes, by the block whose markup they go into:
+/// which `rahti::unscoped::Seen` notes what each carries.
+struct Placements {
+    /// The template's own block has a scope of its own.
+    own_scope: bool,
+    /// How many values the template's own block writes.
+    top: usize,
+    /// How many child blocks have been given a `Seen` of their own.
+    children: usize,
+}
+
+/// The `Seen` of the template's own block.
+fn top_seen() -> proc_macro2::Ident {
+    quote::format_ident!("__rahti_seen")
+}
+
 /// The code a block renders with. `late` is a name written only if the
 /// block writes markup it was handed; see [`late_name`].
-fn emit(ops: Vec<Op>, late: Option<&LateName>) -> TokenStream {
+fn emit(ops: Vec<Op>, late: Option<&LateName>, finish: Finish) -> TokenStream {
     let mut tracked = 0;
-    let block = emit_block(ops, late.is_some().then_some(&mut tracked));
-    // No value at all: nothing can be markup, and the name is never written.
-    let Some(late) = late.filter(|_| tracked > 0) else {
-        return block;
+    let mut placements = Placements {
+        own_scope: finish.own_scope(),
+        top: 0,
+        children: 0,
     };
-    let (offset, attribute) = (late.offset, &late.attribute);
-    quote! {{
-        let mut __rahti_markup = false;
-        let mut __rahti_block = #block.into_string();
-        if __rahti_markup {
-            __rahti_block.insert_str(#offset, #attribute);
+    let seen = top_seen();
+    let mut placed = 0;
+    let block = emit_block(
+        ops,
+        late.is_some().then_some(&mut tracked),
+        &mut placements,
+        (&seen, &mut placed),
+    );
+    placements.top += placed;
+    // No value at all: nothing can be markup, and the name is never written.
+    let block = match late.filter(|_| tracked > 0) {
+        None => block,
+        Some(late) => {
+            let (offset, attribute) = (late.offset, &late.attribute);
+            quote! {{
+                let mut __rahti_markup = false;
+                let mut __rahti_block = #block.into_string();
+                if __rahti_markup {
+                    __rahti_block.insert_str(#offset, #attribute);
+                }
+                ::rahti::Html::from_raw(__rahti_block)
+            }}
         }
-        ::rahti::Html::from_raw(__rahti_block)
+    };
+
+    let declared = placements.top > 0;
+    let mut after = TokenStream::new();
+    match finish {
+        Finish::Settle(placer) if declared => after.extend(quote! {
+            ::rahti::unscoped::settle(#seen, #placer);
+        }),
+        Finish::Settle(_) | Finish::Leave => {}
+        Finish::Carry(bindings, file) => {
+            if declared {
+                after.extend(quote! {
+                    let __rahti_html = ::rahti::unscoped::carry(__rahti_html, #seen);
+                });
+            }
+            if !bindings.is_empty() {
+                let bindings = bindings.iter().map(|(name, line)| {
+                    quote! { ::rahti::unscoped::Binding { name: #name, file: #file, line: #line } }
+                });
+                after.extend(quote! {
+                    let __rahti_html = ::rahti::unscoped::bind(__rahti_html, &[#(#bindings),*]);
+                });
+            }
+        }
+    }
+    if !declared && after.is_empty() {
+        return block;
+    }
+    let declare = declared.then(|| {
+        quote! { let mut #seen = ::rahti::unscoped::Seen::new(); }
+    });
+    quote! {{
+        #declare
+        let __rahti_html = #block;
+        #after
+        __rahti_html
     }}
 }
 
 /// One block's code. `tracked` counts the values the block asks whether
 /// they are markup, into the `__rahti_markup` its caller declares; `None`
-/// asks nothing.
-fn emit_block(ops: Vec<Op>, mut tracked: Option<&mut usize>) -> TokenStream {
+/// asks nothing. `seen` names the `rahti::unscoped::Seen` the block's
+/// values are noted in, and counts them.
+fn emit_block(
+    ops: Vec<Op>,
+    mut tracked: Option<&mut usize>,
+    placements: &mut Placements,
+    (seen, placed): (&proc_macro2::Ident, &mut usize),
+) -> TokenStream {
     let mut body = TokenStream::new();
     let mut pending = String::new();
     let mut statics = 0usize;
@@ -690,15 +826,22 @@ fn emit_block(ops: Vec<Op>, mut tracked: Option<&mut usize>) -> TokenStream {
                 let value = Borrowed::new(&expr);
                 let at = value.first;
                 let render = value.callee(quote! { ::rahti::Render:: }, "render_into");
+                let see = value.callee(quote! { ::rahti::unscoped:: }, "see");
+                *placed += 1;
                 body.extend(match tracked.as_deref_mut() {
                     Some(tracked) => {
                         *tracked += 1;
                         let mark = value.callee(quote! { ::rahti:: }, "mark");
                         quote_spanned! {at=>
-                            #render(#mark(#value, &mut __rahti_markup), &mut __rahti);
+                            #render(
+                                #mark(#see(#value, &mut #seen), &mut __rahti_markup),
+                                &mut __rahti,
+                            );
                         }
                     }
-                    None => quote_spanned! {at=> #render(#value, &mut __rahti); },
+                    None => quote_spanned! {at=>
+                        #render(#see(#value, &mut #seen), &mut __rahti);
+                    },
                 });
             }
             // `name=@{expr}` — the whole attribute, because the value is what
@@ -826,8 +969,12 @@ fn emit_block(ops: Vec<Op>, mut tracked: Option<&mut usize>) -> TokenStream {
                         __rahti_markup |= ::rahti::Render::is_markup(&children);
                     });
                 }
+                *placed += 1;
                 body.extend(quote! {
-                    ::rahti::Render::render_into(&children, &mut __rahti);
+                    ::rahti::Render::render_into(
+                        ::rahti::unscoped::see(&children, &mut #seen),
+                        &mut __rahti,
+                    );
                 });
             }
             Op::DeferredChildren => body.extend(quote! {
@@ -917,7 +1064,45 @@ fn emit_block(ops: Vec<Op>, mut tracked: Option<&mut usize>) -> TokenStream {
                     });
                 }
                 if let Some(child) = call.children {
-                    let block = emit_block(child.ops, tracked.as_deref_mut());
+                    let block = if child.owned && placements.own_scope {
+                        // Shipped to this template's block, whose scope
+                        // what the children place is rendered in.
+                        let mut written = 0;
+                        let block = emit_block(
+                            child.ops,
+                            tracked.as_deref_mut(),
+                            placements,
+                            (&top_seen(), &mut written),
+                        );
+                        placements.top += written;
+                        block
+                    } else {
+                        // The component's to place, unless the children
+                        // are a scope of their own or are shipped to a
+                        // block this template does not write.
+                        let handed = !child.owned && !child.has_script;
+                        placements.children += 1;
+                        let own = quote::format_ident!("__rahti_seen_{}", placements.children);
+                        let mut written = 0;
+                        let block = emit_block(
+                            child.ops,
+                            tracked.as_deref_mut(),
+                            placements,
+                            (&own, &mut written),
+                        );
+                        match (written > 0, handed) {
+                            (false, _) => block,
+                            (true, true) => quote! {{
+                                let mut #own = ::rahti::unscoped::Seen::new();
+                                let __rahti_children = #block;
+                                ::rahti::unscoped::carry(__rahti_children, #own)
+                            }},
+                            (true, false) => quote! {{
+                                let mut #own = ::rahti::unscoped::Seen::new();
+                                #block
+                            }},
+                        }
+                    };
                     fields.extend(quote! { children: #block, });
                 }
                 // A tag that names every prop leaves the update with nothing
@@ -925,15 +1110,19 @@ fn emit_block(ops: Vec<Op>, mut tracked: Option<&mut usize>) -> TokenStream {
                 // such call site. The call site cannot tell — see above — so
                 // the statement carries the allowance.
                 let at = proc_macro2::Span::call_site().located_at(name.span());
+                *placed += 1;
                 body.extend(quote_spanned! {at=>
                     #[allow(clippy::needless_update)]
                     ::rahti::Render::render_into(
-                        &#name::__rahti_call(
-                            #name,
-                            #name {
-                                #fields
-                                ..::core::default::Default::default()
-                            },
+                        ::rahti::unscoped::see(
+                            &#name::__rahti_call(
+                                #name,
+                                #name {
+                                    #fields
+                                    ..::core::default::Default::default()
+                                },
+                            ),
+                            &mut #seen,
                         ),
                         &mut __rahti,
                     );
@@ -1177,6 +1366,30 @@ fn register_carried(
     out
 }
 
+/// Record where a piece of client code was written, for a build with debug
+/// assertions only: a development diagnostic names this `file.rs:line` when
+/// the code fails on a page, and a release build compiles none of it in.
+fn origin(source: &parse::ClientSource, file: &str, line: usize) -> TokenStream {
+    let kind = match source.kind {
+        parse::ClientKind::Expression => quote! { Expression },
+        parse::ClientKind::Handler => quote! { Handler },
+        parse::ClientKind::Script => quote! { Script },
+    };
+    let key = &source.key;
+    let line = u32::try_from(line).unwrap_or(0);
+    quote! {
+        #[cfg(debug_assertions)]
+        ::rahti::inventory::submit! {
+            ::rahti::client::ClientOrigin {
+                kind: ::rahti::client::ClientKind::#kind,
+                key: #key,
+                file: #file,
+                line: #line,
+            }
+        }
+    }
+}
+
 /// Compile every piece of client code a block carries and register it with
 /// the page's client registry, which `rahti` serves as `/_rahti/client.js`.
 /// The browser runtime runs nothing else, so a binding that is not JavaScript
@@ -1189,8 +1402,12 @@ fn register(
     let mut seen = std::collections::HashSet::new();
     let mut out = TokenStream::new();
     let mut rpc_calls = 0;
+    let file = rpc_shapes::current_file();
     for source in sources {
         out.extend(register_carried(source, &mut seen));
+        if let Some(file) = &file {
+            out.extend(origin(source, file, source.span.start().line));
+        }
         if !seen.insert((source.kind, source.key.clone())) {
             continue;
         }

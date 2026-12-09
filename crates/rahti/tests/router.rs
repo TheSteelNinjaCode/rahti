@@ -208,6 +208,79 @@ async fn a_value_cannot_open_a_client_expression() {
     assert!(!body.contains("{steal()}"), "{body}");
 }
 
+/// A `macro_rules!` variable is substituted wherever markup is tokens, a
+/// `{…}` binding included: the page gets what the macro was called with, never
+/// the variable's name, and the rest of the binding as it was written.
+#[test]
+fn a_macro_variable_substitutes_inside_a_binding() {
+    macro_rules! dot {
+        ($i:literal, $field:ident, $label:literal) => {
+            html! {
+                <circle cx={points[$i]?.$field} title={$label + " " + points[$i]?.name}>
+                    {points[$i]?.name}
+                </circle>
+            }
+        };
+    }
+    assert_eq!(
+        dot!(3, x, "Point").as_str(),
+        concat!(
+            "<circle cx=\"{points[3]?.x}\" ",
+            "title=\"{&quot;Point&quot; + &quot; &quot; + points[3]?.name}\">",
+            "{points[3]?.name}</circle>"
+        )
+    );
+
+    // A whole binding passed as one variable is the caller's, as written.
+    macro_rules! mark {
+        ($cx:tt) => {
+            html! { <circle cx=$cx></circle> }
+        };
+    }
+    assert_eq!(
+        mark!({ points[0]?.x }).as_str(),
+        "<circle cx=\"{ points[0]?.x }\"></circle>"
+    );
+
+    // A `$` JavaScript name in a template is no variable, and stays.
+    macro_rules! named {
+        ($i:literal) => {
+            html! { <p title={$el.at($i)}></p> }
+        };
+    }
+    assert_eq!(named!(4).as_str(), "<p title=\"{$el.at(4)}\"></p>");
+}
+
+/// Outside a binding a variable is a tag name, an attribute value, text, or
+/// part of a server value. A string is never substituted into, so a script
+/// takes the value as a server value bound above the template.
+#[test]
+fn a_macro_variable_substitutes_into_markup() {
+    macro_rules! panel {
+        ($tag:ident, $label:literal, $text:literal, $value:expr, $i:literal) => {{
+            let index = $i;
+            html! {
+                <$tag title=$label data-total=@{$value}>
+                    $text
+                    <b hidden={count > index}>"more"</b>
+                    <script>r##"
+                        const index = @{index};
+                        const count = 1;
+                    "##</script>
+                </$tag>
+            }
+        }};
+    }
+    let body = panel!(section, "Totals", "Sum", 1 + 1, 7);
+    let body = body.as_str();
+    assert!(
+        body.starts_with("<section title=\"Totals\" data-total=\"2\">Sum<b hidden="),
+        "{body}"
+    );
+    assert!(body.contains("pp-data=\"[7]\""), "{body}");
+    assert!(body.ends_with("</section>"), "{body}");
+}
+
 /// PulsePoint reads `${` as a literal template placeholder, so a dollar sign
 /// never reaches the page directly before a binding, however it was written.
 #[test]
@@ -378,4 +451,226 @@ async fn the_dev_client_is_injected_once() {
     } else {
         assert_eq!(copies, 0, "nothing is injected in a release build");
     }
+}
+
+// ----------------------------------------------------- unscoped bindings
+
+/// A component with a scope of its own, which places what it is handed.
+#[component]
+fn Frame(children: Html) -> Html {
+    html! {
+        <div class="frame">
+            <b>{inner}</b>
+            @{children}
+            <script>r##"const [inner] = pp.state(1);"##</script>
+        </div>
+    }
+}
+
+/// The same, handed its markup as a prop.
+#[component]
+fn Slot(body: Html) -> Html {
+    html! {
+        <div class="slot">
+            <b>{inner}</b>
+            @{body}
+            <script>r##"const [inner] = pp.state(1);"##</script>
+        </div>
+    }
+}
+
+/// A component with a scope and a loop, which places a cell in each row.
+#[component]
+fn Rows(cell: Html) -> Html {
+    html! {
+        <table>
+            <template pp-for="row in rows">
+                <tr key={row.id}>@{cell}</tr>
+            </template>
+            <script>r##"const rows = [{ id: 1, name: "a" }];"##</script>
+        </table>
+    }
+}
+
+/// A script-less component: what it places renders in its caller's block.
+#[component]
+fn Plain(children: Html) -> Html {
+    html! {
+        <section class="plain">@{children}</section>
+    }
+}
+
+/// Templates built on their own and rendered in a block whose script does
+/// not declare what they read: each binding throws on the page.
+async fn handed() -> Html {
+    let children = html! { <p>{handedChildren}</p> };
+    let through = html! { <p>{throughPlain}</p> };
+    let under = html! { <p>{underPlain}</p> };
+    let prop = html! { <p>{asProp}</p> };
+    let call = html! { <p>{called}</p> };
+    let list = Html::concat([
+        html! { <p>{first}</p> },
+        html! { <button onclick={second()}>"Second"</button> },
+    ]);
+    let stray = html! { <p>{nowhere}</p> };
+    html! {
+        <main>
+            <Frame>@{children}</Frame>
+            <Frame>
+                <Plain>@{through}</Plain>
+            </Frame>
+            <Plain>
+                <Frame>@{under}</Frame>
+            </Plain>
+            <Slot body=@{prop} />
+            @{Frame(call)}
+            <Frame>@{list}</Frame>
+            @{stray}
+            <script>r##"
+                const [handedChildren, throughPlain, underPlain, asProp, called, first] = [1, 2, 3, 4, 5, 6];
+                function second() {}
+            "##</script>
+        </main>
+    }
+}
+
+/// The same templates where the block that renders them declares what they
+/// read, and the code that is the same in every scope.
+async fn kept() -> Html {
+    let direct = html! { <p>{tick}</p> };
+    let plain = html! { <p>{tick}</p> };
+    let list = Html::concat([html! { <p>{tick}</p> }, html! { <i>{tick}</i> }]);
+    // Never placed: compiled, and read for what it compiled to.
+    let unplaced = html! { <p>{ghost}</p> };
+    let everywhere = html! {
+        <button onclick={event.preventDefault()}>{pp.props.label}{window.name}</button>
+    };
+    // Markup written for the component that renders it.
+    let theirs = html! { <p>{inner}</p> };
+    let cell = html! { <td>{row.name}</td> };
+    html! {
+        <main data-unplaced=@{unplaced.as_str().len()}>
+            @{direct}
+            <Plain>@{plain}</Plain>
+            @{list}
+            <Frame>@{everywhere}</Frame>
+            <Frame>@{theirs}</Frame>
+            <Frame>
+                <>
+                    <p>{inner}</p>
+                </>
+            </Frame>
+            <Rows cell=@{cell} />
+            <script>r##"const [tick] = pp.state(0);"##</script>
+        </main>
+    }
+}
+
+/// The two pages behind the session guard, as the generated router has
+/// every page: it is what knows which request a page renders for.
+fn scoped() -> Router {
+    Router::new()
+        .route("/handed", get(handed))
+        .route("/kept", get(kept))
+        .layer(rahti::auth_guard())
+}
+
+async fn render(url: &str) -> String {
+    let res = scoped()
+        .oneshot(Request::builder().uri(url).body(Body::empty()).unwrap())
+        .await
+        .expect("the router answered");
+    assert_eq!(res.status(), StatusCode::OK);
+    let bytes = res.into_body().collect().await.expect("a body").to_bytes();
+    String::from_utf8(bytes.to_vec()).expect("utf-8")
+}
+
+/// The name each render error of `route` reports, sorted.
+fn reported(route: &str) -> Vec<String> {
+    let mut names: Vec<String> = rahti::testing::render_errors()
+        .into_iter()
+        .filter(|error| error.route == route)
+        .map(|error| {
+            let (_, rest) = error.message.split_once('`').expect("a name");
+            rest.split('`').next().expect("a name").to_string()
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+/// A template with no `<script>` reads the scope of the block that renders
+/// it. Handed to a component with a scope of its own — between its tags, as
+/// a prop, through a script-less component, in a list — its binding reads a
+/// name that component does not declare, and the page that rendered it is
+/// told so as it renders, once.
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn a_binding_rendered_in_a_block_that_does_not_declare_it_is_reported() {
+    let body = render("/handed").await;
+    // The page renders all the same: the binding fails in the browser.
+    assert!(body.contains("<p>{handedChildren}</p>"), "{body}");
+    render("/handed").await;
+
+    assert_eq!(
+        reported("/handed"),
+        [
+            "asProp",
+            "called",
+            "first",
+            "handedChildren",
+            "nowhere",
+            "second",
+            "throughPlain",
+            "underPlain"
+        ]
+    );
+
+    let errors = rahti::testing::render_errors();
+    let error = errors
+        .iter()
+        .find(|error| error.route == "/handed" && error.message.contains("`handedChildren`"))
+        .expect("the report");
+    // Where the binding is written, and the block that rendered it.
+    assert!(error.at.contains("tests/router.rs:"), "{error:?}");
+    assert!(
+        error.message.starts_with(&format!(
+            "rahti[RAHTI_UNSCOPED_BINDING]: `handedChildren`, read at {}, is not declared by \
+             the block that renders it: `frame_",
+            error.at
+        )),
+        "{error:?}"
+    );
+    for form in [
+        "tests/router.rs:",
+        "<Card><p>{handedChildren}</p></Card>",
+        "<Card handedChildren={handedChildren} />",
+        "`pp.props.handedChildren`",
+        "run: cargo rahti explain RAHTI_UNSCOPED_BINDING",
+    ] {
+        assert!(error.message.contains(form), "{form}: {error:?}");
+    }
+    // The page's own block answers for what it places itself.
+    let stray = errors
+        .iter()
+        .find(|error| error.route == "/handed" && error.message.contains("`nowhere`"))
+        .expect("the report");
+    assert!(
+        stray
+            .message
+            .contains("the block that renders it: the block written at "),
+        "{stray:?}"
+    );
+}
+
+/// Nothing is reported where the binding has its name: placed by the block
+/// that wrote it, through a script-less component, in a list, in the rows
+/// of the component's loop, or never placed at all; and nothing for `pp`,
+/// an event or the window.
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn a_binding_rendered_where_its_name_is_declared_is_not_reported() {
+    let body = render("/kept").await;
+    assert!(body.contains("<td>{row.name}</td>"), "{body}");
+    assert_eq!(reported("/kept"), Vec::<String>::new());
 }

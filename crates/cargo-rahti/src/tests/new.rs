@@ -841,26 +841,34 @@ fn every_project_starts_with_a_test_suite() {
             .contains("the_hello_rpc_answers")
     );
 
-    // What only a browser shows has a test from the start too: the starter
-    // page's click, rpc and binding, in the installed browser.
+    // What only a browser shows has a test from the start too. It is about
+    // nothing the starter page says, so it still holds in a project whose
+    // pages are its own — which is where `upgrade` adds it.
     assert!(collector.contains("mod browser;"), "{collector}");
     assert!(
         support.contains("pub(super) async fn open(url: &str) -> Option<rahti::browser::Browser>"),
         "{support}"
     );
+    assert!(
+        support.ends_with(
+            "    Some(browser)
+}
+"
+        ),
+        "{support}"
+    );
     let browser = tree.read("src/tests/browser.rs");
     assert!(
-        browser.contains("the_button_shows_the_greeting"),
+        browser.contains("async fn the_home_page_runs_in_a_browser()"),
         "{browser}"
     );
-    assert!(
-        browser.contains("wait_for_text(\"#greeting\", \"Hello from Rust.\")"),
-        "{browser}"
-    );
-    assert!(
-        tree.read("src/app/page.rs").contains("<p id=\"greeting\""),
-        "the element the browser test reads"
-    );
+    assert!(browser.contains("browser.errors().is_empty()"), "{browser}");
+    for starter in ["#greeting", "Hello from Rust", "\"button\""] {
+        assert!(
+            !browser.contains(starter),
+            "{starter} is the starter page's"
+        );
+    }
     let manifest = tree.read("Cargo.toml");
     let dev = manifest
         .split("[dev-dependencies]")

@@ -169,6 +169,22 @@ fn passed_or_failed(
     // Every error is listed: an agent that is shown the first fifty fixes
     // fifty and is told about the next fifty.
     let count = errors.len();
+    let open: Vec<Value> = scripts
+        .iter()
+        .flat_map(|script| {
+            script.open_values.iter().map(|value| {
+                json!({
+                    "file": script.file,
+                    "line": value.line,
+                    "column": value.column,
+                    "expression": value.expression,
+                    "name": value.why.name,
+                    "boundLine": value.why.bound_line,
+                    "reason": value.why.reason,
+                })
+            })
+        })
+        .collect();
     json!({
         "status": if count == 0 { "passed" } else { "failed" },
         "checkedAtMs": checked_at,
@@ -186,10 +202,12 @@ fn passed_or_failed(
             "checked": scripts.iter().map(|script| script.checked_props).sum::<usize>(),
         },
         // A server value the source does not plainly type is `any`: the
-        // count says how much of the scripts' input the check could follow.
+        // counts say how much of the scripts' input the check could follow,
+        // and each open value says where it is written and why it is open.
         "serverValues": {
             "typed": scripts.iter().map(|script| script.typed_values).sum::<usize>(),
-            "open": scripts.iter().map(|script| script.open_values).sum::<usize>(),
+            "open": open.len(),
+            "openValues": open,
         },
         "errorCount": count,
         "errors": errors,

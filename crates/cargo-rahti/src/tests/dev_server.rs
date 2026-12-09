@@ -36,6 +36,65 @@ fn script_type_errors_are_listed_as_editor_links() {
     assert!(out.contains("and 1 more"), "{out}");
 }
 
+/// Each open server value is printed with its place and its reason, under a
+/// clean check and under a failed one.
+#[test]
+fn an_open_server_value_is_printed_with_its_place_and_reason() {
+    let values = json!({
+        "typed": 7,
+        "open": 1,
+        "openValues": [{
+            "file": "src/app/page.rs", "line": 40, "column": 30,
+            "expression": "Json(&rows)", "name": "rows", "boundLine": 12,
+            "reason": "`rows` is bound on line 12 from a method call, which states no type: \
+                       write `let rows: Type = …;`",
+        }],
+    });
+    let line = "    src/app/page.rs:40:30 @{Json(&rows)} is open: `rows` is bound on line 12 \
+                from a method call, which states no type: write `let rows: Type = …;`\n";
+
+    let out = describe_scripts(&json!({
+        "status": "passed",
+        "stale": false,
+        "templateScripts": 31,
+        "serverValues": values,
+        "errorCount": 0,
+        "errors": [],
+    }));
+    assert_eq!(
+        out,
+        format!(
+            "Scripts: type-check clean\n  31 template script(s); server values: 7 typed, 1 open \
+             (unchecked):\n{line}"
+        )
+    );
+
+    let out = describe_scripts(&json!({
+        "status": "failed",
+        "stale": false,
+        "templateScripts": 31,
+        "serverValues": values,
+        "errorCount": 1,
+        "errors": [{
+            "file": "src/app/page.rs", "line": 41, "column": 5,
+            "code": "TS7006", "message": "Parameter 'row' implicitly has an 'any' type.",
+        }],
+    }));
+    assert!(out.starts_with("Scripts: 1 type error(s)\n"), "{out}");
+    assert!(out.ends_with(line), "{out}");
+
+    // Every value typed: nothing is said.
+    let out = describe_scripts(&json!({
+        "status": "passed",
+        "stale": false,
+        "templateScripts": 31,
+        "serverValues": { "typed": 8, "open": 0, "openValues": [] },
+        "errorCount": 0,
+        "errors": [],
+    }));
+    assert_eq!(out, "Scripts: type-check clean\n");
+}
+
 #[test]
 fn a_skipped_script_check_says_how_to_install_typescript() {
     let out = describe_scripts(&json!({
@@ -77,7 +136,7 @@ fn browser_routes_and_failed_jobs_are_spelled_out() {
             "routes": [{ "route": "/todo", "loads": 2, "errors": 1, "warnings": 0 }],
             "errors": 1,
             "warnings": 0,
-            "problems": [{ "level": "uncaught", "route": "/todo", "message": "boom" }],
+            "problems": [{ "level": "uncaught", "routes": ["/todo"], "count": 1, "message": "boom" }],
         },
         "jobs": {
             "durable": true,
@@ -106,6 +165,45 @@ fn browser_routes_and_failed_jobs_are_spelled_out() {
         out.contains("send_receipt failed after 3 attempt(s): smtp refused"),
         "{out}"
     );
+}
+
+/// A route Rahti found an error in while rendering it is listed with the
+/// error, and is not counted as loaded: no browser opened it.
+#[test]
+fn a_route_with_a_render_error_is_listed_and_not_counted_as_loaded() {
+    let out = describe(&json!({
+        "running": true,
+        "url": "http://localhost:3000",
+        "pid": 7,
+        "boot": "b",
+        "changedFiles": [],
+        "browser": {
+            "routes": [
+                { "route": "/orders", "loads": 0, "errors": 1, "warnings": 0 },
+                { "route": "/todo", "loads": 1, "errors": 0, "warnings": 0 },
+            ],
+            "errors": 1,
+            "warnings": 0,
+            "problems": [{
+                "level": "error",
+                "routes": ["/orders"],
+                "count": 1,
+                "message": "rahti[RAHTI_UNSCOPED_BINDING]: `tick`, read at src/app/orders/page.rs:12",
+                "at": ["src/app/orders/page.rs:12"],
+            }],
+        },
+        "next": "Fix the cause.",
+    }));
+    assert!(
+        out.contains("Browser: 1 route(s) loaded, 1 error(s), 0 warning(s)"),
+        "{out}"
+    );
+    assert!(out.contains("/orders loads=0 errors=1"), "{out}");
+    assert!(
+        out.contains("error on /orders: rahti[RAHTI_UNSCOPED_BINDING]: `tick`"),
+        "{out}"
+    );
+    assert!(out.contains("at src/app/orders/page.rs:12"), "{out}");
 }
 
 #[test]
@@ -474,18 +572,19 @@ fn a_sweep_names_the_replaced_versions() {
     );
 }
 
-/// A note names what it is about and the next step, and is the same line
-/// under `restart` and `status`.
+/// A note names its code and the next step, and is the same line under
+/// `restart` and `status`.
 #[test]
 fn a_note_is_written_with_its_code_and_next_step() {
     assert_eq!(
         describe_note(&json!({
-            "code": "hidden",
-            "route": "/dashboard/sales",
-            "message": "the page was hidden while loaded",
+            "code": "no-frame",
+            "cause": "hidden",
+            "routes": ["/dashboard/sales"],
+            "message": "no animation frame has run since the last load of 1 route(s)",
             "next": "show the page, reload it, and test again",
         })),
-        "/dashboard/sales note[hidden] the page was hidden while loaded\n    \
+        "note[no-frame] no animation frame has run since the last load of 1 route(s)\n    \
          next: show the page, reload it, and test again\n"
     );
     assert_eq!(
@@ -640,7 +739,11 @@ fn a_page_loaded_hidden_is_a_note_and_exits_zero() {
     assert_eq!(exit_code(&report), 0, "{report}");
     let out = describe(&report);
     assert!(
-        out.contains("/dashboard/sales note[hidden] the page was hidden while loaded"),
+        out.contains(
+            "note[no-frame] no animation frame has run since the last load of 1 route(s), so \
+             they were not painted and nothing scheduled on a frame ran; each page said it was \
+             hidden: /dashboard/sales"
+        ),
         "{out}"
     );
     assert!(
@@ -677,6 +780,148 @@ fn a_browser_error_on_a_loaded_route_exits_one() {
     assert_eq!(report["failures"][0]["code"], "browser", "{report}");
     assert_eq!(exit_code(&report), 1);
     assert!(describe(&report).contains("Result: FAILED: 1 error(s)"));
+    let _ = fs::remove_dir_all(root);
+}
+
+fn write_log(root: &Path, lines: &[Value]) {
+    let log: Vec<String> = lines.iter().map(Value::to_string).collect();
+    fs::write(root.join(dev_server::LOG_PATH), log.join("\n")).unwrap();
+}
+
+/// The report lists each distinct error once, ahead of every warning, with
+/// its count, its routes, the Rust line it was written on and the frames
+/// that are the application's; the count in the summary is the list's.
+#[test]
+fn the_errors_are_listed_once_each_and_before_the_warnings() {
+    let root = served_project("grouped", FUTURE);
+    let failed = |route: &str| {
+        json!({
+            "kind": "browser", "boot": "boot-1", "level": "error",
+            "url": format!("http://localhost:3000{route}"),
+            "message": "[PP-ERROR] Template Expression Failed: \"team.name\" TypeError: x\nTypeError: x\n    at team.name (http://localhost:3000/_rahti/client.js:373:6)\n    at Array.t (http://localhost:3000/js/pp-reactive-v2.min.js:2:28653)",
+            "at": ["src/app/teams/page.rs:42"],
+            "expression": "team.name",
+        })
+    };
+    let mut lines: Vec<Value> = (0..25)
+        .map(|index| json!({"kind":"browser","boot":"boot-1","level":"warn","url":"http://x/teams","message":format!("warning {index}")}))
+        .collect();
+    lines.extend((0..9).map(|_| failed("/teams")));
+    lines.push(failed("/teams/7"));
+    lines.push(json!({"kind":"browser","boot":"boot-1","level":"load","url":"http://x/teams"}));
+    write_log(&root, &lines);
+
+    let report = status_report(&root);
+    assert_eq!(exit_code(&report), 1);
+    let out = describe(&report);
+    assert!(out.contains("10 error(s), 25 warning(s)"), "{out}");
+    assert!(
+        out.contains(
+            "  error ×10 on /teams, /teams/7: [PP-ERROR] Template Expression Failed: \
+             \"team.name\" TypeError: x\n      at src/app/teams/page.rs:42\n      \
+             at team.name (/_rahti/client.js:373:6)\n"
+        ),
+        "{out}"
+    );
+    assert_eq!(
+        out.matches("Template Expression Failed").count(),
+        1,
+        "{out}"
+    );
+    assert!(!out.contains("pp-reactive-v2"), "{out}");
+    assert!(
+        out.find("error ×10").unwrap() < out.find("warn on").unwrap(),
+        "{out}"
+    );
+    assert!(
+        out.contains("  not listed: 0 older error(s), 5 older warning(s); see .rahti/dev.log"),
+        "{out}"
+    );
+    let _ = fs::remove_dir_all(root);
+}
+
+/// A route that reported an error before the last restart and has not been
+/// loaded since exits `1`; loading it under this boot answers it.
+#[test]
+fn an_error_no_load_has_answered_since_the_restart_exits_one() {
+    let root = served_project("unresolved", FUTURE);
+    let carried = json!({
+        "kind": "carried", "boot": "boot-1", "fromBoot": "boot-0", "route": "/todo",
+        "level": "uncaught", "message": "boom", "at": ["src/app/todo/page.rs:9"],
+    });
+    write_log(&root, std::slice::from_ref(&carried));
+
+    let report = status_report(&root);
+    assert_eq!(report["failures"][0]["code"], "unresolved", "{report}");
+    assert_eq!(exit_code(&report), 1);
+    let out = describe(&report);
+    assert!(
+        out.contains(
+            "  unresolved /todo: reported before the last restart, not loaded since\n      \
+             uncaught: boom at src/app/todo/page.rs:9\n"
+        ),
+        "{out}"
+    );
+    assert!(
+        out.contains(
+            "Result: FAILED: 1 route(s) reported an error before the last restart and have \
+             not been loaded since: /todo"
+        ),
+        "{out}"
+    );
+
+    write_log(
+        &root,
+        &[
+            carried,
+            json!({"kind":"browser","boot":"boot-1","level":"load","url":"http://x/todo"}),
+        ],
+    );
+    assert_eq!(exit_code(&status_report(&root)), 0);
+    let _ = fs::remove_dir_all(root);
+}
+
+/// An `ok` says what it covers, and the pages nothing loaded are a note
+/// that exits `0`.
+#[test]
+fn pages_nothing_loaded_are_a_note_and_the_verdict_says_what_it_covers() {
+    let root = served_project("untested", FUTURE);
+    fs::write(
+        root.join(".rahti/manifest.json"),
+        json!({ "routes": [
+            { "url": "/", "kind": "page" },
+            { "url": "/todo", "kind": "page" },
+            { "url": "/customers/{id}", "kind": "page" },
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    write_log(
+        &root,
+        &[
+            json!({"kind":"browser","boot":"boot-1","level":"load","url":"http://x/customers/7","visibility":"visible"}),
+            json!({"kind":"browser","boot":"boot-1","level":"frame","url":"http://x/customers/7"}),
+        ],
+    );
+
+    let report = status_report(&root);
+    assert_eq!(exit_code(&report), 0, "{report}");
+    assert_eq!(
+        report["browser"]["coverage"]["untested"],
+        json!(["/", "/todo"])
+    );
+    let out = describe(&report);
+    assert!(
+        out.contains(
+            "note[untested] 2 of 3 page route(s) were not loaded under this boot, so nothing \
+             is known about them: /, /todo\n"
+        ),
+        "{out}"
+    );
+    assert!(
+        out.contains("Result: ok, for the 1 of 3 page route(s) loaded under this boot\n"),
+        "{out}"
+    );
     let _ = fs::remove_dir_all(root);
 }
 

@@ -532,6 +532,11 @@ Bindings and handlers are checked against the scope of the block they are
 written in:
 
 - a block with a `<script>` reads what that script declares;
+- a template written inside a server value of a block's own markup,
+  `@{if admin { html! { … } } else { Html::empty() }}`, is part of that
+  block: its bindings and handlers are checked against that block's script,
+  with the rows of the `pp-for`s the value is written in. A template there
+  that carries a `<script>` is a block of its own;
 - children written between component tags that carry a `<script>` of their
   own are a block of their own, checked against that script, while the block
   around them is checked against its own;
@@ -540,11 +545,106 @@ written in:
   only `pp.props.…`, loop rows and window names can be read there, and any
   other name is refused.
 
-These are not checked, because their names belong to a block that is not
-written in the template:
+A template with no `<script>` renders in the scope of whichever block places
+it, and `html!` reads one template at a time. A template built on its own —
+bound to a `let`, returned by a function, or the markup of a page or layout
+that has no script — compiles, because the block that renders it is known
+only when the page is rendered. Placed by the block that wrote it, or handed
+to a component with no scope of its own, it reads the writer's state. Handed
+to a component that has a scope, between its tags or as a prop, it reads
+that component's scope, where the writer's name does not exist:
 
-- a page, layout or other block with no `<script>`, which renders in the
-  scope of the block around it;
+```rust
+let shaped = html! { <p>"tick "{tick}</p> };
+html! {
+    <main>
+        @{shaped}                              // the page's `tick`
+        <Frame>@{shaped}</Frame>               // `Frame`'s: a ReferenceError
+        <script>r##"const [tick, setTick] = pp.state(0);"##</script>
+    </main>
+}
+```
+
+In development Rahti follows such a template to the block that renders it.
+While a page is rendered, a name that a template built on its own reads,
+rendered in a block whose `<script>` does not declare it, is reported as
+`RAHTI_UNSCOPED_BINDING`: an error of that route in `.rahti/dev.log`, with
+the `file.rs:line` of the binding, the block that rendered it, and the forms
+to write. No browser has to load the page. `cargo rahti status` and
+`cargo rahti check` fail on it, MCP `recent_diagnostics` and
+`browser_status` list it, and a test reads it with
+`rahti::testing::render_errors()`. Each place is reported once per route.
+The page is still served; the binding throws in the browser. A release
+build, and a server with development mode off, look for nothing.
+
+What is reported, for a template built on its own:
+
+- handed to a component with a `<script>`: between its tags, as a prop, by
+  calling the component as a function, or as one item of an `Html::concat`;
+- handed to a script-less component that is itself written between the tags
+  of a component with a `<script>`, `<Frame><Card>@{shaped}</Card></Frame>`:
+  the children of `Frame` hold no binding of their own, so they are `Frame`'s
+  to render;
+- handed to a script-less component that binds below its root, whose scope
+  declares nothing;
+- placed by any block whose `<script>` does not declare the name, the block
+  that wrote it included.
+
+What is not:
+
+- placed by a block that declares the name, directly or through script-less
+  components, `<Card>@{shaped}</Card>`;
+- placed beside children that hold a binding, in a page or a `#[component]`:
+  `<Frame><em>{tick}</em>@{shaped}</Frame>` ships to the block that wrote it;
+- a name the rendering block does declare, or a row of its `pp-for`s: markup
+  built for a component reads that component;
+- a template that is never placed;
+- `pp.props.…`, a handler's event, and window names, which every scope has.
+
+A value is followed while it is an `Html`. It is not followed through a
+string (`Html::from_raw(piece.into_string())`), from a page into its layout,
+into children that carry a `<script>` of their own, or into a block whose
+`pp-for` is written another way than the two forms whose rows are known.
+
+Write client code where its scope is written:
+
+- markup that is part of a block goes in that block's template;
+- markup Rust decides about — rendered or not, or once per item of a Rust
+  list — goes inside a server value in that block's template, where it is
+  still part of the block:
+
+  ```rust
+  html! {
+      <ul>
+          @{if admin { html! { <li><button onclick={bump()}>"Bump"</button></li> } } else { Html::empty() }}
+          @{Html::concat(items.iter().map(|item| html! {
+              <li hidden={tick > 3}>@{item}</li>
+          }))}
+          <script>r##"
+              const [tick, setTick] = pp.state(0);
+              function bump() { setTick(tick + 1); }
+          "##</script>
+      </ul>
+  }
+  ```
+
+- content of a component that reads the writer's state goes between the
+  component's tags, `<Frame><p>"tick "{tick}</p></Frame>`;
+- markup that needs a value of the writer's and is used in several places is
+  a `#[component]` given the value as a prop, `<Shape tick={tick} />`, which
+  reads `pp.props.tick`.
+
+A server value written between a component's tags, or as a prop, is handed
+to that component, so a template inside it is not part of the writing block:
+it is a template built on its own. What does not name a block's state is
+written anywhere: `pp.props.…`, the rows of a `pp-for` in the same template,
+a handler's event, and window names.
+
+These are not checked when the template is compiled, because their names
+belong to a block that is not written in the template:
+
+- a template with no `<script>` built on its own, which is followed to the
+  block that renders it when the page is rendered, as above;
 - a script-less component with a spread below its root, which keeps the
   caller's scope because the spread may carry the caller's `bindings`;
 - fragment-rooted (`<>…</>`) children written between component tags, which
@@ -633,6 +733,15 @@ html! {
   belong to a block's own script. Something with state or markup is a
   `#[component]`; see "Wrapping a Native Input" in
   `rendering-and-components.md`.
+- **Call the helper where its value is used**, in the binding or the
+  handler: `onclick={setRows(window.format.pageOf(rows, page + 1))}`. Do not
+  wrap it in a script function of the same shape on every page,
+  `const next = () => { setRows(window.format.pageOf(rows, page + 1)); }`:
+  that wrapper written in two scripts is itself reported as
+  `RAHTI_DUPLICATE_CLIENT_CODE`. When two pages need the same wrapper around
+  the same state, they hold the same control, and it is a `#[component]`;
+  see "Write It Once" in `rendering-and-components.md` for exactly what the
+  check compares.
 - **Server-rendered text needs no helper.** A value formatted once, on the
   server, is formatted in Rust and written with `@{…}`.
 
@@ -770,6 +879,39 @@ expression when the attribute is a URL:
 The same binding on a component boundary *does* remove the attribute when the
 value is nullish, so a nullish `src` behaves differently on a plain `<img>`
 than on a component that forwards it. Do not rely on either; write the guard.
+
+The placeholder has to be an image the browser can load. An `<img>` whose
+`src` is not one reports a load error, `hidden` or not; the development client
+records it as `Failed to load img`, and `cargo rahti status` and `check` count
+it as an error and fail. None of these is a placeholder:
+
+```rust
+<img src={avatar || null} />               // src="": a load error
+<img src={avatar ? avatar : ""} />         // the same
+<img src={avatar ? avatar : "data:,"} />   // an empty file is not an image
+<img hidden={!avatar} src={avatar} />      // hidden, and still loaded
+```
+
+Write one of two forms. Until there is a URL, either show an image the
+application ships in `public/`, or render no `<img>` at all:
+
+```rust
+// A real file, or a 1×1 transparent GIF when nothing should show.
+<img hidden={!avatar} src={avatar ? avatar : "/img/avatar-blank.svg"} alt="" />
+<img hidden={!avatar} src={avatar ? avatar : blank} alt="" />
+
+// No element until the URL exists: a list of none or one.
+<template pp-for="url in avatar ? [avatar] : []">
+    <img key={url} src={url} alt="" />
+</template>
+
+<script>r##"
+    const [avatar, setAvatar] = pp.state(/** @type {string | null} */ (null));
+    const blank = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
+"##</script>
+```
+
+The default Content Security Policy admits a `data:` image.
 
 A URL attribute the browser parses or fetches as soon as it is set — `src`,
 `srcset`, `sizes`, `imagesrcset`, `imagesizes`, `poster` — is written with a
@@ -1027,7 +1169,11 @@ For browser-owned reactive collections, use a template:
 ```
 
 The collection must be iterable. Stable keys preserve row identity and local
-state. For server-owned lists rendered once in Rust, use `Html::concat`
+state. Keys are unique within one `pp-for`: two loops under one parent, or a
+loop beside keyed elements, may use the same keys. Where a loop shares its
+parent, the runtime writes a comment before and after its rows, so code
+that walks that parent's `childNodes` sees them; `children` and selectors
+do not. For server-owned lists rendered once in Rust, use `Html::concat`
 instead.
 
 A component rendered inside a `pp-for` keeps its own loops. When a row
@@ -1559,9 +1705,12 @@ Limits, so that a clean check is not read as more than it is:
   fields are checked by `html!` alone (see "Server Value Reads" in
   `rpc-and-uploads.md`);
 - markup is read only where its scope is certain: in a block with exactly
-  one `<script>` of its own. A block with no script renders in the scope of
-  the block around it, and fragment-rooted (`<>…</>`) children read the
-  component that places them; `html!` alone checks those. A binding that
+  one `<script>` of its own. A template with no script, written inside a
+  server value of a block's markup, reads that block's scope, and `html!`
+  alone checks it; one built on its own renders in the scope of the block
+  that places it, and its names are followed there when the page is rendered
+  (see "Names a Block Can Read"); fragment-rooted (`<>…</>`)
+  children read the component that places them. A binding that
   contains `//` — a URL written out — is not read either;
 - only templates under `src/` are read, and not those in a directory named
   `tests`;
@@ -1631,6 +1780,30 @@ pub fn Picker(bindings: Bindings) -> Html {
 - A `{…}` prop whose name `Props` does not declare is not checked: it is an
   attribute the component passes on to its root, such as `key` or `hidden`.
 - A handler on the tag (`onclick={…}`) is the root element's, not a prop.
+- `Props` does not type a function written inline as a prop. A binding is
+  first checked on its own, where the parameters of
+  `on-sort={(key, additive) => setSorts(key, additive)}` have no type, and
+  the check reports `TS7006: Parameter 'key' implicitly has an 'any' type`
+  at the binding. Declare the function in the script, with a `@param` for
+  each parameter, and pass its name; or pass a setter as it is:
+
+  ```rust
+  <SortHead on-sort={sortBy} on-clear={clearSorts} on-select={setSelected} />
+  <script>r##"
+      const [sorts, setSorts] = pp.state(/** @type {string[]} */ ([]));
+      const [selected, setSelected] = pp.state(/** @type {number[]} */ ([]));
+      /**
+       * @param {string} key
+       * @param {boolean} additive
+       */
+      const sortBy = (key, additive) => setSorts(additive ? [...sorts, key] : [key]);
+      const clearSorts = () => setSorts([]);
+  "##</script>
+  ```
+
+  The named function is then checked against the prop's type in `Props`. An
+  arrow with no parameters, `on-clear={() => setSorts([])}`, has nothing to
+  type and may stay inline.
 - A prop written as text or as a server value (`kind="file"`, `kind=@{kind}`)
   is a Rust argument, typed by the component's signature.
 - The script's other `@typedef`s may be used in `Props`.
@@ -1679,11 +1852,29 @@ makes it uncertain which one a template reads. A script inside a closure the
 template calls, or in a `macro_rules!`, has no values typed. Nothing is
 guessed.
 
+A parameter written as a pattern, `Path(slug): Path<String>`, types the
+pattern and not the name, so `@{slug}` is open until a `let` names it:
+`let slug: String = slug;`.
+
 To have a value typed, give its `let` a type:
 `let rows: Vec<Project> = session.projects().await?;`. `cargo rahti status`
-says how many values were typed and how many were open, as
-`scripts.serverValues` in `--json` (`typed` and `open`), so an open value is
-never mistaken for a checked one.
+says how many values were typed and how many were open, and lists each open
+one at its `@{…}` as `file:line:column`, with the line its name is bound on
+and which of the forms above that binding is not:
+
+```text
+Scripts: type-check clean
+  31 template script(s); server values: 7 typed, 1 open (unchecked):
+    src/app/news/page.rs:40:30 @{Json(&rows)} is open: `rows` is bound on line 12 from a method call, which states no type: write `let rows: Type = …;`
+```
+
+Go to the line the reason names, give that `let` a type, and run
+`cargo rahti restart`; the value leaves the list. `cargo rahti check` reports
+each one as `note[server-value-open]`, which fails nothing. In `--json` they
+are `scripts.serverValues`: the counts `typed` and `open`, and `openValues`,
+one object per open value with `file`, `line`, `column`, `expression`,
+`name` and `boundLine` (`null` when the value is not one name bound once),
+and `reason`. An open value is never mistaken for a checked one.
 
 A line that is wrong on purpose takes `// @ts-expect-error` and a reason on
 the line above it; it becomes an error itself once the line is right. A

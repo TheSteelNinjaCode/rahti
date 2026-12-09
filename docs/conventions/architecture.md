@@ -234,7 +234,17 @@ The server runtime exports:
 - `html!` refuses a name client code reads that nothing supplies
   (`names.rs`): a script's own declarations, `pp` and the window for a
   script; the block's script, the enclosing `pp-for` rows, `pp`, the event
-  and the window for a binding or handler in a block with one script.
+  and the window for a binding or handler in a block with one script. A
+  template written inside a server value of a block's own markup is handed
+  on with a leading `@inline` and its bindings are read with that block's
+  (`place_inline` in `template.rs`). A template with no script that is
+  neither that nor a `#[component]`'s markup renders in a scope `html!`
+  cannot know: in a build with debug assertions its `Html` carries each name
+  it reads with the `file.rs:line` that wrote it, every block that writes
+  the value passes them on, and the block with a `<script>` that renders it
+  reports a name it does not declare (`RAHTI_UNSCOPED_BINDING`,
+  `rahti::unscoped`) as a `render` record in `.rahti/dev.log`, which
+  `status`, `check` and MCP read as an error of that route.
 - `#[component]` validates a PascalCase function, stamps its returned root
   when the component carries client code or places markup it was handed,
   and generates the hidden named-props companion the tag form calls through.
@@ -337,7 +347,10 @@ file's contracts, and a compiler error in one is mapped back to the Rust
 file, line and column. `server_values` gives each `@{…}` of a script a type
 when the enclosing function binds the name once and plainly — a parameter, a
 declared type, a call to a function of the crate with a declared return type,
-a struct literal — and leaves every other value `any`. `markup` writes each
+a struct literal — and leaves every other value `any`, recording for each
+one the file, line and column of its `@{…}`, the line its name is bound on,
+and which of those forms it is not, which `status`, `check` and MCP
+`server_status` list. `markup` writes each
 `{binding}`, handler and `pp-for` collection of a block as one line after
 its script, inside the loops it is written in, for the blocks whose scope
 `html!` itself treats as certain: those with exactly one script of their
@@ -549,8 +562,9 @@ The current implementation covers:
 - static site generation through the application's real startup and generated
   router: fixed pages automatically, dynamic pages through async
   `static_paths()`, request-resolved metadata intact, public assets copied,
-  and redirects, non-HTML responses, failures, and server-dependent browser
-  calls surfaced in the build report;
+  a redirect to an exported page written as a redirect document, and every
+  other redirect, private routes, non-HTML responses, failures, and
+  server-dependent browser calls named with their reason in the build report;
 - nested layouts, nearest error boundaries, root 404, and unwrapped API routes;
 - typed static and request-specific metadata inherited from root layout through
   nested layouts to the page, including titles and templates, descriptions,
@@ -723,9 +737,21 @@ The current implementation covers:
   `buildOutput.warnAtGiB`;
 - a status verdict: `cargo rahti status` exits `0` exactly when nothing
   failed, and its report carries `ok`, `failures` and `notes`;
+- a verdict that says what it covers: `browser.coverage` and `note[untested]`
+  list the manifest's pages nothing loaded under the boot, and a route's
+  errors are carried across a restart as `carried` records, failing `status`
+  as `unresolved` until the route loads again;
+- browser problems listed once each, errors first, with a count, the routes,
+  and the frames of the stack that are the application's;
+- the Rust line of failing client code: `html!` records the file and line of
+  every binding, handler and script in a build with debug assertions
+  (`rahti::client::ClientOrigin`), and the development server writes the
+  matching places into a browser record as `at`;
 - page visibility in the development diagnostics: each load records whether
   the page was shown and whether an animation frame ran, and `status`,
-  `check` and MCP `browser_status` note a route tested on a hidden page;
+  `check` and MCP `browser_status` note the routes tested on a page that was
+  not painted (`no-frame`, with the page's own `hidden` or `visible` as its
+  cause);
 - native-picker state in browser tests: `rahti::browser` reads `:open` and
   calls `showPicker()`, and `cargo rahti check` notes picker behaviour no
   test reads;

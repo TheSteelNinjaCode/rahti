@@ -17,6 +17,140 @@ project was last upgraded with and the tool's own, with the `file:line` of
 every place the project uses the construct; see "Scaffold CLI" in
 `configuration-and-tooling.md`.
 
+## 0.0.111
+
+### Breaking
+
+- A template written inside a server value of a block's markup is checked
+  against that block's script. In
+  `@{if admin { html! { … } } else { Html::empty() }}` a binding or handler
+  that reads a name the block's script does not declare is refused,
+  `RAHTI_UNKNOWN_NAME`. See "Names a Block Can Read" in `pulsepoint.md`.
+- A route that reported an error before the last restart fails `cargo rahti
+  status` and `check` until it is loaded again, `unresolved`. The server
+  carries each such route's errors across the restart, so a verdict no
+  longer turns green because nobody reopened a broken page. See "What the
+  Verdict Covers" in `diagnostics.md`.
+- `status --json` lists each distinct browser error once, and `note[hidden]`
+  is `note[no-frame]` with a `cause`. `browser.problems[]` entries carry
+  `count`, `routes`, `at`, `expression`, `file` and `frames`; `browser.note`
+  and a problem's `route` and `atMs` are gone. See "How Problems Are Listed"
+  in `diagnostics.md`.
+- `cargo rahti check` fails on a `.rs` file under `src/tests/` that no `mod`
+  line declares. Such a file is not compiled and its tests never run. See
+  "Where Tests Live" in `testing.md`.
+- A `macro_rules!` repetition `$(…)*` inside a `{…}` binding is refused,
+  `RAHTI_MACRO_VARIABLE`, as is a comment inside a binding that holds a macro
+  variable. Pass the whole binding as one `tt`. See "Templates" in
+  `rendering-and-components.md`.
+- `upgradedWith` in `rahti.config.json` is the version `cargo rahti upgrade`
+  last brought the project to, and `createdWith` is never rewritten.
+  `upgrade` measures the changes to act on from `upgradedWith`, falling back
+  to `createdWith`. See "Scaffold CLI" in `configuration-and-tooling.md`.
+- `cargo rahti upgrade` ends with the build, formatting, script-type and
+  reuse checks, and exits 1 when the upgraded project fails one. The files
+  are written either way. See "Scaffold CLI" in
+  `configuration-and-tooling.md`.
+
+### Added
+
+- A binding that a template built on its own reads in the wrong block is
+  reported in development as the page renders, `RAHTI_UNSCOPED_BINDING`. A
+  `let piece = html! { <p>{tick}</p> }` or a helper function renders in the
+  scope of whichever block places it; handed to a component with a
+  `<script>` it read that component's scope and failed in the browser. In a
+  build with debug assertions the `Html` carries the names it reads, and the
+  block that renders it writes a `render` error to `.rahti/dev.log` for a
+  name its script does not declare, with the binding's `file.rs:line`:
+  `status` and `check` fail on the route without a browser, and
+  `rahti::testing::render_errors()` lists it in a test. See "Names a Block
+  Can Read" in `pulsepoint.md` and "Render Record" in `diagnostics.md`.
+- `cargo rahti build --static` writes a page that redirects to a page the
+  export writes as a redirect document, so a `/` that redirects to a locale
+  has a `dist/index.html`. Every other redirect is skipped with its real
+  reason, a private route says it is private, and the report lists
+  `redirects`. See "Redirects" and "What a Static Export Cannot Carry" in
+  `static-generation.md`.
+- `status`, `check` and MCP `server_status` list each open server value as
+  `file.rs:line:column` with the line its name is bound on and why it is
+  open: `scripts.serverValues.openValues` and `note[server-value-open]`.
+- A browser error in `.rahti/dev.log`, `status`, `check` and MCP
+  `recent_diagnostics` names where the failing code was written,
+  `at: ["src/app/teams/page.rs:42"]`, with its `expression`. `html!` records
+  each binding's and script's file and line in debug builds only.
+- `status` and `check` say what the verdict covers: `Result: ok, for the 3
+  of 17 page route(s) loaded under this boot`, and `note[untested]` lists the
+  pages nothing loaded.
+
+### Changed
+
+- The PulsePoint bundle is rebuilt from the runtime's current source:
+  - a scripted block written in a `pp-for` row reads its row and follows it;
+  - a row value that contains `{…}`, rendered in a component's children
+    inside a row, is text and is never evaluated;
+  - children of a fragment-rooted component in a row read the row;
+  - a root that writes `pp-ref={own}` beside `@{..bindings}` binds its own
+    ref and the caller's, where the caller's replaced it;
+  - a component root's own handlers and `pp-ref` stay the component's when
+    the component is written in another component's children;
+  - a context provider written in children provides;
+  - `ontouchstart`, `ontouchmove`, `ontouchend`, `ontouchcancel`, `onfocusin`
+    and `onfocusout` are bound in every browser;
+  - a `pp-for` inside `<svg>` renders and updates without abandoning row
+    patching, and nested component rows show their children at first mount;
+  - client navigation takes `<html lang>` and `<html dir>` from the page it
+    goes to;
+  - `pp.context(undefined)` throws an error that names the problem;
+  - keys are unique within one `pp-for`: two loops under one parent, or a
+    loop beside keyed elements, may use the same keys;
+  - every `[PP-ERROR]` carries `{ component, expression }`.
+- `status` prints one entry per distinct error, errors first, with a count,
+  its routes and at most three frames; the count it prints is the count it
+  lists.
+- An edit under `src/tests/` no longer makes the running server stale.
+- `note[no-frame]` is also said for a page that reported itself visible,
+  such as a tab behind another tab.
+- `cargo rahti upgrade` wires the browser tests it adds: the `browser-test`
+  feature on the `rahti` dev-dependency, `mod browser;` in an edited
+  `src/tests/mod.rs`, and the `open()` helper in an edited
+  `src/tests/support.rs`. What it cannot add it prints, with the lines.
+- The scaffold's `src/tests/browser.rs` loads the home page and expects no
+  browser error. It reads nothing the starter page says, so it holds in an
+  application whose pages are its own.
+- `cargo rahti upgrade` always replaces `public/js/pp-reactive-v2.min.js` and
+  `public/js/pp.d.ts`. A bundle whose hash the ledger did not recognise was
+  kept as the author's, and the application ran an older runtime.
+- "Changes to act on" lists only the places that need an edit. The 0.0.107
+  entry describes a spread as it is since 0.0.110 and is found component by
+  component, where it matched any file with a `<script>`. Every entry says
+  where the project meets it: `Used in:` or `Not in source:`.
+- "Changes to act on" gains the releases back to 0.0.98: the 404 page under
+  the auth guard, the scope fragment-rooted children read, the 404 for an
+  rpc POST to a page with no rpc, the typed rpc error, the duplicate-code
+  check, and markup formatting.
+- A compiler warning in a crate outside the project, such as a path
+  dependency, no longer fails `cargo rahti check`.
+- A `macro_rules!` variable inside a `{…}` binding is substituted,
+  `cx={points[$i]?.x}`; it reached the page as `$i`. A `$x:literal` variable
+  is accepted as an attribute value and as text.
+- The scaffold's test `setup()` installs the application calendar as
+  startup does. `testing.md` gains "Installing What Startup Installs" and
+  "Adding Browser Tests to a Project That Has None".
+- `cargo rahti fmt` repeats rustfmt and markup formatting until neither
+  changes the other's output, so one run is enough and `fmt --check` passes
+  right after it.
+- `rahti::browser`'s `click`, `double_click` and `fill` say how many elements
+  the selector matched and why each of the first three could not be
+  clicked.
+- `rahti::auth::conformance` no longer races a test that signs in: its rows
+  expire in 2100, and a failure names the rule that broke.
+- `rahti`'s A2A client uses rustls with the `aws-lc-rs` provider, which
+  compiles C: an application with the `a2a-client` feature needs a C
+  compiler where it is built.
+- The `explain` entry for `RAHTI_DUPLICATE_CLIENT_CODE` states what counts as
+  wiring and what is compared. `native-packaging.md` says touch is not
+  simulated, and `pulsepoint.md` what an image placeholder is.
+
 ## 0.0.110
 
 ### Changed
@@ -71,6 +205,9 @@ every place the project uses the construct; see "Scaffold CLI" in
   branches on the exit code reads it as the report's `ok`; `status --json`
   carries `ok`, `failures` and `notes`. See "What `status` Exits With" in
   `diagnostics.md`.
+- An `<img>` that fails to load is an error of its page, and fails `cargo
+  rahti status`. `src={url || null}`, an empty `src` and `"data:,"` each fail
+  to load. See "Value Rendering" in `pulsepoint.md`.
 - `buildOutput.large` is gone from `status --json` and MCP `server_status`.
   Read the `build-output` entry of the report's `notes`, said past
   `buildOutput.warnAtGiB` in `rahti.config.json`. See "Build output" in
@@ -104,13 +241,14 @@ every place the project uses the construct; see "Scaffold CLI" in
 
 ### Breaking
 
-- A `{…}` binding spread with `@{..bindings}` below the root of a block that
-  has a `<script>` is a prop of the component. The caller's scope evaluates
-  it, the element is given `pp.props.name`, and a handler arrives as a
-  function. The spread is written as a plain name and the block's root is an
-  element. A handler the component writes for the same event goes after the
-  spread and calls the caller's as `pp.props.onchange?.(event)`. See
-  "Passing everything to the input" in `rendering-and-components.md`.
+- A `{…}` binding spread with `@{..bindings}` in a block that has a
+  `<script>` is a prop of the component. This release made it so below the
+  root, and 0.0.110 on the root as well. The caller's scope evaluates it,
+  the element is given `pp.props.name`, and a handler arrives as a function.
+  The spread is written as a plain name and the block's root is an element.
+  A handler the component writes for the same event goes after the spread
+  and calls the caller's as `pp.props.onchange?.(event)`. See "Passing
+  everything to the input" in `rendering-and-components.md`.
 
 ### Changed
 
@@ -143,3 +281,34 @@ every place the project uses the construct; see "Scaffold CLI" in
   block is carried by the runtime, and the generated `fwd-*` props that
   carried it are gone. 0.0.107 replaced this with props; write the form its
   entry names.
+- `cargo rahti check` fails on client code written twice,
+  `RAHTI_DUPLICATE_CLIENT_CODE`: a script function, or a block of markup with
+  its handlers, that a second template repeats. See "Shared Client Helpers"
+  in `pulsepoint.md`.
+- `cargo rahti fmt` formats `html!` markup after rustfmt, and `cargo rahti
+  check` fails on a file it would change. See "Formatting authored markup" in
+  `configuration-and-tooling.md`.
+
+## 0.0.102
+
+### Breaking
+
+- The error a `try` around `pp.rpc` catches is typed: its `errors` is
+  `Record<string, string[]>`. A script that gave a string state
+  `failure.errors?.field` is a type error, and reads the first message as
+  `failure.errors.field?.[0]`. See "Typed Scripts" in `pulsepoint.md`.
+
+## 0.0.98
+
+### Breaking
+
+- The root `not-found.rs` is rendered under the auth guard. An unknown URL
+  beneath a private route sends a signed-out visitor to sign in, where it
+  answered 404 to everyone. See "Reading the session" in `authentication.md`.
+- Fragment-rooted (`<>…</>`) children written between component tags read the
+  scope of the component that finally places them with `@{children}`, where
+  the documents said they read the block that writes them. See "Names a
+  Block Can Read" in `pulsepoint.md`.
+- An rpc POST to a page that declares no rpc answers 404, where it answered
+  405, in an application that has an `#[rpc]` anywhere. See "Client Options"
+  in `rpc-and-uploads.md`.
