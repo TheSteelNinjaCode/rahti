@@ -407,15 +407,84 @@ fn several_spreads_are_folded_in_written_order() {
     assert!(attrs.iter().all(|a| matches!(a, TagAttr::Spread(_))));
 }
 
-/// JSX spells a spread `{...props}`, and `{…}` in a tag is the client
-/// runtime's. The three-dot form is recognised only to say which dialect it
-/// landed in.
+/// Three dots are the client spread, which takes no `@`. After one they are
+/// refused with both spellings, so each dialect keeps its own.
 #[test]
-fn the_jsx_spelling_is_refused_with_the_rahti_one() {
+fn three_dots_in_the_server_dialect_are_refused_with_both_spreads() {
     let message = error(r#"<div @{...extra}>"x"</div>"#);
 
     assert!(message.contains("@{..attrs}"), "{message}");
-    assert!(message.contains("client runtime"), "{message}");
+    assert!(message.contains("{...object}"), "{message}");
+}
+
+/// `{...object}` where an attribute name goes spreads a JavaScript object
+/// into the element's attributes. It is served as `pp-spread`, and what is
+/// registered is the object, without its dots.
+#[test]
+fn a_client_spread_is_written_where_an_attribute_name_goes() {
+    let parsed = parse_ok(r#"<span class="chip" {...rest}>"x"</span>"#);
+
+    assert_eq!(
+        show(&parsed.ops),
+        r#"<span class="chip" pp-spread="{...rest}">x</span>"#
+    );
+    let spread = parsed
+        .client_code
+        .iter()
+        .find(|code| code.attribute.as_deref() == Some("pp-spread"))
+        .expect("the spread is client code");
+    assert_eq!(spread.kind, ClientKind::Expression);
+    assert_eq!(spread.key, "rest");
+
+    // Any expression that gives an object, a prop included.
+    assert_eq!(
+        render(r#"<div><span {...pp.props.rest}></span></div>"#),
+        r#"<div><span pp-spread="{...pp.props.rest}"></span></div>"#
+    );
+}
+
+#[test]
+fn a_client_spread_is_three_dots_and_one_per_element() {
+    for src in [r#"<span {rest}></span>"#, r#"<span {...}></span>"#] {
+        let message = error(src);
+        assert!(message.contains("RAHTI_SPREAD_SYNTAX"), "{src}: {message}");
+        assert!(message.contains("{...object}"), "{src}: {message}");
+    }
+
+    let twice = error(r#"<span {...first} {...second}></span>"#);
+    assert!(twice.contains("spreads twice"), "{twice}");
+
+    // Beside a server spread it is one of each.
+    parse_ok(r#"<span @{..attrs} {...rest}></span>"#);
+}
+
+/// The attribute a spread is served as is the runtime's, and the alias for
+/// `style` does not exist: both are refused with the form to write.
+#[test]
+fn the_spread_and_style_attributes_are_not_authored() {
+    let spread = refusal(r#"<span pp-spread={...rest}></span>"#);
+    assert!(spread.contains("RAHTI_UNKNOWN_DIRECTIVE"), "{spread}");
+    assert!(spread.contains("<div {...object}>"), "{spread}");
+
+    let style = refusal(r#"<p pp-style={"color: " + color}></p>"#);
+    assert!(style.contains("RAHTI_UNKNOWN_DIRECTIVE"), "{style}");
+    assert!(style.contains(r#"style={"color: " + color}"#), "{style}");
+
+    // On a component tag too.
+    let on_component = refusal(r#"<Card pp-style={css} />"#);
+    assert!(
+        on_component.contains("RAHTI_UNKNOWN_DIRECTIVE"),
+        "{on_component}"
+    );
+}
+
+/// A component has no element of its own to spread onto: the object is one
+/// named prop, and the component spreads it.
+#[test]
+fn a_client_spread_on_a_component_tag_is_refused() {
+    let message = refusal(r#"<Card {...rest} />"#);
+    assert!(message.contains("RAHTI_SPREAD_ON_COMPONENT"), "{message}");
+    assert!(message.contains("{...pp.props.rest}"), "{message}");
 }
 
 #[test]
@@ -1762,7 +1831,10 @@ fn pp_for_goes_only_on_a_template() {
 fn a_style_object_is_refused_for_css_text() {
     let msg = refusal(r#"<p style={{color: "red"}}></p>"#);
     assert!(msg.contains("takes CSS text, not an object"), "{msg}");
-    parse_ok(r#"<p pp-style={"color: " + color}></p>"#);
+    assert_eq!(
+        render(r#"<p style={"color: " + color}></p>"#),
+        r#"<p style="{&quot;color: &quot; + color}"></p>"#
+    );
 }
 
 // ------------------------------------------------------------ the token form

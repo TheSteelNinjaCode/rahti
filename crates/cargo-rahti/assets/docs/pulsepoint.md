@@ -62,6 +62,55 @@ with `{…}` bindings, read by a template compiler that has no JSX support
 of any kind. Conflating the two is the most common way generated PulsePoint
 code fails.
 
+## The Model
+
+PulsePoint follows React's component model, and every rule in this document
+is one of the seven below applied. When a page misbehaves, find the one its
+markup breaks before changing anything else.
+
+1. **The browser compiles nothing.** Client code exists only where `html!`
+   compiled it. A `{…}` that reaches the page any other way is never
+   compiled: in a value its braces are escaped and it is text, and in
+   `Html::from_raw` markup it is looked up, not run.
+2. **An expression belongs to the block that wrote it.** A `{…}` reads the
+   names its own block's `<script>` declares and that block's `pp.props`. It
+   never reads the names of a component it is passed to or rendered inside.
+   This holds for a binding, a handler, a prop on a component tag, and
+   children between a component's tags.
+3. **A component tag carries props and nothing else.** A `{…}` on a tag is
+   evaluated in the writer's scope and handed to the component. Nothing
+   written on a tag becomes an attribute of an element by itself: it reaches
+   the DOM where the component puts it, by spreading its `bindings` on an
+   element or by reading `pp.props.name` in its own markup. A prop no element
+   and no script of the component reads is refused (`RAHTI_PROP_NOT_READ`).
+   A literal or `@{…}` on a tag is different in kind: it is an argument of
+   the Rust function, used while the server renders, and a client prop only
+   where the component writes it on its root.
+4. **A component's root is where it meets its caller.** The attributes of a
+   root are evaluated in the caller's scope, which is how a caller's
+   `bindings` spread there stay the caller's. A value the component computes
+   itself is bound on an element inside the root; a handler and a `pp-ref`
+   written on the root are the component's own.
+5. **Children belong to their writer.** Markup between a component's tags
+   reads the scope of the block that wrote it, wherever the component places
+   it and however many components hand it on.
+6. **State is the only thing that changes the page.** A value the markup
+   shows is `pp.state`, or derived from state during the render. The runtime
+   owns every element it rendered; code never edits them. An element a
+   library fills is an empty `pp-ref` host. A component is the same instance
+   while it keeps its place and its `key`; a new `key` is a new component
+   with fresh state.
+7. **One block, one scope, one script.** A block is one authored root, its
+   `<script>` inside that root. Several instances of one component are
+   separate scopes.
+
+Where each is taught: 1 in "Role in Rahti" above; 2 and 4 in "Which Scope
+Evaluates an Expression" in `rendering-and-components.md`; 3 in "Client
+Props: `bindings: Bindings`" there and "`pp.props`" below; 5 in "Reactive
+Boundary Rule" there; 6 in "Bindings" below and `pulsepoint-web-apis.md`; 7
+in "Component Boundaries" below. A message the runtime logs is looked up in
+"Reading a Runtime Message" near the end of this document.
+
 ## Hard Invariants
 
 `cargo rahti fmt` formats markup around bindings without rewriting client
@@ -110,15 +159,16 @@ first; a `{…}` binding is evaluated to a value and written as text.
 | `className=`, `htmlFor=` | attributes nothing reads | `class=`, `for=` |
 | `onClick={…}` | not a DOM event attribute | `onclick={…}` |
 | `defaultValue=`, `defaultChecked=` | ignored | `defaultvalue=`, `defaultchecked=` |
-| `style={{color: 'red'}}` | an object is not CSS text | `pp-style={"color: " + color}` — a string |
+| `style={{color: 'red'}}` | an object is not CSS text | `style={"color: " + color}` — a string |
+| `<Card {...rest} />` | a component has no element of its own to spread onto | one named prop, `<Card rest={rest} />`; `Card` writes `<div {...pp.props.rest}>` |
 | `dangerouslySetInnerHTML` | does not exist | `@{Html::from_raw(…)}` on the server, for trusted markup only |
 
 On an HTML element `html!` refuses every row of this table at compile time,
 with the form to write instead, and so does every directive that does not
 exist (`pp-if`,
-`pp-show`, `pp-else`, `pp-model`, `pp-bind`, `pp-class`, `pp-text`,
-`pp-html`, `pp-on`, `pp-key`, `pp-context`) and `pp-for` on anything but a
-`<template>`. An attribute binding is a braced expression, `class={expr}`,
+`pp-show`, `pp-else`, `pp-model`, `pp-bind`, `pp-class`, `pp-style`,
+`pp-spread`, `pp-text`, `pp-html`, `pp-on`, `pp-key`, `pp-context`) and
+`pp-for` on anything but a `<template>`. An attribute binding is a braced expression, `class={expr}`,
 and so is a handler, `onclick={save()}`; a quoted handler is refused with the
 braced form to write.
 
@@ -228,8 +278,8 @@ do not infer it from React, Vue, Alpine or another runtime.
 | `pp-ref={ref}` | elements | element handle (`pp.ref`) or callback ref |
 | `defaultvalue={expression}` | `<input>`, `<textarea>`, `<select>` | seed an **uncontrolled** field once |
 | `defaultchecked={expression}` | checkbox, radio | seed an **uncontrolled** control once |
-| `pp-style={cssText}` | any element | dynamic inline style, as a CSS **string** |
-| `pp-spread={...object}` | any element | spread an object into attributes |
+| `style={cssText}` | any element | dynamic inline style, as a CSS **string** |
+| `{...object}` | any element, where an attribute name goes; once per element | spread a JavaScript object into attributes |
 | `<token.provider value={…}>` (lowercase) | markup | context provider |
 | `pp-spa="false"` | `<a>` | a normal browser navigation for that link |
 | `pp-reset-scroll="true"` | a scroll container or `<body>` | reset its scroll on navigation |
@@ -237,12 +287,30 @@ do not infer it from React, Vue, Alpine or another runtime.
 | `pp-loading-content="true"` | a layout's content pane | the region a loading region replaces |
 | `pp-loading-transition` | inside a `loading.rs` | fade timing, as JSON |
 
-`pp-style` is rewritten to the native `style` attribute and merged with a
-static `style` on the same element. `pp-spread` omits nullish values, writes
-HTML booleans bare when `true` and drops them when `false`, and keeps
-`aria-*`/`data-*` booleans as `"true"`/`"false"`. It writes attributes only:
-a key that starts with `on` is dropped, so a handler is always written as
-`on…={…}` on the element.
+A dynamic style is the `style` attribute itself, bound to CSS text. One
+attribute has one value, so declarations that never change are part of the
+string: `style={"font-weight: 700; width: " + width + "px"}`. There is no
+`pp-style`.
+
+A spread is written as JavaScript writes it, where an attribute name goes:
+
+```rust
+<span class="chip" {...extra}>"Rust"</span>
+// in the script: const extra = { title: label, "aria-pressed": on, inert: locked };
+```
+
+The object after the dots is any expression of the block's scope —
+`{...extra}`, `{...pp.props.rest}`, `{...chipAttributes(item)}`. A key whose
+value is `null` or `undefined` writes no attribute; an HTML boolean
+(`disabled`, `inert`, `hidden`, …) is written bare when `true` and dropped
+when `false`; an `aria-*` or `data-*` boolean is written as `"true"` or
+`"false"`. A spread writes attributes only: a key that starts with `on` is
+dropped, so a handler is always written as `on…={…}` on the element. An
+element takes one spread — merge two objects in the script — and a component
+tag takes none: pass the object as one named prop. `html!` serves the spread
+as an attribute of the runtime's, which is never written by hand. This is
+the client spread; a set of attributes computed in Rust is `@{..attrs}` (see
+"Spreading Attributes" in `rendering-and-components.md`).
 
 ### Hooks
 
@@ -273,9 +341,10 @@ changing CSS engines. This frontend behavior needs no Rust merger dependency.
 
 `pp-owner`, `pp-event-owner`, `pp-props-owner`, `pp-ref-owner`,
 `pp-ref-forward`, `pp-script`, `pp-data`, `pp-loop-scope`, `pp-on*`,
-`pp-inert-*`, `pp-literal-*`, `pp-prop-*`, `pp-portal`, `pp-loading-url`,
-`<pp-context-provider>`, `<pp-fragment>`, every `data-pp-*` attribute, and
-`pp-keep*`. A `pp-*` name that is not in the template syntax table above is
+`pp-inert-*`, `pp-literal-*`, `pp-prop-*`, `pp-spread`, `pp-let`, `pp-lazy`,
+`pp-app`, `pp-portal`, `pp-loading-url`, `<pp-context-provider>`,
+`<pp-fragment>`, every `data-pp-*` attribute, `pp-keep*`, and every name
+that starts `__pp_`. A `pp-*` name that is not in the template syntax table above is
 the runtime's. `html!` and the runtime write them — including the
 boundary around a root layout's `@{children}` and the
 `<!--pp:…-->`/`<!--/pp-->` pair around a `<>…</>` fragment. A `pp-on*`
@@ -372,8 +441,11 @@ source. It is a prop: the root carries the caller's expression as
 `pp-prop-*`, the caller's scope evaluates it, and the element is given
 `pp.props.name`; see "Which Scope Evaluates an Expression" and "Passing
 everything to the input" in `rendering-and-components.md`. `html!` writes
-the `pp-prop-*` attributes, never the author, and the root does not keep
-them once the page has mounted.
+the `pp-prop-*` attributes, never the author, and the runtime takes them off
+the root when the page mounts. On a component in a `pp-for` row a prop whose
+value is a string, a number or a boolean may stay on the row under its
+`pp-prop-*` name; that name is inert, and the prop is never the attribute it
+is named after.
 
 A boundary re-renders when its own state changes, and when a render above it
 gives it something new: a prop whose value changed by identity, or — for a
@@ -1642,6 +1714,41 @@ application declares the globals its own modules publish, and the generated
 `PulsePoint.ComponentRuntime<Props, Rpcs, Sockets>` — the `pp` a component's
 script receives, hooks included. See "Typed Contracts" in
 `rpc-and-uploads.md`.
+
+## Reading a Runtime Message
+
+The runtime reports what it could not do as a console line that starts
+`[PP-ERROR]` or `[PP-WARN]`; in development each one is also a line of
+`.rahti/dev.log`, beside the file of the component it names. `html!` refuses
+most causes at compile time, so a message that does appear usually means one
+of the causes below. Fix the cause in the template; never catch, silence or
+work around the message.
+
+| Message begins | Cause | Fix |
+| --- | --- | --- |
+| `[PP-ERROR] Template Expression Failed: "…"` | the binding threw while rendering, most often a field read off `null` or `undefined` before data arrived | start the state with the shape the markup reads, or write `{user?.name}`; a throw inside a `pp.errorBoundary` reaches that boundary instead |
+| `[PP-ERROR] Handler failed:` | the handler threw. `TypeError: … is not a function` means the function is declared in another block's script | declare the function in the block that wrote the element; see "Events" |
+| `[PP-ERROR] Unregistered client code`, `Unregistered client handler`, `Unregistered component script`, `Component script unavailable` | the page carries client code that the registry it loaded does not hold: the server is older than the source, or markup was built outside `html!` | `cargo rahti restart`, then a full page load; write client code in `html!` only |
+| `[PP-ERROR] Component "…" has more than one <script> of its own` | two component scripts landed in one boundary | one `<script>` inside each block's root; see "One Script, Inside Its Block" in `rendering-and-components.md` |
+| `[PP-ERROR] Fragment component "…" was not mounted` | a `<>…</>` block with client code under `<select>`, `<optgroup>` or `<colgroup>`, or rows written into a `<table>` with no `<tbody>` | give the block one root element, or write the `<tbody>`; see "Component Boundaries" |
+| `[PP-ERROR] Render Cycle Failed`, `effect failed for component "…"`, `Error boundary …` | the script, an effect or a cleanup threw | read the error that follows the message; see "Error Boundaries" in `pulsepoint-hooks.md` |
+| `[PP-ERROR] The "pulsepoint" Trusted Types policy could not be created` | the Content-Security-Policy was replaced without `trusted-types pulsepoint` | restore the directive; see `security-middleware.md` |
+| `[PP-WARN] Prop "…" on component "…" is written {{…}}` | an object literal written straight inside a binding's braces | wrap it in parentheses, `options={({ dense: true })}`, or build the object in the script |
+| `[PP-WARN] Failed to evaluate prop expression "{…}" for component "…"` | a `{…}` prop on a component tag threw in the writer's scope | fix the expression where the tag is written |
+| `[PP-WARN] Duplicate key values detected: …` | two rows of one `pp-for` have the same `key` | key each row by an id that is unique in the list |
+| `[PP-WARN] pp-for collection is not an array or iterable:` | the collection is an object, a number or a string | bind an array; `null` and `undefined` render no rows |
+| `[PP-WARN] Invalid pp-for directive skipped`, `pp-for currently expects identifier loop variables` | the directive is not `item in items` or `(item, index) in items` | write one of the two forms; destructure inside the row |
+| `[PP-WARN] Invalid template child of type "…" was omitted` | a binding in text evaluated to an object, a function or a symbol | render a string or a number: `{user.name}`, not `{user}` |
+| `[PP-WARN] Could not resolve pp-ref="…"` | the name in `pp-ref={…}` is not a ref of the block that wrote it | declare `const name = pp.ref(null)` in that block's script |
+| `[PP-WARN] … changed from uncontrolled to controlled` (or the reverse) | a field got `value={…}` on one render and not on another | choose `value={…}` with `oninput`, or `defaultvalue={…}`; see "Forms" |
+| `[PP-WARN] Hook order changed`, `… hook … was called outside an active render`, `… returned a Promise` | a hook called conditionally, late, or an `async` effect | see "Diagnostics a Hook Logs" in `pulsepoint-hooks.md` |
+| `[PP-WARN] Maximum update depth exceeded`, `Synchronous rerender limit exceeded`, `Runaway renders for component "…"` | state set on every render, or an effect that sets state it depends on | see "Effects" in `pulsepoint-hooks.md` |
+| `[PP-WARN] Loop row patching was abandoned`, `Loop row reuse was abandoned`, `Nested boundary content reuse was abandoned` | a list fell back to a full render; the page is correct, and slower | see `pulsepoint-performance.md` |
+
+A page that shows no message and still does nothing is usually not being
+painted, or is served by a server older than the source: run
+`cargo rahti status` and read "A Hidden Page Runs No Animation Frames" in
+`diagnostics.md`.
 
 ## Development Diagnostics
 

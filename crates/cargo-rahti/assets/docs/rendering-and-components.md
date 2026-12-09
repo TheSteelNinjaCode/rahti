@@ -163,9 +163,12 @@ html! {
 <svg class="size-4" id="avatar">…</svg>
 ```
 
-Two dots, and inside `@{…}` — the server dialect. `{...attrs}` is JSX's
-spelling and does not work here: `{…}` in a tag belongs to PulsePoint, and the
-two dialects never trade places.
+Two dots, and inside `@{…}` — the server dialect, spreading a Rust value
+when the page is rendered. Three dots without the `@`, `{...object}`, are the
+client spread: PulsePoint spreads a JavaScript object from the block's script
+in the browser, and follows it as state changes (see "Template syntax" in
+`pulsepoint.md`). The two never trade places: `@{...attrs}` is refused, and
+`{...object}` reads only names the block's script declares.
 
 An attribute written later replaces one written earlier, in place, so where
 the spread sits is what it means: after the attributes it overrides them,
@@ -993,8 +996,9 @@ of them too: `pp.props.value`, a callback `on-change={…}` as
 written on the element.
 
 The props travel on the component's root as `pp-prop-*` attributes, which
-`html!` writes and the runtime takes off the root when the page mounts.
-Write none of that by hand.
+`html!` writes and the runtime takes off the root when the page mounts; a
+component in a `pp-for` row may keep a string, number or boolean prop under
+that inert name. Write none of that by hand.
 
 A prop and an attribute of the same name on the input are last-wins, as
 every spread is: `<input type="text" @{..bindings} />` lets a caller's

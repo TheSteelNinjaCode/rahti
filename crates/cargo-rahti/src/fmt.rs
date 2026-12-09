@@ -523,6 +523,10 @@ impl Markup<'_> {
                     return self.invalid();
                 }
                 self.pos += 1;
+            } else if matches!(self.tokens.get(self.pos), Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Brace)
+            {
+                // `{...object}`, the client spread.
+                self.pos += 1;
             } else {
                 self.name()?;
                 if self.at('=') {

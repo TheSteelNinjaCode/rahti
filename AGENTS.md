@@ -126,7 +126,9 @@ preserve them, and documentation or scaffold changes must teach them.
    `autocomplete` are enumerated rather than boolean and stay off it, because
    `aria-hidden="false"` says what no absent attribute says. `@{..expr}`
    spreads an attribute set onto an element, last-wins — two dots, inside the
-   server dialect, never JSX's `{...expr}`, which is PulsePoint's. A component
+   server dialect. Three dots without the `@`, `{...object}`, are
+   PulsePoint's spread of a JavaScript object, written where an attribute
+   name goes, once per element and never on a component tag. A component
    takes typed props and declares `attrs: Attrs` to forward attributes; there
    are no implicit rest-props, because an unknown prop has to stay a compile
    error.
@@ -367,7 +369,12 @@ preserve them, and documentation or scaffold changes must teach them.
     renders text, a condition is `hidden={…}` on the element, a list is
     `<template pp-for="item in items">` with a `key` on the row, and a form
     submit sends `Object.fromEntries(new FormData(event.currentTarget))`
-    through `pp.rpc`. The directive, hook and utility lists in
+    through `pp.rpc`. A dynamic style is `style={cssText}` and an object is
+    spread as `{...object}`; `pp-style` does not exist. The seven rules of
+    "The Model" in `docs/conventions/pulsepoint.md` are what every other
+    PulsePoint rule applies, and "Reading a Runtime Message" there maps each
+    `[PP-ERROR]` and `[PP-WARN]` to its cause. The directive, hook and
+    utility lists in
     `docs/conventions/pulsepoint.md` are closed. `html!` refuses JSX markup
     in a binding, JSX attribute names, `pp-for` off a `<template>`,
     directives that do not exist, a quoted handler, a template written as a

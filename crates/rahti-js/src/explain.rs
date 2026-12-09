@@ -280,11 +280,12 @@ window.format = {
     },
     Entry {
         code: "RAHTI_SPREAD_SYNTAX",
-        meaning: "A set of attributes is spread onto an element with `@{..attrs}`: two \
-                  dots, inside the server dialect, naming what is spread. `{...attrs}` is \
-                  JSX's spelling.",
-        wrong: "<div {...attrs}></div>",
-        right: "<div @{..attrs}></div>",
+        meaning: "An element takes two spreads, and each has one spelling. A set of \
+                  attributes computed in Rust is `@{..attrs}`: two dots, inside the server \
+                  dialect. A JavaScript object from the block's script is `{...object}`: \
+                  three dots, no `@`, once per element.",
+        wrong: "<div @{...attrs}></div>\n<div {object}></div>",
+        right: "<div @{..attrs}></div>\n<div {...object}></div>",
         document: RENDER,
         section: "Spreading Attributes",
     },
@@ -292,9 +293,10 @@ window.format = {
         code: "RAHTI_SPREAD_ON_COMPONENT",
         meaning: "A spread goes onto an element. A component's props are its parameters, \
                   so they are named. To forward attributes through a component, give it an \
-                  `attrs: Attrs` prop and spread that onto the element it renders.",
-        wrong: "<Card @{..attrs} />",
-        right: "<Card attrs=@{attrs} />\n\n// in Card:\n<section @{..attrs}>@{children}</section>",
+                  `attrs: Attrs` prop and spread that onto the element it renders. A client \
+                  object is passed whole as one named prop, and the component spreads it.",
+        wrong: "<Card @{..attrs} />\n<Card {...rest} />",
+        right: "<Card attrs=@{attrs} />\n<Card rest={rest} />\n\n// in Card:\n<section @{..attrs}><div {...pp.props.rest}>@{children}</div></section>",
         document: RENDER,
         section: "Spreading Attributes",
     },
@@ -354,9 +356,11 @@ window.format = {
     Entry {
         code: "RAHTI_UNKNOWN_DIRECTIVE",
         meaning: "PulsePoint's directive list is closed, and it has no `pp-if`, `pp-show`, \
-                  `pp-else`, `pp-model`, `pp-bind`, `pp-class`, `pp-text`, `pp-html`, \
-                  `pp-on`, `pp-key` or `pp-context`. A condition is `hidden={…}`, a field \
-                  is `value={…}` with `oninput`, and a class is `class={…}`.",
+                  `pp-else`, `pp-model`, `pp-bind`, `pp-class`, `pp-style`, `pp-spread`, \
+                  `pp-text`, `pp-html`, `pp-on`, `pp-key` or `pp-context`. A condition is \
+                  `hidden={…}`, a field is `value={…}` with `oninput`, a class is \
+                  `class={…}`, a style is `style={…}`, and an object is spread as \
+                  `{...object}`.",
         wrong: "<p pp-if=\"open\">\"Details\"</p>\n<input pp-model=\"name\" />",
         right: "<p hidden={!open}>\"Details\"</p>\n<input value={name} oninput={setName(event.currentTarget.value)} />",
         document: PP,
@@ -395,9 +399,9 @@ window.format = {
     },
     Entry {
         code: "RAHTI_STYLE_OBJECT",
-        meaning: "`style` and `pp-style` take CSS text, not an object.",
-        wrong: "<div pp-style={{ color: color }}></div>",
-        right: "<div pp-style={\"color: \" + color}></div>",
+        meaning: "A `style` binding is CSS text, not an object.",
+        wrong: "<div style={{ color: color }}></div>",
+        right: "<div style={\"color: \" + color}></div>",
         document: PP,
         section: "Template syntax",
     },

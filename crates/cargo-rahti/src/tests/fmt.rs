@@ -27,6 +27,22 @@ fn formatted_fixture_renders_the_same_html() {
     );
 }
 
+/// A client spread stands where an attribute name does and is kept as
+/// written.
+#[test]
+fn a_client_spread_is_formatted_as_an_attribute() {
+    let source = "fn page() -> Html {
+    html! { <div><span class=\"chip\" {...rest}>\"x\"</span></div> }
+}
+";
+    let out = formatted(source);
+    assert!(
+        out.contains("<span class=\"chip\" {...rest}>\"x\"</span>"),
+        "{out}"
+    );
+    assert_eq!(formatted(&out), out);
+}
+
 /// A file is reported as it would be typed, never as Windows' verbatim
 /// canonical form.
 #[test]

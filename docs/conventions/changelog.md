@@ -17,6 +17,35 @@ project was last upgraded with and the tool's own, with the `file:line` of
 every place the project uses the construct; see "Scaffold CLI" in
 `configuration-and-tooling.md`.
 
+## 0.0.109
+
+### Breaking
+
+- `pp-style` is refused: a dynamic style is the `style` attribute, bound to
+  CSS text. The runtime no longer rewrites `pp-style` to `style` or merges it
+  with a static `style`, so declarations that never change are part of the
+  bound string. See "Template syntax" in `pulsepoint.md`.
+- `pp-spread={...object}` is refused: an object is spread as `{...object}`,
+  where an attribute name goes. An element takes one, and a component tag
+  takes none: the object is one named prop, spread inside the component as
+  `{...pp.props.name}`. See "Template syntax" in `pulsepoint.md`.
+
+### Added
+
+- "The Model" in `pulsepoint.md`: the seven rules every PulsePoint
+  convention applies. "Reading a Runtime Message" there: each `[PP-ERROR]`
+  and `[PP-WARN]` with its cause and fix.
+
+### Changed
+
+- The PulsePoint bundle is rebuilt from the runtime's current source. A list
+  whose rows hold components renders its unchanged rows without testing each
+  one against every component that was passed children, and a component
+  nested in list rows is given its identity without probing every identity
+  already handed out.
+- A component in a `pp-for` row may keep a string, number or boolean prop on
+  the row under its inert `pp-prop-*` name.
+
 ## 0.0.108
 
 ### Breaking

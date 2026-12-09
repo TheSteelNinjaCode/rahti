@@ -146,17 +146,13 @@ fn block(sources: &[ClientSource]) -> Option<((usize, usize), Vec<Item>)> {
         let at = source.span.start();
         let (open, close) = (loops.concat(), "}".repeat(loops.len()));
         let prop = match (&source.component, &source.attribute, source.kind) {
-            (Some(component), Some(attribute), ClientKind::Expression)
-                if attribute != "pp-spread" =>
-            {
-                Some(Prop {
-                    component: component.clone(),
-                    name: camel(attribute),
-                    expression: code.clone(),
-                    open: open.clone(),
-                    close: close.clone(),
-                })
-            }
+            (Some(component), Some(attribute), ClientKind::Expression) => Some(Prop {
+                component: component.clone(),
+                name: camel(attribute),
+                expression: code.clone(),
+                open: open.clone(),
+                close: close.clone(),
+            }),
             _ => None,
         };
         let handler = match (source.kind, &source.element, &source.attribute) {

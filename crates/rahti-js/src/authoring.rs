@@ -173,9 +173,9 @@ pub fn attribute_mistake(tag: &str, name: &str) -> Option<String> {
     let directive = |instead: &str| {
         Some(format!(
             "rahti[RAHTI_UNKNOWN_DIRECTIVE]: `{name}` is not a PulsePoint directive — PulsePoint has no `pp-if`, \
-             `pp-show`, `pp-else`, `pp-model`, `pp-bind`, `pp-class`, `pp-text`, `pp-html`, \
-             `pp-on`, `pp-key` or `pp-context`.\n  {instead} See \"Complete Directive and API \
-             Surface\" in docs/conventions/pulsepoint.md."
+             `pp-show`, `pp-else`, `pp-model`, `pp-bind`, `pp-class`, `pp-style`, `pp-spread`, \
+             `pp-text`, `pp-html`, `pp-on`, `pp-key` or `pp-context`.\n  {instead} See \"Complete \
+             Directive and API Surface\" in docs/conventions/pulsepoint.md."
         ))
     };
     match name {
@@ -184,6 +184,16 @@ pub fn attribute_mistake(tag: &str, name: &str) -> Option<String> {
             return directive("Bind `value={state}` and update it from `oninput`.");
         }
         "pp-class" => return directive("Bind `class={…}`."),
+        "pp-style" => {
+            return directive(
+                "Bind the `style` attribute itself, as CSS text: `style={\"color: \" + color}`.",
+            );
+        }
+        "pp-spread" => {
+            return directive(
+                "Write the spread itself, where an attribute name goes: `<div {...object}>`.",
+            );
+        }
         "pp-text" => return directive("Write the `{…}` binding as the element's text."),
         "pp-html" => {
             return directive("Render trusted markup on the server with `@{Html::from_raw(…)}`.");
@@ -269,13 +279,14 @@ pub fn binding_mistake(attr: Option<&str>, source: &str) -> Option<String> {
              repeat one with `<template pp-for=\"item in items\">…</template>`. {NOT_JSX}"
         ));
     }
-    if let Some(name @ ("style" | "pp-style")) = attr {
+    if attr == Some("style") {
         let trimmed = inner.trim();
         if trimmed.starts_with('{') && trimmed.ends_with('}') {
-            return Some(format!(
-                "rahti[RAHTI_STYLE_OBJECT]: `{name}` takes CSS text, not an object.\n  Bind a string: \
-                 `pp-style={{\"color: \" + color}}`."
-            ));
+            return Some(
+                "rahti[RAHTI_STYLE_OBJECT]: `style` takes CSS text, not an object.\n  Bind a string: \
+                 `style={\"color: \" + color}`."
+                    .to_string(),
+            );
         }
     }
     if code.contains("@{") || code.contains("@ {") {

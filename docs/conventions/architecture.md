@@ -211,7 +211,9 @@ The server runtime exports:
   opposite things on `disabled` and on `aria-hidden`. `@{..expr}` spreads an
   attribute set onto the element, and a tag carrying one builds its whole open
   tag through `rahti::AttrList` so that a later attribute replaces an earlier
-  one instead of being written beside it.
+  one instead of being written beside it. `{...object}` in the same place is
+  the client spread: it is compiled as a binding of the block and served as
+  the attribute the runtime spreads from.
 - `html!` emits authored `on…` handlers as inert `pp-on*` metadata, so neither
   initial parsing nor re-rendering asks the browser to compile inline code.
   PulsePoint installs registered listeners and removes the metadata.
@@ -751,6 +753,8 @@ The current implementation covers:
   wrapper can live (`<select>`) — and single-component composition roots;
 - attribute presence from the value — `Option::None` and a `false` on an
   HTML boolean attribute write nothing — and `@{..expr}` attribute spreads;
+- the client spread `{...object}` of a JavaScript object into an element's
+  attributes, and `style={cssText}` for a dynamic style;
 - `cargo rahti fmt` for Rust and authored `html!` markup, and
   `cargo rahti generate page`, `generate component`, `generate job`,
   `generate job-store` and `generate session-store`;

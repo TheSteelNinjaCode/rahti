@@ -1600,8 +1600,8 @@ impl Parser {
     }
 
     /// Record a `{…}` binding written in this block: an `on…` attribute's is
-    /// a handler, a `pp-spread`'s is the object after its `...`, and any other
-    /// is an expression. The key is the source the runtime reads back off the
+    /// a handler, a `{...object}` spread's is the object after its `...`, and
+    /// any other is an expression. The key is the source the runtime reads back off the
     /// page.
     fn record_binding(
         &mut self,
@@ -1617,7 +1617,7 @@ impl Parser {
             .trim();
         let (kind, code) = match attr {
             Some(name) if is_native_event_name(name) => (ClientKind::Handler, inner),
-            Some("pp-spread") => (
+            Some(CLIENT_SPREAD_ATTR) => (
                 ClientKind::Expression,
                 inner.strip_prefix("...").unwrap_or(inner).trim(),
             ),
@@ -1939,6 +1939,17 @@ impl Parser {
                 ));
             }
 
+            // `{...object}` has no element to write attributes on here, and
+            // a component's client props are checked by name.
+            if self.brace_at(0) {
+                return self.err(format!(
+                    "rahti[RAHTI_SPREAD_ON_COMPONENT]: `{{...object}}` spreads a JavaScript object onto an element, and \
+                     `<{name}>` is a component.\n  Pass the object as one named prop, \
+                     `<{name} rest={{object}} />`, and spread it where `{name}` wants it: \
+                     `<div {{...pp.props.rest}}>`."
+                ));
+            }
+
             let prop = match self.next() {
                 Some(TokenTree::Ident(id)) => id,
                 Some(other) => {
@@ -2169,6 +2180,44 @@ impl Parser {
                     unreachable!("checked by `brace_at`");
                 };
                 attrs.push(TagAttr::Spread(spread_expr(&g, span)?));
+                continue;
+            }
+
+            // `{...object}` — the client spread, which stands where a name
+            // would too. It is served as the `pp-spread` attribute the
+            // runtime spreads from; an author never writes that name.
+            if self.brace_at(0) {
+                let Some(TokenTree::Group(g)) = self.next() else {
+                    unreachable!("checked by `brace_at`");
+                };
+                let source = client_spread_source(&g)?;
+                if attrs.iter().any(
+                    |attr| matches!(attr, TagAttr::Literal { name, .. } if name == CLIENT_SPREAD_ATTR),
+                ) {
+                    return Err(Error {
+                        span: g.span(),
+                        msg: format!(
+                            "rahti[RAHTI_SPREAD_SYNTAX]: `<{tag}>` spreads twice, and an element takes one \
+                             `{{...object}}`.\n  Merge the objects in the script and spread the \
+                             result: `const all = {{ ...first, ...second }};`."
+                        ),
+                    });
+                }
+                if let Some(msg) =
+                    crate::authoring::binding_mistake(Some(CLIENT_SPREAD_ATTR), &source)
+                {
+                    return Err(Error {
+                        span: g.span(),
+                        msg,
+                    });
+                }
+                self.client_bindings += 1;
+                self.record_binding(On::Element(tag), Some(CLIENT_SPREAD_ATTR), &source, &g);
+                self.tag_bindings.push(CLIENT_SPREAD_ATTR.to_string());
+                attrs.push(TagAttr::Literal {
+                    name: CLIENT_SPREAD_ATTR.to_string(),
+                    value: Some(source),
+                });
                 continue;
             }
 
@@ -2438,13 +2487,40 @@ fn emit_attributes(attrs: Vec<TagAttr>, markup: &mut String, ops: &mut Vec<Op>) 
     ops.push(Op::OpenTag(attrs));
 }
 
+/// The attribute a client spread is served as. The runtime spreads the
+/// object after its `...` into attributes of the element.
+const CLIENT_SPREAD_ATTR: &str = "pp-spread";
+
+/// The source of a `{...object}` written where an attribute name goes, braces
+/// included, or an error naming the form. A braced group there is a spread
+/// and nothing else: a binding is always some attribute's value.
+fn client_spread_source(g: &proc_macro2::Group) -> Result<String, Error> {
+    let toks: Vec<TokenTree> = g.stream().into_iter().collect();
+    let dots = toks
+        .iter()
+        .take_while(|tt| matches!(tt, TokenTree::Punct(p) if p.as_char() == '.'))
+        .count();
+    if dots != 3 || toks.len() == 3 {
+        return Err(Error {
+            span: g.span(),
+            msg:
+                "rahti[RAHTI_SPREAD_SYNTAX]: a `{…}` where an attribute name goes is a spread of a \
+                  JavaScript object, written `{...object}` — three dots, then the object.\n  A \
+                  binding is an attribute's value, `title={label}`, and a set of attributes \
+                  computed in Rust is spread as `@{..attrs}`."
+                    .into(),
+        });
+    }
+    Ok(binding_source(g))
+}
+
 /// The expression inside `@{..expr}`, or an error explaining what was meant.
 ///
 /// `..` is Rust's own spread — the token that finishes a struct literal — so a
 /// Rust author reads `@{..attrs}` the way they read `..Default::default()`.
-/// JSX spells it `{...attrs}`, which cannot be borrowed here: `{…}` in a tag
-/// is a client binding, and the two dialects never trade places. The
-/// three-dot spelling is recognised only to say so.
+/// Three dots are the client spread, `{...object}`, which takes a JavaScript
+/// object and no `@`; the two dialects never trade places, so three dots
+/// after an `@` are refused with both spellings.
 fn spread_expr(g: &proc_macro2::Group, span: Span) -> Result<TokenStream, Error> {
     let toks: Vec<TokenTree> = g.stream().into_iter().collect();
     let dots = toks
@@ -2455,9 +2531,9 @@ fn spread_expr(g: &proc_macro2::Group, span: Span) -> Result<TokenStream, Error>
     if dots == 3 {
         return Err(Error {
             span: g.span(),
-            msg: "rahti[RAHTI_SPREAD_SYNTAX]: a spread is `@{..attrs}` — two dots, the way a Rust struct \
-                  literal spreads.\n  `{...attrs}` is JSX's spelling, and `{…}` in a tag \
-                  belongs to the client runtime."
+            msg: "rahti[RAHTI_SPREAD_SYNTAX]: a spread of Rust attributes is `@{..attrs}` — two dots, the \
+                  way a Rust struct literal spreads.\n  Three dots are the client runtime's \
+                  spread of a JavaScript object, written without the `@`: `{...object}`."
                 .into(),
         });
     }

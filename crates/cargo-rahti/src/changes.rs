@@ -43,6 +43,28 @@ pub(crate) struct Change {
 /// Every such change, newest first.
 pub(crate) const BREAKING: &[Change] = &[
     Change {
+        version: "0.0.109",
+        title: "`pp-style` is refused: a dynamic style is the `style` attribute, bound to CSS \
+                text",
+        now: "Write `style={\"width: \" + width + \"px\"}`. Declarations that never change \
+              are part of the same string; a static `style` beside the binding is not merged \
+              in.",
+        document: "pulsepoint.md",
+        section: "Template syntax",
+        uses: Some(writes_pp_style),
+    },
+    Change {
+        version: "0.0.109",
+        title: "`pp-spread={...object}` is refused: an object is spread as `{...object}`, \
+                where an attribute name goes",
+        now: "Write `<span {...object}>`, once per element. A component tag takes no spread: \
+              pass the object as one named prop and write `{...pp.props.name}` on an element \
+              inside the component.",
+        document: "pulsepoint.md",
+        section: "Template syntax",
+        uses: Some(writes_pp_spread),
+    },
+    Change {
         version: "0.0.108",
         title: "`cargo rahti status` exits 1 when a page loaded under this boot reported an \
                 error or the job store failed, and 0 whenever nothing failed",
@@ -108,6 +130,17 @@ fn spreads_bindings_beside_a_script(source: &str) -> Vec<usize> {
             .iter()
             .any(|name| line.contains(&format!("@{{..{name}}}")))
     })
+}
+
+/// The lines that name the `pp-style` attribute, in markup or in a set of
+/// attributes built in Rust.
+fn writes_pp_style(source: &str) -> Vec<usize> {
+    lines_with(source, |line| line.contains("pp-style"))
+}
+
+/// The lines that name the `pp-spread` attribute.
+fn writes_pp_spread(source: &str) -> Vec<usize> {
+    lines_with(source, |line| line.contains("pp-spread"))
 }
 
 /// The lines of a test that assign `requestAnimationFrame`.

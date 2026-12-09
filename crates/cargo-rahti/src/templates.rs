@@ -2588,7 +2588,13 @@ pub fn rules_md(name: &str, db: bool, ws: bool, a2a: bool) -> String {
          form submit sends `Object.fromEntries(new FormData(event.currentTarget))`\n\
          through `pp.rpc`. Bind first-party events with `on…={…}`; never wire\n\
          your own UI with ids, `querySelector`, `addEventListener` or\n\
-         `innerHTML`. The directive, hook and utility lists in\n\
+         `innerHTML`. A dynamic style is `style={cssText}`, and a JavaScript\n\
+         object is spread as `{...object}` where an attribute name goes;\n\
+         `pp-style` and `pp-spread` are refused. \"The Model\" in\n\
+         `docs/conventions/pulsepoint.md` holds the seven rules every other\n\
+         PulsePoint rule applies, and \"Reading a Runtime Message\" there maps\n\
+         each `[PP-ERROR]` and `[PP-WARN]` to its cause. The directive, hook\n\
+         and utility lists in\n\
          `docs/conventions/pulsepoint.md` are closed, and `html!` refuses JSX\n\
          markup in a binding, JSX attribute names (`className`, `onClick`, …),\n\
          `pp-for` off a `<template>`, directives that do not exist\n\
@@ -2602,7 +2608,7 @@ pub fn rules_md(name: &str, db: bool, ws: bool, a2a: bool) -> String {
     rules.push(
         "Do not write PulsePoint's runtime-managed DOM attributes by hand. In\n\
          particular, do not invent `data-pp-*`, `pp-owner`, `pp-ref-owner`,\n\
-         `pp-script`, `pp-data`, `pp-on*`, `pp-event-owner`, `pp-props-owner`, `pp-loop-scope` or `pp-prop-*`, and write no root-layout marker — `html!` injects\n\
+         `pp-script`, `pp-data`, `pp-on*`, `pp-event-owner`, `pp-props-owner`, `pp-loop-scope`, `pp-prop-*`, `pp-spread`, `pp-let`, `pp-lazy` or `pp-app`, and write no root-layout marker — `html!` injects\n\
          them."
             .to_string(),
     );

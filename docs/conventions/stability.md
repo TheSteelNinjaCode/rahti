@@ -27,7 +27,7 @@ with an entry `cargo rahti upgrade` reports:
 
 | Area | What it covers | Document |
 | --- | --- | --- |
-| Templates | `html!` and its grammar: quoted text, quoted literal attributes, `{…}` client bindings and handlers, `@{…}` server values, the `@{..set}` spread, `<script>r##"…"##</script>`, one authored root, `<>…</>` fragments, and which `@{…}` values write an attribute | `rendering-and-components.md` |
+| Templates | `html!` and its grammar: quoted text, quoted literal attributes, `{…}` client bindings and handlers, `@{…}` server values, the `@{..set}` spread, the `{...object}` client spread, `<script>r##"…"##</script>`, one authored root, `<>…</>` fragments, and which `@{…}` values write an attribute | `rendering-and-components.md` |
 | Components | `#[component]`, typed props written as attributes on the tag, `children: Html` placed with `@{children}`, `attrs: Attrs`, `bindings: Bindings`, and the spread semantics: last-wins, and a caller's binding below a scripted root as a prop | `rendering-and-components.md` |
 | Client code | The directive, hook and utility lists of PulsePoint, which are closed: `pp.state`, `pp.effect`, `pp.ref`, `pp.props`, `pp.rpc` and the rest of that list, `pp-for` with a `key`, and which scope evaluates an expression | `pulsepoint.md`, `pulsepoint-hooks.md` |
 | RPC | `#[rpc]`, `#[rpc(auth)]`, owned parameters, `rahti::Result<T>`, the JSON wire `pp.rpc` speaks, streams and uploads | `rpc-and-uploads.md` |

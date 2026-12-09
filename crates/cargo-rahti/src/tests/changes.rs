@@ -30,6 +30,20 @@ fn a_spread_of_bindings_beside_a_script_is_found_at_its_line() {
 }
 
 #[test]
+fn the_style_alias_and_the_spread_attribute_are_found_at_their_lines() {
+    let markup = "<p
+    pp-style={css}
+    style={css}
+    pp-spread={...rest}
+    {...rest}
+/>";
+    assert_eq!(writes_pp_style(markup), [2]);
+    assert_eq!(writes_pp_spread(markup), [4]);
+    // A set of attributes built in Rust names it too.
+    assert_eq!(writes_pp_style("Attrs::new().set(\"pp-style\", css)"), [1]);
+}
+
+#[test]
 fn a_test_that_replaces_animation_frames_is_found() {
     assert_eq!(
         replaces_animation_frames("a\nwindow.requestAnimationFrame = () => 0;\n"),
@@ -56,9 +70,10 @@ fn a_project_crosses_the_releases_after_its_own_and_up_to_this_one() {
     assert!(versions("0.0.99", "0.0.107").contains(&"0.0.107"));
     // A project that records no version is told everything.
     assert_eq!(
-        versions("an unknown version", "0.0.108").len(),
+        versions("an unknown version", "0.0.109").len(),
         BREAKING.len()
     );
+    assert_eq!(versions("0.0.108", "0.0.109"), ["0.0.109", "0.0.109"]);
 }
 
 /// The report names the file and line, what to write, and where to read.
