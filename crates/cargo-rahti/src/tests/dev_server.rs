@@ -405,21 +405,11 @@ fn the_build_output_line_reports_the_last_sweep() {
         "status": "measured",
         "bytes": 9 * gib,
         "removedBytes": 2 * gib,
-        "large": false,
     }));
     assert_eq!(
         out,
         "Build output: 9.0 GiB at the last sweep, which removed 2.0 GiB.\n"
     );
-
-    let large = describe_build_output(&json!({
-        "status": "measured",
-        "bytes": 333 * gib,
-        "removedBytes": 0,
-        "large": true,
-    }));
-    assert!(large.contains("333.0 GiB"), "{large}");
-    assert!(large.contains("cargo rahti clean --all"), "{large}");
 
     let unmeasured = describe_build_output(&json!({ "status": "unmeasured" }));
     assert!(unmeasured.contains("cargo rahti restart"), "{unmeasured}");
@@ -436,15 +426,297 @@ fn a_sweep_says_what_it_removed_and_what_it_could_not() {
         "keepDays": 3,
         "staleBytes": 5 * mib,
         "staleDirectories": 1,
-        "large": false,
     }));
     assert_eq!(
         out,
         "Build output: 700.0 MiB after removing 300.0 MiB in 12 build directories nothing \
-         had written for 3 days, 5.0 MiB of it in 1 stale build directories."
+         had written for 3 days, 5.0 MiB of it in 1 build directories nothing has written \
+         for 3 days."
     );
-    let quiet = describe_sweep(&json!({ "bytes": 700 * mib, "large": false }));
+    let quiet = describe_sweep(&json!({ "bytes": 700 * mib }));
     assert_eq!(quiet, "Build output: 700.0 MiB.");
+}
+
+/// What an upgrade left behind is named by the versions it replaced, both
+/// when it was removed and when a dry run only measured it.
+#[test]
+fn a_sweep_names_the_replaced_versions() {
+    let mib = 1024_u64 * 1024;
+    let removed = describe_sweep(&json!({
+        "bytes": 700 * mib,
+        "removedBytes": 300 * mib,
+        "removedDirectories": 12,
+        "removedReplacedBytes": 200 * mib,
+        "removedReplacedDirectories": 8,
+        "replacedVersions": ["rahti 0.0.106", "serde 1.0.200"],
+        "replacedVersionCount": 5,
+        "keepDays": 3,
+    }));
+    assert_eq!(
+        removed,
+        "Build output: 700.0 MiB after removing 300.0 MiB: 200.0 MiB in 8 build directories \
+         of replaced versions (rahti 0.0.106, serde 1.0.200, and 3 more) and 100.0 MiB in 4 \
+         build directories nothing had written for 3 days."
+    );
+
+    let dry = describe_sweep(&json!({
+        "bytes": 700 * mib,
+        "replacedBytes": 200 * mib,
+        "replacedDirectories": 8,
+        "replacedVersions": ["rahti 0.0.106"],
+        "replacedVersionCount": 1,
+        "keepDays": 3,
+    }));
+    assert_eq!(
+        dry,
+        "Build output: 700.0 MiB, 200.0 MiB of it in 8 build directories of replaced \
+         versions (rahti 0.0.106)."
+    );
+}
+
+/// A note names what it is about and the next step, and is the same line
+/// under `restart` and `status`.
+#[test]
+fn a_note_is_written_with_its_code_and_next_step() {
+    assert_eq!(
+        describe_note(&json!({
+            "code": "hidden",
+            "route": "/dashboard/sales",
+            "message": "the page was hidden while loaded",
+            "next": "show the page, reload it, and test again",
+        })),
+        "/dashboard/sales note[hidden] the page was hidden while loaded\n    \
+         next: show the page, reload it, and test again\n"
+    );
+    assert_eq!(
+        describe_note(&json!({
+            "code": "build-output",
+            "message": "target/ is 11.8 GiB",
+            "next": "cargo rahti clean",
+        })),
+        "note[build-output] target/ is 11.8 GiB\n    next: cargo rahti clean\n"
+    );
+}
+
+/// The verdict is the last thing said before the next step, and a report
+/// with notes and no failures is `ok`.
+#[test]
+fn the_result_line_is_the_exit_code_in_words() {
+    let clean = json!({
+        "running": false,
+        "ok": true,
+        "failures": [],
+        "notes": [{ "code": "build-output", "message": "target/ is 11.8 GiB", "next": "cargo rahti clean" }],
+        "next": "n",
+    });
+    let out = describe(&clean);
+    assert!(
+        out.contains("note[build-output] target/ is 11.8 GiB\n"),
+        "{out}"
+    );
+    assert!(out.contains("\nResult: ok\n"), "{out}");
+    assert_eq!(exit_code(&clean), 0);
+
+    let failed = json!({
+        "running": false,
+        "ok": false,
+        "failures": [
+            { "code": "stale", "message": "the server was built before the source last changed" },
+            { "code": "browser", "message": "1 error(s) reported by pages loaded under this boot" },
+        ],
+        "next": "n",
+    });
+    let out = describe(&failed);
+    assert!(
+        out.contains(
+            "Result: FAILED: the server was built before the source last changed; 1 error(s) \
+             reported by pages loaded under this boot\n"
+        ),
+        "{out}"
+    );
+    assert_eq!(exit_code(&failed), 1);
+    // A report with no verdict is not a pass.
+    assert_eq!(exit_code(&json!({})), 1);
+}
+
+/// A server that answers every request with `body` until the test ends.
+fn answer_always(body: &'static str) -> String {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let mut request = [0_u8; 1024];
+            let _ = stream.read(&mut request);
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    address
+}
+
+/// A project with a development server that answers, booted at `started`.
+fn served_project(name: &str, started: u64) -> PathBuf {
+    let root = std::env::temp_dir().join(format!("rahti-status-{name}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.join(".rahti")).unwrap();
+    fs::create_dir_all(root.join("src/app")).unwrap();
+    fs::write(root.join("src/app/page.rs"), "").unwrap();
+    let address = answer_always(r#"{"boot":"boot-1","jobs":null}"#);
+    fs::write(
+        root.join(dev_server::INFO_PATH),
+        json!({
+            "pid": 7,
+            "url": "http://localhost:3000",
+            "address": address,
+            "boot": "boot-1",
+            "token": "t",
+            "startedAtMs": started,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    root
+}
+
+const FUTURE: u64 = 99_999_999_999_999;
+
+/// The case that was reported as a failure: a current server, pages with no
+/// errors, clean scripts, and a build output far past the limit. It is `0`.
+#[test]
+fn a_clean_server_with_a_large_build_output_exits_zero() {
+    let root = served_project("clean", FUTURE);
+    fs::write(
+        root.join(build_output::REPORT_PATH),
+        json!({
+            "status": "measured",
+            "bytes": 12_u64 * 1024 * 1024 * 1024,
+            "keepDays": 3,
+            "directories": [{ "path": "target" }],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        root.join(dev_server::LOG_PATH),
+        [
+            json!({"kind":"browser","boot":"boot-1","level":"load","url":"http://x/sales","visibility":"visible"}),
+            json!({"kind":"browser","boot":"boot-1","level":"frame","url":"http://x/sales"}),
+            json!({"kind":"browser","boot":"boot-1","level":"warn","url":"http://x/sales","message":"odd"}),
+        ]
+        .map(|line| line.to_string())
+        .join("\n"),
+    )
+    .unwrap();
+
+    let report = status_report(&root);
+    assert_eq!(exit_code(&report), 0, "{report}");
+    assert_eq!(report["ok"], true);
+    let out = describe(&report);
+    assert!(out.contains("Source: current"), "{out}");
+    assert!(
+        out.contains("note[build-output] target/ is 12.0 GiB"),
+        "{out}"
+    );
+    assert!(out.contains("Result: ok"), "{out}");
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_page_loaded_hidden_is_a_note_and_exits_zero() {
+    let root = served_project("hidden", FUTURE);
+    fs::write(
+        root.join(dev_server::LOG_PATH),
+        json!({"kind":"browser","boot":"boot-1","level":"load","url":"http://x/dashboard/sales","visibility":"hidden"})
+            .to_string(),
+    )
+    .unwrap();
+
+    let report = status_report(&root);
+    assert_eq!(exit_code(&report), 0, "{report}");
+    let out = describe(&report);
+    assert!(
+        out.contains("/dashboard/sales note[hidden] the page was hidden while loaded"),
+        "{out}"
+    );
+    assert!(
+        out.contains("    next: show the page, reload it, and test again"),
+        "{out}"
+    );
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_stale_server_exits_one() {
+    let root = served_project("stale", 1);
+    let report = status_report(&root);
+    assert_eq!(report["failures"][0]["code"], "stale", "{report}");
+    assert_eq!(exit_code(&report), 1);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_browser_error_on_a_loaded_route_exits_one() {
+    let root = served_project("browser-error", FUTURE);
+    fs::write(
+        root.join(dev_server::LOG_PATH),
+        [
+            json!({"kind":"browser","boot":"boot-1","level":"load","url":"http://x/todo"}),
+            json!({"kind":"browser","boot":"boot-1","level":"uncaught","url":"http://x/todo","message":"boom"}),
+        ]
+        .map(|line| line.to_string())
+        .join("\n"),
+    )
+    .unwrap();
+
+    let report = status_report(&root);
+    assert_eq!(report["failures"][0]["code"], "browser", "{report}");
+    assert_eq!(exit_code(&report), 1);
+    assert!(describe(&report).contains("Result: FAILED: 1 error(s)"));
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_failed_job_store_exits_one() {
+    let mut report = json!({
+        "running": true,
+        "stale": false,
+        "jobs": { "storeError": "no such table: jobs" },
+    });
+    dev_server::judge(&mut report);
+    assert_eq!(report["failures"][0]["code"], "jobs");
+    assert_eq!(exit_code(&report), 1);
+}
+
+#[test]
+fn no_server_exits_one() {
+    let root = std::env::temp_dir().join(format!("rahti-status-none-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    let report = status_report(&root);
+    assert_eq!(report["failures"][0]["code"], "not-running");
+    assert_eq!(exit_code(&report), 1);
+    let _ = fs::remove_dir_all(root);
+}
+
+/// A lock file written after the last sweep is an upgrade to sweep after.
+#[test]
+fn a_lock_file_newer_than_the_last_sweep_asks_for_another() {
+    let root = std::env::temp_dir().join(format!("rahti-status-lock-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    assert!(!lock_written_since(&root, &json!({ "measuredAtMs": 0 })));
+    fs::write(root.join("Cargo.lock"), "").unwrap();
+    assert!(lock_written_since(&root, &json!({ "measuredAtMs": 1 })));
+    assert!(!lock_written_since(
+        &root,
+        &json!({ "measuredAtMs": FUTURE })
+    ));
+    let _ = fs::remove_dir_all(root);
 }
 
 #[test]

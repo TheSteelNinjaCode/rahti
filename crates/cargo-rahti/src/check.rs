@@ -1,7 +1,8 @@
 //! `cargo rahti check` — one verdict on the project as it stands.
 //!
 //! Six checks, in the order a failure in one makes the next pointless:
-//! formatting, the build (a warning fails it), the tests, the template
+//! formatting, the build (a warning fails it), the tests (with a note for
+//! native-picker behaviour no test reads), the template
 //! scripts' types, script functions written in more than one template, and,
 //! when a development server is running, what its pages reported. Every
 //! problem is one record: where it is, a code, what is wrong, and the next
@@ -238,7 +239,8 @@ pub fn run(args: &[&str]) -> Result<(), String> {
 
     if built {
         progress("cargo test");
-        let (passed, problems) = test_problems(&root)?;
+        let (passed, mut problems) = test_problems(&root)?;
+        problems.extend(picker_notes(&root));
         report.finish("tests", format!("{passed} passed"), problems);
     } else {
         report.skip("tests", "the build has errors");
@@ -620,6 +622,82 @@ fn panic_place(line: &str) -> Option<(&str, u64, u64)> {
     Some((parts.next()?, line, column))
 }
 
+/// The code a template writes to open a native picker or to read whether
+/// one is open.
+const PICKER_CODE: [&str; 3] = ["showPicker(", "matches(\":open\")", "matches(':open')"];
+/// What a browser test that reads a picker's state contains.
+const PICKER_TESTED: [&str; 3] = ["is_open(", "show_picker(", ":open"];
+
+/// What the tests cannot have covered: a template that changes how a native
+/// picker opens or closes, in a project where no test reads a picker's
+/// state. A note at the first such line of each file; it fails nothing.
+pub(crate) fn picker_notes(root: &Path) -> Vec<Problem> {
+    let mut sources = Vec::new();
+    let mut tests = Vec::new();
+    rust_files(&root.join("src"), &mut sources);
+    rust_files(&root.join("tests"), &mut tests);
+    let (in_tests, sources): (Vec<_>, Vec<_>) = sources
+        .into_iter()
+        .partition(|path| path.strip_prefix(root.join("src").join("tests")).is_ok());
+    tests.extend(in_tests);
+
+    let read = |path: &std::path::PathBuf| std::fs::read_to_string(path).unwrap_or_default();
+    if tests
+        .iter()
+        .any(|path| PICKER_TESTED.iter().any(|code| read(path).contains(code)))
+    {
+        return Vec::new();
+    }
+    sources
+        .iter()
+        .filter_map(|path| {
+            let text = read(path);
+            let (line, written) = text
+                .lines()
+                .enumerate()
+                .find(|(_, line)| PICKER_CODE.iter().any(|code| line.contains(code)))?;
+            let column = PICKER_CODE
+                .iter()
+                .filter_map(|code| written.find(code))
+                .min()
+                .unwrap_or(0);
+            Some(Problem {
+                step: "tests",
+                severity: "note",
+                file: relative(root, &path.display().to_string()),
+                line: line as u64 + 1,
+                column: column as u64 + 1,
+                code: "picker-untested".to_string(),
+                message: "this template changes how a native picker opens or closes, and no \
+                          test reads whether a picker is open, so the tests above do not cover it"
+                    .to_string(),
+                next: "add a browser test that asserts `browser.is_open(selector)` after each \
+                       click; see \"Native Pickers and Controls\" in \
+                       docs/conventions/pulsepoint-web-apis.md"
+                    .to_string(),
+            })
+        })
+        .collect()
+}
+
+/// Every `.rs` file under `dir`, in a stable order.
+fn rust_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+    let mut entries: Vec<_> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .collect();
+    entries.sort();
+    for path in entries {
+        if path.is_dir() {
+            rust_files(&path, out);
+        } else if path.extension().is_some_and(|extension| extension == "rs") {
+            out.push(path);
+        }
+    }
+}
+
 /// One problem per type error the script check recorded.
 pub(crate) fn script_problems(scripts: &Value) -> Vec<Problem> {
     if scripts["status"] != "failed" {
@@ -675,12 +753,17 @@ pub(crate) fn duplicate_problems(found: &[duplicates::Duplicate]) -> Vec<Problem
         .collect()
 }
 
-/// What a running development server has to say: old source, as a note, and
-/// the errors its pages reported under this boot.
+/// What a running development server has to say: old source and a page that
+/// was not being painted, as notes, and the errors its pages reported under
+/// this boot.
 pub(crate) fn server_problems(status: &Value) -> Vec<Problem> {
     let problem = |file: String, code: &str, message: String, next: &str| Problem {
         step: "server",
-        severity: if code == "stale" { "note" } else { "error" },
+        severity: if matches!(code, "browser" | "jobs") {
+            "error"
+        } else {
+            "note"
+        },
         file,
         line: 0,
         column: 0,
@@ -707,11 +790,13 @@ pub(crate) fn server_problems(status: &Value) -> Vec<Problem> {
             "cargo rahti restart, then load each affected route",
         ));
     }
+    // Everything a page reported but a warning: the same errors
+    // `cargo rahti status` fails on.
     for entry in status["browser"]["problems"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|entry| entry["level"] == "error")
+        .filter(|entry| entry["level"] != "warn")
     {
         problems.push(problem(
             String::new(),
@@ -723,6 +808,18 @@ pub(crate) fn server_problems(status: &Value) -> Vec<Problem> {
             ),
             "read .rahti/dev.log, fix the cause, run `cargo rahti restart`, and load the \
              route again",
+        ));
+    }
+    for note in status["browser"]["notes"].as_array().into_iter().flatten() {
+        problems.push(problem(
+            String::new(),
+            note["code"].as_str().unwrap_or("hidden"),
+            format!(
+                "{}: {}",
+                note["route"].as_str().unwrap_or("a page"),
+                note["message"].as_str().unwrap_or("")
+            ),
+            note["next"].as_str().unwrap_or(""),
         ));
     }
     if let Some(error) = status["jobs"]["storeError"].as_str() {

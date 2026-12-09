@@ -362,6 +362,12 @@ application is served beside the browser that loads it.
 - `eval::<T>(js)` reads a value back; `wait_for(js)` polls a condition for up
   to 30 seconds and, when it gives up, names the condition and any page
   errors. `wait_for_within(js, timeout)` takes its own limit.
+- `is_open(selector)` is whether the browser reports the element open with
+  `:open`: the picker of a date, time, colour or file input or of a
+  `<select>`, a `<details>`, a `<dialog>`. `show_picker(selector)` opens a
+  native picker the way a user's gesture allows. See "Native Pickers and
+  Controls" in `pulsepoint-web-apis.md` for a test that holds a picker's
+  behaviour.
 - `errors()` is every console error, uncaught exception and Content Security
   Policy violation so far. End a journey by asserting it is empty: a script or
   handler the page's policy blocked fails the test there.
@@ -370,6 +376,33 @@ application is served beside the browser that loads it.
   so the suite still passes on a machine that has none. Set
   `RAHTI_BROWSER_REQUIRED=1` where the browser suite must run (CI, a release
   check): a missing browser then fails the test instead of skipping it.
+
+### A Hidden Page Runs No Animation Frames
+
+A page that is not shown gets no animation frames, and nothing scheduled on
+one runs there: an animation, a library's draw loop, and `click`, which
+waits for a position that holds across two frames. A test of such a page
+could pass on what never rendered or wait thirty seconds and time out with
+no reason given. `goto` therefore ends by waiting for one animation frame,
+and when none comes within five seconds it is an `Err` that says so:
+
+```text
+http://127.0.0.1:52114/ loaded, but no animation frame ran within 5s: the page is not
+being painted (document.visibilityState is `hidden`), so nothing scheduled on a frame runs: …
+```
+
+`wait_for` adds the same sentence to its failure when the page stopped being
+painted while it waited.
+
+- `Browser::launch` starts a browser whose page is shown, so the suite needs
+  no setup for this.
+- A test never replaces `requestAnimationFrame` in the page.
+- `expect_animation_frame()` runs the check again after a step that could
+  hide the page.
+- Any other browser an agent drives, such as an editor's preview pane, has
+  the same rule and no such check: `cargo rahti status` reports a page that
+  was hidden, as "A Hidden Page Runs No Animation Frames" in `diagnostics.md`
+  describes.
 
 Test a journey — sign in, act, check what the page shows — and use the
 browser for what only a browser can show; keep rules and data in the router

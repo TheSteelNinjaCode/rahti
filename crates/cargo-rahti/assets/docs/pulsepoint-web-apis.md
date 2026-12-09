@@ -326,9 +326,9 @@ The calendar of `<input type="date">`, the list of a `<select>`, the colour
 and file choosers, and the suggestions of a `<datalist>` are drawn, opened
 and closed by the browser. PulsePoint never opens or closes one, has no API
 for them, and its re-renders write only the attributes and text a binding
-names. How a picker behaves — that a second click on a date input closes
-its calendar, that it reopens on focus, where it is placed — is the
-browser's, and differs between browsers.
+names. How a picker behaves — what a second click on a date input does,
+whether it reopens on focus, where it is placed — is the browser's, and
+differs between browsers.
 
 What a script can do with one:
 
@@ -349,13 +349,128 @@ What a script can do with one:
 <button type="button" onclick={dayInput.current?.showPicker()}>"Choose a day"</button>
 ```
 
-Do not build a toggle that tracks whether a native picker is open: the
-browser does not report it, and a flag kept beside it goes out of step the
-first time the user presses Escape or clicks outside. When a picker opens or
-closes where it should not, write the same `<input>` into a page with no
-script: if it behaves the same there, the behaviour is the browser's and no
-binding will change it. A picker the application has to control completely
-is one it draws itself, as a `#[component]`.
+### Changing When a Picker Opens or Closes
+
+The browser reports whether a picker is open through the `:open`
+pseudo-class: `input.matches(":open")` is true while the calendar of a date
+input, the list of a `<select>`, or a colour or file chooser is showing. Read
+it when it is needed. Never keep a flag of your own for "the picker is open":
+it goes out of step the first time the user presses Escape or clicks
+outside, and the browser sends no event for either.
+
+One rule shapes every change to a picker: **the browser closes an open
+picker when a pointer is pressed, before the page hears about the press.**
+By `pointerdown` the picker is already closed and `:open` is false, and the
+`click` that follows opens it again. That is why a second click on the
+calendar icon of a date input reopens the calendar.
+
+A date input whose second click closes the calendar reads `:open` while the
+pointer moves with no button down, which is before any press, and refuses
+the click that would open the calendar again:
+
+```rust
+#[component]
+pub fn DayInput() -> Html {
+    html! {
+        <section class="day-input">
+            <input
+                class="day"
+                type="date"
+                value={day}
+                onpointermove={hovered(event)}
+                onclick={pressed(event)}
+                onchange={setDay(event.currentTarget.value)}
+            />
+            <script>r##"
+                const [day, setDay] = pp.state("");
+                const wasOpen = pp.ref(false);
+                function hovered(event) {
+                    if (event.buttons === 0) {
+                        wasOpen.current = event.currentTarget.matches(":open");
+                    }
+                }
+                function pressed(event) {
+                    if (!wasOpen.current) return;
+                    event.preventDefault();
+                    wasOpen.current = false;
+                }
+            "##</script>
+        </section>
+    }
+}
+```
+
+- `wasOpen` is a `pp.ref`: it is read by the next handler and rendered
+  nowhere, so it is not state.
+- `event.preventDefault()` on the `click` is what stops the calendar
+  opening; the same call on `pointerdown` does not.
+- A touch has no pointer movement before its press, so a tap on the icon
+  opens the calendar every time. Touch browsers show a date picker as a
+  dialog with its own close control.
+- `:open` needs a current browser. Where `matches(":open")` throws, write
+  the handler so the input keeps the browser's own behaviour.
+
+The other changes use the same two tools: open with `showPicker()` from a
+handler, and stop an opening by refusing the `click`. A picker the
+application has to control completely — its position, what it lists, how it
+closes on every device — is one it draws itself, as a `#[component]`.
+
+When a picker opens or closes where it should not, write the same `<input>`
+into a page with no script: if it behaves the same there, the behaviour is
+the browser's and no binding will change it.
+
+### Testing a Picker
+
+A browser test reads a picker's state from the browser, so the behaviour
+above is held by a test and not by a person clicking. `rahti::browser`
+clicks are trusted input, which is what opens a native picker; an untrusted
+`element.click()` from a script does not. The calendar icon sits at the
+right-hand end of a date input:
+
+```rust
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_click_closes_the_calendar() {
+    let Some(mut browser) = open("/booking").await else {
+        return;
+    };
+    let (x, y): (f64, f64) = browser
+        .eval(
+            "(() => { const box = document.querySelector('.day').getBoundingClientRect(); \
+             return [box.right - 14, box.top + box.height / 2]; })()",
+        )
+        .await
+        .unwrap();
+
+    assert!(!browser.is_open(".day").await.unwrap());
+    for open in [true, false, true] {
+        browser.click_at(x, y, 1).await.unwrap();
+        browser
+            .wait_for(&format!(
+                "document.querySelector('.day').matches(':open') === {open}"
+            ))
+            .await
+            .unwrap();
+    }
+    browser.press("Escape").await.unwrap();
+    browser
+        .wait_for("!document.querySelector('.day').matches(':open')")
+        .await
+        .unwrap();
+    assert!(browser.errors().is_empty(), "{:?}", browser.errors());
+}
+```
+
+`is_open(selector)` answers once, `wait_for` waits for the state to settle
+after a click, and `show_picker(selector)` opens a picker without finding
+its icon. A browser an agent drives through an editor or a preview pane may
+not show native pickers at all; this test is where their behaviour is
+proved.
+
+`cargo rahti check` says when this is missing. A template that calls
+`showPicker()` or reads `matches(":open")`, in a project where no test reads
+a picker's state, gets a `note[picker-untested]` at that line under the
+`tests` step. It fails nothing: it says that the passing tests did not cover
+that behaviour.
 
 ## Verifying an Integration
 

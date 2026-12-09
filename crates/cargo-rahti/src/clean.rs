@@ -85,8 +85,15 @@ pub fn run(args: &[&str]) -> Result<(), String> {
         return Ok(());
     }
     say(&describe_sweep(&swept));
-    if options.dry_run && swept["staleBytes"].as_u64().unwrap_or(0) > 0 {
-        say("Dry run: nothing was removed. Run it again without `--dry-run` to remove them.");
+    let removable = ["staleBytes", "replacedBytes"]
+        .iter()
+        .map(|key| swept[*key].as_u64().unwrap_or(0))
+        .sum::<u64>();
+    if options.dry_run && removable > 0 {
+        say(&format!(
+            "Dry run: nothing was removed. Run it again without `--dry-run` to remove {}.",
+            build_output::human(removable)
+        ));
     }
     Ok(())
 }

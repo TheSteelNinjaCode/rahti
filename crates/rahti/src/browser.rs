@@ -46,6 +46,10 @@ mod tests;
 /// How long one protocol command, or one [`Browser::wait_for`], may take.
 pub const TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How long a loaded page may go without an animation frame before
+/// [`Browser::goto`] takes it for a page that is not being painted.
+pub const FRAME_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// The environment variable naming a browser executable to use instead of
 /// searching for Chrome and Edge.
 pub const BROWSER_ENV: &str = "RAHTI_BROWSER";
@@ -300,7 +304,12 @@ impl Browser {
         Ok(browser)
     }
 
-    /// Load a URL and wait until the document has finished loading.
+    /// Load a URL and wait until the document has finished loading and an
+    /// animation frame has run.
+    ///
+    /// A page that gets no frames is not being painted, and a test of it
+    /// proves less than it looks like, so that is an `Err` here rather than
+    /// a pass or a timeout later; see [`Browser::expect_animation_frame`].
     pub async fn goto(&mut self, url: &str) -> BrowserResult<()> {
         let navigated = self
             .command("Page.navigate", json!({ "url": url }), true)
@@ -308,7 +317,49 @@ impl Browser {
         if let Some(error) = navigated["errorText"].as_str().filter(|e| !e.is_empty()) {
             return fail(format!("cannot load {url}: {error}"));
         }
-        self.wait_for("document.readyState === 'complete'").await
+        self.wait_for("document.readyState === 'complete'").await?;
+        self.expect_animation_frame()
+            .await
+            .map_err(|error| BrowserError(format!("{url} loaded, but {error}")))
+    }
+
+    /// Check that the page is being painted: an animation frame runs within
+    /// [`FRAME_TIMEOUT`].
+    ///
+    /// A hidden page — a background tab, a minimised window — gets none.
+    /// Nothing scheduled on a frame runs there: an animation, a library's
+    /// draw loop, layout measured on the next frame, and this driver's
+    /// [`Browser::click`], which waits for a position that holds across two
+    /// frames. [`Browser::goto`] checks this after every load; call it again
+    /// after a step that could hide the page.
+    pub async fn expect_animation_frame(&mut self) -> BrowserResult<()> {
+        self.animation_frame_within(FRAME_TIMEOUT).await
+    }
+
+    async fn animation_frame_within(&mut self, timeout: Duration) -> BrowserResult<()> {
+        let (ran, visibility): (bool, String) = self
+            .eval(&format!(
+                "new Promise((resolve) => {{
+                    const gaveUp = setTimeout(() => resolve([false, document.visibilityState]), {});
+                    requestAnimationFrame(() => {{
+                        clearTimeout(gaveUp);
+                        resolve([true, document.visibilityState]);
+                    }});
+                }})",
+                timeout.as_millis()
+            ))
+            .await?;
+        if ran {
+            return Ok(());
+        }
+        fail(format!(
+            "no animation frame ran within {timeout:?}: the page is not being painted \
+             (document.visibilityState is `{visibility}`), so nothing scheduled on a frame \
+             runs: an animation, a library's draw loop, and this driver's `click`, which waits \
+             for a position that holds across two frames. A test of this page does not show \
+             what a visitor sees. Show the page and load it again; a test must not replace \
+             `requestAnimationFrame`."
+        ))
     }
 
     /// Evaluate JavaScript in the page and read the result back as `T`.
@@ -364,8 +415,14 @@ impl Browser {
                 return Ok(());
             }
             if started.elapsed() > timeout {
+                // A page that stopped being painted explains a wait that
+                // never ends better than the condition does.
+                let unpainted = match self.animation_frame_within(Duration::from_secs(1)).await {
+                    Err(error) => format!("; {error}"),
+                    Ok(()) => String::new(),
+                };
                 return fail(format!(
-                    "waited {timeout:?} for `{condition}` and it never became true{}",
+                    "waited {timeout:?} for `{condition}` and it never became true{unpainted}{}",
                     self.errors_suffix()
                 ));
             }
@@ -533,6 +590,53 @@ impl Browser {
                     self.errors_suffix()
                 ))
             }
+        }
+    }
+
+    /// Whether the first element matching a selector is open, as the browser
+    /// reports it with `:open`: the picker of a date, time, colour or file
+    /// input or of a `<select>`, a `<details>`, a `<dialog>`. An `Err` when
+    /// nothing matches, or when this browser has no `:open`.
+    pub async fn is_open(&mut self, selector: &str) -> BrowserResult<bool> {
+        let found: Value = self
+            .eval(&format!(
+                "(() => {{ const el = document.querySelector({});
+                    if (!el) return 'missing';
+                    try {{ return el.matches(':open'); }} catch {{ return 'unsupported'; }} }})()",
+                js_string(selector)
+            ))
+            .await?;
+        match found {
+            Value::Bool(open) => Ok(open),
+            Value::String(why) if why == "unsupported" => fail(
+                "this browser does not report `:open`, so whether a picker is open cannot be \
+                 read; use a current Chrome or Edge",
+            ),
+            _ => fail(format!("no element matches `{selector}`")),
+        }
+    }
+
+    /// Open the native picker of the first element matching a selector —
+    /// the calendar of a date input, a colour chooser, the list of a
+    /// `<select>` — by calling its `showPicker()` as a user's gesture would
+    /// allow. Read the result with [`Browser::is_open`].
+    pub async fn show_picker(&mut self, selector: &str) -> BrowserResult<()> {
+        let shown: Value = self
+            .eval(&format!(
+                "(() => {{ const el = document.querySelector({});
+                    if (!el) return 'missing';
+                    if (typeof el.showPicker !== 'function') return 'none';
+                    el.showPicker();
+                    return true; }})()",
+                js_string(selector)
+            ))
+            .await?;
+        match shown {
+            Value::Bool(true) => Ok(()),
+            Value::String(why) if why == "none" => {
+                fail(format!("`{selector}` has no native picker to show"))
+            }
+            _ => fail(format!("no element matches `{selector}`")),
         }
     }
 

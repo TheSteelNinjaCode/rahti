@@ -231,7 +231,6 @@ fn the_recorded_sweep_is_what_status_reads() {
     assert_eq!(report(&root), swept);
     assert_eq!(swept["status"], "measured");
     assert_eq!(swept["keepDays"], 3);
-    assert_eq!(swept["large"], false);
     let _ = fs::remove_dir_all(root);
 }
 
@@ -241,4 +240,146 @@ fn sizes_read_in_binary_units() {
     assert_eq!(human(1536), "1.5 KiB");
     assert_eq!(human(333 * 1024 * 1024 * 1024), "333.0 GiB");
     assert_eq!(human(5 * 1024 * 1024 * 1024 * 1024), "5.0 TiB");
+}
+
+const LOCK: &str = "version = 4\n\n[[package]]\nname = \"serde\"\nversion = \"1.0.229\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n";
+
+/// A dependency file as cargo writes one for a registry crate.
+fn dep_info(root: &Path, unit: &str, package: &str) {
+    let path = root.join("target").join(unit).join("out/lib.d");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(
+        path,
+        format!(
+            "C:\\app\\target\\debug\\lib.rlib: C:\\Users\\me\\.cargo\\registry\\src\\index.crates.io-1949cf8c6b5b557f\\{package}\\src\\lib.rs\n"
+        ),
+    )
+    .unwrap();
+}
+
+/// A variant built from a version the lock file no longer names can never be
+/// used again, so it goes however recently it was written.
+#[test]
+fn a_variant_of_a_replaced_version_is_removed_at_any_age() {
+    let root = project("replaced");
+    fs::write(root.join("Cargo.lock"), LOCK).unwrap();
+    let fresh = Duration::from_secs(60);
+    let old = "debug/build/serde/00000000000000a1";
+    let current = "debug/build/serde/00000000000000a2";
+    let path_built = "debug/build/app/00000000000000a3";
+    file(&root, &format!("{old}/out/libserde.rlib"), 4000, fresh);
+    dep_info(&root, old, "serde-1.0.200");
+    file(&root, &format!("{current}/out/libserde.rlib"), 500, fresh);
+    dep_info(&root, current, "serde-1.0.229");
+    file(&root, &format!("{path_built}/out/libapp.rlib"), 300, fresh);
+
+    let dry = sweep(&root, KEEP, &HashSet::new(), false);
+    assert!(dry["replacedBytes"].as_u64().unwrap() >= 4000, "{dry}");
+    assert_eq!(dry["replacedDirectories"], 1);
+    assert_eq!(dry["replacedVersions"], json!(["serde 1.0.200"]));
+    assert_eq!(dry["staleBytes"], 0);
+    assert!(exists(&root, old), "a dry run removes nothing");
+
+    let swept = sweep(&root, KEEP, &HashSet::new(), true);
+    assert!(!exists(&root, old));
+    assert!(exists(&root, current));
+    assert!(exists(&root, path_built));
+    assert_eq!(swept["removedReplacedDirectories"], 1);
+    assert_eq!(swept["removedDirectories"], 1);
+    assert_eq!(swept["replacedBytes"], 0);
+    assert_eq!(swept["replacedVersions"], json!(["serde 1.0.200"]));
+    let _ = fs::remove_dir_all(root);
+}
+
+/// The build that just ran is using what it reported, and a project with no
+/// lock file has no replaced versions to speak of.
+#[test]
+fn a_live_variant_and_a_project_without_a_lock_are_left_alone() {
+    let root = project("replaced-live");
+    let fresh = Duration::from_secs(60);
+    let unit = "debug/build/serde/00000000000000b1";
+    file(&root, &format!("{unit}/out/libserde.rlib"), 4000, fresh);
+    dep_info(&root, unit, "serde-1.0.200");
+
+    sweep(&root, KEEP, &HashSet::new(), true);
+    assert!(exists(&root, unit), "no lock file, so nothing is replaced");
+
+    fs::write(root.join("Cargo.lock"), LOCK).unwrap();
+    let live = HashSet::from(["00000000000000b1".to_string()]);
+    sweep(&root, KEEP, &live, true);
+    assert!(exists(&root, unit), "the build reported it");
+
+    sweep(&root, KEEP, &HashSet::new(), true);
+    assert!(!exists(&root, unit));
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_lock_file_and_a_dependency_file_are_read_for_versions() {
+    let locked = parse_lock(LOCK);
+    assert!(locked.contains("serde-1.0.229"));
+    assert!(locked.contains("app-0.1.0"));
+    assert_eq!(locked.len(), 2);
+
+    assert_eq!(
+        registry_package(
+            "/home/me/.cargo/registry/src/index.crates.io-6f17d22bba15001f/tokio-util-0.7.1/src/lib.rs:"
+        ),
+        Some("tokio-util-0.7.1")
+    );
+    assert_eq!(registry_package("target/debug/app.d: src/main.rs"), None);
+}
+
+/// The note is said past the limit and names the command that helps; under
+/// the limit, and with the limit at zero, nothing is said.
+#[test]
+fn a_build_output_past_the_limit_earns_a_note() {
+    let gib = 1024_u64 * 1024 * 1024;
+    let measured = json!({
+        "status": "measured",
+        "bytes": 11 * gib + 800 * 1024 * 1024,
+        "replacedBytes": 7 * gib + 200 * 1024 * 1024,
+        "staleBytes": 0,
+        "keepDays": 3,
+        "directories": [{ "path": "target" }],
+    });
+    let said = note(&measured, WARN_BYTES).unwrap();
+    assert_eq!(said["code"], "build-output");
+    assert_eq!(
+        said["message"],
+        "target/ is 11.8 GiB; 7.2 GiB is from replaced versions"
+    );
+    assert_eq!(said["next"], "cargo rahti clean");
+
+    assert_eq!(note(&measured, 12 * gib), None);
+    assert_eq!(note(&measured, 0), None);
+    assert_eq!(note(&json!({ "status": "unmeasured" }), 1), None);
+
+    // Nothing a sweep would remove: the next step is not a sweep.
+    let lean = json!({ "status": "measured", "bytes": 9 * gib, "directories": [] });
+    let said = note(&lean, WARN_BYTES).unwrap();
+    assert_eq!(said["message"], "the build output is 9.0 GiB");
+    assert!(
+        said["next"].as_str().unwrap().contains("warnAtGiB"),
+        "{said}"
+    );
+}
+
+#[test]
+fn the_limit_is_read_from_the_project_configuration() {
+    let root = project("limit");
+    assert_eq!(warn_bytes(&root), WARN_BYTES);
+    fs::write(
+        root.join("rahti.config.json"),
+        r#"{ "buildOutput": { "warnAtGiB": 60 } }"#,
+    )
+    .unwrap();
+    assert_eq!(warn_bytes(&root), 60 * 1024 * 1024 * 1024);
+    fs::write(
+        root.join("rahti.config.json"),
+        r#"{ "buildOutput": { "warnAtGiB": 0 } }"#,
+    )
+    .unwrap();
+    assert_eq!(warn_bytes(&root), 0);
+    let _ = fs::remove_dir_all(root);
 }

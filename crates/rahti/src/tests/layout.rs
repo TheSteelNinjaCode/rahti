@@ -309,10 +309,10 @@ async fn a_document_assembled_by_hand_can_be_marked() {
 
 // ------------------------------------------------- one pass, same document
 //
-// The pieces used to be written one after another, each into a fresh copy of
-// the document and each searching the copy the last one left. They are now
-// decided against the layout's own output and written in one pass. This is
-// the old procedure, kept as the reference the new one must agree with.
+// The pieces are decided against the layout's own output and written in one
+// pass. This is the plain procedure that pass must agree with: each piece
+// written after the last, into a fresh copy of the document, each searching
+// the copy the one before left. It exists only as this test's reference.
 
 fn sequential_insert(html: String, at: usize, text: &str) -> String {
     let mut out = String::with_capacity(html.len() + text.len());

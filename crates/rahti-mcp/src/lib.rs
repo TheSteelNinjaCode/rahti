@@ -114,14 +114,14 @@ impl RahtiMcp {
     }
 
     #[tool(
-        description = "Is the dev server running the current source? Answers running, url, stale, changedFiles, the browser report, job health and recent job failures, the size of cargo's build output as last measured, and what to do next. Run `cargo rahti restart` when stale"
+        description = "Is the dev server running the current source? Answers `ok` (what `cargo rahti status` exits with) and `failures`, running, url, stale, changedFiles, the browser report, job health and recent job failures, the size of cargo's build output as last measured, `notes` that fail nothing (a page that was hidden while tested, a large build output), and what to do next. Run `cargo rahti restart` when stale"
     )]
     fn server_status(&self) -> Result<Json<Value>, ErrorData> {
         Ok(Json(self.project.server_status()))
     }
 
     #[tool(
-        description = "What browsers reported to the current server boot: routes that really loaded, with error and warning counts, and the calls a page made through a simulated native bridge (`?rahti-native=android`). A route not listed was never opened, which proves nothing"
+        description = "What browsers reported to the current server boot: routes that really loaded, with error and warning counts, each route's `visibility` and whether an animation frame has run (`animationFrame`), `notes` for a route tested on a page that was hidden or not being painted, and the calls a page made through a simulated native bridge (`?rahti-native=android`). A route not listed was never opened, which proves nothing"
     )]
     fn browser_status(&self) -> Result<Json<Value>, ErrorData> {
         Ok(Json(self.project.browser_status()))

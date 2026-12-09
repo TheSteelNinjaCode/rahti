@@ -166,3 +166,192 @@ fn an_empty_project_reports_no_routes_rather_than_failing() {
     assert_eq!(report["errors"], 0);
     assert_eq!(report["routes"].as_array().unwrap().len(), 0);
 }
+
+/// A page that loaded hidden and has had no animation frame was never
+/// painted: the route is listed with a note, and the note fails nothing.
+#[test]
+fn a_page_loaded_hidden_is_noted_until_a_frame_runs() {
+    let root = project("hidden");
+    let load = |url: &str, visibility: &str| json!({"kind":"browser","boot":"b","level":"load","url":url,"visibility":visibility});
+    let frame = |url: &str| json!({"kind":"browser","boot":"b","level":"frame","url":url});
+    let lines = [
+        load("http://x/hidden", "hidden"),
+        load("http://x/shown", "visible"),
+        frame("http://x/shown"),
+        load("http://x/shown-later", "hidden"),
+        frame("http://x/shown-later"),
+        load("http://x/occluded", "visible"),
+        // A second load asks again: the first load's frame does not cover it.
+        load("http://x/reloaded", "visible"),
+        frame("http://x/reloaded"),
+        load("http://x/reloaded", "hidden"),
+        // A load that did not say is not judged.
+        json!({"kind":"browser","boot":"b","level":"load","url":"http://x/unknown"}),
+    ];
+    fs::write(
+        root.join(LOG_PATH),
+        lines.map(|line| line.to_string()).join("\n"),
+    )
+    .unwrap();
+
+    let report = browser_report(&root, Some("b"));
+    assert_eq!(report["errors"], 0);
+    assert_eq!(report["problems"].as_array().unwrap().len(), 0);
+    let route = |path: &str| {
+        report["routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|route| route["route"] == path)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(route("/hidden")["visibility"], "hidden");
+    assert_eq!(route("/hidden")["animationFrame"], false);
+    assert_eq!(route("/shown")["animationFrame"], true);
+    assert_eq!(route("/unknown")["visibility"], Value::Null);
+    assert_eq!(route("/unknown")["animationFrame"], Value::Null);
+
+    let notes: Vec<(String, String)> = report["notes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|note| {
+            (
+                note["route"].as_str().unwrap().to_string(),
+                note["code"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        notes,
+        [
+            ("/hidden".to_string(), "hidden".to_string()),
+            ("/occluded".to_string(), "no-frame".to_string()),
+            ("/reloaded".to_string(), "hidden".to_string()),
+        ]
+    );
+    assert_eq!(
+        report["notes"][0]["next"],
+        "show the page, reload it, and test again"
+    );
+}
+
+/// A server that answers every request with `body` until the test ends.
+fn answer_always(body: &'static str) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let mut request = [0_u8; 1024];
+            let _ = stream.read(&mut request);
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    address
+}
+
+/// The exit-code contract of `cargo rahti status`: `ok` exactly when
+/// `failures` is empty, and a note is never a failure.
+#[test]
+fn a_clean_server_is_ok_whatever_its_notes_say() {
+    let root = project("verdict-clean");
+    let address = answer_always(r#"{"boot":"boot-1","jobs":null}"#);
+    fs::write(root.join(INFO_PATH), info_json(&address)).unwrap();
+    // The boot is far in the future, so nothing reads as changed since.
+    let info = info_json(&address).replace("\"startedAtMs\":1", "\"startedAtMs\":99999999999999");
+    fs::write(root.join(INFO_PATH), info).unwrap();
+    // A build output far past the limit, and a page that loaded hidden.
+    fs::write(
+        root.join(crate::build_output::REPORT_PATH),
+        json!({
+            "status": "measured",
+            "bytes": 400_u64 * 1024 * 1024 * 1024,
+            "keepDays": 3,
+            "directories": [{ "path": "target" }],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        root.join(LOG_PATH),
+        json!({"kind":"browser","boot":"boot-1","level":"load","url":"http://x/a","visibility":"hidden"})
+            .to_string(),
+    )
+    .unwrap();
+
+    let report = status(&root);
+    assert_eq!(report["running"], true, "{report}");
+    assert_eq!(report["stale"], false, "{report}");
+    assert_eq!(report["ok"], true, "{report}");
+    assert_eq!(report["failures"].as_array().unwrap().len(), 0);
+    let codes: Vec<&str> = report["notes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|note| note["code"].as_str())
+        .collect();
+    assert_eq!(codes, ["build-output", "hidden"]);
+}
+
+#[test]
+fn no_server_is_a_failure() {
+    let root = project("verdict-stopped");
+    let report = status(&root);
+    assert_eq!(report["ok"], false);
+    assert_eq!(report["failures"][0]["code"], "not-running");
+}
+
+#[test]
+fn each_failure_is_named_and_makes_the_report_not_ok() {
+    let clean = || {
+        json!({
+            "running": true,
+            "stale": false,
+            "scripts": { "status": "passed" },
+            "browser": { "errors": 0 },
+            "jobs": { "storeError": null },
+        })
+    };
+    let codes = |mut report: Value| {
+        judge(&mut report);
+        let codes: Vec<String> = report["failures"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|failure| failure["code"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(report["ok"], codes.is_empty());
+        codes
+    };
+    assert!(codes(clean()).is_empty());
+
+    let mut stale = clean();
+    stale["stale"] = json!(true);
+    assert_eq!(codes(stale), ["stale"]);
+
+    let mut scripts = clean();
+    scripts["scripts"] = json!({ "status": "failed", "errorCount": 2 });
+    assert_eq!(codes(scripts), ["scripts"]);
+
+    let mut browser = clean();
+    browser["browser"]["errors"] = json!(1);
+    assert_eq!(codes(browser), ["browser"]);
+
+    let mut jobs = clean();
+    jobs["jobs"]["storeError"] = json!("no such table: jobs");
+    assert_eq!(codes(jobs), ["jobs"]);
+
+    // A warning, a script check that did not run, and a server with no job
+    // queue are not failures.
+    let mut quiet = clean();
+    quiet["browser"]["warnings"] = json!(4);
+    quiet["scripts"] = json!({ "status": "skipped" });
+    quiet["jobs"] = Value::Null;
+    assert!(codes(quiet).is_empty());
+}

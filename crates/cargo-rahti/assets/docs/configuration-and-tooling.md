@@ -36,6 +36,9 @@ schema its `$schema` key names documents and validates its shape.
 - `schema` is the format version; a newer unsupported value stops the build.
 - `createdWith` records scaffold provenance, not the active dependency version.
 - `scaffold` maps scaffold-owned files to hashes for safe upgrades.
+- `buildOutput.warnAtGiB` is the size of cargo's build directories past which
+  `cargo rahti restart` and `status` add a note; it defaults to `5`, and `0`
+  turns the note off. See "Build output" below.
 - `db` is absent unless the project has a database, and carries no connection
   string: that is a credential and this file is committed. See
   `database.md`.
@@ -625,7 +628,9 @@ bounds each wait and defaults to 60.
 
 `restart` and `cargo rahti status` also type-check every template's
 `<script>` and every `// @ts-check` module under `public/js/` with
-`tsc -p jsconfig.json`, and exit non-zero on a type error. The scripts are
+`tsc -p jsconfig.json`, and exit non-zero on a type error. `status` exits `0`
+exactly when nothing failed; "What `status` Exits With" in `diagnostics.md`
+lists what a failure is. The scripts are
 written to `.rahti/check/` and the result to `.rahti/script-check.json`. See
 "Typed Scripts" in `pulsepoint.md` for what is checked and "Script Type
 Errors" in `diagnostics.md` for the report.
@@ -669,7 +674,7 @@ It runs six checks in order and prints one summary:
 | --- | --- | --- |
 | `fmt` | `cargo rahti fmt --check` | a file the formatter would change, Rust or markup |
 | `build` | `cargo check --all-targets` | an error, and any warning |
-| `tests` | `cargo test` | a failed test; skipped when the build has errors |
+| `tests` | `cargo test` | a failed test; skipped when the build has errors. Adds a `picker-untested` note for native-picker behaviour no test reads |
 | `scripts` | the script type-check `status` runs | a type error in a template script or `public/js/` |
 | `reuse` | a comparison of the functions every template script declares, and of the markup blocks that hold handlers | a function or a block written in more than one place (`RAHTI_DUPLICATE_CLIENT_CODE`) |
 | `server` | the running server's status | an error a loaded page reported, a failed job store; skipped when no server is running |
@@ -700,6 +705,15 @@ and fails nothing. A server that runs older source than the files on disk is
 a note, `stale`, whose next step is `cargo rahti restart`: `check` judges
 the source, and applying it is the step after. `cargo rahti status` is the
 command that fails on a stale server.
+
+A note is also how the check says what it could not cover:
+
+- `hidden` and `no-frame`, under `server`: a route was loaded on a page that
+  was not being painted, so its clean record proves less than it reads. See
+  "A Hidden Page Runs No Animation Frames" in `diagnostics.md`.
+- `picker-untested`, under `tests`: a template changes how a native picker
+  opens or closes and no test reads a picker's state. See "Testing a Picker"
+  in `pulsepoint-web-apis.md`.
 
 ```text
 server   ok (running at http://127.0.0.1:3000; 1 note)
@@ -965,22 +979,45 @@ project worked on every day grows by gigabytes a week with no upper bound:
 hundreds of gibibytes in one `target/` is the ordinary result of months of
 work, not a fault in the project.
 
-Restart therefore ends with a sweep, at most once an hour, and says what it
-did; a restart inside that hour repeats the last measurement instead of
-walking the build directory again:
+Restart therefore ends with a sweep and says what it did. It sweeps at most
+once an hour, and at once when `Cargo.lock` was written since the last
+sweep, which is what an upgrade does; a restart inside that hour repeats the
+last measurement instead of walking the build directory again:
 
 ```text
-[rahti] Build output: 6.4 GiB after removing 2.1 GiB in 212 build directories nothing had written for 3 days.
+[rahti] Build output: 6.4 GiB after removing 2.1 GiB: 1.6 GiB in 148 build directories of replaced versions (rahti 0.0.106, rahti-macros 0.0.106, and 3 more) and 512.0 MiB in 64 build directories nothing had written for 3 days.
 ```
 
 The sweep removes a build variant, `target/<profile>/build/<package>/<hash>/`,
-or an incremental cache, `target/<profile>/incremental/<crate>-<hash>/`, when
-no file in it was written for three days. It covers `target/`, the editor's
-`target/rust-analyzer`, and a native shell's `native/target/`. It never
+in two cases:
+
+- it was built from a version of a dependency that `Cargo.lock` no longer
+  names. No later build can use it, so it goes whatever its age. This is what
+  an upgrade leaves behind: `cargo rahti upgrade` moves the `rahti` pins, the
+  next build writes the lock file, and the restart that ran that build
+  removes every variant of the versions it replaced;
+- no file in it was written for three days. An incremental cache,
+  `target/<profile>/incremental/<crate>-<hash>/`, is removed on the same
+  rule.
+
+It covers `target/`, the editor's `target/rust-analyzer`, and a native
+shell's `native/target/`, each read against the lock file beside it. It never
 removes a variant the build that just ran used, however old, and nothing
 outside those two layouts: executables, `doc/` and any file you put there
 stay. Removing a variant is safe because cargo rebuilds one it does not find;
 a variant another command still used costs that command one recompile.
+
+Past a limit the size is a note, under `restart` and under `status`:
+
+```text
+note[build-output] target/ is 11.8 GiB; 7.2 GiB is from replaced versions
+    next: cargo rahti clean
+```
+
+The limit is 5 GiB, and `buildOutput.warnAtGiB` in `rahti.config.json` moves
+it; `0` turns the note off. When nothing in the build output is stale or
+replaced the note says so, because `cargo rahti clean` would then remove
+nothing. A note never changes what a command exits with.
 
 A directory is taken for cargo's only when it carries `CACHEDIR.TAG`, which
 cargo writes when it creates the directory, or `.rustc_info.json`, which it
@@ -990,7 +1027,7 @@ neither CACHEDIR.TAG nor .rustc_info.json …`.
 
 ```text
 cargo rahti clean                   the same sweep, on request
-cargo rahti clean --dry-run         measure and report; remove nothing
+cargo rahti clean --dry-run         say what it would remove and how much; remove nothing
 cargo rahti clean --older-than 0    every variant, whatever its age
 cargo rahti clean --all             cargo's own `cargo clean`: all of target/
 ```
@@ -1001,26 +1038,38 @@ the sweep. The running server keeps running, because it runs its copy under
 `.rahti/dev-server/`, and the next build is a full one. Copy an installer or
 a package you want to keep out of the build directory first.
 
+`clean` ends with the same line `restart` does. A dry run words it as what
+is there to remove, names the replaced versions, and gives the total:
+
+```text
+[rahti] Build output: 11.8 GiB, 7.2 GiB of it in 311 build directories of replaced versions (rahti 0.0.106, serde 1.0.228, and 9 more), 1.1 GiB of it in 40 build directories nothing has written for 3 days.
+[rahti] Dry run: nothing was removed. Run it again without `--dry-run` to remove 8.3 GiB.
+```
+
 The last sweep is kept in `.rahti/build-output.json`. `cargo rahti status`
 prints it as a `Build output:` line, and `status --json` and MCP
 `server_status` return it as `buildOutput`: `bytes`, `files`, `removedBytes`,
-`staleBytes`, `large`, `measuredAtMs`, one entry per build directory, and
-`unrecognized`, the build directories it would have swept but did not take
-for cargo's.
+`removedReplacedBytes`, `staleBytes`, `replacedBytes`, `replacedVersions`,
+`measuredAtMs`, one entry per build directory, and `unrecognized`, the build
+directories it would have swept but did not take for cargo's.
 Neither measures anything; they read what the last restart or clean recorded,
-and say `unmeasured` before the first. `large` is set from 50 GiB up, and the
-line then names `cargo rahti clean --all`.
+and say `unmeasured` before the first. The note above is the `build-output`
+entry of the report's `notes`.
 
 For a coding agent:
 
 - A full disk in a Rust project is the build directories first. Run
   `cargo rahti clean --dry-run` and report its number before proposing
   anything else.
+- A `note[build-output]` whose next step is `cargo rahti clean` is yours to
+  act on: run it. It removes only what no later build uses or what nothing
+  has written for three days.
 - Reclaim space with `cargo rahti clean`. Never delete `target/` with a shell
   command: a file an editor or a server holds fails the delete halfway.
 - `cargo rahti clean --all` and `cargo clean` cost a full rebuild and repair
-  no compile error. Run one when the report says `large` or when asked, and
-  say that the next build is a full one.
+  no compile error. Run one only when asked, and say that the next build is
+  a full one. A note that names `clean --all` is telling the owner what is
+  left; report it and do not run it.
 - A build directory moved with `CARGO_TARGET_DIR` is swept. One moved with
   `build.target-dir` in `.cargo/config.toml` is not seen; sweep that project
   with `CARGO_TARGET_DIR` set to the same path.
@@ -1300,6 +1349,27 @@ the render contract and output safety rules.
 - In `rahti.config.json`, `upgrade` rewrites only what it owns: `createdWith`
   and the `scaffold` ledger. Everything else — the port, the app directory,
   any CSS setting — stays exactly as you wrote it.
+- `upgrade` and `upgrade --dry-run` end with the changes to act on between
+  the version in `createdWith` and the tool's own: each release that changed
+  what a construct means, the `file:line` of every place the project uses
+  it, what to write, and the section that teaches it.
+
+  ```text
+  Changes to act on since cargo-rahti 0.0.105:
+
+  0.0.107  A `{…}` binding spread with `@{..bindings}` below the root of a block that has a `<script>` is a prop of the component.
+    Used in: src/components/date_input.rs:27
+    Now: The caller's scope evaluates it, the element is given `pp.props.name`, …
+    Read: "Passing everything to the input" in docs/conventions/rendering-and-components.md
+  ```
+
+  Read each named place against that section before building. A line it
+  names uses the construct; whether it needs an edit is what the section
+  decides. Rahti keeps no replaced form working, so write only the form
+  that section teaches; `stability.md` says what an application builds on.
+- When an upgrade moves the `rahti` version, the build output of the old
+  version stays in `target/` until the next `cargo rahti restart`, whose
+  sweep removes it. See "Build output" above.
 
 When changing scaffold behavior, update templates/assets, hash-ledger behavior,
 tests, and this document together.

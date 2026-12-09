@@ -233,7 +233,7 @@ fn a_stale_server_is_a_note_and_a_page_error_is_a_problem() {
         "changedFiles": ["src/app/page.rs", "src/lib.rs"],
         "browser": { "problems": [
             { "level": "error", "route": "/board", "message": "save is not defined" },
-            { "level": "warning", "route": "/board", "message": "slow" },
+            { "level": "warn", "route": "/board", "message": "slow" },
         ]},
         "jobs": null,
     });
@@ -249,6 +249,37 @@ fn a_stale_server_is_a_note_and_a_page_error_is_a_problem() {
 
     let current = json!({ "running": true, "stale": false, "changedFiles": [], "browser": { "problems": [] } });
     assert!(server_problems(&current).is_empty());
+}
+
+/// An uncaught error fails the check as a logged one does, and a page that
+/// was hidden while it was tested is said as a note.
+#[test]
+fn an_uncaught_error_is_a_problem_and_a_hidden_page_is_a_note() {
+    let status = json!({
+        "running": true,
+        "stale": false,
+        "changedFiles": [],
+        "browser": {
+            "problems": [{ "level": "uncaught", "route": "/board", "message": "boom" }],
+            "notes": [{
+                "code": "hidden",
+                "route": "/sales",
+                "message": "the page was hidden while loaded",
+                "next": "show the page, reload it, and test again",
+            }],
+        },
+    });
+    let problems = server_problems(&status);
+    assert_eq!(problems.len(), 2);
+    assert_eq!(problems[0].code, "browser");
+    assert_eq!(problems[0].severity, "error");
+    assert_eq!(problems[1].code, "hidden");
+    assert_eq!(problems[1].severity, "note");
+    assert_eq!(
+        problems[1].message,
+        "/sales: the page was hidden while loaded"
+    );
+    assert_eq!(problems[1].next, "show the page, reload it, and test again");
 }
 
 /// One line a check, every problem with its next step, one verdict; and the
@@ -399,4 +430,55 @@ fn a_duplicated_function_is_a_problem_at_its_second_copy() {
     let mut report = Report::default();
     report.finish("reuse", "2 template script(s)".to_string(), problems);
     assert!(!report.ok());
+}
+
+/// Behaviour added to a native picker is something only a browser test that
+/// reads the picker's state can cover: without one, the check says so, at
+/// the line, as a note.
+#[test]
+fn picker_behaviour_with_no_browser_test_is_a_note() {
+    let root = std::env::temp_dir().join(format!("rahti-check-picker-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("src/components")).unwrap();
+    std::fs::create_dir_all(root.join("src/tests")).unwrap();
+    std::fs::write(
+        root.join("src/components/date_input.rs"),
+        "fn x() {}
+    wasOpen.current = event.currentTarget.matches(\":open\");
+",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/components/plain.rs"),
+        "fn y() {}
+",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/tests/browser.rs"),
+        "browser.click(\"x\");
+",
+    )
+    .unwrap();
+
+    let notes = picker_notes(&root);
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert_eq!(notes[0].severity, "note");
+    assert_eq!(notes[0].code, "picker-untested");
+    assert_eq!(notes[0].file, "src/components/date_input.rs");
+    assert_eq!((notes[0].line, notes[0].column), (2, 43));
+    assert!(notes[0].next.contains("is_open"), "{}", notes[0].next);
+    let mut report = Report::default();
+    report.finish("tests", "3 passed".to_string(), notes);
+    assert!(report.ok(), "a note fails nothing");
+
+    // A test that reads the state covers it.
+    std::fs::write(
+        root.join("src/tests/browser.rs"),
+        "assert!(browser.is_open(\".day\").await.unwrap());
+",
+    )
+    .unwrap();
+    assert!(picker_notes(&root).is_empty());
+    let _ = std::fs::remove_dir_all(root);
 }

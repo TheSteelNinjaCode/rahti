@@ -73,7 +73,7 @@ pub const JSCONFIG: &str = r#"{
 /// does — a published crate cannot read a file outside its own directory —
 /// and a test holds each one byte-identical to its canonical original.
 ///
-/// These twenty-eight are unconditional. The two that depend on a scaffold choice —
+/// These thirty are unconditional. The two that depend on a scaffold choice —
 /// `database.md` and `websockets.md` — are below, written only when the
 /// choice was made: a guide that documents a feature the project does not
 /// have teaches an agent to reach for it.
@@ -83,7 +83,7 @@ pub const JSCONFIG: &str = r#"{
 /// by installing a separate tool, and the document is what tells the reader
 /// that the option exists and what it costs. Withholding it would leave
 /// somebody reaching for a Tauri tutorial and wiring the framework up by hand.
-pub const CORE_DOCS: [(&str, &str); 28] = [
+pub const CORE_DOCS: [(&str, &str); 29] = [
     ("routing.md", include_str!("../assets/docs/routing.md")),
     (
         "rendering-and-components.md",
@@ -184,6 +184,7 @@ pub const CORE_DOCS: [(&str, &str); 28] = [
         include_str!("../assets/docs/native-packaging.md"),
     ),
     ("testing.md", include_str!("../assets/docs/testing.md")),
+    ("stability.md", include_str!("../assets/docs/stability.md")),
 ];
 
 /// Shipped only when the project chose a database.
@@ -1908,10 +1909,10 @@ pub fn agents_md(name: &str, db: bool, ws: bool, a2a: bool) -> String {
          \x20  `file:line`, a code and a next step; `--json` too. Repeat until `OK`.\n\
          3. **A `RAHTI_…` code** in an error: `cargo rahti explain <CODE>` shows what\n\
          \x20  it means, the wrong form and the right one.\n\
-         4. **Apply it.** `cargo rahti restart`, full-load each changed route, then\n\
-         \x20  `cargo rahti status`. No edit is real until the server is replaced; a\n\
-         \x20  route status does not list was never opened. Never start a second\n\
-         \x20  server or force-kill one.\n\
+         4. **Apply it.** `cargo rahti restart`, full-load each changed route in a\n\
+         \x20  page that is shown, then `cargo rahti status`, which exits 0 when nothing\n\
+         \x20  failed. A route it does not list was never opened; one it notes `hidden`\n\
+         \x20  was not painted: reload it shown. Never start a second server or force-kill one.\n\
          5. **Report** what you applied and saw: \"Restarted, loaded `/notes`, added\n\
          \x20  a note; check OK, browser clean.\" With no browser, say so.\n\n\
          Start new work from a generator: `cargo rahti generate page <route> [--rpc <name>]`,\n\
@@ -1987,8 +1988,8 @@ pub fn agents_md(name: &str, db: bool, ws: bool, a2a: bool) -> String {
          | Escaping, CSRF, CSP, rate limits, middleware, logs and probes | `security.md`, `security-middleware.md`, `rate-limiting.md`, `request-pipeline.md`, `production-observability.md` |\n\
          | `rahti.config.json`, CSS and `twMerge`, the CLI, formatting, build output | `configuration-and-tooling.md` |\n\
          | A Windows or Android package | `native-packaging.md` |\n\n\
-         This file is the scaffold's until you edit it: `cargo rahti upgrade`\n\
-         refreshes an unedited copy and leaves an edited one alone.\n",
+         `cargo rahti upgrade` refreshes this file while it is unedited and ends with\n\
+         what changed for your code, by `file:line`; `stability.md` lists what may change.\n",
     );
     out
 }
@@ -2037,6 +2038,15 @@ pub fn rules_md(name: &str, db: bool, ws: bool, a2a: bool) -> String {
             type errors in every template's `<script>` and in `// @ts-check`\n\
             scripts under `public/js/`. A route it does not list was never\n\
             opened, so it proves nothing.\n\n\
+         `status` exits `0` exactly when nothing failed, and its `Result:` line\n\
+         says the same: read that, or `ok` and `failures` in `status --json`.\n\
+         A `note[…]` fails nothing and is still for you. `note[hidden]` or\n\
+         `note[no-frame]` on a route means the page was not being painted while\n\
+         you tested it, so nothing scheduled on an animation frame ran: show\n\
+         the page, reload it, and test again before you report that route as\n\
+         working. No console error and an empty `.rahti/dev.log` only mean that\n\
+         nothing threw. See \"A Hidden Page Runs No Animation Frames\" in\n\
+         `docs/conventions/diagnostics.md`.\n\n\
          A script error is listed as `file.rs:line:column TScode message`: fix the\n\
          `<script>` at that place and restart. The check is strict and lists every\n\
          error in one run: give every parameter of a function a script declares a\n\
@@ -2051,9 +2061,11 @@ pub fn rules_md(name: &str, db: bool, ws: bool, a2a: bool) -> String {
          End with what you applied: \"Restarted, loaded `/dashboard`, saved a row;\n\
          browser clean.\" If you have no browser, say so and give the exact URL.\n\n\
          Cargo removes nothing it builds, so `target/` grows without bound.\n\
-         Restart ends by removing the build directories nothing has written for\n\
-         three days, and status reports the size as `Build output:`. When a disk\n\
-         fills, run `cargo rahti clean --dry-run` and report the number first;\n\
+         Restart ends by removing the build directories of dependency versions\n\
+         an upgrade replaced and those nothing has written for three days, and\n\
+         status reports the size as `Build output:`. Past 5 GiB both add a\n\
+         `note[build-output]`: when its next step is `cargo rahti clean`, run\n\
+         it. When a disk fills, run `cargo rahti clean --dry-run` and report the number first;\n\
          `cargo rahti clean` removes the stale ones. Never delete `target/` with\n\
          a shell command, and never run `cargo rahti clean --all` or\n\
          `cargo clean` as a routine step or to repair a compile error: it costs a\n\
@@ -2276,6 +2288,10 @@ pub fn rules_md(name: &str, db: bool, ws: bool, a2a: bool) -> String {
     out.push_str(
         "| Where tests live, driving the router, RPC/auth/database tests | \
          `docs/conventions/testing.md` |\n",
+    );
+    out.push_str(
+        "| What an application builds on, what is experimental, how to upgrade | \
+         `docs/conventions/stability.md` |\n",
     );
     out.push_str(
         "| Optional Windows/Android packaging, packaged paths, the loopback server | \
@@ -2683,6 +2699,37 @@ pub fn rules_md(name: &str, db: bool, ws: bool, a2a: bool) -> String {
         "Development browser warnings/errors and Rahti-handled backend\n\
          failures are written as JSON Lines to `.rahti/dev.log`. Read it when\n\
          diagnosing frontend behavior; never commit it."
+            .to_string(),
+    );
+    rules.push(
+        "Test a page that is shown. A hidden page (a background tab, a pane\n\
+         that is not on screen) gets no animation frames, so nothing scheduled\n\
+         on one runs, and it reports no error either. `cargo rahti status`\n\
+         marks such a route `note[hidden]` or `note[no-frame]`: show the page,\n\
+         reload it and test again, and never file a runtime bug from a page\n\
+         that carries the note. A `rahti::browser` test fails on it with the\n\
+         reason."
+            .to_string(),
+    );
+    rules.push(
+        "Whether a native picker is open is the browser's to say: read\n\
+         `element.matches(\":open\")` and keep no flag of your own. The browser\n\
+         closes an open picker on the press, before `pointerdown`, so read\n\
+         `:open` on `pointermove` and refuse the `click` to stop a reopen.\n\
+         Prove it in a browser test with `browser.is_open(selector)`;\n\
+         `cargo rahti check` notes `picker-untested` when no test does. See\n\
+         \"Native Pickers and Controls\" in\n\
+         `docs/conventions/pulsepoint-web-apis.md`."
+            .to_string(),
+    );
+    rules.push(
+        "After `cargo rahti upgrade`, read its \"Changes to act on\": each\n\
+         release that changed what a construct means, with the `file:line` of\n\
+         every use in this project and the section that teaches the form to\n\
+         write. Edit those places before building: Rahti keeps no replaced\n\
+         form working, so write only the current one.\n\
+         `docs/conventions/stability.md` says what an application builds on\n\
+         and what is experimental."
             .to_string(),
     );
     rules.push(

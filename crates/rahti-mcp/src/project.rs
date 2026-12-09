@@ -663,6 +663,13 @@ mod tests {
     fn a_stopped_server_reports_rather_than_fails() {
         let fixture = test_project();
         assert_eq!(fixture.project.server_status()["running"], false);
+        // The verdict `cargo rahti status` exits with travels with the report.
+        assert_eq!(fixture.project.server_status()["ok"], false);
+        assert_eq!(
+            fixture.project.server_status()["failures"][0]["code"],
+            "not-running"
+        );
+        assert!(fixture.project.browser_status()["notes"].is_array());
         assert_eq!(fixture.project.browser_status()["errors"], 0);
     }
 

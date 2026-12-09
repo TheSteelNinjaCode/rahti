@@ -33,14 +33,70 @@ cargo rahti status
 It reports whether the server is running, whether source files changed since it
 booted, which routes really loaded under this boot with their browser errors
 and warnings, how background jobs are doing, and whether the scripts in
-templates and in `public/js/` type-check, then says what to do next. It exits non-zero unless
-the server is up and current and the scripts have no type errors, and `--json`
-prints the same report as JSON. MCP `server_status` and `browser_status` return
-it too. An `MCP:` line names each command `.mcp.json` starts that is not on
-`PATH`; it does not change the exit code. A `Build output:` line gives the
-size of cargo's build directories as the last restart or `cargo rahti clean`
-measured them; it does not change the exit code either. See "Build output" in
-`configuration-and-tooling.md`.
+templates and in `public/js/` type-check. It then lists its notes, gives its
+verdict as `Result: ok` or `Result: FAILED: …`, and says what to do next.
+`--json` prints the same report as JSON, and MCP `server_status` and
+`browser_status` return it too. An `MCP:` line names each command `.mcp.json`
+starts that is not on `PATH`, and a `Build output:` line gives the size of
+cargo's build directories as the last restart or `cargo rahti clean` measured
+them; see "Build output" in `configuration-and-tooling.md`.
+
+### What `status` Exits With
+
+`cargo rahti status` exits `0` exactly when nothing failed, and `1`
+otherwise. The report's `ok` is the same verdict, and `failures` lists why it
+is false, each with a `code` and a `message`:
+
+| `code` | What failed |
+| --- | --- |
+| `not-running` | No development server answers for this project. |
+| `stale` | A source file changed after the server booted. |
+| `scripts` | The script type-check found an error. |
+| `browser` | A page loaded under this boot reported an error: a `console.error`, an uncaught exception, a rejected promise, or a resource that failed to load. A `console.warn` is counted and fails nothing. |
+| `jobs` | The durable job store failed. |
+
+A note never changes the code. `notes` lists each one with a `code`, a
+`message` and a `next` step, and the text report prints it as
+`note[code] message` with `next:` on the line below:
+
+```text
+/dashboard/sales note[hidden] the page was hidden while loaded, and no animation frame has run since: …
+    next: show the page, reload it, and test again
+note[build-output] target/ is 11.8 GiB; 7.2 GiB is from replaced versions
+    next: cargo rahti clean
+```
+
+Branch a script on the exit code or on `ok`, never on the words. A browser
+error stays counted until the server restarts, because the record is of this
+boot: fix the cause, run `cargo rahti restart`, and load the route again.
+
+### A Hidden Page Runs No Animation Frames
+
+A browser paints only a page that is shown. A background tab, a minimised
+window, and a browser pane that is not on screen get no animation frames, so
+nothing scheduled on one runs: a CSS or scripted animation, a library's draw
+loop, layout a script measures on the next frame. PulsePoint still renders a
+state change on such a page, on a timer in place of the frame, so its
+bindings update; what the page looks like and what a frame-driven widget does
+are not what a visitor sees. The console stays empty and `.rahti/dev.log`
+records no error, because nothing threw.
+
+Each page therefore says whether it was shown. A `load` record carries
+`visibility`, the document's `visibilityState` at that moment, and a `frame`
+record follows once an animation frame has run. `cargo rahti status`,
+`status --json` and MCP `browser_status` give every loaded route its
+`visibility` and `animationFrame`, and add a note for a route whose last load
+has had no frame:
+
+- `note[hidden]`: the page was hidden while loaded;
+- `note[no-frame]`: the page said it was visible and still got no frame, as a
+  covered or throttled window does.
+
+Either means the route's "0 errors" was earned on a page that was not being
+painted. Show the page, reload it, and test again; the note goes once a
+frame has run. `cargo rahti check` repeats it under its `server` step. A
+browser test fails on the same condition with the reason: see "A Hidden Page
+Runs No Animation Frames" in `testing.md`.
 
 ### Script Type Errors
 
@@ -151,6 +207,9 @@ Fields:
   problem. A navigation proves the route rendered through the client
   runtime; a full page load is still what proves its server render and
   mount from nothing.
+  `frame` follows a `load` once an animation frame has run on that page,
+  message `animation frame ran`: evidence that the page was being painted,
+  and absent for a page that stayed hidden;
   `native` is a call a page made through the simulated native bridge
   (`?rahti-native=android`, see `native-packaging.md`): its message is the
   command and its payload. `cargo rahti status` and MCP `browser_status` list
@@ -158,6 +217,8 @@ Fields:
 - `message`: safely serialized console arguments or error reason;
 - `stack`: browser stack when available;
 - `url`: document URL;
+- `visibility`: on a `load` record, the document's `visibilityState` when it
+  was written, `visible` or `hidden`;
 - `source`, `line`, `column`: the browser-reported source location, present
   on an `uncaught` record; a `resource-error` carries `source` alone, and a
   console record (`warn`, `error`) carries none of them;
@@ -222,7 +283,9 @@ network failure can lose its final batch.
 ## AI Debugging Workflow
 
 1. Apply the edit with `cargo rahti restart`.
-2. Reproduce the frontend behavior in a browser.
+2. Reproduce the frontend behavior in a browser whose page is shown, then
+   run `cargo rahti status`: a `note[hidden]` or `note[no-frame]` on the
+   route means the reproduction ran on a page that was not being painted.
 3. Read `.rahti/dev.log` from the beginning of the current session.
 4. Group records by `boot`, URL, component, and message.
 5. Read `stack` first: a `/_rahti/client.js` frame names the component

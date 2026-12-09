@@ -6,6 +6,7 @@
 //!
 //! Each command reads its own arguments and reports unsupported options.
 
+mod changes;
 mod check;
 mod clean;
 mod dev_server;
@@ -324,14 +325,20 @@ RESTART, STOP, STATUS:
     Status says whether the server is running the current source, which routes
     loaded under this boot with their browser errors, how jobs are doing, and
     the type errors `tsc -p jsconfig.json` finds in the templates' scripts and
-    in public/js, each on the file, line and column it was written at. It exits
-    non-zero unless the server is up and current and the scripts type-check.
+    in public/js, each on the file, line and column it was written at. It
+    exits 0 exactly when nothing failed, and 1 otherwise: a failure is no
+    server, a server running older source, a script type error, an error a
+    loaded page reported under this boot, or a failed job store. Its `Result:`
+    line says which. A `note[…]` (a page that was hidden while it was tested,
+    a large build output) is said with its next step and never changes the
+    exit code.
     Restart runs the same script check once the server is up, and fails on a
     type error, listing every one. Without TypeScript installed the check
     fails and says how to install it.
 
     --timeout <seconds>  How long to wait at each step. Defaults to 60.
-    --json               Print the status report as JSON.
+    --json               Print the status report as JSON, with `ok`,
+                         `failures` and `notes`.
 
 CHECK:
     One verdict on the source as it stands. Runs, in order: the formatting
@@ -377,11 +384,15 @@ EXPLAIN:
 CLEAN:
     Cargo keeps every configuration of every crate it has compiled and removes
     none, so target/ only grows. Restart ends by removing the build
-    directories nothing has written for three days, never one its own build
-    used; clean does that on request, in target/ and native/target/. Cargo
-    rebuilds whatever a later build misses.
+    directories of dependency versions Cargo.lock no longer names, which an
+    upgrade leaves behind, and those nothing has written for three days,
+    never one its own build used; clean does that on request, in target/ and
+    native/target/, and says what it removed and how much. Cargo rebuilds
+    whatever a later build misses. Past `buildOutput.warnAtGiB` in
+    rahti.config.json (5 by default) restart and status add a note.
 
-    --dry-run            Measure and report; remove nothing.
+    --dry-run            Say what would be removed and how much; remove
+                         nothing.
     --older-than <days>  Keep what was written in this many days. Defaults to 3.
     --all                Run `cargo clean`: remove target/ whole. The running
                          server keeps running, and the next build is a full one.
@@ -443,6 +454,11 @@ UPGRADE:
     Cargo.toml and .env are never regenerated, because your dependencies and
     your credentials are yours — but they are amended when a feature needs
     it, by additions only, and never the same one twice.
+
+    Ends with the changes to act on between the project's version and this
+    one: each release that changed what a construct means, the file:line of
+    every use in the project, what to write, and the section that teaches it.
+    docs/conventions/changelog.md lists every release.
 
 NATIVE:
     Optional Windows and Android packaging, in a separate tool so that a web

@@ -234,8 +234,11 @@ fn a_component_stack_frame_resolves_to_its_file() {
 #[test]
 fn the_client_records_navigations_as_well_as_loads() {
     let script = client_script();
-    assert!(script.contains(r#"{ level: "load", message: "page loaded" }"#));
-    assert!(script.contains(r#"{ level: "load", message: "page navigated" }"#));
+    assert!(script.contains(r#"loaded("page loaded");"#));
+    assert!(script.contains(r#"loaded("page navigated");"#));
+    // Each load says whether the page was visible, and a frame follows it.
+    assert!(script.contains("visibility: document.visibilityState"));
+    assert!(script.contains(r#"{ level: "frame", message: "animation frame ran" }"#));
     for hook in ["\"pushState\"", "\"replaceState\"", "\"popstate\""] {
         assert!(script.contains(hook), "{hook}");
     }

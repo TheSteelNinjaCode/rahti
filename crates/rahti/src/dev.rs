@@ -481,8 +481,9 @@ async fn browser_log(body: Bytes) -> Response {
             .map(|file| format!(" ({file})"))
             .unwrap_or_default();
 
-        // A page load is evidence for tooling, not a problem to report.
-        if level != "load" {
+        // A page load, and the animation frame that follows one, are evidence
+        // for tooling, not a problem to report.
+        if level != "load" && level != "frame" {
             eprintln!(
                 "rahti browser {level}: {}{component}{file}{url}{source}",
                 limit(message, 1000)
@@ -520,6 +521,7 @@ fn browser_entries(body: &[u8]) -> Result<Vec<Value>, &'static str> {
             "source",
             "component",
             "timestamp",
+            "visibility",
         ] {
             if let Some(text) = input.get(field).and_then(Value::as_str) {
                 entry.insert(field.into(), Value::String(limit(text, MAX_LOG_FIELD)));

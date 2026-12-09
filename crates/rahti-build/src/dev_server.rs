@@ -163,13 +163,27 @@ fn modified_ms(path: &Path) -> Option<u64> {
     u64::try_from(elapsed.as_millis()).ok()
 }
 
-/// What browsers reported to this boot: which routes really loaded, and what
-/// went wrong on each. Only entries from `boot` count, so an old error cannot
-/// fail a new server and an old load cannot prove one.
+/// What one route did under a boot.
+#[derive(Default)]
+struct RouteSeen {
+    loads: u64,
+    errors: u64,
+    warnings: u64,
+    last_load_ms: u64,
+    /// `document.visibilityState` at the last load, when the page said.
+    visibility: Option<String>,
+    /// Whether an animation frame has run since the last load.
+    frame: bool,
+}
+
+/// What browsers reported to this boot: which routes really loaded, whether
+/// each was shown, and what went wrong on each. Only entries from `boot`
+/// count, so an old error cannot fail a new server and an old load cannot
+/// prove one.
 pub fn browser_report(root: &Path, boot: Option<&str>) -> Value {
     let text = fs::read_to_string(root.join(LOG_PATH)).unwrap_or_default();
 
-    let mut routes: BTreeMap<String, (u64, u64, u64, u64)> = BTreeMap::new();
+    let mut routes: BTreeMap<String, RouteSeen> = BTreeMap::new();
     let mut problems = Vec::new();
     let mut native = Vec::new();
     for line in text.lines() {
@@ -203,13 +217,19 @@ pub fn browser_report(root: &Path, boot: Option<&str>) -> Value {
         let route = routes.entry(route_of(url).to_string()).or_default();
         match level {
             "load" => {
-                route.0 += 1;
-                route.3 = route.3.max(at);
+                route.loads += 1;
+                route.last_load_ms = route.last_load_ms.max(at);
+                route.visibility = entry
+                    .get("visibility")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                route.frame = false;
             }
-            "warn" => route.2 += 1,
-            _ => route.1 += 1,
+            "frame" => route.frame = true,
+            "warn" => route.warnings += 1,
+            _ => route.errors += 1,
         }
-        if level != "load" {
+        if level != "load" && level != "frame" {
             problems.push(json!({
                 "level": level,
                 "route": route_of(url),
@@ -220,27 +240,63 @@ pub fn browser_report(root: &Path, boot: Option<&str>) -> Value {
         }
     }
 
-    let errors: u64 = routes.values().map(|route| route.1).sum();
-    let warnings: u64 = routes.values().map(|route| route.2).sum();
+    let errors: u64 = routes.values().map(|route| route.errors).sum();
+    let warnings: u64 = routes.values().map(|route| route.warnings).sum();
     let skipped = problems.len().saturating_sub(MAX_BROWSER_PROBLEMS);
+    let notes: Vec<Value> = routes
+        .iter()
+        .filter_map(|(path, route)| unpainted_note(path, route))
+        .collect();
     json!({
         "boot": boot,
         "routes": routes
             .iter()
-            .map(|(path, (loads, errors, warnings, last))| json!({
+            .map(|(path, route)| json!({
                 "route": path,
-                "loads": loads,
-                "errors": errors,
-                "warnings": warnings,
-                "lastLoadAtMs": last,
+                "loads": route.loads,
+                "errors": route.errors,
+                "warnings": route.warnings,
+                "lastLoadAtMs": route.last_load_ms,
+                "visibility": route.visibility,
+                "animationFrame": route.visibility.as_ref().map(|_| route.frame),
             }))
             .collect::<Vec<_>>(),
         "errors": errors,
         "warnings": warnings,
         "problems": problems.split_off(skipped),
+        "notes": notes,
         "native": native.split_off(native.len().saturating_sub(MAX_NATIVE_CALLS)),
         "note": "A route that is not listed was never opened under this boot: no errors there proves nothing.",
     })
+}
+
+/// The note for a route whose last load has had no animation frame: the page
+/// was not being painted, so what was tested there was not what a person sees.
+/// A load that did not say whether it was visible is not judged.
+fn unpainted_note(path: &str, route: &RouteSeen) -> Option<Value> {
+    let visibility = route.visibility.as_deref()?;
+    if route.frame {
+        return None;
+    }
+    let (code, message) = if visibility == "hidden" {
+        (
+            "hidden",
+            "the page was hidden while loaded, and no animation frame has run since: nothing \
+             scheduled on a frame ran, so what was tested here is not what a visitor sees",
+        )
+    } else {
+        (
+            "no-frame",
+            "no animation frame has run since the page loaded: it is not being painted, so \
+             nothing scheduled on a frame ran",
+        )
+    };
+    Some(json!({
+        "code": code,
+        "route": path,
+        "message": message,
+        "next": "show the page, reload it, and test again",
+    }))
 }
 
 /// `http://localhost:3000/todo?x=1#y` to `/todo`.
@@ -253,33 +309,36 @@ fn route_of(url: &str) -> &str {
 }
 
 /// Everything an agent needs to decide its next step, with no secrets in it.
+///
+/// `ok` is the verdict `cargo rahti status` exits with, and `failures` is why
+/// it is false. `notes` are said and never change the verdict.
 pub fn status(root: &Path) -> Value {
     let info = read_info(root);
     let live = info.as_ref().and_then(live_status);
     let scripts = crate::script_check::report(root);
     let build_output = crate::build_output::report(root);
+    let limit = crate::build_output::warn_bytes(root);
+    let mut notes = Vec::new();
+    notes.extend(crate::build_output::note(&build_output, limit));
     let Some((info, live)) = info.zip(live) else {
-        return json!({
+        let mut report = json!({
             "running": false,
             "stale": false,
             "changedFiles": [],
             "scripts": scripts,
             "buildOutput": build_output,
+            "notes": notes,
             "next": "Start the server with `cargo rahti restart`.",
         });
+        judge(&mut report);
+        return report;
     };
 
     let changed = changed_since(root, info.started_at_ms);
     let stale = !changed.is_empty();
-    let next = if stale {
-        "The server is running old code. Run `cargo rahti restart`, then load the affected routes."
-    } else if scripts["status"] == "failed" {
-        "The server is running the current source, but the scripts have type errors (see \
-         `scripts`). Fix them, then run `cargo rahti status` again."
-    } else {
-        "The server is running the current source. Load the affected routes to verify them."
-    };
-    json!({
+    let browser = browser_report(root, Some(&info.boot));
+    notes.extend(browser["notes"].as_array().into_iter().flatten().cloned());
+    let mut report = json!({
         "running": true,
         "url": info.url,
         "pid": info.pid,
@@ -287,12 +346,81 @@ pub fn status(root: &Path) -> Value {
         "startedAtMs": info.started_at_ms,
         "stale": stale,
         "changedFiles": changed,
-        "browser": browser_report(root, Some(&info.boot)),
+        "browser": browser,
         "jobs": live.get("jobs"),
         "scripts": scripts,
         "buildOutput": build_output,
-        "next": next,
-    })
+        "notes": notes,
+    });
+    judge(&mut report);
+    let next = match report["failures"][0]["code"].as_str() {
+        Some("stale") => {
+            "The server is running old code. Run `cargo rahti restart`, then load the affected routes."
+        }
+        Some("scripts") => {
+            "The server is running the current source, but the scripts have type errors (see \
+             `scripts`). Fix them, then run `cargo rahti status` again."
+        }
+        Some("browser") => {
+            "The server is running the current source, and a page it served reported an error \
+             (see `browser.problems`). Fix the cause, run `cargo rahti restart`, and load the \
+             route again."
+        }
+        Some("jobs") => {
+            "The server is running the current source, but its job store failed (see \
+             `jobs.storeError`). Apply the job migrations, then run `cargo rahti restart`."
+        }
+        _ => "The server is running the current source. Load the affected routes to verify them.",
+    };
+    report["next"] = json!(next);
+    report
+}
+
+/// Write the verdict into a status report: `failures`, each with a `code`
+/// and a `message`, and `ok`, which is true exactly when there are none.
+///
+/// This is the whole exit-code contract of `cargo rahti status`. A failure is
+/// no server, a server running older source, a script type error, an error a
+/// loaded page reported under this boot, or a job store that failed. A note —
+/// the size of the build output, a page that was hidden — is never one.
+pub fn judge(report: &mut Value) {
+    let mut failures = Vec::new();
+    let mut fail = |code: &str, message: String| {
+        failures.push(json!({ "code": code, "message": message }));
+    };
+    if report["running"] != true {
+        fail(
+            "not-running",
+            "no development server is running".to_string(),
+        );
+    }
+    if report["stale"] == true {
+        fail(
+            "stale",
+            "the server was built before the source last changed".to_string(),
+        );
+    }
+    if report["scripts"]["status"] == "failed" {
+        fail(
+            "scripts",
+            format!(
+                "the scripts have {} type error(s)",
+                report["scripts"]["errorCount"]
+            ),
+        );
+    }
+    let errors = report["browser"]["errors"].as_u64().unwrap_or(0);
+    if errors > 0 {
+        fail(
+            "browser",
+            format!("{errors} error(s) reported by pages loaded under this boot"),
+        );
+    }
+    if let Some(error) = report["jobs"]["storeError"].as_str() {
+        fail("jobs", format!("the job store failed: {error}"));
+    }
+    report["ok"] = json!(failures.is_empty());
+    report["failures"] = json!(failures);
 }
 
 #[cfg(test)]

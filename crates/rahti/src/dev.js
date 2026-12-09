@@ -131,7 +131,24 @@
 
   // Proof a page really loaded under this server. A route nobody opened has
   // no errors because nothing ran, and only this tells the two cases apart.
-  enqueue({ level: "load", message: "page loaded" });
+  //
+  // A load says whether the page was visible, and a `frame` entry follows
+  // once an animation frame has run. A hidden page — a background tab, a
+  // pane that is not shown — gets no frames, so nothing scheduled on one
+  // runs there, and a test of that page proves less than it looks like. The
+  // frame is asked for once per load: it arrives late when the page is shown
+  // later, and never when it is not.
+  let frameAsked = false;
+  const loaded = (message) => {
+    enqueue({ level: "load", message, visibility: document.visibilityState });
+    if (frameAsked) return;
+    frameAsked = true;
+    requestAnimationFrame(() => {
+      frameAsked = false;
+      enqueue({ level: "frame", message: "animation frame ran" });
+    });
+  };
+  loaded("page loaded");
 
   // A client navigation opens a route too, without a page load: record each
   // new path the history moves to, whether the runtime pushed it or Back and
@@ -141,7 +158,7 @@
   const navigated = () => {
     if (location.pathname === shownPath) return;
     shownPath = location.pathname;
-    enqueue({ level: "load", message: "page navigated" });
+    loaded("page navigated");
   };
   for (const method of ["pushState", "replaceState"]) {
     const original = history[method].bind(history);

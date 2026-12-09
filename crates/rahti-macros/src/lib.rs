@@ -860,8 +860,8 @@ fn emit_block(ops: Vec<Op>, mut tracked: Option<&mut usize>) -> TokenStream {
             // whole reason the companion exists — so the struct's own
             // `Default` supplies the omitted fields.
             //
-            // The cost is that a forgotten prop is no longer "missing
-            // field": it compiles, and renders the default. The diagnostic
+            // The cost is that a forgotten prop is not a "missing field"
+            // error: it compiles, and renders the default. The diagnostic
             // that remains is for a prop whose type has no `Default`, which
             // reports as an unsatisfied trait bound at the tag's name, where
             // every token of the call is located.

@@ -269,3 +269,80 @@ async fn a_field_is_filled_and_text_and_attributes_are_read() {
         "{missing}"
     );
 }
+
+/// A page that gets no animation frames is not being painted. The driver
+/// says so in words, instead of passing or timing out without a reason.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_page_with_no_animation_frames_fails_with_the_reason() {
+    let Some((mut browser, url)) = page().await else {
+        return;
+    };
+    browser.goto(&url).await.unwrap();
+    browser.expect_animation_frame().await.unwrap();
+
+    // What a hidden page does: a frame that is asked for never comes.
+    browser
+        .eval::<bool>("(window.requestAnimationFrame = () => 0, true)")
+        .await
+        .unwrap();
+    let error = browser
+        .animation_frame_within(Duration::from_millis(300))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("no animation frame ran"), "{error}");
+    assert!(error.contains("not being painted"), "{error}");
+    assert!(
+        error.contains("document.visibilityState is `visible`"),
+        "{error}"
+    );
+
+    // A wait that gives up on such a page says why.
+    let error = browser
+        .wait_for_within("false", Duration::from_millis(100))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("never became true"), "{error}");
+    assert!(error.contains("no animation frame ran"), "{error}");
+}
+
+const PICKERS: &str = r#"<!doctype html>
+<html><body>
+<input id="day" type="date" style="width: 200px; height: 30px">
+<details id="more"><summary>More</summary><p>Details</p></details>
+<p id="plain">text</p>
+</body></html>"#;
+
+/// Whether a native picker is open is read from the browser, so a test can
+/// hold "open after the first click, closed after the second".
+#[tokio::test(flavor = "multi_thread")]
+async fn the_state_of_a_native_picker_is_read() {
+    let app = Router::new().route("/", get(|| async { Html(PICKERS) }));
+    let addr = serve(app).await;
+    let Some(mut browser) = Browser::launch().await.expect("the browser starts") else {
+        return;
+    };
+    browser.goto(&format!("http://{addr}/")).await.unwrap();
+
+    assert!(!browser.is_open("#day").await.unwrap());
+    browser.show_picker("#day").await.unwrap();
+    assert!(browser.is_open("#day").await.unwrap());
+    browser.press("Escape").await.unwrap();
+    browser
+        .wait_for("!document.querySelector('#day').matches(':open')")
+        .await
+        .unwrap();
+
+    assert!(!browser.is_open("#more").await.unwrap());
+    browser.click("#more summary").await.unwrap();
+    assert!(browser.is_open("#more").await.unwrap());
+
+    let missing = browser.is_open("#nothing").await.unwrap_err().to_string();
+    assert!(
+        missing.contains("no element matches `#nothing`"),
+        "{missing}"
+    );
+    let plain = browser.show_picker("#plain").await.unwrap_err().to_string();
+    assert!(plain.contains("has no native picker"), "{plain}");
+}

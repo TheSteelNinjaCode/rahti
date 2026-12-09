@@ -42,6 +42,9 @@ application, which is the perspective every rule below serves.
 | WebGPU, Canvas/WebGL, workers, WebAssembly, media, third-party libraries, games and widgets (DOM ownership) | `docs/conventions/pulsepoint-web-apis.md` |
 | SPA navigation, scroll, loading regions, `pp.redirect` | `docs/conventions/pulsepoint-navigation.md` |
 | Browser/backend development diagnostics and `.rahti/dev.log` | `docs/conventions/diagnostics.md` |
+| What `cargo rahti status` exits with; a page tested while hidden | `docs/conventions/diagnostics.md` |
+| What an application builds on, what is experimental, upgrading | `docs/conventions/stability.md` |
+| What each release changed (this workspace only, never shipped) | `docs/conventions/changelog.md` |
 | `#[rpc]`, errors, component RPCs, streams, files | `docs/conventions/rpc-and-uploads.md` |
 | Inbound Agent2Agent discovery, authentication, and application skills | `docs/conventions/a2a.md` |
 | WebSockets: `#[socket]`, `pp.socket`, the optional `ws` feature | `docs/conventions/websockets.md` |
@@ -437,6 +440,45 @@ preserve them, and documentation or scaffold changes must teach them.
     CSRF and the request pipeline do not apply to `/a2a`; tasks are
     process-local, so durable work is a `#[job]`. See `docs/conventions/a2a.md`.
 
+50. `cargo rahti status` exits `0` exactly when its report is `ok`, which
+    `rahti_build::dev_server::judge` decides and nothing else does: a failure
+    is no server, stale source, a script type error, an error a loaded page
+    reported, or a failed job store. A note (`notes`, printed `note[code]`)
+    never changes the code; a new condition is one or the other on purpose
+    and lands with a test of the exit code. See "What `status` Exits With" in
+    `docs/conventions/diagnostics.md`.
+
+51. A page that is not shown gets no animation frames. The dev client
+    records each load's `visibility` and a `frame` entry, `status`, `check`
+    and MCP `browser_status` note a route whose last load had none (`hidden`,
+    `no-frame`), and `rahti::browser`'s `goto` fails on such a page with the
+    reason. See "A Hidden Page Runs No Animation Frames" in
+    `docs/conventions/diagnostics.md`.
+
+52. Whether a native picker is open is read from the browser with
+    `element.matches(":open")`, never kept in a flag; a block that changes
+    when one opens reads `:open` on `pointermove` and refuses the `click`.
+    `Browser::is_open` and `show_picker` test it, and `cargo rahti check`
+    notes `picker-untested`. See "Native Pickers and Controls" in
+    `docs/conventions/pulsepoint-web-apis.md`.
+
+53. `cargo rahti restart` removes the build variants of dependency versions
+    `Cargo.lock` no longer names, and `restart` and `status` add a
+    `build-output` note past `buildOutput.warnAtGiB` (5 GiB by default),
+    which never changes an exit code. See "Build output" in
+    `docs/conventions/configuration-and-tooling.md`.
+
+54. A change that makes code written from the documents behave differently,
+    or be refused, is an entry in `BREAKING` in
+    `crates/cargo-rahti/src/changes.rs` under the version it is released as,
+    with the same title under `### Breaking` in
+    `docs/conventions/changelog.md`; a test holds the two together and
+    `cargo rahti upgrade` prints the entries a project crosses with each
+    `file:line`. A change replaces the form it supersedes in the same
+    change: no deprecation period, no old form accepted beside the new one.
+    `docs/conventions/stability.md` lists the surface an application builds
+    on and what is experimental.
+
 ## Repository Map
 
 - `crates/rahti/` - server runtime: HTML values, layouts, metadata, errors,
@@ -522,9 +564,8 @@ are the two exceptions — they describe this workspace and say so.
 teaches a scaffolded application's suite, and follows the same
 no-workspace-references rule as every other shipped document.
 
-Every convention document except `architecture.md` and
-`workspace-testing.md` ships
-into new applications through `cargo rahti new`, embedded from copies in
+Every convention document except `architecture.md`, `workspace-testing.md`
+and `changelog.md` ships into new applications through `cargo rahti new`, embedded from copies in
 `crates/cargo-rahti/assets/docs/`. A cargo-rahti test holds each copy
 byte-identical to its canonical file here, so after editing a shipped
 document, copy it over its `assets/docs/` twin in the same change.
@@ -535,6 +576,12 @@ older behavior, what "new" versus "existing" projects get, a migration path,
 backward compatibility, or a planned feature. A coding agent reading such a
 sentence goes looking for the legacy path it implies, or builds one; it
 cannot tell a history note or an aspiration from a rule.
+
+`changelog.md` is the one exception and the only place for that kind of
+sentence: it records what each release changed, stays in this workspace,
+and ships into no application. The same holds for code and its comments: a
+comment says what the code does, never what it replaced, and nothing is
+kept, accepted or read for the sake of an earlier version.
 
 When adding a feature:
 

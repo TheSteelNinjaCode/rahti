@@ -183,16 +183,19 @@ pub fn run_restart(args: &[&str]) -> Result<(), String> {
     say(&format!("Took {}", phases.describe(began.elapsed())));
     // Stale means untouched for days, so measuring a build directory of many
     // gigabytes on every restart buys nothing: once an hour finds the same.
+    // A lock file written since is an upgrade: the versions it replaced are
+    // swept now, not an hour from now.
     let last = build_output::report(&root);
-    if swept_recently(&last, now_ms()) {
+    let swept = if swept_recently(&last, now_ms()) && !lock_written_since(&root, &last) {
         print!("[rahti] {}", describe_build_output(&last));
+        last
     } else {
-        say(&describe_sweep(&build_output::sweep(
-            &root,
-            build_output::KEEP,
-            &live,
-            true,
-        )));
+        let swept = build_output::sweep(&root, build_output::KEEP, &live, true);
+        say(&describe_sweep(&swept));
+        swept
+    };
+    if let Some(note) = build_output::note(&swept, build_output::warn_bytes(&root)) {
+        print!("{}", describe_note(&note));
     }
 
     // The Rust side is applied whatever this finds: a type error in a script
@@ -229,8 +232,12 @@ pub fn run_stop(args: &[&str]) -> Result<(), String> {
     }
 }
 
-/// Exits non-zero unless the server is up and running the current source, so
-/// a script can branch on it without reading the words.
+/// Exits `0` exactly when nothing failed, so a script can branch on it
+/// without reading the words: the report's `ok`, which
+/// `rahti_build::dev_server::judge` decides. A failure is no server, a server
+/// running older source, a script type error, an error a loaded page
+/// reported, or a failed job store, and exits `1`. A note — a large build
+/// output, a page that was hidden — never changes the code.
 pub fn run_status(args: &[&str]) -> Result<(), String> {
     let root = project_root()?;
     let json_output = match args {
@@ -239,26 +246,51 @@ pub fn run_status(args: &[&str]) -> Result<(), String> {
         [other, ..] => return Err(format!("unknown option `{other}`")),
     };
 
-    // Always checked, never read back from the last record: what the check
-    // writes for a template depends on this tool as well as on the source,
-    // so a record no file is newer than can still be wrong. A check whose
-    // inputs match the last pass does not run the compiler again.
-    script_check::run(&root);
-    let mut report = dev_server::status(&root);
-    report["mcpMissing"] = json!(missing_mcp_commands(&root));
+    let report = status_report(&root);
     if json_output {
         println!("{report}");
     } else {
         print!("{}", describe(&report));
     }
-    if report["running"] == true
-        && report["stale"] == false
-        && report["scripts"]["status"] != "failed"
-    {
-        Ok(())
-    } else {
-        std::process::exit(1)
+    match exit_code(&report) {
+        0 => Ok(()),
+        code => {
+            // The report is the message; `finish` would add an `error:` line.
+            use std::io::Write;
+            let _ = std::io::stdout().flush();
+            std::process::exit(code)
+        }
     }
+}
+
+/// Everything `status` prints, as the one report its text, its JSON and its
+/// exit code are all read from.
+pub(crate) fn status_report(root: &Path) -> Value {
+    // Always checked, never read back from the last record: what the check
+    // writes for a template depends on this tool as well as on the source,
+    // so a record no file is newer than can still be wrong. A check whose
+    // inputs match the last pass does not run the compiler again.
+    script_check::run(root);
+    let mut report = dev_server::status(root);
+    report["mcpMissing"] = json!(missing_mcp_commands(root));
+    report
+}
+
+/// What `status` exits with: `0` when the report is `ok`, `1` otherwise, and
+/// nothing else.
+pub(crate) fn exit_code(report: &Value) -> i32 {
+    if report["ok"] == true { 0 } else { 1 }
+}
+
+/// Whether `Cargo.lock` was written after `report`, the last recorded sweep,
+/// was measured.
+pub(crate) fn lock_written_since(root: &Path, report: &Value) -> bool {
+    let measured = report["measuredAtMs"].as_u64().unwrap_or(0);
+    fs::metadata(root.join("Cargo.lock"))
+        .and_then(|metadata| metadata.modified())
+        .ok()
+        .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
+        .is_some_and(|modified| modified.as_millis() as u64 > measured)
 }
 
 /// How long a sweep's measurement stands before a restart takes another.
@@ -291,6 +323,7 @@ pub(crate) fn describe(report: &Value) -> String {
         out.push_str(&describe_scripts(&report["scripts"]));
         out.push_str(&describe_build_output(&report["buildOutput"]));
         mcp_line(&mut out, report);
+        out.push_str(&describe_verdict(report));
         line(&mut out, format!("Next: {}", text(report, "next")));
         return out;
     }
@@ -412,8 +445,46 @@ pub(crate) fn describe(report: &Value) -> String {
     out.push_str(&describe_scripts(&report["scripts"]));
     out.push_str(&describe_build_output(&report["buildOutput"]));
     mcp_line(&mut out, report);
+    out.push_str(&describe_verdict(report));
     line(&mut out, format!("Next: {}", text(report, "next")));
     out
+}
+
+/// The notes, then the verdict the command exits with: `Result: ok`, or
+/// `Result: FAILED` with each failure. A report that carries no verdict
+/// gets no line.
+pub(crate) fn describe_verdict(report: &Value) -> String {
+    let mut out = String::new();
+    for note in report["notes"].as_array().into_iter().flatten() {
+        out.push_str(&describe_note(note));
+    }
+    match report["ok"].as_bool() {
+        Some(true) => out.push_str("Result: ok\n"),
+        Some(false) => {
+            let failures: Vec<&str> = report["failures"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|failure| failure["message"].as_str())
+                .collect();
+            out.push_str(&format!("Result: FAILED: {}\n", failures.join("; ")));
+        }
+        None => {}
+    }
+    out
+}
+
+/// One note: what it is about, its code, what was seen, and the next step.
+/// A note is said and fails nothing.
+pub(crate) fn describe_note(note: &Value) -> String {
+    let route = text(note, "route");
+    format!(
+        "{route}{}note[{}] {}\n    next: {}\n",
+        if route.is_empty() { "" } else { " " },
+        text(note, "code"),
+        text(note, "message"),
+        text(note, "next")
+    )
 }
 
 /// The `Scripts:` line and one line per type error, each written the way an
@@ -470,33 +541,83 @@ pub(crate) fn describe_scripts(scripts: &Value) -> String {
     out
 }
 
-/// What a sweep did, in the one line `restart` and `clean` end with.
+/// What a sweep did, in the one line `restart` and `clean` end with: the
+/// size now, what was removed and why, and what a sweep that removes would
+/// still take.
 pub(crate) fn describe_sweep(swept: &Value) -> String {
     if let Some(none) = describe_no_build_dir(swept) {
         return none;
     }
-    let size = |key: &str| build_output::human(swept[key].as_u64().unwrap_or(0));
-    let mut out = format!("Build output: {}", size("bytes"));
-    if swept["removedDirectories"].as_u64().unwrap_or(0) > 0 {
-        out.push_str(&format!(
-            " after removing {} in {} build directories nothing had written for {} days",
-            size("removedBytes"),
-            swept["removedDirectories"],
+    let bytes = |key: &str| swept[key].as_u64().unwrap_or(0);
+    let size = |bytes: u64| build_output::human(bytes);
+    let versions = replaced_versions(swept);
+    let mut out = format!("Build output: {}", size(bytes("bytes")));
+
+    let replaced = (
+        bytes("removedReplacedBytes"),
+        bytes("removedReplacedDirectories"),
+    );
+    let aged = (
+        bytes("removedBytes").saturating_sub(replaced.0),
+        bytes("removedDirectories").saturating_sub(replaced.1),
+    );
+    let of_replaced = |(bytes, count): (u64, u64), of: &str| {
+        format!(
+            "{}{of} in {count} build directories of {versions}",
+            size(bytes)
+        )
+    };
+    let of_aged = |(bytes, count): (u64, u64), of: &str, had: &str| {
+        format!(
+            "{}{of} in {count} build directories nothing {had} written for {} days",
+            size(bytes),
             swept["keepDays"]
+        )
+    };
+    match (replaced.1 > 0, aged.1 > 0) {
+        (true, true) => out.push_str(&format!(
+            " after removing {}: {} and {}",
+            size(bytes("removedBytes")),
+            of_replaced(replaced, ""),
+            of_aged(aged, "", "had")
+        )),
+        (true, false) => out.push_str(&format!(" after removing {}", of_replaced(replaced, ""))),
+        (false, true) => out.push_str(&format!(" after removing {}", of_aged(aged, "", "had"))),
+        (false, false) => {}
+    }
+    if bytes("replacedBytes") > 0 {
+        out.push_str(", ");
+        out.push_str(&of_replaced(
+            (bytes("replacedBytes"), bytes("replacedDirectories")),
+            " of it",
         ));
     }
-    if swept["staleBytes"].as_u64().unwrap_or(0) > 0 {
-        out.push_str(&format!(
-            ", {} of it in {} stale build directories",
-            size("staleBytes"),
-            swept["staleDirectories"]
+    if bytes("staleBytes") > 0 {
+        out.push_str(", ");
+        out.push_str(&of_aged(
+            (bytes("staleBytes"), bytes("staleDirectories")),
+            " of it",
+            "has",
         ));
     }
     out.push('.');
-    if swept["large"] == true {
-        out.push_str(LARGE_ADVICE);
-    }
     out
+}
+
+/// `replaced versions (rahti 0.0.106, serde 1.0.200, and 4 more)`.
+fn replaced_versions(swept: &Value) -> String {
+    let named = list(&swept["replacedVersions"]);
+    if named.is_empty() {
+        return "replaced versions".to_string();
+    }
+    let more =
+        (swept["replacedVersionCount"].as_u64().unwrap_or(0) as usize).saturating_sub(named.len());
+    let more = if more > 0 {
+        format!(", and {more} more")
+    } else {
+        String::new()
+    };
+    format!("replaced versions ({}{more})", named.join(", "))
 }
 
 /// What a sweep that found no build directory of cargo's says instead of a
@@ -523,9 +644,6 @@ pub(crate) fn describe_no_build_dir(swept: &Value) -> Option<String> {
     })
 }
 
-const LARGE_ADVICE: &str = " That is large: `cargo rahti clean --all` removes all of it, and \
-                            the next build is a full one.";
-
 /// The `Build output:` line of a status report: what the last sweep measured.
 pub(crate) fn describe_build_output(output: &Value) -> String {
     match output["status"].as_str() {
@@ -538,11 +656,7 @@ pub(crate) fn describe_build_output(output: &Value) -> String {
             if output["removedBytes"].as_u64().unwrap_or(0) > 0 {
                 out.push_str(&format!(", which removed {}", size("removedBytes")));
             }
-            out.push('.');
-            if output["large"] == true {
-                out.push_str(LARGE_ADVICE);
-            }
-            out.push('\n');
+            out.push_str(".\n");
             out
         }
         Some("unmeasured") => "Build output: not measured yet. `cargo rahti restart` measures it \

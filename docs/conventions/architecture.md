@@ -359,7 +359,12 @@ against it from the file the tag is written in.
   `--timeout <seconds>` (60 by default); `status --json` prints the report as
   JSON. The server's output goes to `.rahti/dev-server.log`. `restart` and
   `status` also report the type errors `tsc -p jsconfig.json` finds in the
-  templates' scripts and in `public/js/` modules, and exit non-zero on one. `restart` ends by sweeping stale build output.
+  templates' scripts and in `public/js/` modules, and exit non-zero on one.
+  `status` exits `0` exactly when its report is `ok`: a failure is no server,
+  stale source, a script type error, an error a loaded page reported, or a
+  failed job store, and a note is never one. `restart` ends by sweeping
+  stale build output and the build directories of dependency versions
+  `Cargo.lock` no longer names.
 - `cargo rahti clean [--dry-run] [--older-than <days>] [--all]` runs that
   sweep on request; `--all` is `cargo clean`.
 - `cargo rahti check [--json]` is one verdict: `cargo check` over every
@@ -709,9 +714,23 @@ The current implementation covers:
 - an agent apply loop: `cargo rahti restart`, `status` and `stop`, with stale
   source detection, per-boot browser and job reports, and matching MCP tools;
 - bounded build output: `cargo rahti restart` removes the cargo build
-  variants and incremental caches nothing has written for three days,
+  variants of dependency versions an upgrade replaced, and the variants and
+  incremental caches nothing has written for three days,
   `cargo rahti clean` does so on request, and `status` and MCP
-  `server_status` report the measured size;
+  `server_status` report the measured size, with a `build-output` note past
+  `buildOutput.warnAtGiB`;
+- a status verdict: `cargo rahti status` exits `0` exactly when nothing
+  failed, and its report carries `ok`, `failures` and `notes`;
+- page visibility in the development diagnostics: each load records whether
+  the page was shown and whether an animation frame ran, and `status`,
+  `check` and MCP `browser_status` note a route tested on a hidden page;
+- native-picker state in browser tests: `rahti::browser` reads `:open` and
+  calls `showPicker()`, and `cargo rahti check` notes picker behaviour no
+  test reads;
+- a release record: `changelog.md`, which stays in this workspace, lists
+  each release's breaking changes, `stability.md` the surface an application
+  builds on and what is experimental, and `cargo rahti upgrade` names the
+  project files a crossed change touches;
 - browser-script type-checking: a `public/js/` script that starts with
   `// @ts-check` is checked against the scaffolded `jsconfig.json` and
   `public/js/pp.d.ts` by the installed TypeScript compiler, and its errors are

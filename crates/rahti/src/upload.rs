@@ -18,10 +18,9 @@
 //!
 //! ## Reading one
 //!
-//! [`RpcFile::bytes`] is still there and still gives the whole file, but it
-//! is now `async` and fallible, because on the spilled side it is a read.
-//! That it reads is the point: the type no longer hides the cost of asking
-//! for every byte at once. [`RpcFile::reader`] and [`RpcFile::into_stream`]
+//! [`RpcFile::bytes`] gives the whole file and is `async` and fallible,
+//! because on the spilled side it is a read. That it reads is the point:
+//! the type shows the cost of asking for every byte at once. [`RpcFile::reader`] and [`RpcFile::into_stream`]
 //! are the ones that do not pay it, and [`RpcFile::save`] is better than
 //! both — a spilled file that is being written to disk anyway is a rename,
 //! which moves no bytes at all.

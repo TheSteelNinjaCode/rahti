@@ -169,6 +169,7 @@ pub fn run(args: &[&str]) -> Result<(), String> {
             },
             options.force.as_deref(),
         );
+        print!("{}", crate::changes::report(&root, &config.from, VERSION));
         return Ok(());
     }
 
@@ -226,6 +227,15 @@ pub fn run(args: &[&str]) -> Result<(), String> {
         },
         options.force.as_deref(),
     );
+    print!("{}", crate::changes::report(&root, &config.from, VERSION));
+    // The lock file moves at the next build, and the sweep that follows it
+    // takes what the old versions left in the build directory.
+    if !wiring.bumps.is_empty() {
+        println!(
+            "  The versions this replaced leave their build output in target/. The next\n  \
+             `cargo rahti restart` removes it; `cargo rahti clean --dry-run` measures it.\n"
+        );
+    }
     Ok(())
 }
 

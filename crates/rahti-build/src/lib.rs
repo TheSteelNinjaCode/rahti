@@ -182,8 +182,7 @@ pub struct Db {
 /// on `new` and rewrites it on an upgrade. TOML that survives a machine
 /// rewrite with its comments intact needs a whole editing crate; JSON needs
 /// nothing, and `$schema` gives an editor the descriptions and completion
-/// that the comments used to carry, while typing rather than only while
-/// reading.
+/// that comments would carry, while typing rather than only while reading.
 ///
 /// Beyond settings it records provenance — `schema`, `createdWith`, and the
 /// scaffold's file ledger. The build reads none of that and rewrites none of

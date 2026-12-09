@@ -182,6 +182,19 @@
       },
       "additionalProperties": false
     },
+    "buildOutput": {
+      "type": "object",
+      "description": "What the tooling says about cargo's build directories.",
+      "properties": {
+        "warnAtGiB": {
+          "type": "number",
+          "minimum": 0,
+          "default": 5,
+          "description": "The size, in GiB, of target/ and native/target/ together past which `cargo rahti restart` and `cargo rahti status` add a build-output note. 0 turns the note off. The note never changes an exit code."
+        }
+      },
+      "additionalProperties": false
+    },
     "scaffold": {
       "type": "object",
       "description": "What the scaffold wrote, and the SHA-256 of each file at the moment it was written. The upgrade command compares these to decide whether a file is still its own to change: a hash that matches may be rewritten or removed silently, one that differs is yours and is left alone with a note. This is why an upgrade can retire a feature without ever destroying work.",
