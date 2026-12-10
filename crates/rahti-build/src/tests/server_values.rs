@@ -208,11 +208,12 @@ pub async fn page(session: Session, Form { slug, .. }: Form, extra: Option<u8>) 
         "{}",
         open.reason
     );
+    // The second `let` is the one the template reads.
     let open = why("twice");
-    assert_eq!(open.bound_line, None);
+    assert_eq!(open.bound_line, Some(11));
     assert!(
         open.reason
-            .starts_with("`twice` is bound 2 times in this function (lines 10, 11)"),
+            .starts_with("`twice` is bound on line 11 from an expression, which states no type"),
         "{}",
         open.reason
     );
@@ -247,10 +248,12 @@ pub async fn page(session: Session, Form { slug, .. }: Form, extra: Option<u8>) 
 
     // A script with no function of its own around it has no value typed.
     let open = slot_type("rows", 1, None, &mut scope).unwrap_err();
+    assert!(open.unplaced);
     assert!(
         open.reason
             .contains("not written directly in a function's own `html!`")
     );
+    assert!(open.reason.contains("move the script into the `html!`"));
 }
 
 /// A parameter written as a pattern is typed once a `let` names it.
@@ -264,10 +267,46 @@ fn a_destructured_parameter_is_typed_by_a_let_of_its_own() {
     );
 }
 
+/// A name the function's own body binds again is the last binding above the
+/// template, as Rust reads it: an extractor's name parsed by a `let`, with a
+/// declared type or a call that states one.
 #[test]
-fn a_name_bound_twice_is_nobodys() {
-    // A closure's parameter, an `if let`, a second `let`: any of them could be
-    // the one a template inside it reads.
+fn a_let_that_shadows_is_the_binding_the_template_reads() {
+    for (shadow, expected) in [
+        ("let id: i64 = parse(&id)?;", Some("number")),
+        ("let id = store::parse(&id)?;", Some("number")),
+        // The form of the last binding states no type: open, and for that.
+        ("let id = id.parse::<i64>()?;", None),
+        ("let id = id as u64;", None),
+    ] {
+        let page = format!(
+            "use crate::store;\npub fn page(Path(id): Path<String>) -> rahti::Result<Html> {{\n    {shadow}\n    \
+             Ok(html! {{ <section><script>r##\"const a = @{{id}};\"##</script></section> }})\n}}\n"
+        );
+        let found = types(
+            "server-values-shadow",
+            LIB,
+            "pub fn parse(id: &str) -> rahti::Result<i64> { todo!() }\n",
+            &page,
+            &["id"],
+        );
+        assert_eq!(found[0].as_deref(), expected, "{shadow}");
+    }
+
+    // A template above the second `let` reads the first.
+    let page = "pub fn page(Path(id): Path<String>) -> Html {\n    let view = html! { <section><script>r##\"const a = @{id};\"##</script></section> };\n    \
+                let id: i64 = 1;\n    drop(id);\n    view\n}\n";
+    assert_eq!(
+        types("server-values-shadow-below", "", "", page, &["id"]),
+        [Some("string".to_string())]
+    );
+}
+
+#[test]
+fn a_name_also_bound_inside_a_block_is_nobodys() {
+    // A closure's parameter, an `if let`, a loop: any of them could be the
+    // one a template inside it reads. A second `let` of the body is read as
+    // Rust reads it, and this one states no type.
     for shadow in [
         "let again = rows.iter().map(|rows| rows.len()).count();",
         "if let Some(rows) = extra { drop(rows); }",

@@ -693,10 +693,10 @@ It runs six checks in order and prints one summary:
 | --- | --- | --- |
 | `fmt` | `cargo rahti fmt --check` | a file the formatter would change, Rust or markup |
 | `build` | `cargo check --all-targets` | an error, and any warning |
-| `tests` | `cargo test` | a failed test; skipped when the build has errors. Adds a `picker-untested` note for native-picker behaviour no test reads |
+| `tests` | `cargo test` | a failed test, and a binding a test rendered in a block that does not declare its name (`RAHTI_UNSCOPED_BINDING`), which throws in the browser; skipped when the build has errors. Says how many tests passed and how many are `#[ignore]`d. Adds a `picker-untested` note for native-picker behaviour no test reads |
 | `scripts` | the script type-check `status` runs | a type error in a template script or `public/js/` |
 | `reuse` | a comparison of the functions every template script declares, and of the markup blocks that hold handlers | a function or a block written in more than one place (`RAHTI_DUPLICATE_CLIENT_CODE`) |
-| `server` | the running server's status | an error a loaded page reported, a failed job store; skipped when no server is running |
+| `server` | the running server's status | an error a loaded page reported, a failed job store; skipped when no server is running. Says how many page routes were loaded |
 
 ```text
 fmt      ok
@@ -725,6 +725,11 @@ and fails nothing. A server that runs older source than the files on disk is
 a note, `stale`, whose next step is `cargo rahti restart`: `check` judges
 the source, and applying it is the step after. `cargo rahti status` is the
 command that fails on a stale server.
+
+A pass says what it does not cover. When no server is running, or none of
+the page routes was loaded under the running one, the line after
+`OK: every check passed.` says that no page is verified in a browser, and
+`--json` carries it as `caveat`. The exit status stays zero.
 
 A note is also how the check says what it could not cover:
 

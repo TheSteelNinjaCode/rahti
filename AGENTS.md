@@ -479,7 +479,7 @@ preserve them, and documentation or scaffold changes must teach them.
 51. A page that is not shown gets no animation frames. The dev client
     records each load's `visibility` and a `frame` entry, `status`, `check`
     and MCP `browser_status` note a route whose last load had none (`no-frame`,
-    with the cause `hidden` or `visible`), and `rahti::browser`'s `goto` fails on such a page with the
+    with the cause `hidden`, `left` or `visible`), and `rahti::browser`'s `goto` fails on such a page with the
     reason. See "A Hidden Page Runs No Animation Frames" in
     `docs/conventions/diagnostics.md`.
 

@@ -95,6 +95,9 @@ pub(crate) struct Step {
 pub(crate) struct Report {
     pub steps: Vec<Step>,
     pub problems: Vec<Problem>,
+    /// What a pass does not cover, said under the verdict; it never changes
+    /// the verdict.
+    pub caveat: Option<String>,
 }
 
 impl Report {
@@ -164,6 +167,7 @@ impl Report {
             .collect();
         json!({
             "ok": self.ok(),
+            "caveat": self.caveat,
             "problemCount": self.problems.iter().filter(|p| p.fails()).count(),
             "noteCount": self.problems.iter().filter(|p| !p.fails()).count(),
             "steps": steps,
@@ -202,6 +206,10 @@ impl Report {
         out.push('\n');
         if self.ok() {
             out.push_str("OK: every check passed.\n");
+            // A pass says what it is about, as `status` does.
+            if let Some(caveat) = &self.caveat {
+                out.push_str(&format!("{caveat}\n"));
+            }
         } else {
             out.push_str(&format!(
                 "FAILED: {} problem(s). Fix them and run `cargo rahti check` again.\n",
@@ -407,14 +415,11 @@ pub fn run(args: &[&str]) -> Result<(), String> {
 
     let status = dev_server::status(&root);
     if status["running"] == true {
-        report.finish(
-            "server",
-            format!("running at {}", status["url"].as_str().unwrap_or("?")),
-            server_problems(&status),
-        );
+        report.finish("server", server_detail(&status), server_problems(&status));
     } else {
         report.skip("server", "no development server is running");
     }
+    report.caveat = unverified(&status);
 
     if json_output {
         println!("{}", report.json());
@@ -705,27 +710,50 @@ fn test_problems(root: &Path) -> Result<(String, Vec<Problem>), String> {
     }
     let (skipped, rendered) = test_notes(&stdout);
     problems.extend(rendered);
-    Ok((tests_detail(passed, skipped), problems))
+    Ok((
+        tests_detail(passed, skipped, counted(&stdout, " ignored")),
+        problems,
+    ))
 }
 
-/// `41 passed`, and how many browser tests ran nothing.
-pub(crate) fn tests_detail(passed: u64, skipped: usize) -> String {
-    match skipped {
+/// `41 passed`, how many browser tests ran nothing, and how many tests are
+/// marked `#[ignore]` and did not run.
+pub(crate) fn tests_detail(passed: u64, skipped: usize, ignored: u64) -> String {
+    let mut detail = match skipped {
         0 => format!("{passed} passed"),
         n => format!(
             "{passed} passed, {n} of them browser test(s) that were skipped: no Chrome, \
              Chromium or Edge was found"
         ),
+    };
+    if ignored > 0 {
+        detail.push_str(&format!("; {ignored} ignored and not run"));
     }
+    detail
+}
+
+/// The sum of one count over every `test result:` line: `" passed"`,
+/// `" ignored"`.
+pub(crate) fn counted(stdout: &str, what: &str) -> u64 {
+    stdout
+        .lines()
+        .filter_map(|line| line.strip_prefix("test result: "))
+        // `ok. 5 passed; 0 failed; 1 ignored; …`
+        .filter_map(|rest| {
+            rest.split(['.', ';'])
+                .find_map(|part| part.trim().strip_suffix(what))
+                .and_then(|count| count.parse::<u64>().ok())
+        })
+        .sum()
 }
 
 /// What the tests that passed said: how many browser tests were skipped for
-/// want of a browser, and a note for each binding a test rendered in a block
-/// that does not declare its name.
+/// want of a browser, and a problem for each binding a test rendered in a
+/// block that does not declare its name.
 ///
-/// Such a render writes the same error into `.rahti/dev.log` that fails
-/// `status` for its route, and a test that expects it reads it with
-/// `rahti::testing::render_errors()`.
+/// Such a binding throws in the browser, and its render writes the same
+/// error into `.rahti/dev.log` that fails `status` for its route. The test
+/// run found it without a browser, so it fails the check here.
 pub(crate) fn test_notes(stdout: &str) -> (usize, Vec<Problem>) {
     const RENDERED: &str = "rahti[RAHTI_UNSCOPED_BINDING]: ";
     let skipped = stdout
@@ -750,14 +778,13 @@ pub(crate) fn test_notes(stdout: &str) -> (usize, Vec<Problem>) {
         }
         notes.push(Problem {
             step: "tests",
-            severity: "note",
+            severity: "error",
             file: file.to_string(),
             line: at.parse().unwrap_or(0),
             column: 0,
             code: "RAHTI_UNSCOPED_BINDING".to_string(),
             message,
-            next: "fix the binding, or in a test that renders it on purpose assert \
-                   `rahti::testing::render_errors()`; `cargo rahti explain \
+            next: "fix the binding: it throws in the browser; `cargo rahti explain \
                    RAHTI_UNSCOPED_BINDING`"
                 .to_string(),
         });
@@ -768,17 +795,10 @@ pub(crate) fn test_notes(stdout: &str) -> (usize, Vec<Problem>) {
 /// How many tests passed, and one problem per test that failed, placed at
 /// its panic.
 pub(crate) fn test_failures(stdout: &str, root: &Path) -> (u64, Vec<Problem>) {
-    let mut passed = 0;
     let mut failed: Vec<&str> = Vec::new();
+    let passed = counted(stdout, " passed");
     for line in stdout.lines() {
-        if let Some(rest) = line.strip_prefix("test result: ") {
-            // `ok. 5 passed; 0 failed; …`
-            passed += rest
-                .split(['.', ';'])
-                .find_map(|part| part.trim().strip_suffix(" passed"))
-                .and_then(|count| count.parse::<u64>().ok())
-                .unwrap_or(0);
-        } else if let Some(name) = line
+        if let Some(name) = line
             .strip_prefix("test ")
             .and_then(|rest| rest.strip_suffix(" ... FAILED"))
         {
@@ -962,9 +982,15 @@ pub(crate) fn script_problems(scripts: &Value) -> Vec<Problem> {
                 value["expression"].as_str().unwrap_or(""),
                 value["reason"].as_str().unwrap_or("")
             ),
-            next: "give the value a type in Rust; see \"Typed server values\" in \
-                   docs/conventions/pulsepoint.md"
-                .to_string(),
+            next: if value["scriptUnplaced"] == true {
+                "move the script into the `html!` of a function written outside the closure, \
+                 `@{…}` or `macro_rules!` it is in; a type on a `let` does not reach it; see \
+                 \"Typed server values\" in docs/conventions/pulsepoint.md"
+            } else {
+                "give the value a type in Rust; see \"Typed server values\" in \
+                 docs/conventions/pulsepoint.md"
+            }
+            .to_string(),
         });
     errors.chain(open).collect()
 }
@@ -991,6 +1017,38 @@ pub(crate) fn duplicate_problems(found: &[duplicates::Duplicate]) -> Vec<Problem
             }
         })
         .collect()
+}
+
+/// `running at http://…, 3 of 12 page route(s) loaded`.
+pub(crate) fn server_detail(status: &Value) -> String {
+    let at = format!("running at {}", status["url"].as_str().unwrap_or("?"));
+    match &status["browser"]["coverage"] {
+        coverage if coverage.is_object() => format!(
+            "{at}, {} of {} page route(s) loaded",
+            coverage["loaded"], coverage["pages"]
+        ),
+        _ => at,
+    }
+}
+
+/// What a pass does not cover, when no page was loaded in a browser: the
+/// build, the tests and the scripts passed, and no page is verified.
+pub(crate) fn unverified(status: &Value) -> Option<String> {
+    let next = "load each route in a browser and run `cargo rahti check` again";
+    if status["running"] != true {
+        return Some(format!(
+            "No development server is running, so no page is verified in a browser: \
+             `cargo rahti restart`, then {next}."
+        ));
+    }
+    let coverage = &status["browser"]["coverage"];
+    (coverage.is_object() && coverage["loaded"] == 0).then(|| {
+        format!(
+            "None of the {} page route(s) was loaded under this boot, so no page is verified \
+             in a browser: {next}.",
+            coverage["pages"]
+        )
+    })
 }
 
 /// What a running development server has to say: old source, pages that

@@ -426,6 +426,10 @@ where
         // copies no text.
         let named = (observed && policy.request_logs)
             .then(|| (request.method().clone(), request.uri().clone()));
+        // Development with observability on still tells `cargo rahti status`
+        // where a page's URL was redirected.
+        let redirected = (crate::dev::enabled() && request.method() == Method::GET)
+            .then(|| request.uri().clone());
         let started = Instant::now();
         let active = observed.then(ActiveRequest::start);
         let response = self.inner.call(request);
@@ -438,6 +442,9 @@ where
             let elapsed = started.elapsed();
             response.headers_mut().insert(REQUEST_ID, header);
 
+            if let Some(uri) = &redirected {
+                note_redirect(uri, &response);
+            }
             if observed {
                 METRICS.finish(response.status(), elapsed, policy.slow_request);
             }
@@ -458,15 +465,22 @@ where
 
 /// Tell the development log that `uri` was answered with a redirect.
 fn note_redirect<B>(uri: &axum::http::Uri, response: &Response<B>) {
-    if !response.status().is_redirection() {
-        return;
+    if let Some(to) = redirect_target(response) {
+        crate::dev::record_redirect(uri.path(), to);
     }
-    let to = response
+}
+
+/// Where a response sends the browser: the `Location` of a 3xx that has
+/// one. `304 Not Modified` is a 3xx and sends it nowhere.
+fn redirect_target<B>(response: &Response<B>) -> Option<&str> {
+    if !response.status().is_redirection() {
+        return None;
+    }
+    response
         .headers()
         .get(axum::http::header::LOCATION)
         .and_then(|value| value.to_str().ok())
-        .unwrap_or("");
-    crate::dev::record_redirect(uri.path(), to);
+        .filter(|to| !to.is_empty())
 }
 
 fn should_observe(state: ObservabilityState, request: &mut Request) -> bool {

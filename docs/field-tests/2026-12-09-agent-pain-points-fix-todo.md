@@ -18,6 +18,54 @@ The question this round answers: **what is it like for a coding agent to
 upgrade a Rahti application?** That is why the findings below are mostly
 about `upgrade`, `check`, `status` and the documents, not the runtime.
 
+## Round 7: 0.0.112 verified (2026-12-10)
+
+All fifteen applications were upgraded from 0.0.111 to 0.0.112 with the CLI
+built from `42ff54b`. Each agent then retested only its application's
+failing sections: the reopened items, 6.1–6.12, and two generic checks (6.3
+and 6.11). Each application's `UPGRADE-0.0.112.md` has the evidence.
+
+**Result:**
+- `upgrade` exited 0 everywhere.
+- `RAHTI_BROWSER_REQUIRED=1 check` passes in all fifteen, with 0 warnings.
+- The only source edits were ones a message named:
+  - the `main.js` import moved to `app.js` (pulseboard, shopfront);
+  - `Path` bindings renamed for the new extractor typing (campus,
+    helpdesk, beacon; see 7.3).
+- Every agent that had a round-6 runtime failure says it is gone.
+
+**Held, confirmed in a real browser:**
+- 5.1: arena, clinic, fieldkit and pulseboard, through parent re-renders,
+  renames and reorders.
+- 5.3: fieldkit (`SignaturePad` in `BottomSheet`) and atelier (Tooltip
+  inside Menu and in loop rows).
+- 5.8: reel. Rows with quote, `<` and brace keys keep their DOM nodes.
+- 6.1: a broken binding is a `[PP-ERROR]` that fails `status`, with its
+  line.
+- 6.2: fragment children and a `let` template inside a component.
+- 6.3: everywhere. A second `upgrade` writes nothing.
+- 6.6, 6.7, 6.8 and 6.10.
+- 6.4: live merging with ×N, including value-only differences.
+- 6.9: `allows`, `let … else`, and `Path<i32>`.
+- 6.11: pass and fail counts, and `fmt` rebuilds a stale route table.
+- 6.12: the static export no longer prints JSON request lines, and the
+  `testing.md` and dry-run wording is fixed.
+
+**Still failing, or new.** Fixed in the working tree after this round, for
+release as 0.0.113:
+
+| Item | Status | Priority | Side | What | Where to reproduce (`rahti-field-tests\<app>`) |
+| --- | --- | --- | --- | --- | --- |
+| 7.1 (2.1) | **Fixed** | medium | rahti `dev.rs` `locate()`, `client.rs` `Origins::places` | A browser error's place is narrowed by FILE, not by block. When the same expression text appears in another block of the same file, the real line can be listed 4th of 5, or not first. `atAmbiguous` is set only when the places span several files, so nothing says the place is uncertain, and `check` prints the wrong line. Places are sorted as text, so `:43` comes after `:144`. `reportedBlock` is often null. Cross-file and cross-route cases now hold. **Where:** `rahti` `client.rs` `Place` and `Origins::places`: each place keeps the block that wrote it and places sort by file, then line number. `dev.rs` `locate`: places are narrowed by the block the runtime named, then its files, then the route's; `atAmbiguous` is set whenever more than one place is left. `reportedBlock` is absent by design when the page did not rename the boundary. The fields are now `component` and `block` (7.7). | **studio**: two `{x}` that throw, in two blocks of one page (`page.rs:8`, `:27`). **atelier**: ATELIER-09 repro at `src/app/lab/page.rs:77`, reported as `:143`. **courier**: `<i>{tick}</i>` at `src/app/lab/children/page.rs:115`, 8 `{tick}` in that file. **reel**: `<Chip><>{tick}</></Chip>` with another `{tick}` in `src/components/lab.rs:123`. |
+| 7.2 (6.5) | **Fixed** | medium | rahti `observability.rs` `note_redirect` | Two bugs in recording redirects. (a) A redirect is recorded only in the `!policy.enabled` branch, so an app that turns production observability on in development records none, and its redirect-only route stays `untested` with no reason given. (b) `is_redirection()` matches `304 Not Modified`, so every revalidated asset is written as `{"kind":"redirect","to":""}`. In atlas, `coverage` then matched `/favicon.ico` against `/{locale}`, printed `note[redirected] /{locale} → ` and dropped a route that was never loaded from `untested`. **Where:** `observability.rs` `redirect_target`: only a 3xx with a `Location` is a redirect, so a 304 is not; `note_redirect` is called in the observability-on branch too. | (a) **clinic** `/signin` and **beacon** `/signin`: both enable observability. (b) **atlas** `/{locale}`, and `dev.log` in any app after a reload. |
+| 7.3 (6.9) | **Fixed** | low | rahti-build `server_values.rs` | Since extractor parameters are typed, a `Path(id)` shadowed by `let id = parse(&id)?` is "bound 2 times … rename all but one". Ordinary Rust shadowing that 0.0.111 accepted now needs a rename; a type annotation does not clear it. Values from `as u64`, an `if` block, `.clone()` and `.unwrap_or_default()` still need a type. **Where:** `rahti-build` `server_values.rs` `Context::read`: a name is the last parameter or `let` of the function's own body above the template, so shadowing is read as Rust reads it and a type on the second `let` types it. A name also bound inside a block, closure or pattern stays open. `as`, an `if` block and a method call still state no type, by design. | **helpdesk** `src/app/tickets/[id]/page.rs` (now `Path(raw)`); **beacon** `src/app/console/incidents/[id]/page.rs:93`; **campus** lesson, exam and exercise pages. |
+| 7.4 (6.9) | **Fixed** | low | rahti-build `server_values.rs` | Inside a `macro_rules!` page the 5 open values stay. The `next:` line, "give the value a type in Rust", cannot clear them: every `let` was typed and the notes stayed. It should say to move the script into a function's own `html!`. **Where:** `server_values.rs` `Open::unplaced`, `scriptUnplaced` in `--json`; `check.rs` `script_problems`: the reason and the `next:` line say to move the script into the `html!` of a function written outside the macro. `pulsepoint.md` "Typed server values". | **ledger** `/grid`. |
+| 7.5 (6.4) | **Fixed** | low | rahti `dev.rs` `carry_over` | Over a restart, `unresolved` compares raw messages, which include the stack and instance ids. The counts come out wrong (×4 instead of ×17), and copies of one error fill the 5-per-route cap, so a distinct error is dropped. The live view and `unresolved` also quote different members of a merged group (last vs first). **Where:** `rahti` `dev.rs` `carry_over` / `failure_shape`: carried records are one error when level, place and the message ahead of its stack (digit runs normalised) agree; the latest record's words are kept, as the live view quotes. `rahti-build` `browser_report` adds a carried record's own count. | **clinic** `/lab/owned` (CLINIC-04 shape plus a value probe); **kanban** `/lab`. |
+| 7.6 (6.11) | **Fixed** | low | cargo-rahti `check` | A render error that `check`'s own test run records (`RAHTI_UNSCOPED_BINDING`) is only a note, `tests ok (21 passed; 1 note)`. `check` fails only once a browser has loaded the route. With no page loaded, `status` says "no page is verified" while `check` still prints `OK: every check passed`. Ignored tests are not counted. **Where:** `check.rs` `test_notes`: a render error the test run recorded is an error. `counted` / `tests_detail`: ignored tests are counted. `server_detail` / `unverified`: the `server` line says how many page routes were loaded, and a pass with none says no page is verified (`caveat` in `--json`); the exit code of that pass stays 0, the owner's call. | **atelier** ATELIER-09 repro; **courier** fragment repro; **ledger** `check` right after restart. |
+| 7.7 (2.1) | **Fixed** | low | dev client | A `[PP-WARN]` carries `file` but no `at` line, no `expression` and no block. `component` is still `""` beside a correct `reportedComponent` in every record. **Where:** `dev.js` / `dev.rs`: a record's `component` is the boundary the runtime named and `block` its server id; the focused boundary is `focused`, left out when there is none. `client.rs` `Origins::start_of_block`: a record with a block and no code carries `blockAt`, which `status` prints as `in the block at file.rs:line`. A duplicate-key warning has no expression to place more exactly. | **fieldkit** and **pulseboard**: a duplicate-key warning. |
+| 7.8 (6.12) | **Fixed** | low | dev client / rahti-build | Leftovers: a hand-typed `console.warn` is still recorded as the page's warning (ledger `/lab`). `no-frame` gives the cause "visible" after a fast leave (ledger `/ledger`). The simulated-bridge line is printed once per route (fieldkit). The static export still lists every URL and every RPC page (about 3,100 lines for atlas). A failing binding is printed twice per state change (clinic). **Where:** `dev.js` `typedByHand`: a console call typed by hand is not recorded. `dev.js` `awaitingFrame`: a frame is recorded for every route loaded since the last one, so a client navigation away before the frame leaves no `no-frame`. `rahti-build` `browser_report`: one native call is listed once with its `routes`. `static_export.rs` `describe`: the first twenty pages of each list, every redirect and skip. A page left before its first frame writes a `left` record (`dev.js` `left`), and its `no-frame` note has the cause `left` (`rahti-build` `unpainted_notes`). A failing binding in children is reported once per state change: runtime `ClientCode.holdBindingReports`, used by `OwnedTemplateManager.rendersTheSame`, whose compare-only render reported beside the real one; `ts/__tests__/FieldTestRoundSeven.test.ts`, and both bundle copies carry it. | as named |
+| 7.9 (1.7) | **Fixed** | low | cargo-rahti `upgrade` | `createdWith` overwritten by 0.0.110 is never repaired (kanban: git has 0.0.97). **Where:** no code: `upgrade` has not rewritten the key since 0.0.111, and a repair would read a project's git history for the sake of one release. `createdWith` was set back to `0.0.97`, the value each project's first commit has, by hand in the four applications. | kanban, fieldkit, atelier, campus |
+
 ## Round 6: 0.0.111 verified (2026-12-09)
 
 All fifteen applications were upgraded from 0.0.110 to 0.0.111, built with

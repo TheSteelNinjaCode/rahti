@@ -172,7 +172,7 @@ fn simulated_native_calls_are_listed_and_not_counted_as_errors() {
     assert_eq!(report["problems"].as_array().unwrap().len(), 0);
     let native = report["native"].as_array().unwrap();
     assert_eq!(native.len(), 1);
-    assert_eq!(native[0]["route"], "/android");
+    assert_eq!(native[0]["routes"], json!(["/android"]));
     assert_eq!(native[0]["message"], "invoke notify {\"title\":\"Ready\"}");
 }
 
@@ -202,6 +202,14 @@ fn a_page_loaded_hidden_is_noted_until_a_frame_runs() {
         load("http://x/reloaded", "visible"),
         frame("http://x/reloaded"),
         load("http://x/reloaded", "hidden"),
+        // Left before its first frame: the leaving is the cause.
+        load("http://x/left", "visible"),
+        json!({"kind":"browser","boot":"b","level":"left","url":"http://x/left"}),
+        // Left, then loaded again and painted: answered.
+        load("http://x/back", "visible"),
+        json!({"kind":"browser","boot":"b","level":"left","url":"http://x/back"}),
+        load("http://x/back", "visible"),
+        frame("http://x/back"),
         // A load that did not say is not judged.
         json!({"kind":"browser","boot":"b","level":"load","url":"http://x/unknown"}),
     ];
@@ -232,7 +240,15 @@ fn a_page_loaded_hidden_is_noted_until_a_frame_runs() {
     // One note per cause, each naming its routes: `no-frame` is the fact,
     // and what the page said about itself is the cause.
     let notes = report["notes"].as_array().unwrap();
-    assert_eq!(notes.len(), 2, "{notes:?}");
+    assert_eq!(notes.len(), 3, "{notes:?}");
+    assert_eq!(notes[1]["cause"], "left");
+    assert_eq!(notes[1]["routes"], json!(["/left"]));
+    assert!(
+        notes[1]["next"].as_str().unwrap().contains("stay on it"),
+        "{}",
+        notes[1]["next"]
+    );
+    let notes = [notes[0].clone(), notes[2].clone()];
     assert_eq!(notes[0]["code"], "no-frame");
     assert_eq!(notes[0]["cause"], "hidden");
     assert_eq!(notes[0]["routes"], json!(["/hidden", "/reloaded"]));

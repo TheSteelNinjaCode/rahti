@@ -491,9 +491,9 @@ async fn browser_log(body: Bytes) -> Response {
                 .unwrap_or_default(),
         };
 
-        // A page load, and the animation frame that follows one, are evidence
-        // for tooling, not a problem to report.
-        if level != "load" && level != "frame" {
+        // A page load, the animation frame that follows one, and a page left
+        // before that frame are evidence for tooling, not a problem to report.
+        if !matches!(level, "load" | "frame" | "left") {
             eprintln!(
                 "rahti browser {level}: {}{component}{file}{url}{source}",
                 limit(message, 1000)
@@ -530,8 +530,8 @@ fn browser_entries(body: &[u8]) -> Result<Vec<Value>, &'static str> {
             "url",
             "source",
             "component",
-            "reportedComponent",
-            "reportedBlock",
+            "block",
+            "focused",
             "expression",
             "timestamp",
             "visibility",
@@ -567,8 +567,8 @@ fn browser_entries(body: &[u8]) -> Result<Vec<Value>, &'static str> {
 /// (very often a coding agent) opens the right file without decoding hashed
 /// boundary names.
 ///
-/// A component is named by the runtime's `component` field (`page_33bf1147
-/// (main)`), or by a stack frame in the client registry —
+/// A component is named by the record's `component` field
+/// (`page_33bf1147`), or by a stack frame in the client registry —
 /// `at page_33bf1147 (…/_rahti/client.js:12:5)` — whose function `html!`
 /// names after the component's boundary.
 fn source_file(entry: &Map<String, Value>, written: &Written) -> Option<String> {
@@ -607,17 +607,19 @@ fn source_file(entry: &Map<String, Value>, written: &Written) -> Option<String> 
 ///    Failed: "…"` and `Failed to eval "…"`.
 ///
 /// One source written in several templates has several places, and only one
-/// of them ran. They are narrowed, by the first of these that leaves any:
+/// of them ran. They are narrowed, by each of these that leaves any:
 ///
-/// 1. the block the runtime named — `reportedBlock`, the id as the server
-///    wrote it, else `reportedComponent`, else `component "…"` in its
-///    message — which `html!` recorded with each place;
-/// 2. the files of the route the page was on: its `page.rs` and the layouts
+/// 1. the block the runtime named — `block`, the id as the server wrote it,
+///    else `component`, else `component "…"` in its message — which `html!`
+///    recorded with each place;
+/// 2. the files that block is written in;
+/// 3. the files of the route the page was on: its `page.rs` and the layouts
 ///    around it. Code a page hands to a component is rendered by that
 ///    component and written in the page.
 ///
-/// Places still in more than one file are all written, with `atAmbiguous`:
-/// nothing says which one ran, so no `file` is named from them.
+/// Places still more than one are all written, in file and line order, with
+/// `atAmbiguous`: nothing says which one ran. A `file` is named only when
+/// they are all in it.
 ///
 /// A frame inside a script names the line that threw. When the runtime also
 /// reported the binding or handler that called into the script, its places
@@ -666,30 +668,40 @@ fn locate(entry: &mut Map<String, Value>, origins: &crate::client::Origins, writ
     }
     let route_files = written.files_of_route(route_of(text("url")));
     for places in [&mut places, &mut called_from] {
-        if !narrow(places, &component_files) {
-            narrow(places, route_files);
+        if let Some(id) = component.as_deref() {
+            narrow(places, |place| {
+                crate::client::is_instance_of(id, place.component)
+            });
+        }
+        if !narrow(places, |place| within(&component_files, place)) {
+            narrow(places, |place| within(route_files, place));
         }
     }
+    // One line can hold the same code for two blocks: one place to open.
+    let lines = |places: Vec<crate::client::Place>| {
+        let mut lines: Vec<String> = places.iter().map(ToString::to_string).collect();
+        lines.dedup();
+        lines
+    };
+    let files_differ = places.iter().any(|place| place.file != places[0].file);
+    let (mut places, mut called_from) = (lines(places), lines(called_from));
     called_from.retain(|place| !places.contains(place));
 
     if let Some(expression) = expression {
         entry.insert("expression".into(), Value::String(expression));
     }
-    let ambiguous = places
-        .iter()
-        .any(|place| file_of(place) != file_of(&places[0]));
-    let file = match ambiguous {
+    let file = match files_differ {
         false => places.first().map(|place| file_of(place).to_string()),
         true => None,
     }
     .or_else(|| component_files.first().cloned());
     if let Some(file) = file {
         entry.insert("file".into(), Value::String(file));
-    } else if ambiguous {
+    } else if files_differ {
         // A file named before the places were known is one guess among them.
         entry.remove("file");
     }
-    if ambiguous {
+    if places.len() > 1 {
         entry.insert("atAmbiguous".into(), json!(true));
     }
     if places.len() > MAX_ORIGINS {
@@ -698,6 +710,13 @@ fn locate(entry: &mut Map<String, Value>, origins: &crate::client::Origins, writ
     }
     if !places.is_empty() {
         entry.insert("at".into(), json!(places));
+    } else if let Some(start) = component
+        .as_deref()
+        .and_then(|id| origins.start_of_block(id))
+    {
+        // No code is named, as in a report about a list's keys: the block
+        // the runtime named is still a place to open.
+        entry.insert("blockAt".into(), json!(start));
     }
     called_from.truncate(MAX_ORIGINS);
     if !called_from.is_empty() {
@@ -705,20 +724,27 @@ fn locate(entry: &mut Map<String, Value>, origins: &crate::client::Origins, writ
     }
 }
 
+/// Whether `place` is written in one of `files`.
+fn within(files: &[String], place: &crate::client::Place) -> bool {
+    files.iter().any(|file| file == place.file)
+}
+
+/// Keep the places `keep` holds, when it holds any. Answers whether it
+/// narrowed.
+fn narrow(
+    places: &mut Vec<crate::client::Place>,
+    keep: impl Fn(&crate::client::Place) -> bool,
+) -> bool {
+    if !places.iter().any(&keep) {
+        return false;
+    }
+    places.retain(keep);
+    true
+}
+
 /// The file of a `file.rs:line` place.
 fn file_of(place: &str) -> &str {
     place.rsplit_once(':').map_or(place, |(file, _)| file)
-}
-
-/// Keep the places written in one of `files`, when any is. Answers whether
-/// it narrowed.
-fn narrow(places: &mut Vec<String>, files: &[String]) -> bool {
-    let within = |place: &String| files.iter().any(|file| file == file_of(place));
-    if !places.iter().any(within) {
-        return false;
-    }
-    places.retain(within);
-    true
 }
 
 /// The line of the client registry a stack frame is on:
@@ -759,12 +785,11 @@ fn quoted_source(message: &str, origins: &crate::client::Origins) -> Option<Stri
 }
 
 /// The component boundary the runtime named for a failure: the record's
-/// `reportedBlock`, the id the server wrote; else its `reportedComponent`,
-/// the id the page gave that boundary; else the `component "…"` its message
-/// carries.
+/// `block`, the id the server wrote; else its `component`, the id the page
+/// gave that boundary; else the `component "…"` its message carries.
 fn reported_component(entry: &Map<String, Value>) -> Option<String> {
     let text = |field: &str| entry.get(field).and_then(Value::as_str).unwrap_or("");
-    let named = match (text("reportedBlock"), text("reportedComponent")) {
+    let named = match (text("block"), text("component")) {
         ("", "") => text("message")
             .split_once("component \"")?
             .1
@@ -1085,7 +1110,7 @@ fn carry_over(earlier: &str, pages: Option<&[String]>, boot: &str) -> Vec<Value>
                 loaded.insert(route);
                 continue;
             }
-            ("browser", "frame" | "warn" | "native") => continue,
+            ("browser", "frame" | "left" | "warn" | "native") => continue,
             ("browser" | "render", _) => {
                 let from = entry.remove("boot").unwrap_or(Value::Null);
                 entry.insert("fromBoot".into(), from);
@@ -1104,15 +1129,19 @@ fn carry_over(earlier: &str, pages: Option<&[String]>, boot: &str) -> Vec<Value>
             order.push(route.clone());
         }
         let records = records.entry(route).or_default();
-        // One error reported several times is carried once, with how often.
-        let same = |known: &&mut Value| {
-            ["level", "message", "at"]
-                .iter()
-                .all(|field| known.get(*field) == entry.get(*field))
-        };
+        // One error reported several times is carried once, with how often
+        // and in the words of its latest report, as `status` lists it live.
+        let shape = failure_shape(&entry);
         let times = |record: &Value| record.get("count").and_then(Value::as_u64).unwrap_or(1);
-        if let Some(known) = records.iter_mut().find(same) {
-            known["count"] = json!(times(known) + times(&Value::Object(entry)));
+        let known = records.iter_mut().find(|known| {
+            known
+                .as_object()
+                .is_some_and(|known| failure_shape(known) == shape)
+        });
+        if let Some(known) = known {
+            let count = times(known) + times(&Value::Object(entry.clone()));
+            *known = Value::Object(entry);
+            known["count"] = json!(count);
         } else if records.len() < MAX_CARRIED_PER_ROUTE {
             records.push(Value::Object(entry));
         }
@@ -1131,6 +1160,32 @@ fn carry_over(earlier: &str, pages: Option<&[String]>, boot: &str) -> Vec<Value>
         .take(MAX_CARRIED_ROUTES)
         .flatten()
         .collect()
+}
+
+/// What two reports of one failure share: the level, the place, and the
+/// message ahead of its stack with every run of digits written as one `0`.
+/// The stack names minified frames and the message quotes values and
+/// numbered component instances, all of which differ between reports of one
+/// failure.
+fn failure_shape(entry: &Map<String, Value>) -> (Option<&Value>, Option<&Value>, String) {
+    let message = entry.get("message").and_then(Value::as_str).unwrap_or("");
+    let mut shape = String::new();
+    for line in message.lines().map(str::trim) {
+        if line.starts_with("at ") {
+            break;
+        }
+        let mut in_number = false;
+        for c in line.chars() {
+            if !c.is_ascii_digit() {
+                shape.push(c);
+            } else if !in_number {
+                shape.push('0');
+            }
+            in_number = c.is_ascii_digit();
+        }
+        shape.push('\n');
+    }
+    (entry.get("level"), entry.get("at"), shape)
 }
 
 /// `http://localhost:3000/todo?x=1#y` to `/todo`.

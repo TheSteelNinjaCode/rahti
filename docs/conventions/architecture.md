@@ -754,8 +754,7 @@ The current implementation covers:
 - page visibility in the development diagnostics: each load records whether
   the page was shown and whether an animation frame ran, and `status`,
   `check` and MCP `browser_status` note the routes tested on a page that was
-  not painted (`no-frame`, with the page's own `hidden` or `visible` as its
-  cause);
+  not painted (`no-frame`, with the cause `hidden`, `left` or `visible`);
 - native-picker state in browser tests: `rahti::browser` reads `:open` and
   calls `showPicker()`, and `cargo rahti check` notes picker behaviour no
   test reads;

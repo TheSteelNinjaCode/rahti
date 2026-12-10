@@ -86,39 +86,69 @@ pub struct StaticExportReport {
     pub assets: usize,
 }
 
+/// The most paths the summary prints of the pages it wrote: a site of a
+/// thousand pages says how many, and shows that the first of them are right.
+const LISTED_PATHS: usize = 20;
+
 impl StaticExportReport {
     /// Print the build result under the command that requested it.
     pub fn print(&self) {
-        println!("Rahti static export -> {}", self.output.display());
-        println!("  exported {} page(s)", self.exported.len());
-        for path in &self.exported {
-            println!("    {path}");
-        }
+        print!("{}", self.describe());
+    }
+
+    /// The summary [`print`](Self::print) writes: every redirect and every
+    /// skipped route with its reason, and the first pages of each list that
+    /// only says what was written, with how many more there are.
+    pub fn describe(&self) -> String {
+        use std::fmt::Write as _;
+        let mut out = String::new();
+        let mut line = |text: std::fmt::Arguments<'_>| {
+            let _ = writeln!(out, "{text}");
+        };
+        let paths = |line: &mut dyn FnMut(std::fmt::Arguments<'_>), paths: &[String]| {
+            for path in paths.iter().take(LISTED_PATHS) {
+                line(format_args!("    {path}"));
+            }
+            if paths.len() > LISTED_PATHS {
+                line(format_args!(
+                    "    … and {} more",
+                    paths.len() - LISTED_PATHS
+                ));
+            }
+        };
+        line(format_args!(
+            "Rahti static export -> {}",
+            self.output.display()
+        ));
+        line(format_args!("  exported {} page(s)", self.exported.len()));
+        paths(&mut line, &self.exported);
         if !self.redirects.is_empty() {
-            println!("  wrote {} redirect page(s):", self.redirects.len());
+            line(format_args!(
+                "  wrote {} redirect page(s):",
+                self.redirects.len()
+            ));
             for redirect in &self.redirects {
-                println!(
+                line(format_args!(
                     "    {} -> {} (HTTP {})",
                     redirect.path, redirect.target, redirect.status
-                );
+                ));
             }
         }
-        println!("  copied {} public asset(s)", self.assets);
+        line(format_args!("  copied {} public asset(s)", self.assets));
         if !self.runtime_dependencies.is_empty() {
-            println!(
+            line(format_args!(
                 "  warning: {} page(s) reference RPCs or WebSockets that need the server:",
                 self.runtime_dependencies.len()
-            );
-            for path in &self.runtime_dependencies {
-                println!("    {path}");
-            }
+            ));
+            paths(&mut line, &self.runtime_dependencies);
         }
         if !self.skipped.is_empty() {
-            println!("  skipped {} route(s):", self.skipped.len());
+            line(format_args!("  skipped {} route(s):", self.skipped.len()));
             for skip in &self.skipped {
-                println!("    {} — {}", skip.path, skip.reason);
+                line(format_args!("    {} — {}", skip.path, skip.reason));
             }
         }
+        out
     }
 }
 

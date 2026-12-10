@@ -425,7 +425,7 @@ pub(crate) fn describe(report: &Value) -> String {
             format!(
                 "  native (simulated){} on {}: {}",
                 times(call),
-                text(call, "route"),
+                list(&call["routes"]).join(", "),
                 text(call, "message")
             ),
         );
@@ -561,12 +561,16 @@ fn times(counted: &Value) -> String {
 }
 
 /// ` at src/app/page.rs:12`; empty when the record names no place. Code
-/// written in several files, of which nothing says which ran, is
-/// ` at one of: a.rs:1, b.rs:2`, and places left out are counted.
+/// written in several places, of which nothing says which ran, is
+/// ` at one of: a.rs:1, b.rs:2`, and places left out are counted. A report
+/// that names a block and no code is ` in the block at src/app/page.rs:9`.
 pub(crate) fn written_at(problem: &Value) -> String {
     let places = list(&problem["at"]);
     if places.is_empty() {
-        return String::new();
+        return match problem["blockAt"].as_str() {
+            Some(start) => format!(" in the block at {start}"),
+            None => String::new(),
+        };
     }
     let lead = if problem["atAmbiguous"] == true {
         " at one of: "

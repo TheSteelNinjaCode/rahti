@@ -140,9 +140,11 @@ message. `browser.unresolved` is listed the same way, each entry of a
 route's `problems` with its `count`.
 
 A place the report is not sure of is said as one. When the failing source is
-written in several files and nothing says which ran, the line reads
-`at one of: a.rs:12, b.rs:40` and no file is named; places left out of the
-list are counted, `and 3 more`. A failure inside a script function names the
+written in several places and nothing says which ran, the line reads
+`at one of: a.rs:12, b.rs:40`, in file and line order; places left out of
+the list are counted, `and 3 more`. A report that names a block and no code,
+as one about a list's keys does, reads `in the block at a.rs:9`: the line
+that block's script starts on. A failure inside a script function names the
 line that threw, and `called from` names the binding or handler that called
 it:
 
@@ -158,8 +160,10 @@ In `--json` each entry of `browser.problems` has:
 - `count`: how many records said it, and `routes`: where;
 - `at`: the `file.rs:line` places the failing code was written (see "Where
   the Failing Code Was Written"), and `expression`, its source;
-- `atAmbiguous`: `true` when those places are in more than one file and
-  nothing says which ran; `atOthers`: how many more places there are;
+- `atAmbiguous`: `true` when there is more than one place and nothing says
+  which ran; `atOthers`: how many more places there are;
+- `blockAt`: for a problem with no `at`, the `file.rs:line` the block the
+  runtime named starts writing client code on;
 - `calledFrom`: the places of the binding or handler that called into the
   script line `at` names;
 - `frames`: the first stack frames that are the application's, without the
@@ -194,6 +198,9 @@ and the note's `cause` repeats it:
 
 - `cause: "hidden"`: the page said it was hidden. Show it, reload it, and
   test again;
+- `cause: "left"`: the page said it was visible and was left before its
+  first frame, which a `left` record says. Load it again and stay on it
+  until it has rendered;
 - `cause: "visible"`: the page said it was visible and still got no frame. A
   tab behind another tab says `visible` whenever its window or pane is on
   screen, and so does a covered or throttled window. Bring the page's own
@@ -278,8 +285,9 @@ scripts that passed. It is tried again on the next `cargo rahti status`.
 The injected development client starts before deferred module scripts,
 including `public/js/main.js`, execute. It captures:
 
-- `console.warn(...)`;
-- `console.error(...)`;
+- `console.warn(...)` and `console.error(...)` a page's code calls; a call
+  typed into the browser's own console is the developer's and is not
+  recorded;
 - uncaught JavaScript exceptions;
 - unhandled Promise rejections;
 - script, stylesheet, image, and other resource load failures.
@@ -328,7 +336,8 @@ Fields:
   mount from nothing.
   `frame` follows a `load` once an animation frame has run on that page,
   message `animation frame ran`: evidence that the page was being painted,
-  and absent for a page that stayed hidden;
+  and absent for a page that stayed hidden; `left` is written instead when
+  the page is left before that frame;
   `native` is a call a page made through the simulated native bridge
   (`?rahti-native=android`, see `native-packaging.md`): its message is the
   command and its payload. `cargo rahti status` and MCP `browser_status` list
@@ -341,23 +350,25 @@ Fields:
 - `source`, `line`, `column`: the browser-reported source location, present
   on an `uncaught` record; a `resource-error` carries `source` alone, and a
   console record (`warn`, `error`) carries none of them;
-- `component`: the `pp-component` boundary that holds the focused element
-  when the record was captured, `""` when nothing inside a boundary has
-  focus. It says where the user was, not where the failure is;
-- `reportedComponent`: the boundary the runtime itself named for the
-  failure, when its report carries one, and `reportedBlock`: that boundary's
-  id as the server wrote it, when the page gave it another;
+- `component`: the boundary the runtime named for the failure, when its
+  report carries one, and `block`: that boundary's id as the server wrote
+  it, when the page gave it another;
+- `focused`: the `pp-component` boundary that held the focused element when
+  the record was captured, absent when nothing inside a boundary had focus.
+  It says where the user was, not where the failure is;
 - `expression`: the source of the binding or handler that failed, as it is
   written in the template, when the record says which;
 - `at`: the places that code was written, each `file.rs:line`, at most five,
-  with `atOthers` counting the rest, and `atAmbiguous: true` when they are
-  in more than one file;
+  in file and line order, with `atOthers` counting the rest, and
+  `atAmbiguous: true` when there is more than one;
+- `blockAt`: on a record with a `component` and no `at`, the `file.rs:line`
+  that block starts writing client code on: its `<script>`, or without one
+  its first binding;
 - `calledFrom`: the places of the binding or handler that called into the
   script line `at` names;
 - `file`: an application file (`src/app/page.rs`): the file of the `at`
-  places when they share one, otherwise the file of the component the
-  runtime named, otherwise the file of `component` or of a
-  `/_rahti/client.js` frame. A record whose places are in several files
+  places when they share one, otherwise the file of `component`, otherwise
+  the file of a `/_rahti/client.js` frame. A record whose places are in several files
   names no file;
 - `timestamp`: browser capture time.
 
@@ -376,21 +387,24 @@ its code is given `at` from that record, by the first of these that it has:
    `[PP-ERROR] Template Expression Failed: "team.name" …`.
 
 ```json
-{"kind":"browser","level":"error","message":"[PP-ERROR] Template Expression Failed: \"team.name\" TypeError: …","expression":"team.name","at":["src/app/teams/page.rs:42"],"file":"src/app/teams/page.rs","url":"http://127.0.0.1:3000/teams","component":""}
+{"kind":"browser","level":"error","message":"[PP-ERROR] Template Expression Failed: \"team.name\" TypeError: …","expression":"team.name","at":["src/app/teams/page.rs:42"],"file":"src/app/teams/page.rs","url":"http://127.0.0.1:3000/teams","component":"page_33bf1147"}
 ```
 
 Open `at` first. The same source written in several templates
 (`{open}`, `{item.name}`) has several places, and one of them ran. They are
-narrowed by the first of these that leaves any:
+narrowed by each of these that leaves any:
 
 1. the block the runtime named for the failure, which `html!` recorded with
-   each place. The runtime names the block that wrote the code: for a
-   binding in children between a component's tags, the page that wrote them;
-2. the files of the route the page was on: its `page.rs` and the layouts
+   each place, so two blocks of one file that wrote the same source are told
+   apart. The runtime names the block that wrote the code: for a binding in
+   children between a component's tags, the page that wrote them;
+2. the files that block is written in;
+3. the files of the route the page was on: its `page.rs` and the layouts
    around it.
 
-Places that are still in more than one file are all listed with
-`atAmbiguous`; never read the first as the answer. A frame inside a script
+Places that are still more than one are all listed with `atAmbiguous`,
+whether they are in one file or several; never read the first as the
+answer. A frame inside a script
 gives the line that threw as `at`, and the binding or handler that called
 the script as `calledFrom`. A script's place is its
 `<script>` line plus the frame's line inside the script, which is exact for
@@ -416,7 +430,10 @@ records, rewritten as `carried`, at the top of the new log.
 
 `boot` is the server that carried it, `fromBoot` the one that recorded it,
 and `route` the path it happened on; the console's own `stack` is left out.
-The same error recorded several times is carried once, with `count`.
+The same error recorded several times is carried once, with `count` and the
+words of its latest record: records are one error when they share a level, a
+place, and a message that differs only in its stack or in a number it
+quotes.
 A route that loaded under the earlier boot and reported nothing is not
 carried, a route that is carried and still not loaded is carried again, and
 a route that is no longer a page is dropped. `status` reports carried routes
@@ -445,8 +462,9 @@ what is and is not reported.
 
 ## Redirect Record
 
-A `GET` the server answers with a redirect is written once per pair of path
-and destination, so that `status` can tell a route that only redirects from
+A `GET` the server answers with a redirect, a 3xx that names a `Location`,
+is written once per pair of path and destination, whether or not production
+observability is on, so that `status` can tell a route that only redirects from
 one nobody opened:
 
 ```json
@@ -504,7 +522,7 @@ network failure can lose its final batch.
 4. For a problem with no `at`, read its whole record in `.rahti/dev.log`:
    `stack` first, where a `/_rahti/client.js` frame names the component
    boundary the code ran in, and `source`/line/column on an `uncaught`
-   record. `component` follows the focused element, so treat it as a hint.
+   record. `blockAt` is where the block it names starts.
 5. A message from the runtime itself names the condition it detected and the
    component it detected it in — read it against that block's markup and
    script.

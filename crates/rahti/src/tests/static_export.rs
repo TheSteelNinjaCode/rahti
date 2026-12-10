@@ -340,3 +340,37 @@ fn route_matching_understands_single_and_catch_all_segments() {
     assert!(matches_route("/docs/{*slug}", "/docs/one/two"));
     assert!(!matches_route("/docs/{*slug}", "/docs"));
 }
+
+/// A large site's summary counts its pages and lists the first of them; a
+/// skipped route is always listed with its reason.
+#[test]
+fn the_summary_lists_the_first_pages_and_every_skip() {
+    let report = StaticExportReport {
+        output: "dist".into(),
+        exported: (0..1601).map(|n| format!("/page/{n}")).collect(),
+        runtime_dependencies: (0..30).map(|n| format!("/rpc/{n}")).collect(),
+        skipped: (0..25)
+            .map(|n| StaticExportSkip {
+                path: format!("/private/{n}"),
+                reason: "is a private route".to_string(),
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let said = report.describe();
+    assert!(
+        said.contains("  exported 1601 page(s)\n    /page/0\n"),
+        "{said}"
+    );
+    assert!(
+        said.contains("    /page/19\n    … and 1581 more\n"),
+        "{said}"
+    );
+    assert!(!said.contains("/page/20\n"), "{said}");
+    assert!(said.contains("    /rpc/19\n    … and 10 more\n"), "{said}");
+    assert!(
+        said.contains("    /private/24 — is a private route\n"),
+        "{said}"
+    );
+    assert!(said.lines().count() < 80, "{}", said.lines().count());
+}

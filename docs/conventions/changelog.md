@@ -17,6 +17,57 @@ project was last upgraded with and the tool's own, with the `file:line` of
 every place the project uses the construct; see "Scaffold CLI" in
 `configuration-and-tooling.md`.
 
+## 0.0.113
+
+### Changed
+
+- A browser error's place is narrowed by the block the runtime named, so the
+  same source in two blocks of one file is one line and not five. Places are
+  listed in file and line order, and `atAmbiguous` is set whenever more than
+  one is left, in one file or several.
+- A browser record's `component` is the boundary the runtime named for the
+  failure and `block` its id as the server wrote it; they were
+  `reportedComponent` and `reportedBlock`. The boundary that held the
+  focused element is `focused`, and is left out when there is none; it was
+  `component`, written `""` on most records.
+- A record that names a block and no code, such as a duplicate-key warning,
+  carries `blockAt`, the line that block starts on, and `status` prints it.
+- A redirect is recorded for `status` with production observability on as
+  well as off, and `304 Not Modified` is not a redirect: a revalidated file
+  was written as a redirect to nowhere and could clear a page route from
+  `untested`.
+- A restart carries reports of one error as one record with its count:
+  records that differ in their stack, in a number the message quotes or in a
+  numbered component instance no longer fill a route's five carried errors.
+- A name the function's own body binds again is typed as the last `let`
+  above the template: `Path(id): Path<String>` followed by
+  `let id: i64 = parse(&id)?;` was "bound 2 times" and open. A name also
+  bound inside a block, a closure or a pattern is still open.
+- An open server value in a script that is not in a function's own `html!`
+  says to move the script; its `next:` said to give a `let` a type, which
+  cannot reach it.
+- `cargo rahti check` fails on a binding its own test run rendered in a
+  block that does not declare its name; it was a note. Its `tests` line
+  counts `#[ignore]`d tests, its `server` line says how many page routes
+  were loaded, and a pass with no page loaded says that no page is verified
+  (`caveat` in `--json`). The exit code of such a pass stays `0`.
+- A `console.warn` or `console.error` typed into the browser's console is
+  not recorded as the page's.
+- A client navigation away from a route before its first animation frame no
+  longer leaves that route with a `no-frame` note: the frame is recorded for
+  every route loaded since the one before it.
+- A failing binding in children between a component's tags is reported
+  once per state change. The runtime renders such children once to ask
+  whether they changed and again when they did, and both renders reported.
+- A page left before its first animation frame writes a `left` record, and
+  its `no-frame` note has the cause `left` with the step to take; it read
+  `visible`, the cause of a tab behind another tab.
+- `status` lists one simulated-bridge call once with the routes it was made
+  on (`native[].routes`; it was one entry per route with `route`).
+- `cargo rahti build --static` lists the first twenty pages it wrote and of
+  those that need a server, with how many more there are; every redirect and
+  every skipped route is still listed.
+
 ## 0.0.112
 
 ### Breaking

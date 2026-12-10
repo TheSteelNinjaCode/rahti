@@ -18,12 +18,16 @@
 //! }
 //! ```
 //!
+//! A name the function's own body binds again, `let id = parse(&id)?;` after
+//! `Path(id)`, is the last of those bindings above the template, as Rust
+//! reads it.
+//!
 //! Everything else is left open rather than guessed: a value from a method
-//! call, an iterator chain, a field, a pattern, or a name the function binds
-//! more than once — a closure's parameter or an `if let` of the same name
-//! would make the outer binding the wrong one. A script that is not written
-//! directly in a function's own template, such as one inside a closure the
-//! template calls, has no values typed at all.
+//! call, an iterator chain, a field, a pattern, or a name that is also bound
+//! inside a block, a closure or a pattern — a closure's parameter or an
+//! `if let` of the same name would make the outer binding the wrong one. A
+//! script that is not written directly in a function's own template, such as
+//! one inside a closure the template calls, has no values typed at all.
 //!
 //! An open value is `any` to the checker. `html!` still checks the fields
 //! read off it at compile time (see `rahti::shape`). Each one is reported
@@ -51,18 +55,23 @@ enum Binding {
     Literal(&'static str),
 }
 
-/// The names a script's server values can be read from: each one the
-/// enclosing function binds exactly once, with the line it is bound on.
+/// What one parameter or `let` of a function's own body says a name is: the
+/// binding, or the form it is written in when that form states no type.
+type Stated = Result<Binding, &'static str>;
+
+/// The names a script's server values can be read from: what the enclosing
+/// function's parameters and the `let`s of its own body bind, with the line
+/// each is bound on.
 #[derive(Clone, Default)]
 pub struct Context {
     /// The function the template is written in: a component's own name.
     pub function: String,
-    bindings: HashMap<String, (usize, Binding)>,
-    /// Every line the function binds each name on, a parameter's included.
+    /// Each parameter (line 0) and `let` of the function's own body that
+    /// binds a name, in the order written.
+    own: HashMap<String, Vec<(usize, Stated)>>,
+    /// Every line the function binds each name on, a parameter's included
+    /// and so is a binding inside a block, a closure or a pattern.
     lines: HashMap<String, Vec<usize>>,
-    /// The names bound once by the function's own `let` or parameter in a
-    /// form that states no type: the line, and what the form is.
-    untyped: HashMap<String, (usize, &'static str)>,
     /// The names the file brings in from `rahti` with `use`, each with the
     /// path it stands for.
     imports: std::sync::Arc<HashMap<String, Vec<String>>>,
@@ -76,10 +85,76 @@ const PARAMETER_PATTERN: &str = "a parameter pattern";
 pub struct Open {
     /// The name the value is written with, when it is one.
     pub name: Option<String>,
-    /// The line that name is bound on, when the function binds it once.
+    /// The line of the binding the template reads, when that is certain.
     pub bound_line: Option<usize>,
     /// What keeps the value open and what to write, as one sentence.
     pub reason: String,
+    /// The script is not written in a function's own template, so no `let`
+    /// can type its values: the script is what has to move.
+    pub unplaced: bool,
+}
+
+impl Context {
+    /// The binding of `name` a template on `line` reads: the last one the
+    /// function's own body states above it. `Err` says why that is not
+    /// certain, or that the name is bound below.
+    fn read(&self, name: &str, line: usize) -> Result<(usize, &Stated), Open> {
+        let open = |bound_line: Option<usize>, reason: String| Open {
+            name: Some(name.to_string()),
+            bound_line,
+            reason,
+            unplaced: false,
+        };
+        let lines = self.lines.get(name).map_or(&[][..], Vec::as_slice);
+        let own = self.own.get(name).map_or(&[][..], Vec::as_slice);
+        if lines.len() != own.len() {
+            // Some binding is inside a block, a closure or a pattern.
+            return Err(match lines {
+                [bound] => open(
+                    Some(*bound),
+                    format!(
+                        "`{name}` is bound on line {bound} inside a block, closure or pattern, \
+                         not by a `let` of the function's own body: bind it there, \
+                         `let {name}: Type = …;`"
+                    ),
+                ),
+                _ => {
+                    let listed: Vec<String> = lines.iter().map(usize::to_string).collect();
+                    open(
+                        None,
+                        format!(
+                            "`{name}` is bound {} times in this function (lines {}), and not \
+                             every one is a `let` of the function's own body (one is inside a \
+                             block, a closure or a pattern), so which one the template reads is \
+                             not certain: rename the inner one",
+                            lines.len(),
+                            listed.join(", ")
+                        ),
+                    )
+                }
+            });
+        }
+        match own.iter().rev().find(|(bound, _)| *bound < line) {
+            Some((bound, stated)) => Ok((*bound, stated)),
+            None => Err(match own.first() {
+                Some((bound, _)) => open(
+                    Some(*bound),
+                    format!(
+                        "`{name}` is bound on line {bound}, below the template: bind it above \
+                         the template"
+                    ),
+                ),
+                None => open(
+                    None,
+                    format!(
+                        "`{name}` is not bound in this function (a constant, a static or an \
+                         item from outside it): bind it above the template, \
+                         `let value: Type = {name};`, and write `@{{Json(&value)}}`"
+                    ),
+                ),
+            }),
+        }
+    }
 }
 
 /// The context of every script written directly in a function's own
@@ -175,119 +250,109 @@ impl Functions {
         if body.scripts.is_empty() {
             return;
         }
-        let mut bound: HashMap<String, (usize, Binding)> = HashMap::new();
-        let mut untyped: HashMap<String, (usize, &'static str)> = HashMap::new();
+        let mut own: HashMap<String, Vec<(usize, Stated)>> = HashMap::new();
+        let mut state = |name: String, line: usize, stated: Stated| {
+            own.entry(name).or_default().push((line, stated));
+        };
         for input in &signature.inputs {
             let FnArg::Typed(input) = input else {
                 continue;
             };
+            // A parameter is bound above every line of the body: line 0.
             if let Pat::Ident(pattern) = &*input.pat {
                 let name = pattern.ident.to_string();
                 let line = pattern.ident.span().start().line;
                 body.lines.entry(name.clone()).or_default().push(line);
-                bound.insert(name, (0, Binding::Typed(input.ty.clone())));
+                state(name, 0, Ok(Binding::Typed(input.ty.clone())));
             } else if let Some(typed) = extracted(&input.pat, &input.ty) {
                 // `Path(id): Path<i32>` says what `id` is.
                 for (name, line, ty) in typed {
                     body.lines.entry(name.clone()).or_default().push(line);
-                    bound.insert(name, (0, Binding::Typed(Box::new(ty))));
+                    state(name, 0, Ok(Binding::Typed(Box::new(ty))));
                 }
             } else {
                 for (name, line) in names(&input.pat) {
-                    untyped.insert(name, (line, PARAMETER_PATTERN));
+                    body.lines.entry(name.clone()).or_default().push(line);
+                    state(name, 0, Err(PARAMETER_PATTERN));
                 }
             }
         }
+        drop(state);
         for statement in &block.stmts {
             let Stmt::Local(local) = statement else {
                 continue;
             };
             let line = local.let_token.span.start().line;
-            let (name, binding) = match &local.pat {
+            let mut state = |name: String, stated: Stated| {
+                own.entry(name).or_default().push((line, stated));
+            };
+            let unstated = |local: &syn::Local| {
+                local
+                    .init
+                    .as_ref()
+                    .map_or("a `let` with no value", |init| form(&init.expr))
+            };
+            match &local.pat {
                 Pat::Type(typed) => match (&*typed.pat, &*typed.ty) {
-                    (Pat::Ident(pattern), _) => {
-                        let name = pattern.ident.to_string();
-                        // `let slug: String = slug;` replaces the name it
-                        // reads, which is one binding from here on.
-                        if local
-                            .init
-                            .as_ref()
-                            .is_some_and(|init| reads(&init.expr, &name))
-                        {
-                            replaces(&mut body.lines, &name, line);
-                        }
-                        (name, Some(Binding::Typed(typed.ty.clone())))
+                    (Pat::Ident(pattern), _) if pattern.subpat.is_none() => {
+                        state(
+                            pattern.ident.to_string(),
+                            Ok(Binding::Typed(typed.ty.clone())),
+                        );
                     }
                     // `let (rows, total): (Vec<Row>, u64) = …;`
-                    (Pat::Tuple(names), Type::Tuple(types))
-                        if names.elems.len() == types.elems.len() =>
+                    (Pat::Tuple(tuple), Type::Tuple(types))
+                        if tuple.elems.len() == types.elems.len() =>
                     {
-                        for (name, ty) in names.elems.iter().zip(&types.elems) {
-                            if let Pat::Ident(pattern) = name {
-                                bound.insert(
+                        for (element, ty) in tuple.elems.iter().zip(&types.elems) {
+                            match element {
+                                Pat::Ident(pattern) if pattern.subpat.is_none() => state(
                                     pattern.ident.to_string(),
-                                    (line, Binding::Typed(Box::new(ty.clone()))),
-                                );
+                                    Ok(Binding::Typed(Box::new(ty.clone()))),
+                                ),
+                                nested => {
+                                    for name in all_names(nested) {
+                                        state(name, Err("a pattern inside a typed tuple"));
+                                    }
+                                }
                             }
                         }
-                        continue;
                     }
                     _ => {
-                        for (name, line) in names(&local.pat) {
-                            untyped.insert(
+                        for name in all_names(&local.pat) {
+                            state(
                                 name,
-                                (
-                                    line,
-                                    "a pattern whose declared type is not a tuple of its names",
-                                ),
+                                Err("a pattern whose declared type is not a tuple of its names"),
                             );
                         }
-                        continue;
                     }
                 },
-                Pat::Ident(pattern) => (
-                    pattern.ident.to_string(),
-                    local.init.as_ref().and_then(|init| initial(&init.expr)),
-                ),
+                Pat::Ident(pattern) if pattern.subpat.is_none() => {
+                    let stated = local
+                        .init
+                        .as_ref()
+                        .and_then(|init| initial(&init.expr))
+                        .ok_or_else(|| unstated(local));
+                    state(pattern.ident.to_string(), stated);
+                }
                 // `let Some(row) = find(id).await? else { … };`
                 pattern => match (unwrapped(pattern), &local.init) {
                     (Some(name), Some(init)) if init.diverge.is_some() => {
-                        let held = held(&init.expr, &bound);
-                        // `let Some(row) = row else { … }` replaces the name
-                        // it reads, which is one binding from here on.
-                        if held.is_some() && reads(&init.expr, &name) {
-                            replaces(&mut body.lines, &name, line);
-                        }
-                        (name, held)
+                        let held = held(&init.expr, &own).ok_or_else(|| unstated(local));
+                        own.entry(name).or_default().push((line, held));
                     }
                     _ => {
-                        for (name, line) in names(&local.pat) {
-                            untyped.insert(name, (line, "a pattern with no declared type"));
+                        for name in all_names(&local.pat) {
+                            state(name, Err("a pattern with no declared type"));
                         }
-                        continue;
                     }
                 },
-            };
-            match binding {
-                Some(binding) => {
-                    bound.insert(name, (line, binding));
-                }
-                None => {
-                    let form = local
-                        .init
-                        .as_ref()
-                        .map_or("a `let` with no value", |init| form(&init.expr));
-                    untyped.insert(name, (line, form));
-                }
             }
         }
-        let once = |name: &String| body.lines.get(name).is_some_and(|lines| lines.len() == 1);
-        bound.retain(|name, _| once(name));
         let context = Context {
             function: signature.ident.to_string(),
-            bindings: bound,
+            own,
             lines: body.lines,
-            untyped,
             imports: self.imports.clone(),
         };
         for script in body.scripts {
@@ -396,21 +461,6 @@ fn extracted(pattern: &Pat, ty: &Type) -> Option<Vec<(String, usize, Type)>> {
     }
 }
 
-/// Whether a `let`'s value is exactly `name`.
-fn reads(expr: &Expr, name: &str) -> bool {
-    matches!(expr, Expr::Path(path) if path.path.is_ident(name))
-}
-
-/// A `let` on `line` that binds `name` from `name` itself: the binding above
-/// it, when there is exactly one, is no longer a second one.
-fn replaces(lines: &mut HashMap<String, Vec<usize>>, name: &str, line: usize) {
-    if let Some(lines) = lines.get_mut(name)
-        && lines.len() == 2
-    {
-        lines.retain(|bound| *bound >= line);
-    }
-}
-
 /// The name `Some(name)` or `Ok(name)` binds.
 fn unwrapped(pattern: &Pat) -> Option<String> {
     let Pat::TupleStruct(pattern) = pattern else {
@@ -429,9 +479,14 @@ fn unwrapped(pattern: &Pat) -> Option<String> {
 /// What `let Some(name) = <expr> else { … };` says `name` is: what the
 /// `Option` or `Result` of a plain call holds, or of a name bound above with
 /// a declared type or from such a call.
-fn held(expr: &Expr, bound: &HashMap<String, (usize, Binding)>) -> Option<Binding> {
+fn held(expr: &Expr, own: &HashMap<String, Vec<(usize, Stated)>>) -> Option<Binding> {
     let source = match expr {
-        Expr::Path(path) => bound.get(&path.path.get_ident()?.to_string())?.1.clone(),
+        Expr::Path(path) => own
+            .get(&path.path.get_ident()?.to_string())?
+            .last()?
+            .1
+            .clone()
+            .ok()?,
         _ => initial(expr)?,
     };
     match source {
@@ -472,6 +527,17 @@ fn names(pattern: &Pat) -> Vec<(String, usize)> {
         .lines
         .into_iter()
         .filter_map(|(name, lines)| Some((name, *lines.first()?)))
+        .collect()
+}
+
+/// Each name a pattern binds, once per place it binds it.
+fn all_names(pattern: &Pat) -> Vec<String> {
+    let mut found = Body::default();
+    found.visit_pat(pattern);
+    found
+        .lines
+        .into_iter()
+        .flat_map(|(name, lines)| vec![name; lines.len()])
         .collect()
 }
 
@@ -559,15 +625,21 @@ pub fn slot_type(
         name: name.map(str::to_string),
         bound_line,
         reason,
+        unplaced: false,
     };
     let Some(context) = context else {
-        return Err(open(
-            None,
-            None,
-            "the script is not written directly in a function's own `html!` (it is inside a \
-             closure, a `@{…}` or a `macro_rules!`), so none of its values is typed"
-                .to_string(),
-        ));
+        return Err(Open {
+            unplaced: true,
+            ..open(
+                None,
+                None,
+                "the script is not written directly in a function's own `html!` (it is inside \
+                 a closure, a `@{…}` or a `macro_rules!`), so none of its values is typed and no \
+                 `let` can type one: move the script into the `html!` of a function written \
+                 outside it, such as a component the page calls"
+                    .to_string(),
+            )
+        });
     };
     let Some(name) = bound_name(expression) else {
         return Err(open(
@@ -579,69 +651,33 @@ pub fn slot_type(
         ));
     };
     let name = name.as_str();
-    let Some((bound_on, binding)) = context.bindings.get(name) else {
-        let lines = context.lines.get(name).map_or(&[][..], Vec::as_slice);
-        return Err(match (lines, context.untyped.get(name)) {
-            ([_, _, ..], _) => {
-                let listed: Vec<String> = lines.iter().map(usize::to_string).collect();
-                open(
-                    Some(name),
-                    None,
-                    format!(
-                        "`{name}` is bound {} times in this function (lines {}), so which one \
-                         the template reads is not certain: rename all but one",
-                        lines.len(),
-                        listed.join(", ")
-                    ),
-                )
-            }
-            (_, Some((bound, PARAMETER_PATTERN))) => open(
+    let (bound_on, binding) = match context.read(name, line)? {
+        (bound, Ok(binding)) => (bound, binding),
+        (_, Err(PARAMETER_PATTERN)) => {
+            return Err(open(
                 Some(name),
-                Some(*bound),
+                context
+                    .lines
+                    .get(name)
+                    .and_then(|lines| lines.first().copied()),
                 format!(
-                    "`{name}` is bound on line {bound} by a parameter pattern, which types the \
-                     pattern and not the name: write `let {name}: Type = {name};` above the \
-                     template"
+                    "`{name}` is bound by a parameter pattern, which types the pattern and not \
+                     the name: write `let {name}: Type = {name};` above the template"
                 ),
-            ),
-            (_, Some((bound, form))) => open(
+            ));
+        }
+        (bound, Err(form)) => {
+            return Err(open(
                 Some(name),
-                Some(*bound),
+                Some(bound),
                 format!(
                     "`{name}` is bound on line {bound} from {form}, which states no type: \
                      write `let {name}: Type = …;`"
                 ),
-            ),
-            ([bound], None) => open(
-                Some(name),
-                Some(*bound),
-                format!(
-                    "`{name}` is bound on line {bound} inside a block, closure or pattern, not \
-                     by a `let` of the function's own body: bind it there, \
-                     `let {name}: Type = …;`"
-                ),
-            ),
-            ([], None) => open(
-                Some(name),
-                None,
-                format!(
-                    "`{name}` is not bound in this function (a constant, a static or an item \
-                     from outside it): bind it above the template, `let value: Type = {name};`, \
-                     and write `@{{Json(&value)}}`"
-                ),
-            ),
-        });
+            ));
+        }
     };
-    if *bound_on >= line {
-        return Err(open(
-            Some(name),
-            Some(*bound_on),
-            format!(
-                "`{name}` is bound on line {bound_on}, below the template: bind it above the \
-                 template"
-            ),
-        ));
-    }
+    let bound_on = &bound_on;
     let unread = |what: String| {
         open(
             Some(name),
@@ -740,12 +776,9 @@ pub fn private_values(source: &str) -> Vec<(usize, usize, String)> {
             let Some(name) = bound_name(expression) else {
                 continue;
             };
-            let Some((bound_on, binding)) = context.bindings.get(&name) else {
+            let Ok((_, Ok(binding))) = context.read(&name, literal.line) else {
                 continue;
             };
-            if *bound_on >= literal.line {
-                continue;
-            }
             let ty = match binding {
                 Binding::Typed(ty) => Some(&**ty),
                 Binding::Call { path, .. } => path

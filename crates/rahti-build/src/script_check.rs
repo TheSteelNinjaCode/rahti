@@ -181,6 +181,9 @@ fn passed_or_failed(
                     "name": value.why.name,
                     "boundLine": value.why.bound_line,
                     "reason": value.why.reason,
+                    // No `let` can type a value of a script that is not in
+                    // a function's own template: the script has to move.
+                    "scriptUnplaced": value.why.unplaced,
                 })
             })
         })

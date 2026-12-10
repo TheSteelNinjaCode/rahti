@@ -667,21 +667,73 @@ rahti[RAHTI_UNSCOPED_BINDING]: `tick`, read at src/app/lab/page.rs:78, is not de
   A template with no `<script>` reads the scope of whichever block places it.
 rahti[RAHTI_UNSCOPED_BINDING]: `tick`, read at src/app/lab/page.rs:78, is not declared by the block that renders it: `frame`, written at src/components/frame.rs:9.
 ";
-    let (skipped, notes) = test_notes(stdout);
+    let (skipped, rendered) = test_notes(stdout);
     assert_eq!(skipped, 1);
-    assert_eq!(notes.len(), 1, "the same render is one note");
-    let note = &notes[0];
-    assert_eq!(note.severity, "note");
-    assert_eq!((note.file.as_str(), note.line), ("src/app/lab/page.rs", 78));
-    assert_eq!(note.code, "RAHTI_UNSCOPED_BINDING");
-    assert!(note.next.contains("render_errors()"), "{}", note.next);
-
-    assert_eq!(tests_detail(41, 0), "41 passed");
-    assert!(
-        tests_detail(41, 3).starts_with("41 passed, 3 of them browser test(s) that were skipped"),
-        "{}",
-        tests_detail(41, 3)
+    assert_eq!(rendered.len(), 1, "the same render is one problem");
+    let found = &rendered[0];
+    assert_eq!(
+        (found.file.as_str(), found.line),
+        ("src/app/lab/page.rs", 78)
     );
+    assert_eq!(found.code, "RAHTI_UNSCOPED_BINDING");
+
+    // The binding throws in the browser: the check fails without one.
+    let mut report = Report::default();
+    report.finish("tests", tests_detail(21, 0, 0), rendered);
+    assert!(!report.ok());
+
+    assert_eq!(tests_detail(41, 0, 0), "41 passed");
+    assert!(
+        tests_detail(41, 3, 0)
+            .starts_with("41 passed, 3 of them browser test(s) that were skipped"),
+        "{}",
+        tests_detail(41, 3, 0)
+    );
+}
+
+/// A test marked `#[ignore]` did not run, and the count says so.
+#[test]
+fn ignored_tests_are_counted() {
+    let stdout = "test result: ok. 5 passed; 0 failed; 2 ignored; 0 measured\n\
+                  test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured\n";
+    assert_eq!(counted(stdout, " passed"), 6);
+    assert_eq!(counted(stdout, " ignored"), 3);
+    assert_eq!(tests_detail(6, 0, 3), "6 passed; 3 ignored and not run");
+}
+
+/// A pass with no page loaded says that no page is verified, in the
+/// summary and in `--json`; a loaded page clears it.
+#[test]
+fn a_pass_with_no_page_loaded_says_what_it_does_not_cover() {
+    let status = |loaded: u64| {
+        json!({
+            "running": true, "url": "http://localhost:3000",
+            "browser": { "coverage": { "pages": 12, "loaded": loaded } },
+        })
+    };
+    assert_eq!(
+        server_detail(&status(3)),
+        "running at http://localhost:3000, 3 of 12 page route(s) loaded"
+    );
+    assert_eq!(unverified(&status(3)), None);
+    let none = unverified(&status(0)).expect("a caveat");
+    assert!(
+        none.starts_with("None of the 12 page route(s) was loaded"),
+        "{none}"
+    );
+    let stopped = unverified(&json!({ "running": false })).expect("a caveat");
+    assert!(stopped.contains("no page is verified"), "{stopped}");
+
+    let mut report = Report::default();
+    report.finish("build", String::new(), Vec::new());
+    report.caveat = Some(none.clone());
+    assert!(report.ok(), "a caveat never changes the verdict");
+    assert!(
+        report
+            .describe()
+            .ends_with(&format!("OK: every check passed.\n{none}\n"))
+    );
+    assert_eq!(report.json()["caveat"], none);
 }
 
 /// A failed check still says what held: how many tests passed.
@@ -689,7 +741,7 @@ rahti[RAHTI_UNSCOPED_BINDING]: `tick`, read at src/app/lab/page.rs:78, is not de
 fn a_failed_check_keeps_its_count() {
     let mut report = Report::default();
     let (_, problems) = test_failures(TEST_OUTPUT, root());
-    report.finish("tests", tests_detail(6, 0), problems);
+    report.finish("tests", tests_detail(6, 0, 0), problems);
     let said = report.describe();
     assert!(said.contains("tests    1 problem (6 passed)"), "{said}");
 }

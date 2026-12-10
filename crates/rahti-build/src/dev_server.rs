@@ -192,6 +192,8 @@ struct RouteSeen {
     visibility: Option<String>,
     /// Whether an animation frame has run since the last load.
     frame: bool,
+    /// Whether the page was left before that frame.
+    left: bool,
 }
 
 /// One distinct problem pages reported: the same level, message and place,
@@ -206,6 +208,7 @@ struct Problem {
     at: Value,
     at_others: Value,
     at_ambiguous: Value,
+    block_at: Value,
     called_from: Value,
     expression: Value,
     file: Value,
@@ -225,6 +228,7 @@ impl Problem {
             "at": self.at,
             "atOthers": self.at_others,
             "atAmbiguous": self.at_ambiguous,
+            "blockAt": self.block_at,
             "calledFrom": self.called_from,
             "expression": self.expression,
             "file": self.file,
@@ -291,7 +295,10 @@ pub fn browser_report(root: &Path, boot: Option<&str>) -> Value {
             });
             match known {
                 Some(problem) => {
-                    problem["count"] = json!(problem["count"].as_u64().unwrap_or(1) + 1);
+                    let more = entry.get("count").and_then(Value::as_u64).unwrap_or(1);
+                    problem["count"] = json!(problem["count"].as_u64().unwrap_or(1) + more);
+                    // The latest report's words, as a live problem quotes.
+                    problem["message"] = json!(headline);
                 }
                 None => problems.push(json!({
                     "level": level,
@@ -309,17 +316,24 @@ pub fn browser_report(root: &Path, boot: Option<&str>) -> Value {
         // What a page asked a simulated native bridge for: evidence, like a
         // load, and never a problem.
         if level == "native" {
-            // The same call on the same route, said once with a count.
-            let known = native.iter_mut().find(|call| {
-                call["route"] == route_of(url) && call.get("message") == entry.get("message")
-            });
+            // The same call, said once with a count and the routes it was
+            // made on: every route of a simulated package turns the bridge on.
+            let route = json!(route_of(url));
+            let known = native
+                .iter_mut()
+                .find(|call| call.get("message") == entry.get("message"));
             match known {
                 Some(call) => {
                     call["count"] = json!(call["count"].as_u64().unwrap_or(1) + 1);
                     call["atMs"] = json!(at);
+                    if let Some(routes) = call["routes"].as_array_mut()
+                        && !routes.contains(&route)
+                    {
+                        routes.push(route);
+                    }
                 }
                 None => native.push(json!({
-                    "route": route_of(url),
+                    "routes": [route],
                     "message": entry.get("message"),
                     "count": 1,
                     "atMs": at,
@@ -338,10 +352,15 @@ pub fn browser_report(root: &Path, boot: Option<&str>) -> Value {
                     .and_then(Value::as_str)
                     .map(str::to_string);
                 route.frame = false;
+                route.left = false;
                 continue;
             }
             "frame" => {
                 route.frame = true;
+                continue;
+            }
+            "left" => {
+                route.left = true;
                 continue;
             }
             "warn" => route.warnings += 1,
@@ -370,6 +389,7 @@ pub fn browser_report(root: &Path, boot: Option<&str>) -> Value {
                     at: place,
                     at_others: field("atOthers"),
                     at_ambiguous: field("atAmbiguous"),
+                    block_at: field("blockAt"),
                     called_from: field("calledFrom"),
                     expression: entry.get("expression").cloned().unwrap_or(Value::Null),
                     file: entry.get("file").cloned().unwrap_or(Value::Null),
@@ -672,16 +692,17 @@ fn listed_routes(routes: &[Value]) -> String {
 /// itself: `hidden`, or `visible`, which a tab behind another tab in a
 /// window that is shown also says. A load that did not say is not judged.
 fn unpainted_notes(routes: &BTreeMap<String, RouteSeen>) -> Vec<Value> {
+    // A hidden page is hidden whether or not it was then left; a page that
+    // said it was visible and was left before its frame is `left`.
+    let cause_of = |route: &RouteSeen| match route.visibility.as_deref()? {
+        "hidden" => Some("hidden"),
+        _ if route.left => Some("left"),
+        _ => Some("visible"),
+    };
     let unpainted = |cause: &str| -> Vec<Value> {
         routes
             .iter()
-            .filter(|(_, route)| !route.frame)
-            .filter(|(_, route)| {
-                route
-                    .visibility
-                    .as_deref()
-                    .is_some_and(|visibility| (visibility == "hidden") == (cause == "hidden"))
-            })
+            .filter(|(_, route)| !route.frame && cause_of(route) == Some(cause))
             .map(|(path, _)| json!(path))
             .collect()
     };
@@ -707,6 +728,11 @@ fn unpainted_notes(routes: &BTreeMap<String, RouteSeen>) -> Vec<Value> {
             "hidden",
             "each page said it was hidden",
             "show the page, reload it, and test again",
+        ),
+        note(
+            "left",
+            "each page was left before its first frame",
+            "load the page again and stay on it until it has rendered, then test",
         ),
         note(
             "visible",

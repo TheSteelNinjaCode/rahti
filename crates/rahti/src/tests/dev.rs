@@ -246,7 +246,15 @@ fn the_client_records_navigations_as_well_as_loads() {
     assert!(script.contains(r#"loaded("page navigated");"#));
     // Each load says whether the page was visible, and a frame follows it.
     assert!(script.contains("visibility: document.visibilityState"));
-    assert!(script.contains(r#"{ level: "frame", message: "animation frame ran" }"#));
+    // The frame answers for each route loaded since the one before it.
+    assert!(script.contains(r#"{ level: "frame", message: "animation frame ran", url }"#));
+    // A call typed into the console is not the page's, and the focused
+    // boundary is never sent as the failing one.
+    // A page left before its frame says so.
+    assert!(script.contains(r#"level: "left""#));
+    assert!(script.contains("if (typedByHand(trace)) return;"));
+    assert!(script.contains("...focused(),"));
+    assert!(!script.contains("reportedComponent"));
     for hook in ["\"pushState\"", "\"replaceState\"", "\"popstate\""] {
         assert!(script.contains(hook), "{hook}");
     }
@@ -298,7 +306,7 @@ fn the_native_command_list_is_spelled_like_the_bridge() {
 
 // ------------------------------------------------- where client code is from
 
-static WRITTEN: [crate::client::ClientOrigin; 5] = {
+static WRITTEN: [crate::client::ClientOrigin; 7] = {
     use crate::client::{ClientKind, ClientOrigin};
     [
         ClientOrigin {
@@ -335,6 +343,21 @@ static WRITTEN: [crate::client::ClientOrigin; 5] = {
             file: "src/app/page.rs",
             line: 20,
             component: "page_1",
+        },
+        // One source in two blocks of one file.
+        ClientOrigin {
+            kind: ClientKind::Expression,
+            key: "tick",
+            file: "src/app/lab/page.rs",
+            line: 144,
+            component: "lab_counter_1",
+        },
+        ClientOrigin {
+            kind: ClientKind::Expression,
+            key: "tick",
+            file: "src/app/lab/page.rs",
+            line: 43,
+            component: "lab_frame_1",
         },
     ]
 };
@@ -397,7 +420,6 @@ fn a_failed_binding_names_the_lines_it_was_written_on() {
     let entry = located(
         json!({
             "level": "error",
-            "component": "",
             "message": "[PP-ERROR] Template Expression Failed: \"team.name\" TypeError: Cannot read properties of undefined (reading 'name')\nTypeError: Cannot read properties of undefined (reading 'name')\n    at team.name (http://localhost:3113/_rahti/client.js:7:6)\n    at Array.t (http://localhost:3113/js/pp-reactive-v2.min.js:2:28653)",
         }),
         &[],
@@ -421,7 +443,7 @@ fn the_block_the_runtime_named_picks_the_place() {
         json!({
             "message": "[PP-ERROR] a binding failed",
             "expression": "team.name",
-            "reportedComponent": "team_card_1_3",
+            "component": "team_card_1_3",
         }),
         &[],
     );
@@ -434,13 +456,66 @@ fn the_block_the_runtime_named_picks_the_place() {
         json!({
             "message": "[PP-ERROR] a binding failed",
             "expression": "team.name",
-            "reportedComponent": "team_card_1__pp1x9k2_a",
-            "reportedBlock": "team_card_1",
+            "component": "team_card_1__pp1x9k2_a",
+            "block": "team_card_1",
         }),
         &[],
     );
     assert_eq!(renamed["at"], json!(["src/components/team_card.rs:9"]));
     assert_eq!(renamed.get("atAmbiguous"), None);
+}
+
+/// A report that names a block and no code, as one about a list's keys is,
+/// is given the line that block starts on: its script, else its first
+/// binding.
+#[test]
+fn a_report_with_no_code_names_where_its_block_starts() {
+    let entry = located(
+        json!({
+            "level": "warn",
+            "message": "[PP-WARN] Duplicate key values detected: 3",
+            "component": "page_1",
+        }),
+        &[],
+    );
+    assert_eq!(entry.get("at"), None);
+    assert_eq!(entry["blockAt"], "src/app/page.rs:20");
+    assert_eq!(entry["file"], "src/app/page.rs");
+
+    let scriptless = located(
+        json!({ "level": "warn", "message": "[PP-WARN] odd", "component": "lab_frame_1_2" }),
+        &[],
+    );
+    assert_eq!(scriptless["blockAt"], "src/app/lab/page.rs:43");
+}
+
+/// Two blocks of one file wrote the same source: the block the runtime named
+/// picks the line, and a report that names no block lists both lines, lowest
+/// first, as uncertain.
+#[test]
+fn the_block_picks_the_line_within_one_file() {
+    let entry = located(
+        json!({
+            "message": "[PP-ERROR] a binding failed",
+            "expression": "tick",
+            "component": "lab_counter_1",
+        }),
+        &[],
+    );
+    assert_eq!(entry["at"], json!(["src/app/lab/page.rs:144"]));
+    assert_eq!(entry.get("atAmbiguous"), None);
+
+    let unnamed = located(
+        json!({ "message": "[PP-ERROR] a binding failed", "expression": "tick" }),
+        &[],
+    );
+    assert_eq!(
+        unnamed["at"],
+        json!(["src/app/lab/page.rs:43", "src/app/lab/page.rs:144"])
+    );
+    assert_eq!(unnamed["atAmbiguous"], true);
+    // Every place is in the one file, so it is still named.
+    assert_eq!(unnamed["file"], "src/app/lab/page.rs");
 }
 
 /// A binding a page hands to a component is rendered by that component and
@@ -472,7 +547,7 @@ fn the_route_picks_the_place_when_the_block_has_none() {
         json!({
             "url": "http://localhost:3000/teams?tab=2",
             "message": "[PP-ERROR] Template Expression Failed: \"team.name\" ReferenceError: team is not defined",
-            "reportedComponent": "frame_77",
+            "component": "frame_77",
         }),
         &written,
     );
@@ -535,7 +610,7 @@ fn a_quoted_source_finds_the_line_without_a_frame() {
 }
 
 /// The fields the runtime's structured report arrives in: `expression` is
-/// the failing source, and `reportedComponent` narrows a source written in
+/// the failing source, and `component` narrows a source written in
 /// several templates to the one that failed.
 #[test]
 fn a_reported_expression_and_component_name_one_line() {
@@ -543,7 +618,7 @@ fn a_reported_expression_and_component_name_one_line() {
         json!({
             "message": "[PP-ERROR] a binding failed",
             "expression": "team.name",
-            "reportedComponent": "team_card_1 (div)",
+            "component": "team_card_1 (div)",
         }),
         &[("team_card_1", "src/components/team_card.rs")],
     );
@@ -630,6 +705,34 @@ fn a_restart_carries_the_errors_no_load_has_answered() {
     assert_eq!(todo["message"], "broken");
     assert_eq!(todo["at"], json!(["src/app/todo/page.rs:3"]));
     assert_eq!(todo.get("stack"), None);
+}
+
+/// Reports of one failure differ in their stack, in the value the message
+/// quotes and in the instance the runtime numbered: they are one carried
+/// record with the latest words, and a distinct error keeps its place.
+#[test]
+fn reports_that_differ_by_stack_or_value_are_carried_as_one() {
+    let error = |message: &str| {
+        json!({"kind":"browser","boot":"old","level":"error","url":"http://x/lab","message":message,"at":["src/app/lab/page.rs:3"]}).to_string()
+    };
+    let mut lines: Vec<String> = (0..17)
+        .map(|n| {
+            error(&format!(
+                "[PP-ERROR] probe {n} failed in card_ab_{n}\n    at t (http://x/js/pp-reactive-v2.min.js:2:{n})"
+            ))
+        })
+        .collect();
+    lines.push(error("[PP-ERROR] something else"));
+    let records = carry_over(&lines.join("\n"), None, "new");
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0]["count"], 17);
+    assert!(
+        records[0]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("[PP-ERROR] probe 16 failed")
+    );
+    assert_eq!(records[1]["message"], "[PP-ERROR] something else");
 }
 
 /// The same error reported several times under a boot is carried once, with

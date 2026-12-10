@@ -1881,11 +1881,15 @@ file under their own names, so a JSDoc comment in the script may use them:
 
 Every other value is `any`: one from a method call (`session.projects()`), an
 iterator chain, a generic function, a field (`@{account.email}`), an
-expression (`@{rows.len()}`), a pattern that declares no type, or a name the
-function binds twice — a closure parameter or an `if let` of the same name
-makes it uncertain which one a template reads. A script inside a closure the
-template calls, or in a `macro_rules!`, has no values typed. Nothing is
-guessed.
+expression (`@{rows.len()}`), a pattern that declares no type, or a name that
+is also bound inside a block, a closure or a pattern — a closure parameter or
+an `if let` of the same name makes it uncertain which one a template reads.
+Nothing is guessed.
+
+A script inside a closure the template calls, inside a `@{…}`, or in a
+`macro_rules!` has no values typed, and no type on a `let` changes that. Move
+the script into the `html!` of a function written outside it, such as a
+component the page calls, and pass it what it reads.
 
 An extractor parameter names its value's type: `Path(id): Path<i32>` is
 `id: i32`, and `Path((team, id)): Path<(String, i32)>` types both names. Any
@@ -1894,9 +1898,14 @@ the name, so `@{slug}` is open until a `let` names it:
 `let slug: String = slug;`.
 
 `let Some(name) = … else { … };` and `let Ok(name) = … else { … };` bind what
-the `Option` or `Result` holds, over a plain call or a name typed above. A
-`let` that rebinds its own name, `let Some(row) = row else { … };` or
-`let slug: String = slug;`, replaces that name and is not a second binding.
+the `Option` or `Result` holds, over a plain call or a name typed above.
+
+A name the function's own body binds again is read as Rust reads it: the
+last `let` above the template. `Path(id): Path<String>` followed by
+`let id: i64 = parse(&id)?;` is `number`, and so are
+`let Some(row) = row else { … };` and `let slug: String = slug;`. The form of
+that last `let` decides: `let id = id.parse::<i64>()?;` is a method call and
+open until it declares its type.
 
 The Rahti functions a page binds a value from are known by their signatures:
 `rahti::authorization::allows` and `allows_resource`,

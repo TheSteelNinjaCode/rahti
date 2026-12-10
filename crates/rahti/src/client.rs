@@ -194,7 +194,7 @@ impl Origins {
     }
 
     /// Every place the binding or handler whose source is `key` was written.
-    pub(crate) fn of_source(&self, key: &str) -> Vec<String> {
+    pub(crate) fn of_source(&self, key: &str) -> Vec<Place> {
         self.places(
             |origin| origin.kind != ClientKind::Script && origin.key == key,
             0,
@@ -205,10 +205,7 @@ impl Origins {
     /// registry module ran, and the places it was written. A frame inside a
     /// component script has no source to quote and names the line of the
     /// script it is on, because a script's lines are served as written.
-    pub(crate) fn of_module_line(
-        &self,
-        line: usize,
-    ) -> Option<(Option<&'static str>, Vec<String>)> {
+    pub(crate) fn of_module_line(&self, line: usize) -> Option<(Option<&'static str>, Vec<Place>)> {
         let entry = self
             .placed
             .iter()
@@ -244,16 +241,53 @@ impl Origins {
         files
     }
 
-    fn places(&self, matches: impl Fn(&ClientOrigin) -> bool, add: usize) -> Vec<String> {
-        let mut places: Vec<String> = self
+    /// Where the block a page called `id` starts writing client code: its
+    /// script, or without one its first binding.
+    pub(crate) fn start_of_block(&self, id: &str) -> Option<String> {
+        let own = |origin: &&&ClientOrigin| is_instance_of(id, origin.component);
+        let first = |kind: fn(&ClientKind) -> bool| {
+            self.written
+                .iter()
+                .filter(own)
+                .filter(|origin| kind(&origin.kind))
+                .min_by_key(|origin| (origin.file, origin.line))
+        };
+        first(|kind| *kind == ClientKind::Script)
+            .or_else(|| first(|_| true))
+            .map(|origin| format!("{}:{}", origin.file, origin.line))
+    }
+
+    /// The places of the matching origins, in file and then line order.
+    fn places(&self, matches: impl Fn(&ClientOrigin) -> bool, add: usize) -> Vec<Place> {
+        let mut places: Vec<Place> = self
             .written
             .iter()
             .filter(|origin| matches(origin))
-            .map(|origin| format!("{}:{}", origin.file, origin.line as usize + add))
+            .map(|origin| Place {
+                file: origin.file,
+                line: origin.line as usize + add,
+                component: origin.component,
+            })
             .collect();
         places.sort();
         places.dedup();
         places
+    }
+}
+
+/// One place client code was written, and the block that wrote it.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Place {
+    pub(crate) file: &'static str,
+    pub(crate) line: usize,
+    /// [`ClientOrigin::component`]: empty when the template is no block of
+    /// its own.
+    pub(crate) component: &'static str,
+}
+
+impl std::fmt::Display for Place {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(out, "{}:{}", self.file, self.line)
     }
 }
 

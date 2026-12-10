@@ -43,16 +43,18 @@
     }
   };
 
-  const component = () => {
+  // The boundary that holds the focused element: where the user was, which
+  // is not where a failure is. Nothing when no boundary has focus.
+  const focused = () => {
     const active = document.activeElement;
     const root = active?.closest?.("[pp-component]");
-    if (!root) return "";
+    if (!root) return {};
     const name = root.getAttribute("pp-component") || "";
     const element = [
       root.tagName.toLowerCase(),
       root.id ? `#${root.id}` : "",
     ].join("");
-    return name ? `${name} (${element})` : element;
+    return { focused: name ? `${name} (${element})` : element };
   };
 
   // The runtime's own account of a failure. The last value it hands to the
@@ -61,8 +63,7 @@
   // it failed in, and `block`, that boundary's id as the server wrote it
   // when the page gave it another; the server resolves these to the Rust
   // line the code was written on. A value before the last is what failed,
-  // and may be anything. The focused element's boundary stays in
-  // `component`, which says where the user was.
+  // and may be anything.
   const reported = (values) => {
     const found = {};
     for (let index = values.length - 1; index >= 0; index -= 1) {
@@ -71,10 +72,10 @@
       if (typeof value.expression === "string" && !found.expression) {
         found.expression = limit(value.expression);
       }
-      if (typeof value.component === "string" && !found.reportedComponent) {
-        found.reportedComponent = limit(value.component);
+      if (typeof value.component === "string" && !found.component) {
+        found.component = limit(value.component);
         if (typeof value.block === "string") {
-          found.reportedBlock = limit(value.block);
+          found.block = limit(value.block);
         }
       }
     }
@@ -102,7 +103,7 @@
     queue.push({
       timestamp: new Date().toISOString(),
       url: location.href,
-      component: component(),
+      ...focused(),
       ...entry,
     });
     if (queue.length >= 50) {
@@ -112,11 +113,24 @@
     }
   };
 
+  // A call typed into the browser's console is the developer's, not the
+  // page's: every frame under this wrapper is the console's own, which has
+  // no address (`<anonymous>:1:9`, `debugger eval code:1:9`).
+  const typedByHand = (trace) => {
+    const frames = trace.split("\n").slice(1).map((frame) => frame.trim());
+    const under = frames.filter((frame) => frame && !frame.includes("/__rahti/dev.js"));
+    return under.length > 0 && under.every(
+      (frame) => /^at (?:\S+ \()?<anonymous>:\d+:\d+\)?$/.test(frame)
+        || frame.includes("debugger eval code"),
+    );
+  };
+
   for (const level of ["warn", "error"]) {
     const original = console[level].bind(console);
     console[level] = (...args) => {
       original(...args);
       const trace = new Error(`console.${level}`).stack || "";
+      if (typedByHand(trace)) return;
       enqueue({
         level,
         message: args.map(describe).join(" "),
@@ -156,6 +170,7 @@
     });
   });
 
+  addEventListener("pagehide", () => left());
   addEventListener("pagehide", flush);
 
   // Proof a page really loaded under this server. A route nobody opened has
@@ -166,15 +181,26 @@
   // pane that is not shown — gets no frames, so nothing scheduled on one
   // runs there, and a test of that page proves less than it looks like. The
   // frame is asked for once per load: it arrives late when the page is shown
-  // later, and never when it is not.
-  let frameAsked = false;
+  // later, and never when it is not. A frame answers for every route loaded
+  // since the one before it, each under its own address: a route the page
+  // left before its frame ran was shown too.
+  //
+  // A page left before that frame says so, as `left`: nothing was painted,
+  // and the cause is the leaving, not a page that was hidden.
+  const awaitingFrame = [];
+  const left = () => {
+    for (const url of awaitingFrame.splice(0)) {
+      enqueue({ level: "left", message: "page left before an animation frame ran", url });
+    }
+  };
   const loaded = (message) => {
     enqueue({ level: "load", message, visibility: document.visibilityState });
-    if (frameAsked) return;
-    frameAsked = true;
+    awaitingFrame.push(location.href);
+    if (awaitingFrame.length > 1) return;
     requestAnimationFrame(() => {
-      frameAsked = false;
-      enqueue({ level: "frame", message: "animation frame ran" });
+      for (const url of awaitingFrame.splice(0)) {
+        enqueue({ level: "frame", message: "animation frame ran", url });
+      }
     });
   };
   loaded("page loaded");

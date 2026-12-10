@@ -267,6 +267,9 @@ async fn the_dashboard_binds_only_names_it_can_read() {
 }
 ```
 
+`cargo rahti check` fails on a binding its test run rendered this way,
+whether or not a test reads the list: the binding throws in the browser.
+
 The list is empty under `cargo test --release`, which follows nothing. See
 "Names a Block Can Read" in `pulsepoint.md` for what is reported.
 
@@ -526,12 +529,11 @@ seen the answer: it passes whether the server accepted or refused.
 Wait for the answer with `settle()`, then assert what the page shows:
 
 ```rust
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn a_refused_move_goes_back() {
-    let Some((mut browser, origin)) = open().await else {
+    let Some(mut browser) = open("/board").await else {
         return;
     };
-    browser.goto(&format!("{origin}/board")).await.unwrap();
 
     // The server refuses this move; the card shows in "Done" for a moment.
     browser.click("#card-7 [data-move='done']").await.unwrap();

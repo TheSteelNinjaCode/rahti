@@ -293,6 +293,7 @@ fn an_open_server_value_is_recorded_with_its_place_and_reason() {
                 "boundLine": 2,
                 "reason": "`rows` is bound on line 2 from a method call, which states no type: \
                            write `let rows: Type = …;`",
+                "scriptUnplaced": false,
             }])
         );
     }

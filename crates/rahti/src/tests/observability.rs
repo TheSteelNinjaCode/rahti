@@ -324,3 +324,29 @@ fn request_ids_stay_distinct_across_a_refill_of_the_random_pool() {
         .collect();
     assert_eq!(ids.len(), RANDOM_POOL / 16 * 3 + 5);
 }
+
+/// A redirect is a 3xx that names where to go. `304 Not Modified` answers a
+/// revalidated file and sends the browser nowhere.
+#[test]
+fn only_a_response_with_a_location_is_a_redirect() {
+    let response = |status: StatusCode, location: Option<&str>| {
+        let mut response = Response::new(Body::empty());
+        *response.status_mut() = status;
+        if let Some(location) = location {
+            response.headers_mut().insert(
+                axum::http::header::LOCATION,
+                HeaderValue::from_str(location).unwrap(),
+            );
+        }
+        response
+    };
+    assert_eq!(
+        redirect_target(&response(StatusCode::SEE_OTHER, Some("/signin"))),
+        Some("/signin")
+    );
+    assert_eq!(
+        redirect_target(&response(StatusCode::NOT_MODIFIED, None)),
+        None
+    );
+    assert_eq!(redirect_target(&response(StatusCode::OK, Some("/x"))), None);
+}

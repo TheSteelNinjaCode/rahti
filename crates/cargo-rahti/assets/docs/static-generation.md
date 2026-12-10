@@ -96,6 +96,9 @@ The exporter writes a page's HTML when the router returns `200 OK` with a
   `"`, `<`, `>`, `|`, or a NUL byte;
 - two routes that would write the same HTML file.
 
+The report counts the pages it wrote and lists the first twenty; every
+redirect and every skipped route is listed.
+
 Read the `skipped` lines of the report after every export: a skipped route
 has no file in the output, and the build still exits `0`.
 
