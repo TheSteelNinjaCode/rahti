@@ -47,3 +47,56 @@ fn script_data_is_one_escaped_json_array() {
         " pp-data=\"[&quot;a\\&quot;\\u003c/script&gt;&quot;,3,null]\""
     );
 }
+
+/// A template patch rewrites where its file's client code is written: the
+/// file's compiled origins give way to the patched ones, and every other
+/// file keeps its own.
+#[test]
+fn a_patched_file_places_its_code_where_it_is_written_now() {
+    static COMPILED: [ClientOrigin; 2] = [
+        ClientOrigin {
+            kind: ClientKind::Expression,
+            key: "tick",
+            file: "src/app/lab/page.rs",
+            line: 9,
+            component: "page_lab",
+        },
+        ClientOrigin {
+            kind: ClientKind::Expression,
+            key: "taps",
+            file: "src/components/room.rs",
+            line: 213,
+            component: "room_1",
+        },
+    ];
+    static MOVED: ClientOrigin = ClientOrigin {
+        kind: ClientKind::Expression,
+        key: "tick",
+        file: "src/app/lab/page.rs",
+        line: 12,
+        component: "page_lab",
+    };
+    let patched = [("src/app/lab/page.rs".to_string(), vec![&MOVED])];
+    let origins = patched_origins(COMPILED.iter(), &patched);
+    let places: Vec<String> = origins
+        .iter()
+        .map(|origin| format!("{}:{}", origin.file, origin.line))
+        .collect();
+    assert_eq!(
+        places,
+        ["src/components/room.rs:213", "src/app/lab/page.rs:12"]
+    );
+}
+
+/// A scripted child block's id leads back to the block that wrote it, also
+/// for an instance the runtime numbered; any other id is its own writer.
+#[test]
+fn a_child_block_id_leads_back_to_its_writer() {
+    use crate::client::writer_of;
+    assert_eq!(writer_of("page_1_c7"), "page_1");
+    assert_eq!(writer_of("page_1_c7_2"), "page_1");
+    assert_eq!(writer_of("page_1"), "page_1");
+    assert_eq!(writer_of("page_1_2"), "page_1_2");
+    assert_eq!(writer_of("card_cb"), "card_cb");
+    assert_eq!(writer_of("_c7"), "_c7");
+}

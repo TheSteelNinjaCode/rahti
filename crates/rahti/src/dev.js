@@ -115,12 +115,14 @@
 
   // A call typed into the browser's console is the developer's, not the
   // page's: every frame under this wrapper is the console's own, which has
-  // no address (`<anonymous>:1:9`, `debugger eval code:1:9`).
+  // no address (`<anonymous>:1:9`, `debugger eval code:1:9`), and a
+  // built-in it called through, `Array.forEach (<anonymous>)` or an
+  // awaited call, has none either.
   const typedByHand = (trace) => {
     const frames = trace.split("\n").slice(1).map((frame) => frame.trim());
     const under = frames.filter((frame) => frame && !frame.includes("/__rahti/dev.js"));
     return under.length > 0 && under.every(
-      (frame) => /^at (?:\S+ \()?<anonymous>:\d+:\d+\)?$/.test(frame)
+      (frame) => /^at (?:async )?(?:\S+ \()?<anonymous>(?::\d+:\d+)?\)?$/.test(frame)
         || frame.includes("debugger eval code"),
     );
   };
@@ -140,7 +142,18 @@
     };
   }
 
+  // The browser's own notice that a ResizeObserver delivered its changes on
+  // the next frame: the spec's ordinary behaviour, raised as an error event
+  // with no error, and nothing the page did wrong.
+  const resizeObserverNotice = (message) =>
+    /^ResizeObserver loop (completed with undelivered notifications|limit exceeded)/.test(
+      message || "",
+    );
+
   addEventListener("error", (event) => {
+    if (event instanceof ErrorEvent && !event.error && resizeObserverNotice(event.message)) {
+      return;
+    }
     if (!(event instanceof ErrorEvent)) {
       const target = event.target;
       enqueue({
@@ -187,18 +200,27 @@
   //
   // A page left before that frame says so, as `left`: nothing was painted,
   // and the cause is the leaving, not a page that was hidden.
+  //
+  // `afterMs` is how long after its load the page was left: a page on
+  // screen paints well inside a second, so one left later was not shown.
   const awaitingFrame = [];
   const left = () => {
-    for (const url of awaitingFrame.splice(0)) {
-      enqueue({ level: "left", message: "page left before an animation frame ran", url });
+    const now = performance.now();
+    for (const { url, at } of awaitingFrame.splice(0)) {
+      enqueue({
+        level: "left",
+        message: "page left before an animation frame ran",
+        url,
+        afterMs: Math.round(now - at),
+      });
     }
   };
   const loaded = (message) => {
     enqueue({ level: "load", message, visibility: document.visibilityState });
-    awaitingFrame.push(location.href);
+    awaitingFrame.push({ url: location.href, at: performance.now() });
     if (awaitingFrame.length > 1) return;
     requestAnimationFrame(() => {
-      for (const url of awaitingFrame.splice(0)) {
+      for (const { url } of awaitingFrame.splice(0)) {
         enqueue({ level: "frame", message: "animation frame ran", url });
       }
     });

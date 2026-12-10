@@ -303,7 +303,8 @@ async fn status(headers: HeaderMap) -> Response {
         "startedAtMs": STARTED_AT_MS.get(),
         "build": build_state(),
         "buildOutput": build_output(),
-        "patched": crate::hot::patched(),
+        "patched": crate::hot::patched(false),
+        "restored": crate::hot::patched(true),
         "jobs": crate::jobs::status().await,
     }))
     .into_response()
@@ -715,7 +716,7 @@ fn browser_entries(body: &[u8]) -> Result<Vec<Value>, &'static str> {
                 entry.insert(field.into(), Value::String(limit(text, MAX_LOG_FIELD)));
             }
         }
-        for field in ["line", "column"] {
+        for field in ["line", "column", "afterMs"] {
             if let Some(number) = input.get(field).and_then(Value::as_u64) {
                 entry.insert(field.into(), json!(number));
             }
@@ -724,7 +725,10 @@ fn browser_entries(body: &[u8]) -> Result<Vec<Value>, &'static str> {
         if let Some(file) = source_file(&entry, written()) {
             entry.insert("file".into(), Value::String(file));
         }
-        locate(&mut entry, crate::client::Origins::linked(), written());
+        let handed = crate::unscoped::handed();
+        crate::client::Origins::with_current(|origins| {
+            locate(&mut entry, origins, written(), &handed);
+        });
 
         entry
             .entry("level")
@@ -786,11 +790,16 @@ fn source_file(entry: &Map<String, Value>, written: &Written) -> Option<String> 
 ///
 /// 1. the block the runtime named — `block`, the id as the server wrote it,
 ///    else `component`, else `component "…"` in its message — which `html!`
-///    recorded with each place;
-/// 2. the files that block is written in;
-/// 3. the files of the route the page was on: its `page.rs` and the layouts
-///    around it. Code a page hands to a component is rendered by that
-///    component and written in the page.
+///    recorded with each place, a block of exactly that name before an
+///    instance of one;
+/// 2. when no place is that block's, the code was handed to it: written in
+///    one block and placed in another, as fragment-rooted children and a
+///    template built in a `let` are. The places the page's render handed to
+///    that block, then the files of the route the page was on — its
+///    `page.rs` and the layouts around it — then the files the block is
+///    written in;
+/// 3. when places are that block's, the files it is written in, then the
+///    route's.
 ///
 /// Places still more than one are all written, in file and line order, with
 /// `atAmbiguous`: nothing says which one ran. A `file` is named only when
@@ -799,7 +808,12 @@ fn source_file(entry: &Map<String, Value>, written: &Written) -> Option<String> 
 /// A frame inside a script names the line that threw. When the runtime also
 /// reported the binding or handler that called into the script, its places
 /// are `calledFrom`.
-fn locate(entry: &mut Map<String, Value>, origins: &crate::client::Origins, written: &Written) {
+fn locate(
+    entry: &mut Map<String, Value>,
+    origins: &crate::client::Origins,
+    written: &Written,
+    handed: &[crate::unscoped::Handed],
+) {
     let text = |field: &str| entry.get(field).and_then(Value::as_str).unwrap_or("");
     let framed = [text("message"), text("stack")]
         .iter()
@@ -842,14 +856,29 @@ fn locate(entry: &mut Map<String, Value>, origins: &crate::client::Origins, writ
         component_files.push(file.to_string());
     }
     let route_files = written.files_of_route(route_of(text("url")));
+    let handed_to = |place: &crate::client::Place| {
+        component.as_deref().is_some_and(|id| {
+            handed.iter().any(|handed| {
+                (handed.block == id || crate::client::is_instance_of(id, handed.block))
+                    && handed.file == place.file
+                    && handed.line as usize == place.line
+            })
+        })
+    };
     for places in [&mut places, &mut called_from] {
-        if let Some(id) = component.as_deref() {
-            narrow(places, |place| {
-                crate::client::is_instance_of(id, place.component)
-            });
-        }
-        if !narrow(places, |place| within(&component_files, place)) {
-            narrow(places, |place| within(route_files, place));
+        let own = component.as_deref().is_some_and(|id| {
+            narrow(places, |place| place.component == id)
+                || narrow(places, |place| {
+                    crate::client::is_instance_of(id, place.component)
+                })
+        });
+        if own {
+            if !narrow(places, |place| within(&component_files, place)) {
+                narrow(places, |place| within(route_files, place));
+            }
+        } else if !narrow(places, handed_to) && !narrow(places, |place| within(route_files, place))
+        {
+            narrow(places, |place| within(&component_files, place));
         }
     }
     // One line can hold the same code for two blocks: one place to open.
@@ -990,7 +1019,9 @@ impl Written {
     fn file_of(&self, id: &str) -> Option<&str> {
         self.components
             .iter()
-            .find(|(component, _)| crate::client::is_instance_of(id, component))
+            .find(|(component, _)| {
+                crate::client::is_instance_of(crate::client::writer_of(id), component)
+            })
             .map(|(_, file)| file.as_str())
     }
 
@@ -1008,6 +1039,18 @@ impl Written {
 
 /// The build manifest in `.rahti/manifest.json`, read once. Empty when
 /// there is none (a test, a binary run outside its project).
+/// The block a convention file's templates are written under, as the
+/// manifest names it: `page_1a2b3c4d` for a `page.rs`. `None` for any other
+/// file, and when there is no manifest.
+pub(crate) fn convention_block(file: &str) -> Option<&'static str> {
+    let file = file.replace('\\', "/");
+    written()
+        .components
+        .iter()
+        .find(|(_, written)| written.replace('\\', "/") == file)
+        .map(|(id, _)| id.as_str())
+}
+
 fn written() -> &'static Written {
     static WRITTEN: OnceLock<Written> = OnceLock::new();
     WRITTEN.get_or_init(|| {
@@ -1272,7 +1315,7 @@ fn carry_over(earlier: &str, pages: Option<&[String]>, boot: &str) -> Vec<Value>
     let served = earlier.lines().any(|line| {
         serde_json::from_str::<Value>(line).is_ok_and(|record| record["kind"] == "listening")
     });
-    let mut loaded = std::collections::HashSet::new();
+    let mut loaded: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut order: Vec<String> = Vec::new();
     let mut reported: std::collections::HashMap<String, Vec<Value>> = Default::default();
     let mut inherited: std::collections::HashMap<String, Vec<Value>> = Default::default();
@@ -1289,6 +1332,28 @@ fn carry_over(earlier: &str, pages: Option<&[String]>, boot: &str) -> Vec<Value>
             .unwrap_or_else(|| {
                 route_of(entry.get("url").and_then(Value::as_str).unwrap_or("")).to_string()
             });
+        // A template edit applied without a build: what its routes reported
+        // before it waits for a load after it, as `status` reads it live,
+        // and a load from before it no longer answers for them.
+        if kind == "patch" {
+            let named: Option<Vec<&str>> = entry
+                .get("routes")
+                .and_then(Value::as_array)
+                .map(|routes| routes.iter().filter_map(Value::as_str).collect());
+            let reached = |route: &str| named.as_ref().is_none_or(|named| named.contains(&route));
+            let edited: Vec<String> = reported
+                .keys()
+                .filter(|route| reached(route))
+                .cloned()
+                .collect();
+            for route in edited {
+                if let Some(records) = reported.remove(&route) {
+                    inherited.entry(route).or_default().extend(records);
+                }
+            }
+            loaded.retain(|route| !reached(route));
+            continue;
+        }
         let records = match (kind, level) {
             ("browser" | "render", _) if !served => continue,
             ("browser", "load") => {

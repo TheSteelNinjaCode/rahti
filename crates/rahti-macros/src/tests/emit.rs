@@ -610,10 +610,17 @@ fn a_components_scripted_and_fragment_children_take_its_name() {
         r###"@component frame_1 <main><Card><section><p>{n}</p><script>r##"const [n] = pp.state(1);"##</script></section></Card></main>"###,
         "src/components/frame.rs",
     );
+    // The root, and the scripted child under an id of its own, made from
+    // the root's and the line of the tag it sits in.
     assert_eq!(
         scripted.matches("pp-component=\"frame_1\"").count(),
-        2,
-        "the root and the scripted child: {scripted}"
+        1,
+        "{scripted}"
+    );
+    assert_eq!(
+        scripted.matches("pp-component=\"frame_1_c").count(),
+        1,
+        "{scripted}"
     );
 
     let fragment = markup(
@@ -857,7 +864,7 @@ fn scripted_children_stay_their_own_block() {
     let expected = component::identifier("src/app/page.rs").expect("a convention file");
     assert!(!out.contains("pp-owner"), "{out}");
     assert!(
-        out.contains(&format!("<div pp-component=\"{expected}\">")),
+        out.contains(&format!("<div pp-component=\"{expected}_c")),
         "{out}"
     );
 }
@@ -1207,7 +1214,7 @@ fn a_question_about_a_server_value_wraps_that_value() {
 fn registered(src: &str) -> String {
     let tokens = template(src, "src/app/page.rs", None).unwrap_or_else(|msg| panic!("{msg}"));
     let parsed = parse::parse(tokens).unwrap_or_else(|e| panic!("{}", e.msg));
-    match register(&parsed.client_code, None) {
+    match register(&parsed.client_code, None, &[]) {
         Ok(tokens) | Err(tokens) => tokens.to_string(),
     }
 }

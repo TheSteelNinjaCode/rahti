@@ -202,12 +202,15 @@ fn a_page_loaded_hidden_is_noted_until_a_frame_runs() {
         load("http://x/reloaded", "visible"),
         frame("http://x/reloaded"),
         load("http://x/reloaded", "hidden"),
-        // Left before its first frame: the leaving is the cause.
+        // Left soon, before its first frame: the leaving is the cause.
         load("http://x/left", "visible"),
-        json!({"kind":"browser","boot":"b","level":"left","url":"http://x/left"}),
+        json!({"kind":"browser","boot":"b","level":"left","url":"http://x/left","afterMs":120}),
+        // Left long after its load with no frame: it was not being painted.
+        load("http://x/sat", "visible"),
+        json!({"kind":"browser","boot":"b","level":"left","url":"http://x/sat","afterMs":25000}),
         // Left, then loaded again and painted: answered.
         load("http://x/back", "visible"),
-        json!({"kind":"browser","boot":"b","level":"left","url":"http://x/back"}),
+        json!({"kind":"browser","boot":"b","level":"left","url":"http://x/back","afterMs":40}),
         load("http://x/back", "visible"),
         frame("http://x/back"),
         // A load that did not say is not judged.
@@ -252,10 +255,14 @@ fn a_page_loaded_hidden_is_noted_until_a_frame_runs() {
     assert_eq!(notes[0]["code"], "no-frame");
     assert_eq!(notes[0]["cause"], "hidden");
     assert_eq!(notes[0]["routes"], json!(["/hidden", "/reloaded"]));
-    assert_eq!(notes[0]["next"], "show the page, reload it, and test again");
+    assert_eq!(
+        notes[0]["next"],
+        "run `cargo rahti status --visit` to load them where they are painted, or show the \
+         page, reload it, and test again"
+    );
     assert_eq!(notes[1]["code"], "no-frame");
     assert_eq!(notes[1]["cause"], "visible");
-    assert_eq!(notes[1]["routes"], json!(["/occluded"]));
+    assert_eq!(notes[1]["routes"], json!(["/occluded", "/sat"]));
     let message = notes[1]["message"].as_str().unwrap();
     assert!(
         message.contains("said it was visible, which a tab behind another tab says too"),
@@ -470,6 +477,26 @@ fn reports_that_differ_only_by_a_number_are_one_problem() {
     assert_eq!(problems[1]["count"], 1);
 }
 
+/// One failure in two instances of a block is one problem, and it names
+/// every instance that reported it, not only the latest.
+#[test]
+fn one_failure_in_several_instances_names_each() {
+    let root = project("instances");
+    let warn = |component: &str| {
+        json!({"kind":"browser","boot":"b","level":"warn","url":"http://x/lab",
+               "message": format!("[PP-WARN] duplicate key in {component}"),
+               "component": component, "blockAt": "src/app/lab/page.rs:61"})
+    };
+    write_log(
+        &root,
+        &[warn("page_1_1"), warn("page_1_2"), warn("page_1_1")],
+    );
+    let problems = browser_report(&root, Some("b"))["problems"].clone();
+    assert_eq!(problems.as_array().unwrap().len(), 1, "{problems:?}");
+    assert_eq!(problems[0]["count"], 3);
+    assert_eq!(problems[0]["components"], json!(["page_1_1", "page_1_2"]));
+}
+
 /// What the server says about a place it could not pin down reaches the
 /// report: several files wrote the code, and a script line names its caller.
 #[test]
@@ -587,6 +614,32 @@ fn the_pages_nothing_loaded_are_listed_as_untested() {
     assert_eq!(browser_report(&root, Some("b"))["coverage"], Value::Null);
 }
 
+/// A path is the page the router serves it with: `/editor` loaded proves
+/// the page `/editor`, not `/{locale}`, which it also fits. A path that is
+/// no page now and reported nothing, a route since deleted, is not listed.
+#[test]
+fn a_load_covers_the_page_that_serves_it() {
+    let root = project("best-page");
+    manifest(&root, &["/{locale}", "/editor", "/{locale}/docs/{*path}"]);
+    write_log(
+        &root,
+        &[
+            json!({"kind":"browser","boot":"b","level":"load","url":"http://x/editor"}),
+            json!({"kind":"browser","boot":"b","level":"load","url":"http://x/en/docs/intro"}),
+            json!({"kind":"browser","boot":"b","level":"load","url":"http://x/scratch/deleted/page"}),
+        ],
+    );
+    let report = browser_report(&root, Some("b"));
+    assert_eq!(report["coverage"]["untested"], json!(["/{locale}"]));
+    let listed: Vec<&str> = report["routes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|route| route["route"].as_str())
+        .collect();
+    assert_eq!(listed, ["/editor", "/en/docs/intro"]);
+}
+
 /// A page the server only ever answered with a redirect is not `untested`:
 /// no browser can load it. It is `redirected`, with where it went, until a
 /// load reaches it.
@@ -645,6 +698,7 @@ fn a_carried_error_is_unresolved_until_its_route_loads() {
         "kind": "carried", "boot": "b", "fromBoot": "a", "route": "/todo", "level": "error",
         "message": "broken\n    at x (http://x/_rahti/client.js:1:1)",
         "at": ["src/app/todo/page.rs:3"],
+        "calledFrom": ["src/app/todo/page.rs:9"],
     });
     write_log(&root, std::slice::from_ref(&carried));
 
@@ -661,6 +715,7 @@ fn a_carried_error_is_unresolved_until_its_route_loads() {
                 "at": ["src/app/todo/page.rs:3"],
                 "atAmbiguous": null,
                 "expression": null,
+                "calledFrom": ["src/app/todo/page.rs:9"],
                 "fromBoot": "a",
             }],
         }])
@@ -862,6 +917,17 @@ fn a_patched_file_is_current_until_it_is_edited_again() {
     // A server that reports no patches is as it always was.
     let (stale, _) = unpatched(&root, changed(), &json!({ "boot": "boot-1" }));
     assert_eq!(stale.len(), 2);
+
+    // A file edited and put back as it was built is neither stale nor
+    // patched: the server renders it as it reads.
+    let restored = crate::hot::source_mark("fn page() { }");
+    let (stale, patched) = unpatched(
+        &root,
+        changed(),
+        &json!({ "build": null, "patched": {}, "restored": { "src/app/page.rs": restored } }),
+    );
+    assert_eq!(stale, ["src/app/other.rs"]);
+    assert!(patched.is_empty());
 }
 
 /// Status exits `0` for patched source and not for source nothing runs.

@@ -306,7 +306,7 @@ fn the_native_command_list_is_spelled_like_the_bridge() {
 
 // ------------------------------------------------- where client code is from
 
-static WRITTEN: [crate::client::ClientOrigin; 7] = {
+static WRITTEN: [crate::client::ClientOrigin; 10] = {
     use crate::client::{ClientKind, ClientOrigin};
     [
         ClientOrigin {
@@ -359,6 +359,32 @@ static WRITTEN: [crate::client::ClientOrigin; 7] = {
             line: 43,
             component: "lab_frame_1",
         },
+        // A scripted child block of the page, written between the tags of
+        // a component on line 7: `html!` gives it its own id, and its script
+        // comes first.
+        ClientOrigin {
+            kind: ClientKind::Script,
+            key: "page_1_c7",
+            file: "src/app/page.rs",
+            line: 8,
+            component: "page_1_c7",
+        },
+        // One source written by a page and handed to a component, and the
+        // same source in another block of that component's file.
+        ClientOrigin {
+            kind: ClientKind::Expression,
+            key: "beat",
+            file: "src/app/lab/page.rs",
+            line: 114,
+            component: "lab_page_1",
+        },
+        ClientOrigin {
+            kind: ClientKind::Expression,
+            key: "beat",
+            file: "src/components/chip.rs",
+            line: 123,
+            component: "chip_other",
+        },
     ]
 };
 
@@ -406,10 +432,14 @@ fn located(entry: Value, files: &[(&str, &str)]) -> Value {
 }
 
 fn located_in(entry: Value, written: &Written) -> Value {
+    located_handed(entry, written, &[])
+}
+
+fn located_handed(entry: Value, written: &Written, handed: &[crate::unscoped::Handed]) -> Value {
     let Value::Object(mut entry) = entry else {
         panic!("an object")
     };
-    locate(&mut entry, &origins(), written);
+    locate(&mut entry, &origins(), written, handed);
     Value::Object(entry)
 }
 
@@ -487,6 +517,54 @@ fn a_report_with_no_code_names_where_its_block_starts() {
         &[],
     );
     assert_eq!(scriptless["blockAt"], "src/app/lab/page.rs:43");
+}
+
+/// A scripted child block has an id of its own, and the runtime numbers
+/// instances of either: the page's report starts at the page's script, the
+/// child's at the child's, each instance at its own block's.
+#[test]
+fn a_block_is_told_from_a_scripted_child_written_in_it() {
+    let block_at = |component: &str| {
+        located(
+            json!({ "level": "warn", "message": "[PP-WARN] keys", "component": component }),
+            &[],
+        )["blockAt"]
+            .clone()
+    };
+    assert_eq!(block_at("page_1"), "src/app/page.rs:20");
+    assert_eq!(block_at("page_1_2"), "src/app/page.rs:20");
+    assert_eq!(block_at("page_1_c7"), "src/app/page.rs:8");
+    assert_eq!(block_at("page_1_c7_2"), "src/app/page.rs:8");
+}
+
+/// Code a page wrote and a component placed — fragment-rooted children, a
+/// template built in a `let` — runs in the component's block. No place is
+/// that block's, so the place the page's render handed to it answers, and
+/// not the same source written in another block of the component's file.
+#[test]
+fn code_handed_to_a_block_is_placed_where_it_was_written() {
+    let written = Written {
+        components: [(
+            "chip_main".to_string(),
+            "src/components/chip.rs".to_string(),
+        )]
+        .into_iter()
+        .collect(),
+        routes: Vec::new(),
+    };
+    let entry = json!({
+        "message": "[PP-ERROR] ReferenceError: beat is not defined",
+        "expression": "beat",
+        "component": "chip_main",
+    });
+    let handed = [crate::unscoped::Handed {
+        block: "chip_main",
+        file: "src/app/lab/page.rs",
+        line: 114,
+    }];
+    let placed = located_handed(entry, &written, &handed);
+    assert_eq!(placed["at"], json!(["src/app/lab/page.rs:114"]));
+    assert_eq!(placed.get("atAmbiguous"), None);
 }
 
 /// Two blocks of one file wrote the same source: the block the runtime named
@@ -705,6 +783,33 @@ fn a_restart_carries_the_errors_no_load_has_answered() {
     assert_eq!(todo["message"], "broken");
     assert_eq!(todo["at"], json!(["src/app/todo/page.rs:3"]));
     assert_eq!(todo.get("stack"), None);
+}
+
+/// A template edit applied without a build sends what its routes reported
+/// to wait for a load after it, as `status` reads it live: a clean load
+/// after the edit answers, a load from before it does not, and an edit to
+/// another route's file leaves a route's errors where they are.
+#[test]
+fn an_error_answered_after_a_template_edit_is_not_carried() {
+    let earlier = [
+        json!({"kind":"session","boot":"old"}),
+        json!({"kind":"browser","boot":"old","level":"load","url":"http://x/fixed"}),
+        json!({"kind":"browser","boot":"old","level":"error","url":"http://x/fixed","message":"broken"}),
+        json!({"kind":"browser","boot":"old","level":"load","url":"http://x/waiting"}),
+        json!({"kind":"browser","boot":"old","level":"error","url":"http://x/waiting","message":"broken too"}),
+        json!({"kind":"browser","boot":"old","level":"load","url":"http://x/other"}),
+        json!({"kind":"browser","boot":"old","level":"error","url":"http://x/other","message":"elsewhere"}),
+        json!({"kind":"patch","boot":"old","file":"src/app/page.rs","routes":["/fixed","/waiting"]}),
+        json!({"kind":"browser","boot":"old","level":"load","url":"http://x/fixed"}),
+        json!({"kind":"browser","boot":"old","level":"load","url":"http://x/other"}),
+    ]
+    .map(|line| line.to_string())
+    .join("\n");
+
+    let records = carry_over(&served(&earlier), None, "new");
+    assert_eq!(carried_routes(&records), ["/waiting", "/other"]);
+    assert_eq!(records[0]["message"], "broken too");
+    assert_eq!(records[1]["message"], "elsewhere");
 }
 
 /// Reports of one failure differ in their stack, in the value the message

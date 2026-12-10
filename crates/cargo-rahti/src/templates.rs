@@ -1944,8 +1944,8 @@ pub fn agents_md(name: &str, db: bool, ws: bool, a2a: bool) -> String {
          \x20  it means, the wrong form and the right one.\n\
          4. **Apply it.** `cargo rahti restart`, full-load each changed route in a\n\
          \x20  page that is shown, then `cargo rahti status`, which exits 0 when nothing\n\
-         \x20  failed. A route under `note[untested]` was never opened; one under `note[no-frame]`\n\
-         \x20  was not painted: reload it shown. Never start a second server or force-kill one.\n\
+         \x20  failed. `note[untested]` routes were never opened, `note[no-frame]` ones not painted:\n\
+         \x20  `cargo rahti status --visit` loads both. Never start a second server or force-kill one.\n\
          5. **Report** what you applied and saw: \"Restarted, loaded `/notes`, added\n\
          \x20  a note; check OK, browser clean.\" With no browser, say so.\n\n\
          Start new work from a generator: `cargo rahti generate page <route> [--rpc <name>]`,\n\
@@ -2081,9 +2081,11 @@ pub fn rules_md(name: &str, db: bool, ws: bool, a2a: bool) -> String {
          A `note[…]` fails nothing and is still for you. `note[untested]` lists\n\
          the pages nothing loaded under this boot, which the verdict does not\n\
          cover. `note[no-frame]` on a route means the page was not being painted while\n\
-         you tested it, so nothing scheduled on an animation frame ran: show\n\
-         the page, reload it, and test again before you report that route as\n\
-         working. No console error and an empty `.rahti/dev.log` only mean that\n\
+         you tested it, so nothing scheduled on an animation frame ran.\n\
+         `cargo rahti status --visit` loads every route under either note in a\n\
+         headless browser that paints it, then reports; a route with a\n\
+         parameter needs a path, `--visit /teams/1`. Do that, or show the page\n\
+         and reload it, before you report a route as working. No console error and an empty `.rahti/dev.log` only mean that\n\
          nothing threw. See \"A Hidden Page Runs No Animation Frames\" in\n\
          `docs/conventions/diagnostics.md`.\n\n\
          A script error is listed as `file.rs:line:column TScode message`: fix the\n\
@@ -2762,9 +2764,9 @@ pub fn rules_md(name: &str, db: bool, ws: bool, a2a: bool) -> String {
          that is not on screen) gets no animation frames, so nothing scheduled\n\
          on one runs, and it reports no error either. `cargo rahti status`\n\
          marks such a route `note[no-frame]`, also when the page said it was\n\
-         visible, as a tab behind another tab does: bring it to the front,\n\
-         reload it and test again, and never file a runtime bug from a page\n\
-         that carries the note. A `rahti::browser` test fails on it with the\n\
+         visible, as a tab behind another tab does: run\n\
+         `cargo rahti status --visit`, or bring it to the front and reload it,\n\
+         and never file a runtime bug from a page that carries the note. A `rahti::browser` test fails on it with the\n\
          reason."
             .to_string(),
     );

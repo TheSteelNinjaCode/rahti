@@ -1319,7 +1319,11 @@ fn report(
                 apply.push_str(path);
             }
         }
-        println!("  Run `{apply}` to apply.\n");
+        if changed == 0 && wiring.is_empty() {
+            println!("  Nothing to apply: already up to date with cargo-rahti {VERSION}.\n");
+        } else {
+            println!("  Run `{apply}` to apply.\n");
+        }
         return;
     }
 

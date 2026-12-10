@@ -570,6 +570,9 @@ pub struct ChildBlock {
     /// those written between a deeper component's tags. Empty for children
     /// rooted in an element.
     pub reads: Vec<ClientSource>,
+    /// The children carry a `<script>` and are a block of their own: its
+    /// number, as [`ClientSource::block`] gives it; `0` otherwise.
+    pub block: usize,
 }
 
 /// Where a block's name lands, which decides how it is written there.
@@ -663,6 +666,9 @@ pub struct Parsed {
     /// takes the code for compiling before it names the block, and a
     /// fragment root with no client code ships unnamed.
     pub has_client_code: bool,
+    /// The line of the component tag each scripted child block is written
+    /// between, by block number from 1; see [`child_block_id`].
+    pub block_lines: Vec<usize>,
 }
 
 /// The element a block has to render to count as a document.
@@ -716,6 +722,7 @@ pub fn parse(input: TokenStream) -> Result<Parsed, Error> {
         loops: Vec::new(),
         all_loops: Vec::new(),
         next_block: 1,
+        block_lines: Vec::new(),
     };
     let inline = parser.inline_directive();
     let forced_component = parser.named_directive("component");
@@ -793,7 +800,17 @@ pub fn parse(input: TokenStream) -> Result<Parsed, Error> {
         nested_code: parser.nested_code,
         own_scope,
         loops: parser.all_loops,
+        block_lines: parser.block_lines,
     })
+}
+
+/// The id of a scripted child block: children with a `<script>` of their
+/// own, written between the tags of a component on line `line` of a block
+/// named `base`. Written at compile time, it is distinct from the block that
+/// wrote them and from every instance the runtime numbers (`base_2`), so a
+/// report names the block it came from.
+pub fn child_block_id(base: &str, line: usize) -> String {
+    format!("{base}_c{line}")
 }
 
 /// What `html!` writes in front of a template written inline in another
@@ -1211,6 +1228,9 @@ struct Parser {
     /// The number the next scripted child block takes; see
     /// [`ClientSource::block`].
     next_block: usize,
+    /// The line of the component tag each scripted child block is written
+    /// between, by block number from 1: what its id is made from.
+    block_lines: Vec<usize>,
 }
 
 impl Parser {
@@ -2036,6 +2056,7 @@ impl Parser {
         // Fragment-rooted children read the component's scope, not this
         // block's: their names are not this block's names.
         let mut child_reads = Vec::new();
+        let mut child_block = 0;
         if matches!(self.roots.as_slice(), [Root::Fragment(..)]) {
             let depth = self.in_children + 1;
             for code in &mut self.client_code[first_child_code..] {
@@ -2050,6 +2071,8 @@ impl Parser {
             // still unnumbered here is this child block's own code.
             let block = self.next_block;
             self.next_block += 1;
+            self.block_lines.push(open.start().line);
+            child_block = block;
             for code in &mut self.client_code[first_child_code..] {
                 if code.block == 0 {
                     code.block = block;
@@ -2128,6 +2151,7 @@ impl Parser {
                 has_client_code: child_client_code,
                 owned: false,
                 reads: child_reads,
+                block: child_block,
             }),
         }));
         Ok(())

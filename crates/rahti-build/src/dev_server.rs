@@ -257,8 +257,15 @@ struct Problem {
     frames: Vec<String>,
     count: u64,
     routes: Vec<String>,
+    /// The boundaries that reported it, when the runtime named them: one
+    /// failure in several instances of a block is one problem, and these
+    /// say which.
+    components: Vec<String>,
     last_at_ms: u64,
 }
+
+/// At most this many boundaries are named for one problem.
+const MAX_PROBLEM_COMPONENTS: usize = 5;
 
 impl Problem {
     fn json(&self) -> Value {
@@ -267,6 +274,7 @@ impl Problem {
             "message": self.message,
             "count": self.count,
             "routes": self.routes,
+            "components": self.components,
             "at": self.at,
             "atOthers": self.at_others,
             "atAmbiguous": self.at_ambiguous,
@@ -388,6 +396,7 @@ pub fn browser_report(root: &Path, boot: Option<&str>) -> Value {
                     "at": place,
                     "atAmbiguous": entry.get("atAmbiguous"),
                     "expression": entry.get("expression"),
+                    "calledFrom": entry.get("calledFrom"),
                     "fromBoot": entry.get("fromBoot"),
                 })),
             }
@@ -439,8 +448,14 @@ pub fn browser_report(root: &Path, boot: Option<&str>) -> Value {
                 route.frame = true;
                 continue;
             }
+            // Left before its first frame, and soon: a page on screen
+            // paints well inside that time, so one left later was not
+            // being painted.
             "left" => {
-                route.left = true;
+                route.left = entry
+                    .get("afterMs")
+                    .and_then(Value::as_u64)
+                    .is_some_and(|after| after < LEFT_SOON_MS);
                 continue;
             }
             "warn" => route.warnings += 1,
@@ -476,6 +491,7 @@ pub fn browser_report(root: &Path, boot: Option<&str>) -> Value {
                     frames: frames(&entry),
                     count: 0,
                     routes: Vec::new(),
+                    components: Vec::new(),
                     last_at_ms: 0,
                 });
                 problems.last_mut().expect("just pushed")
@@ -483,6 +499,13 @@ pub fn browser_report(root: &Path, boot: Option<&str>) -> Value {
         };
         problem.count += 1;
         problem.last_at_ms = problem.last_at_ms.max(at);
+        if let Some(component) = entry.get("component").and_then(Value::as_str)
+            && !component.is_empty()
+            && problem.components.len() < MAX_PROBLEM_COMPONENTS
+            && !problem.components.iter().any(|known| known == component)
+        {
+            problem.components.push(component.to_string());
+        }
         if !problem.routes.iter().any(|route| route == path) {
             problem.routes.push(path.to_string());
         }
@@ -517,7 +540,15 @@ pub fn browser_report(root: &Path, boot: Option<&str>) -> Value {
         })
         .collect();
 
-    let coverage = coverage(root, &routes, &redirects);
+    let pages = manifest_pages(root);
+    // A path that is no page of the application now, and that reported
+    // nothing, is a route since deleted or a URL nothing serves.
+    if let Some(pages) = &pages {
+        routes.retain(|path, seen| {
+            seen.errors + seen.warnings > 0 || best_page(pages, path).is_some()
+        });
+    }
+    let coverage = coverage(pages, &routes, &redirects);
     let mut notes: Vec<Value> = Vec::new();
     notes.extend(untested_note(&coverage));
     notes.extend(redirected_note(&coverage));
@@ -627,6 +658,10 @@ fn frames(entry: &Value) -> Vec<String> {
     frames
 }
 
+/// How soon after its load a page left before its first frame was left for
+/// that to be the cause. Longer, and the page was not being painted.
+const LEFT_SOON_MS: u64 = 500;
+
 /// Which pages of the application a load under this boot reached, from the
 /// build manifest's page routes. `Null` when there is no manifest to read:
 /// then nothing is known about what was not loaded.
@@ -634,23 +669,29 @@ fn frames(entry: &Value) -> Vec<String> {
 /// A page nothing loaded whose URL the server answered with a redirect is
 /// `redirected`, with where it sent the browser, and not `untested`: no
 /// browser can load a page that is never sent.
+///
+/// A path is the page the router serves it with: of the patterns it fits,
+/// the one whose first differing segment is literal, then a parameter, then
+/// the rest of the path. `/editor` is the page `/editor` and not
+/// `/{locale}`.
 fn coverage(
-    root: &Path,
+    pages: Option<Vec<String>>,
     routes: &BTreeMap<String, RouteSeen>,
     redirects: &BTreeMap<String, String>,
 ) -> Value {
-    let Some(pages) = manifest_pages(root) else {
+    let Some(pages) = pages else {
         return Value::Null;
     };
+    let served_by = |page: &str, path: &str| best_page(&pages, path) == Some(page);
     let loaded = |page: &str| {
         routes
             .iter()
-            .any(|(path, seen)| seen.loads > 0 && route_matches(page, path))
+            .any(|(path, seen)| seen.loads > 0 && served_by(page, path))
     };
     let redirect = |page: &str| {
         redirects
             .iter()
-            .find(|(path, _)| route_matches(page, path))
+            .find(|(path, _)| served_by(page, path))
             .map(|(_, to)| to.as_str())
     };
     let mut untested = Vec::new();
@@ -685,6 +726,27 @@ fn manifest_pages(root: &Path) -> Option<Vec<String>> {
     )
 }
 
+/// The page of `pages` the router serves `path` with: the most specific
+/// pattern it fits.
+fn best_page<'a>(pages: &'a [String], path: &str) -> Option<&'a str> {
+    let rank = |pattern: &str| -> Vec<u8> {
+        pattern
+            .split('/')
+            .filter(|segment| !segment.is_empty())
+            .map(|segment| match segment {
+                _ if segment.starts_with("{*") => 2,
+                _ if segment.starts_with('{') => 1,
+                _ => 0,
+            })
+            .collect()
+    };
+    pages
+        .iter()
+        .filter(|page| route_matches(page, path))
+        .min_by_key(|page| rank(page))
+        .map(String::as_str)
+}
+
 /// Whether `path` is a URL of the manifest route `pattern`, in which
 /// `{name}` is one segment and `{*name}` is the rest of the path.
 fn route_matches(pattern: &str, path: &str) -> bool {
@@ -717,7 +779,9 @@ fn untested_note(coverage: &Value) -> Option<Value> {
             coverage["pages"],
             listed_routes(untested),
         ),
-        "next": "load each route your change can reach, then run `cargo rahti status` again",
+        "next": "run `cargo rahti status --visit` to load them in a headless browser (a route \
+                 with a parameter needs a path: `--visit /teams/7`), or load each route your \
+                 change can reach and run `cargo rahti status` again",
     }))
 }
 
@@ -807,18 +871,20 @@ fn unpainted_notes(routes: &BTreeMap<String, RouteSeen>) -> Vec<Value> {
         note(
             "hidden",
             "each page said it was hidden",
-            "show the page, reload it, and test again",
+            "run `cargo rahti status --visit` to load them where they are painted, or show the \
+             page, reload it, and test again",
         ),
         note(
             "left",
             "each page was left before its first frame",
-            "load the page again and stay on it until it has rendered, then test",
+            "run `cargo rahti status --visit`, or load the page again and stay on it until it \
+             has rendered, then test",
         ),
         note(
             "visible",
             "each page said it was visible, which a tab behind another tab says too",
-            "bring the page's own tab to the front of a window that is on screen, reload it, \
-             and test again",
+            "run `cargo rahti status --visit`, or bring the page's own tab to the front of a \
+             window that is on screen, reload it, and test again",
         ),
     ]
     .into_iter()
@@ -911,8 +977,16 @@ pub fn status(root: &Path) -> Value {
         }
         _ if report["browser"]["coverage"]["loaded"] == 0 => {
             "The server is running the current source, and no page has been loaded under this \
-             boot, so nothing shows a page working. Load each affected route in a browser that \
-             is shown, then run `cargo rahti status` again."
+             boot, so nothing shows a page working. Run `cargo rahti status --visit` to load \
+             them in a headless browser, or load each affected route in a browser that is \
+             shown, then run `cargo rahti status` again."
+        }
+        _ if report["browser"]["coverage"]["untested"]
+            .as_array()
+            .is_some_and(|untested| !untested.is_empty()) =>
+        {
+            "The server is running the current source. Load the affected routes to verify \
+             them: `cargo rahti status --visit` loads the untested ones in a headless browser."
         }
         _ => "The server is running the current source. Load the affected routes to verify them.",
     };
@@ -972,13 +1046,17 @@ fn unpatched(root: &Path, changed: Vec<String>, live: &Value) -> (Vec<String>, V
     if !live["build"].is_null() {
         return (changed, Vec::new());
     }
-    changed.into_iter().partition(|file| {
-        let mark = fs::read_to_string(root.join(file))
+    let mark = |file: &str| {
+        fs::read_to_string(root.join(file))
             .ok()
-            .map(|text| crate::hot::source_mark(&text));
-        mark.as_deref()
-            .is_none_or(|mark| live["patched"][file] != mark)
-    })
+            .map(|text| crate::hot::source_mark(&text))
+    };
+    // A file edited and put back as it was built is neither: the server
+    // renders it as it reads.
+    changed
+        .into_iter()
+        .filter(|file| mark(file).is_none_or(|mark| live["restored"][file] != mark.as_str()))
+        .partition(|file| mark(file).is_none_or(|mark| live["patched"][file] != mark.as_str()))
 }
 
 /// Write the verdict into a status report: `failures`, each with a `code`

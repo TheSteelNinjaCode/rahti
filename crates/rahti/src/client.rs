@@ -169,12 +169,29 @@ pub(crate) struct Origins {
 
 impl Origins {
     /// The origins of every piece of client code linked into this binary.
-    pub(crate) fn linked() -> &'static Origins {
+    fn linked() -> &'static Origins {
         static ORIGINS: OnceLock<Origins> = OnceLock::new();
         ORIGINS.get_or_init(|| Origins {
             placed: build_placed(inventory::iter::<ClientCode>()).1,
             written: inventory::iter::<ClientOrigin>().collect(),
         })
+    }
+
+    /// Run `with` over the origins of the code this server serves: what was
+    /// compiled, and once a template patch has been applied, the code the
+    /// patch added, with each patched file's code placed where that file
+    /// now writes it.
+    pub(crate) fn with_current<R>(with: impl FnOnce(&Origins) -> R) -> R {
+        let added = crate::hot::client_code();
+        let patched = crate::hot::client_origins();
+        if added.is_empty() && patched.is_empty() {
+            return with(Self::linked());
+        }
+        let current = Origins {
+            placed: build_placed(inventory::iter::<ClientCode>().chain(added)).1,
+            written: patched_origins(inventory::iter::<ClientOrigin>(), &patched),
+        };
+        with(&current)
     }
 
     /// The origins of `codes` as `written` records them.
@@ -230,12 +247,7 @@ impl Origins {
     /// The runtime numbers the instances of one block (`card_3b91f0ae_2`),
     /// so an id names a block exactly or with such a number after it.
     pub(crate) fn files_of_component(&self, id: &str) -> Vec<&'static str> {
-        let mut files: Vec<&'static str> = self
-            .written
-            .iter()
-            .filter(|origin| is_instance_of(id, origin.component))
-            .map(|origin| origin.file)
-            .collect();
+        let mut files: Vec<&'static str> = self.of_block(id).map(|origin| origin.file).collect();
         files.sort_unstable();
         files.dedup();
         files
@@ -244,17 +256,31 @@ impl Origins {
     /// Where the block a page called `id` starts writing client code: its
     /// script, or without one its first binding.
     pub(crate) fn start_of_block(&self, id: &str) -> Option<String> {
-        let own = |origin: &&&ClientOrigin| is_instance_of(id, origin.component);
         let first = |kind: fn(&ClientKind) -> bool| {
-            self.written
-                .iter()
-                .filter(own)
+            self.of_block(id)
                 .filter(|origin| kind(&origin.kind))
                 .min_by_key(|origin| (origin.file, origin.line))
         };
         first(|kind| *kind == ClientKind::Script)
             .or_else(|| first(|_| true))
             .map(|origin| format!("{}:{}", origin.file, origin.line))
+    }
+
+    /// The code the block a page called `id` wrote. A block `html!` named
+    /// with a number of its own, as a scripted child block is
+    /// (`page_3b91f0ae_2`), reads like an instance of the block it is
+    /// written in, so the block of exactly that name answers first.
+    fn of_block<'a>(&'a self, id: &'a str) -> impl Iterator<Item = &'static ClientOrigin> + 'a {
+        // The block of exactly that name, else the block the runtime
+        // numbered this instance of.
+        let exact = self.written.iter().any(|origin| origin.component == id);
+        self.written
+            .iter()
+            .copied()
+            .filter(move |origin| match exact {
+                true => origin.component == id,
+                false => is_instance_of(id, origin.component),
+            })
     }
 
     /// The places of the matching origins, in file and then line order.
@@ -273,6 +299,27 @@ impl Origins {
         places.dedup();
         places
     }
+}
+
+/// `compiled` with the origins of each file a template patch rewrote
+/// replaced by where that file writes its code now. `patched` holds each
+/// such file, as the build names it, and its code.
+fn patched_origins(
+    compiled: impl Iterator<Item = &'static ClientOrigin>,
+    patched: &[(String, Vec<&'static ClientOrigin>)],
+) -> Vec<&'static ClientOrigin> {
+    let rewritten = |file: &str| {
+        let file = file.replace('\\', "/");
+        patched.iter().any(|(patched, _)| *patched == file)
+    };
+    compiled
+        .filter(|origin| !rewritten(origin.file))
+        .chain(
+            patched
+                .iter()
+                .flat_map(|(_, origins)| origins.iter().copied()),
+        )
+        .collect()
 }
 
 /// One place client code was written, and the block that wrote it.
@@ -304,6 +351,25 @@ pub(crate) fn is_instance_of(id: &str, component: &str) -> bool {
             .strip_prefix('_')
             .is_some_and(|number| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit())),
         None => false,
+    }
+}
+
+/// The block that wrote a scripted child block: `page_1` for `page_1_c12`,
+/// and for an instance the runtime numbered of it, `page_1_c12_2`. Any other
+/// id is its own writer.
+pub(crate) fn writer_of(id: &str) -> &str {
+    let digits = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+    let base = match id.rsplit_once('_') {
+        Some((base, number))
+            if digits(number) && base.rsplit_once("_c").is_some_and(|(_, line)| digits(line)) =>
+        {
+            base
+        }
+        _ => id,
+    };
+    match base.rsplit_once("_c") {
+        Some((writer, line)) if digits(line) && !writer.is_empty() => writer,
+        _ => id,
     }
 }
 

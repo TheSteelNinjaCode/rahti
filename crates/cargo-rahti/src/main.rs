@@ -19,6 +19,7 @@ mod prompt;
 mod static_build;
 mod templates;
 mod upgrade;
+mod visit;
 mod watch;
 mod wiring;
 
@@ -279,7 +280,7 @@ USAGE:
     cargo rahti dev [--timeout <seconds>]
     cargo rahti restart [--build] [--timeout <seconds>]
     cargo rahti stop [--timeout <seconds>]
-    cargo rahti status [--json]
+    cargo rahti status [--json] [--visit [path...]]
     cargo rahti check [--json]
     cargo rahti docs [words...] [--in <document>] [--json]
     cargo rahti explain [code] [--json]
@@ -363,6 +364,11 @@ RESTART, STOP, STATUS:
     --timeout <seconds>  How long to wait at each step. Defaults to 60.
     --json               Print the status report as JSON, with `ok`,
                          `failures` and `notes`.
+    --visit [path...]    Status: first open pages in a headless Chrome or
+                         Edge that is shown, then report. Without paths,
+                         every page route nothing loaded (a route with a
+                         parameter needs a path) and every route whose last
+                         load had no animation frame.
 
 CHECK:
     One verdict on the source as it stands. Runs, in order: the formatting

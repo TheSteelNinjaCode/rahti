@@ -577,7 +577,9 @@ follows reports them.
 Everything Rust evaluates needs a build: code outside the templates, a
 `@{…}` value, a component tag or one of its props, a template added or
 removed. The line names the reason, `Building: src/app/page.rs: Rust outside
-the templates changed.`, and the edit:
+the templates changed.`, with the line the edit changed when the reason is
+inside a template (`src/app/page.rs: line 14: a value or a component
+changed`), and the edit:
 
 1. builds while the running server stays up, so the page keeps working for
    the whole build, and every open page shows a `Rebuilding…` badge;
@@ -740,7 +742,8 @@ defaults to 60.
 `tsc -p jsconfig.json`, and exit non-zero on a type error. `status` exits `0`
 exactly when nothing failed; "What `status` Exits With" in `diagnostics.md`
 lists what a failure is. The scripts are
-written to `.rahti/check/` and the result to `.rahti/script-check.json`. See
+written to `.rahti/check/` and the result to `.rahti/script-check.json`,
+both generated: fix a script in its template, never in `.rahti/check/`. See
 "Typed Scripts" in `pulsepoint.md` for what is checked and "Script Type
 Errors" in `diagnostics.md` for the report.
 
@@ -783,7 +786,7 @@ It runs six checks in order and prints one summary:
 | --- | --- | --- |
 | `fmt` | `cargo rahti fmt --check` | a file the formatter would change, Rust or markup |
 | `build` | `cargo check --all-targets` | an error, and any warning |
-| `tests` | `cargo test` | a failed test, and a binding a test rendered in a block that does not declare its name (`RAHTI_UNSCOPED_BINDING`), which throws in the browser; skipped when the build has errors. Says how many tests passed and how many are `#[ignore]`d. Adds a `picker-untested` note for native-picker behaviour no test reads |
+| `tests` | `cargo test` | a failed test, and a binding a test rendered in a block that does not declare its name (`RAHTI_UNSCOPED_BINDING`), which throws in the browser; skipped when the build has errors. Says how many tests passed and how many are `#[ignore]`d; a documentation example fenced `ignore` is prose, not a test, and is not counted. Adds a `picker-untested` note for native-picker behaviour no test reads |
 | `scripts` | the script type-check `status` runs | a type error in a template script or `public/js/` |
 | `reuse` | a comparison of the functions every template script declares, and of the markup blocks that hold handlers | a function or a block written in more than one place (`RAHTI_DUPLICATE_CLIENT_CODE`) |
 | `server` | the running server's status | an error a loaded page reported, a failed job store; skipped when no server is running. Says how many page routes were loaded |
@@ -1259,7 +1262,7 @@ cargo rahti upgrade [-n|--dry-run] [-f|--force [path...]] [--db [backend]] [--ws
 cargo rahti fmt [--check] [path...]
 cargo rahti restart [--build] [--timeout <seconds>]
 cargo rahti stop [--timeout <seconds>]
-cargo rahti status [--json]
+cargo rahti status [--json] [--visit [path...]]
 cargo rahti clean [-n|--dry-run] [--older-than <days>] [--all]
 cargo rahti check [--json]
 cargo rahti docs [words...] [--in <document>] [--json]

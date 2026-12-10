@@ -701,6 +701,20 @@ fn ignored_tests_are_counted() {
     assert_eq!(tests_detail(6, 0, 3), "6 passed; 3 ignored and not run");
 }
 
+/// A documentation example fenced `ignore` is prose, not a skipped test.
+#[test]
+fn an_ignored_doc_example_is_not_an_ignored_test() {
+    let stdout = concat!(
+        "test tests::slow ... ignored\n",
+        "test src/db.rs - db::connect (line 12) ... ignored\n",
+        "test src/db.rs - db::migrate (line 40) ... ignored\n",
+        "test result: ok. 5 passed; 0 failed; 1 ignored; 0 measured\n",
+        "test result: ok. 0 passed; 0 failed; 2 ignored; 0 measured\n",
+    );
+    assert_eq!(ignored_examples(stdout), 2);
+    assert_eq!(counted(stdout, " ignored") - ignored_examples(stdout), 1);
+}
+
 /// A pass with no page loaded says that no page is verified, in the
 /// summary and in `--json`; a loaded page clears it.
 #[test]

@@ -711,7 +711,11 @@ fn test_problems(root: &Path) -> Result<(String, Vec<Problem>), String> {
     let (skipped, rendered) = test_notes(&stdout);
     problems.extend(rendered);
     Ok((
-        tests_detail(passed, skipped, counted(&stdout, " ignored")),
+        tests_detail(
+            passed,
+            skipped,
+            counted(&stdout, " ignored").saturating_sub(ignored_examples(&stdout)),
+        ),
         problems,
     ))
 }
@@ -730,6 +734,20 @@ pub(crate) fn tests_detail(passed: u64, skipped: usize, ignored: u64) -> String 
         detail.push_str(&format!("; {ignored} ignored and not run"));
     }
     detail
+}
+
+/// How many documentation examples `cargo test` listed as ignored: an
+/// example fenced `ignore` is prose, not a test that was skipped, so it is
+/// not counted with the tests marked `#[ignore]`. Cargo lists one as
+/// `test src/db.rs - db::connect (line 12) ... ignored`.
+pub(crate) fn ignored_examples(stdout: &str) -> u64 {
+    let listed = stdout.lines().map(str::trim_start).filter(|line| {
+        line.starts_with("test ")
+            && line.contains(" - ")
+            && line.contains("(line ")
+            && line.contains("... ignored")
+    });
+    listed.count() as u64
 }
 
 /// The sum of one count over every `test result:` line: `" passed"`,
@@ -781,7 +799,7 @@ pub(crate) fn test_notes(stdout: &str) -> (usize, Vec<Problem>) {
             severity: "error",
             file: file.to_string(),
             line: at.parse().unwrap_or(0),
-            column: 0,
+            column: 1,
             code: "RAHTI_UNSCOPED_BINDING".to_string(),
             message,
             next: "fix the binding: it throws in the browser; `cargo rahti explain \
@@ -1142,17 +1160,29 @@ pub(crate) fn server_problems(status: &Value) -> Vec<Problem> {
         .into_iter()
         .flatten()
     {
-        let first = &route["problems"][0];
-        problems.push(problem(
-            String::new(),
-            "unresolved",
-            format!(
-                "{} reported an error before the last restart and has not been loaded since: {}",
-                route["route"].as_str().unwrap_or("a page"),
-                first["message"].as_str().unwrap_or("")
-            ),
-            "load the route: it passes once it loads under this boot with no error",
-        ));
+        for carried in route["problems"].as_array().into_iter().flatten() {
+            let count = match carried["count"].as_u64() {
+                Some(count) if count > 1 => format!(" ×{count}"),
+                _ => String::new(),
+            };
+            let at = carried["at"]
+                .as_array()
+                .and_then(|at| at.first())
+                .and_then(Value::as_str)
+                .map(|at| format!(" (at {at})"))
+                .unwrap_or_default();
+            problems.push(problem(
+                String::new(),
+                "unresolved",
+                format!(
+                    "{} reported an error before the last restart and has not been loaded \
+                     since{count}: {}{at}",
+                    route["route"].as_str().unwrap_or("a page"),
+                    carried["message"].as_str().unwrap_or("")
+                ),
+                "load the route: it passes once it loads under this boot with no error",
+            ));
+        }
     }
     for note in status["browser"]["notes"].as_array().into_iter().flatten() {
         problems.push(problem(

@@ -762,6 +762,9 @@ The current implementation covers:
   the page was shown and whether an animation frame ran, and `status`,
   `check` and MCP `browser_status` note the routes tested on a page that was
   not painted (`no-frame`, with the cause `hidden`, `left` or `visible`);
+- pages loaded on request: `cargo rahti status --visit` opens the untested
+  and unpainted routes, or the paths it is given, in a headless Chrome or
+  Edge driven over the DevTools protocol, then reports;
 - native-picker state in browser tests: `rahti::browser` reads `:open` and
   calls `showPicker()`, and `cargo rahti check` notes picker behaviour no
   test reads;

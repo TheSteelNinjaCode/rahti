@@ -20,7 +20,7 @@ use std::sync::{Mutex, RwLock};
 
 use serde_json::Value;
 
-use crate::client::{ClientCode, ClientKind};
+use crate::client::{ClientCode, ClientKind, ClientOrigin};
 
 /// One `html!` as it was compiled: where it is written, and its static
 /// markup in the order it is written to a page.
@@ -54,14 +54,19 @@ struct Replaced {
     text: HashMap<(usize, usize), String>,
     by_file: HashMap<String, Vec<(usize, usize)>>,
     /// For each patched file, the mark the tool gave the source the patch
-    /// was made from.
-    sources: HashMap<String, String>,
+    /// was made from, and whether its templates read as compiled: a file
+    /// edited and put back renders what was built.
+    sources: HashMap<String, (String, bool)>,
 }
 
 static REPLACED: RwLock<Option<Replaced>> = RwLock::new(None);
 
 /// Client code patches added, leaked: the registry holds `&'static str`.
 static CLIENT: Mutex<Vec<&'static ClientCode>> = Mutex::new(Vec::new());
+
+/// For each patched file, as the build names it, where its client code is
+/// written now, leaked: a diagnostic holds `&'static` origins.
+static ORIGINS: Mutex<Vec<(String, Vec<&'static ClientOrigin>)>> = Mutex::new(Vec::new());
 
 fn address(template: &'static Template) -> usize {
     std::ptr::from_ref(template) as usize
@@ -72,10 +77,21 @@ fn address(template: &'static Template) -> usize {
 #[cfg(debug_assertions)]
 static RENDERED: Mutex<Option<HashMap<String, Vec<&'static str>>>> = Mutex::new(None);
 
-/// Note that a template of `file` rendered for the request being answered.
+/// The files whose templates rendered outside any request, as a loading
+/// region does once at startup: their markup is on every page.
+#[cfg(debug_assertions)]
+static UNREQUESTED: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+
+/// Note that a template of `file` rendered for the request being answered,
+/// or outside one.
 #[cfg(debug_assertions)]
 fn rendered(file: &'static str) {
-    crate::auth::with_request_path(|path| rendered_for(path, file));
+    if crate::auth::with_request_path(|path| rendered_for(path, file)).is_none()
+        && let Ok(mut unrequested) = UNREQUESTED.lock()
+        && !unrequested.iter().any(|known| std::ptr::eq(*known, file))
+    {
+        unrequested.push(file);
+    }
 }
 
 #[cfg(debug_assertions)]
@@ -94,20 +110,25 @@ fn rendered_for(path: &str, file: &'static str) {
 }
 
 /// The paths whose pages a template of `file` has rendered for, which are
-/// the routes an edit to that file can reach. `None` when no request has
-/// rendered one: a template rendered outside a request, as a loading region
-/// is, reaches every page.
+/// the routes an edit to that file can reach: none when no request has
+/// rendered one, since no page has shown it yet. `None` when a template of
+/// the file rendered outside a request, as a loading region does: its
+/// markup is on every page.
 #[cfg(debug_assertions)]
 pub(crate) fn routes_rendering(file: &str) -> Option<Vec<String>> {
+    let same = |known: &&'static str| known.replace('\\', "/") == file;
+    if UNREQUESTED.lock().ok()?.iter().any(same) {
+        return None;
+    }
     let rendered = RENDERED.lock().ok()?;
     let mut routes: Vec<String> = rendered
-        .as_ref()?
         .iter()
-        .filter(|(_, files)| files.iter().any(|known| known.replace('\\', "/") == file))
+        .flatten()
+        .filter(|(_, files)| files.iter().any(same))
         .map(|(path, _)| path.clone())
         .collect();
     routes.sort();
-    (!routes.is_empty()).then_some(routes)
+    Some(routes)
 }
 
 /// A build without debug assertions records no templates.
@@ -138,8 +159,9 @@ pub fn fixed(out: &mut String, template: &'static Template, index: usize) {
 
 /// Each patched file with the mark of the source its patch was made from,
 /// which is how the tool tells a file this server renders as it reads now
-/// from one edited since.
-pub(crate) fn patched() -> Value {
+/// from one edited since. `as_compiled` picks the files whose patch put
+/// their templates back as they were built, or the ones it changed.
+pub(crate) fn patched(as_compiled: bool) -> Value {
     let replaced = REPLACED.read().ok();
     let sources = replaced
         .as_ref()
@@ -149,7 +171,8 @@ pub(crate) fn patched() -> Value {
         sources
             .into_iter()
             .flatten()
-            .map(|(file, mark)| (file.clone(), Value::String(mark.clone())))
+            .filter(|(_, (_, compiled))| *compiled == as_compiled)
+            .map(|(file, (mark, _))| (file.clone(), Value::String(mark.clone())))
             .collect(),
     )
 }
@@ -157,6 +180,58 @@ pub(crate) fn patched() -> Value {
 /// The client code patches have added to what was compiled.
 pub(crate) fn client_code() -> Vec<&'static ClientCode> {
     CLIENT.lock().map(|code| code.clone()).unwrap_or_default()
+}
+
+/// Where each patched file writes its client code now.
+pub(crate) fn client_origins() -> Vec<(String, Vec<&'static ClientOrigin>)> {
+    ORIGINS
+        .lock()
+        .map(|origins| origins.clone())
+        .unwrap_or_default()
+}
+
+/// The block that wrote code the edited file has at `line`, which the build
+/// compiled at line `was` under `key`: the compiled code there, else the
+/// first compiled code after it. Empty when the file has none.
+/// The block a piece of patched code is written in. Code in children with
+/// a `<script>` of their own carries the line of their component tag
+/// (`child`), and is named as `html!` names that block: after the file's
+/// convention block (`convention`), or outside a convention file after the
+/// template's own. Any other code is the template's own block's.
+fn block_of<'a>(
+    compiled: impl Iterator<Item = &'a ClientOrigin> + Clone,
+    key: &str,
+    was: u64,
+    child: Option<u64>,
+    convention: Option<&str>,
+) -> &'static str {
+    let own = block_at(compiled, key, was);
+    match child {
+        Some(tag) => format!("{}_c{tag}", convention.unwrap_or(own)).leak(),
+        None => own,
+    }
+}
+
+fn block_at<'a>(
+    compiled: impl Iterator<Item = &'a ClientOrigin> + Clone,
+    key: &str,
+    was: u64,
+) -> &'static str {
+    let at = |origin: &&ClientOrigin| u64::from(origin.line) == was;
+    // A template's own code is in its own block, never in a child block
+    // written inside it, which the patch names on its own.
+    let compiled =
+        compiled.filter(|origin| crate::client::writer_of(origin.component) == origin.component);
+    compiled
+        .clone()
+        .find(|origin| at(origin) && origin.key == key)
+        .or_else(|| compiled.clone().find(at))
+        .or_else(|| {
+            compiled
+                .filter(|origin| u64::from(origin.line) >= was)
+                .min_by_key(|origin| origin.line)
+        })
+        .map_or("", |origin| origin.component)
 }
 
 /// Apply a patch for one file, replacing whatever the last patch for that
@@ -167,17 +242,33 @@ pub(crate) fn client_code() -> Vec<&'static ClientCode> {
 /// { "file": "src/app/page.rs", "source": "9f2c…",
 ///   "templates": [{ "line": 9, "column": 5,
 ///                   "edits": [{ "find": "…", "replace": "…" }] }],
-///   "client": [{ "kind": "expression", "key": "…", "js": "…" }] }
+///   "client": [{ "kind": "expression", "key": "…", "js": "…" }],
+///   "origins": [{ "kind": "expression", "key": "…", "line": 12, "was": 11 }] }
 /// ```
+///
+/// `origins` is every piece of client code the file writes as it reads now,
+/// with the line it starts on and the line the build compiled it at, so a
+/// browser error is placed on the edited file's lines.
 pub(crate) fn apply(patch: &Value) -> Result<bool, String> {
     apply_to(
         inventory::iter::<Registered>().map(|registered| registered.0),
+        inventory::iter::<ClientOrigin>(),
         patch,
     )
 }
 
-fn apply_to(
+fn kind_of(name: Option<&str>) -> Result<ClientKind, String> {
+    match name {
+        Some("expression") => Ok(ClientKind::Expression),
+        Some("handler") => Ok(ClientKind::Handler),
+        Some("script") => Ok(ClientKind::Script),
+        other => Err(format!("{other:?} is not a kind of client code")),
+    }
+}
+
+fn apply_to<'a>(
     templates: impl Iterator<Item = &'static Template> + Clone,
+    compiled_origins: impl Iterator<Item = &'a ClientOrigin> + Clone,
     patch: &Value,
 ) -> Result<bool, String> {
     let file = patch["file"].as_str().ok_or("the patch names no file")?;
@@ -216,16 +307,34 @@ fn apply_to(
     }
     let mut client = Vec::new();
     for code in patch["client"].as_array().into_iter().flatten() {
-        let kind = match code["kind"].as_str() {
-            Some("expression") => ClientKind::Expression,
-            Some("handler") => ClientKind::Handler,
-            Some("script") => ClientKind::Script,
-            other => return Err(format!("{other:?} is not a kind of client code")),
-        };
+        let kind = kind_of(code["kind"].as_str())?;
         let (Some(key), Some(js)) = (code["key"].as_str(), code["js"].as_str()) else {
             return Err("client code needs a key and its JavaScript".to_string());
         };
         client.push((kind, key.to_string(), js.to_string()));
+    }
+
+    let in_file = compiled_origins.filter(|origin| origin.file.replace('\\', "/") == file);
+    let mut origins = Vec::new();
+    for code in patch["origins"].as_array().into_iter().flatten() {
+        let kind = kind_of(code["kind"].as_str())?;
+        let (Some(key), Some(line), Some(was)) = (
+            code["key"].as_str(),
+            code["line"]
+                .as_u64()
+                .and_then(|line| u32::try_from(line).ok()),
+            code["was"].as_u64(),
+        ) else {
+            return Err("an origin needs a key, a line and the line it was compiled at".into());
+        };
+        let component = block_of(
+            in_file.clone(),
+            key,
+            was,
+            code["child"].as_u64(),
+            crate::dev::convention_block(file),
+        );
+        origins.push((kind, key.to_string(), line, component));
     }
 
     let mut replaced = REPLACED
@@ -246,8 +355,11 @@ fn apply_to(
         .by_file
         .insert(file.to_string(), text.iter().map(|(key, _)| *key).collect());
     replaced.text.extend(text);
+    let as_compiled = replaced.by_file[file].is_empty() && client_added_by(patch).is_empty();
     match patch["source"].as_str() {
-        Some(mark) => replaced.sources.insert(file.to_string(), mark.to_string()),
+        Some(mark) => replaced
+            .sources
+            .insert(file.to_string(), (mark.to_string(), as_compiled)),
         None => replaced.sources.remove(file),
     };
     if let Ok(mut known) = CLIENT.lock() {
@@ -265,8 +377,35 @@ fn apply_to(
             }
         }
     }
+    if let Ok(mut known) = ORIGINS.lock() {
+        let file_name: &'static str = file.to_string().leak();
+        let now: Vec<&'static ClientOrigin> = origins
+            .into_iter()
+            .map(|(kind, key, line, component)| {
+                &*Box::leak(Box::new(ClientOrigin {
+                    kind,
+                    key: key.leak(),
+                    file: file_name,
+                    line,
+                    component,
+                }))
+            })
+            .collect();
+        known.retain(|(patched, _)| patched != file);
+        known.push((file.to_string(), now));
+    }
     PATCHED.store(true, Ordering::Relaxed);
     Ok(changed)
+}
+
+/// The keys of the client code a patch carries.
+fn client_added_by(patch: &Value) -> Vec<&str> {
+    patch["client"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|code| code["key"].as_str())
+        .collect()
 }
 
 /// The piece of `template` that `find` is in, when it is in exactly one

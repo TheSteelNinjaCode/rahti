@@ -931,16 +931,41 @@ pub fn run_stop(args: &[&str]) -> Result<(), String> {
 /// never changes the code.
 pub fn run_status(args: &[&str]) -> Result<(), String> {
     let root = project_root()?;
-    let json_output = match args {
-        [] => false,
-        ["--json"] => true,
-        [other, ..] => return Err(format!("unknown option `{other}`")),
-    };
+    let options = status_options(args)?;
 
-    let report = status_report(&root);
-    if json_output {
+    let mut report = status_report(&root);
+    let mut visited = None;
+    if options.visit {
+        if report["running"] != true {
+            return Err(
+                "no development server is running to visit: start it with `cargo rahti restart`"
+                    .into(),
+            );
+        }
+        let (open, needs_url) = if options.paths.is_empty() {
+            crate::visit::targets(&report)
+        } else {
+            (options.paths.clone(), Vec::new())
+        };
+        let url = report["url"].as_str().unwrap_or_default().to_string();
+        let pages = if open.is_empty() {
+            Vec::new()
+        } else {
+            crate::visit::visit(&url, &open)?
+        };
+        // What the pages reported is read back as any load's is.
+        report = status_report(&root);
+        let mut visit = visit_report(&pages, &needs_url);
+        count_errors(&mut visit, &report);
+        report["visit"] = visit.clone();
+        visited = Some(visit);
+    }
+    if options.json {
         println!("{report}");
     } else {
+        if let Some(visit) = &visited {
+            print!("{}", describe_visit(visit));
+        }
         print!("{}", describe(&report));
     }
     match exit_code(&report) {
@@ -952,6 +977,140 @@ pub fn run_status(args: &[&str]) -> Result<(), String> {
             std::process::exit(code)
         }
     }
+}
+
+/// What `status` was asked for.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct StatusOptions {
+    pub json: bool,
+    /// Load pages in a headless browser before the report is read.
+    pub visit: bool,
+    /// The paths `--visit` named; none means the pages the report says were
+    /// not loaded or not painted.
+    pub paths: Vec<String>,
+}
+
+pub(crate) fn status_options(args: &[&str]) -> Result<StatusOptions, String> {
+    let mut options = StatusOptions::default();
+    for arg in args {
+        match *arg {
+            "--json" => options.json = true,
+            "--visit" => options.visit = true,
+            path if options.visit && path.starts_with('/') => options.paths.push(path.to_string()),
+            path if path.starts_with('/') => {
+                return Err(format!(
+                    "`{path}` is a path to visit: write it after `--visit`"
+                ));
+            }
+            other => return Err(format!("unknown option `{other}`")),
+        }
+    }
+    Ok(options)
+}
+
+/// The `visit` section of a status report: what each page did when the
+/// headless browser opened it, and the untested routes it could not open
+/// because their URL has a parameter.
+pub(crate) fn visit_report(
+    pages: &[(String, crate::visit::Outcome)],
+    needs_url: &[String],
+) -> Value {
+    use crate::visit::Outcome;
+    let pages: Vec<Value> = pages
+        .iter()
+        .map(|(path, outcome)| match outcome {
+            Outcome::Painted => json!({ "path": path, "outcome": "painted" }),
+            Outcome::Redirected(to) => json!({ "path": path, "outcome": "redirected", "to": to }),
+            Outcome::Status(code) => json!({ "path": path, "outcome": "status", "status": code }),
+            Outcome::NoFrame => json!({ "path": path, "outcome": "no-frame" }),
+            Outcome::Failed(why) => json!({ "path": path, "outcome": "failed", "reason": why }),
+        })
+        .collect();
+    json!({ "pages": pages, "needsUrl": needs_url })
+}
+
+/// Give each visited page the errors and warnings the report now holds for
+/// its route, so a page that painted and threw is not read as working.
+pub(crate) fn count_errors(visit: &mut Value, report: &Value) {
+    let routes = report["browser"]["routes"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    for page in visit["pages"].as_array_mut().into_iter().flatten() {
+        let Some(seen) = routes.iter().find(|route| route["route"] == page["path"]) else {
+            continue;
+        };
+        page["errors"] = seen["errors"].clone();
+        page["warnings"] = seen["warnings"].clone();
+    }
+}
+
+/// The lines `status --visit` prints above the report.
+pub(crate) fn describe_visit(visit: &Value) -> String {
+    let mut out = String::new();
+    let pages = visit["pages"].as_array().cloned().unwrap_or_default();
+    if pages.is_empty() {
+        out.push_str("Visit: every page route was loaded and painted; nothing to open\n");
+    } else {
+        out.push_str(&format!(
+            "Visit: opened {} page(s) in a headless browser\n",
+            pages.len()
+        ));
+        for page in &pages {
+            let path = page["path"].as_str().unwrap_or_default();
+            let reported = match (page["errors"].as_u64(), page["warnings"].as_u64()) {
+                (Some(errors), _) if errors > 0 => {
+                    format!(", and reported {errors} error(s), listed below")
+                }
+                (_, Some(warnings)) if warnings > 0 => {
+                    format!(", and reported {warnings} warning(s), listed below")
+                }
+                _ => String::new(),
+            };
+            let said = match page["outcome"].as_str() {
+                Some("painted") => format!("painted{reported}"),
+                Some("status") => format!(
+                    "answered HTTP {}, so the page asked for was not rendered{reported}",
+                    page["status"]
+                ),
+                Some("redirected") => format!(
+                    "redirected to {}, so this page was not loaded",
+                    page["to"].as_str().unwrap_or("another page")
+                ),
+                Some("no-frame") => format!("loaded, but no animation frame ran{reported}"),
+                _ => format!("failed: {}", page["reason"].as_str().unwrap_or("unknown")),
+            };
+            out.push_str(&format!("  {path}: {said}\n"));
+        }
+    }
+    let needs_url: Vec<&str> = visit["needsUrl"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    if !needs_url.is_empty() {
+        out.push_str(&format!(
+            "  not opened, a URL is needed: {}; name a real one, as `cargo rahti status --visit {}`\n",
+            needs_url.join(", "),
+            example_url(needs_url[0]),
+        ));
+    }
+    out
+}
+
+/// `pattern` with each parameter written as a placeholder to fill in:
+/// `/products/{slug}` is `/products/<slug>`. No value is made up: only the
+/// application knows which exist.
+fn example_url(pattern: &str) -> String {
+    pattern
+        .split('/')
+        .map(|segment| match segment.strip_prefix('{') {
+            Some(name) => format!("<{}>", name.trim_start_matches('*').trim_end_matches('}')),
+            None => segment.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 /// Everything `status` prints, as the one report its text, its JSON and its
@@ -1124,6 +1283,13 @@ pub(crate) fn describe(report: &Value) -> String {
                     written_at(problem)
                 ),
             );
+            let callers = list(&problem["calledFrom"]);
+            if !callers.is_empty() {
+                line(
+                    &mut out,
+                    format!("        called from {}", callers.join(", ")),
+                );
+            }
         }
     }
     for call in browser["native"].as_array().into_iter().flatten() {
@@ -1248,6 +1414,12 @@ fn describe_problem(problem: &Value) -> String {
     let at = written_at(problem);
     if !at.is_empty() {
         out.push_str(&format!("     {at}\n"));
+    }
+    // One failure in several instances of a block: the message is the
+    // latest, and these are every instance that reported it.
+    let components = list(&problem["components"]);
+    if components.len() > 1 {
+        out.push_str(&format!("     reported by {}\n", components.join(", ")));
     }
     let callers = list(&problem["calledFrom"]);
     if !callers.is_empty() {

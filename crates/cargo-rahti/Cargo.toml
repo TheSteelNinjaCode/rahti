@@ -35,6 +35,10 @@ serde_json = "1"
 # could regenerate from public facts is not a key. Same crate the runtime uses
 # for CSRF tokens.
 getrandom = "0.4"
+# `status --visit`: the DevTools protocol to an installed Chrome or Edge, on
+# 127.0.0.1 only, so plain WebSocket and no TLS. The version `rahti`'s
+# browser tests already build.
+tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 
 [dev-dependencies]
 rahti.workspace = true

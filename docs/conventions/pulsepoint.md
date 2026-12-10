@@ -352,7 +352,9 @@ changing CSS engines. This frontend behavior needs no Rust merger dependency.
 that starts `__pp_`. A `pp-*` name that is not in the template syntax table above is
 the runtime's. `html!` and the runtime write them — including the
 boundary around a root layout's `@{children}` and the
-`<!--pp:…-->`/`<!--/pp-->` pair around a `<>…</>` fragment. A `pp-on*`
+`<!--pp:…-->`/`<!--/pp-->` pair around a `<>…</>` fragment, and the
+`<!--pp-loop:N-->`/`<!--/pp-loop-->` pair around the rows of a loop that
+shares its parent with other children. A `pp-on*`
 attribute (`pp-onclick`) is a compile error, and a spread that writes one is
 refused at render (a debug assertion; dropped in release).
 
@@ -1548,7 +1550,8 @@ Every `<script>` in a template is type-checked by `cargo rahti restart` and
 function the runtime runs it as, with nothing added to it, and an error is
 reported on the Rust file, line and column. Every error is listed in one
 run. The check is strict: a value's type is inferred wherever it can be, and
-a function's parameters, which nothing can infer, are declared.
+a function's parameters, which nothing can infer, are declared. Write no
+other annotation: everything else is inferred.
 
 The Rust build generates the RPC contracts. If `cargo rahti status` checks
 scripts before the first build, narrow an RPC result before passing it to
@@ -1937,7 +1940,7 @@ and `reason`. An open value is never mistaken for a checked one.
 A line that is wrong on purpose takes `// @ts-expect-error` and a reason on
 the line above it; it becomes an error itself once the line is right. A
 script whose first line is `// @ts-nocheck` is not checked at all, and
-neither is its block's markup.
+neither is its block's markup; never add it to get a clean report.
 
 Strictness is set in the project's `jsconfig.json`:
 
@@ -2045,7 +2048,10 @@ the component's boundary, so an error thrown inside it has a stack frame of
 the form `at <boundary-id> (…/_rahti/client.js:<line>:<col>)`. The boundary
 id is the component's `pp-component` name, which `.rahti/manifest.json` maps
 back to its source file, and `.rahti/dev.log` records that file beside the
-error.
+error. Children with a `<script>` of their own, written between a
+component's tags, are named after the block that wrote them with `_c` and
+the line of that tag (`page_1a2b3c4d_c42`): their errors name them, and a
+loop row they sit in still hands them its variables.
 
 ## APIs Not Present
 

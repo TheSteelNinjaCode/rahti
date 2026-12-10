@@ -169,6 +169,10 @@ pub fn bind(html: crate::Html, bindings: &'static [Binding]) -> crate::Html {
 #[inline(always)]
 pub fn settle(seen: Seen, placer: &'static Placer) {
     #[cfg(debug_assertions)]
+    if !seen.bindings.is_empty() {
+        note_handed(&seen.bindings, placer);
+    }
+    #[cfg(debug_assertions)]
     for binding in seen.bindings {
         if !placer.names.contains(&binding.name) {
             crate::dev::record_unscoped(binding, placer);
@@ -176,6 +180,56 @@ pub fn settle(seen: Seen, placer: &'static Placer) {
     }
     #[cfg(not(debug_assertions))]
     let _ = (seen, placer);
+}
+
+/// A binding one block wrote and another block placed: it runs in the
+/// placing block's scope, so the runtime names that block when it fails.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Handed {
+    /// The placing block's `pp-component` name.
+    pub(crate) block: &'static str,
+    pub(crate) file: &'static str,
+    pub(crate) line: u32,
+}
+
+/// Every binding a block placed since this process started, once each.
+#[cfg(debug_assertions)]
+static HANDED: std::sync::Mutex<Vec<Handed>> = std::sync::Mutex::new(Vec::new());
+
+/// The most handed bindings a process keeps.
+#[cfg(debug_assertions)]
+const MAX_HANDED: usize = 4096;
+
+#[cfg(debug_assertions)]
+fn note_handed(bindings: &[&'static Binding], placer: &'static Placer) {
+    let Some(block) = placer.block else {
+        return;
+    };
+    let Ok(mut handed) = HANDED.lock() else {
+        return;
+    };
+    for binding in bindings {
+        let one = Handed {
+            block,
+            file: binding.file,
+            line: binding.line,
+        };
+        if handed.len() < MAX_HANDED && !handed.contains(&one) {
+            handed.push(one);
+        }
+    }
+}
+
+/// Every binding a block placed that another wrote, in this process.
+pub(crate) fn handed() -> Vec<Handed> {
+    #[cfg(debug_assertions)]
+    let handed = HANDED
+        .lock()
+        .map(|handed| handed.clone())
+        .unwrap_or_default();
+    #[cfg(not(debug_assertions))]
+    let handed = Vec::new();
+    handed
 }
 
 /// What a report says: the name, the place that wrote it, the block that

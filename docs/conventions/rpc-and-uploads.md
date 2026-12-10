@@ -849,8 +849,10 @@ call of the same function: two components calling `search` do not cancel
 each other. A call made with `abortPrevious` or `signal` resolves to
 `{ cancelled: true }` instead of a response when it is stopped — replaced by
 a later `abortPrevious` call, aborted through its `signal`, or cut off
-because its component was destroyed. A cancelled call is not an error:
-nothing is logged and nothing rejects. Read such a call's result through the
+because its component was destroyed or the page was left. A cancelled call
+is not an error: nothing is logged and nothing rejects. A call of any kind
+that the browser cuts off as the page is left — a stream above all — is
+not reported either. Read such a call's result through the
 marker first; `result?.cancelled` is the guard for every response shape —
 object, array, string or number — and the check types the result as the
 response after it:

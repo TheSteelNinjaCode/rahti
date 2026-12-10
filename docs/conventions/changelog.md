@@ -12,10 +12,67 @@ history, it ships into no application, and nothing in it is a form to write.
   to write.
 - **Added** and **Changed** list what a release brought that needs no edit.
 
+The `BREAKING` table in `cargo-rahti` describes Rahti as it is now: when a
+later change replaces an entry there, the entry is rewritten, and the
+history is kept here.
+
 `cargo rahti upgrade` prints the Breaking entries between the version a
 project was last upgraded with and the tool's own, with the `file:line` of
 every place the project uses the construct; see "Scaffold CLI" in
 `configuration-and-tooling.md`.
+
+## 0.0.115
+
+### Added
+
+- `cargo rahti status --visit [path...]` loads pages in a headless Chrome,
+  Chromium or Edge that paints them, then reports. With no paths it loads
+  every route under `note[untested]` that has no parameter, and every route
+  under `note[no-frame]`. The `untested` and `no-frame` notes name it as
+  their first next step.
+
+### Changed
+
+- A browser error in code written in one block and run in another —
+  fragment-rooted children, a template built in a `let` — is placed where
+  the page's render handed it to the block the runtime named. It listed the
+  same source written in that block's file, or every line with that source.
+- Children with a `<script>` of their own, written between a component's
+  tags, get an id of their own: the writing block's, then `_c` and the line
+  of the tag (`page_1a2b3c4d_c42`). They shared the writer's id, so a
+  page's `blockAt` could name their script, and theirs the page's. A loop
+  row still hands them its variables.
+- A template edit applied without a build places a browser error on the
+  edited file's lines. It named the file and line of other code, because the
+  edit moved the registry's lines.
+- A failing binding in children is reported once when one state change
+  renders its host twice.
+- A call the browser cuts off as the page is left, a stream above all, is
+  cancelled and not logged; it failed `status` with `RPC error: TypeError`.
+- A load counts for the page the router serves its path with: `/editor`
+  proved `/{locale}` as well. A path that is no page now and reported
+  nothing is not listed among the loaded routes.
+- A page left more than half a second after its load with no frame has the
+  `no-frame` cause `visible`, not `left`: it was not being painted.
+- A template edit to a file no request has rendered resets the evidence of
+  no route; it reset every route. A file edited and put back as it was built
+  is neither stale nor listed as patched.
+- An error a route reported before a template edit, and that a load of the
+  route after the edit answered, is not carried over the next restart; it
+  came back as `unresolved`.
+- A template edit the server refuses to apply without a build names the
+  line it changed; it named the line `html!` opens on.
+- One failure reported by several instances of a block names each instance
+  (`components`, printed `reported by …`); it quoted only the latest.
+- A `console.warn` typed into the browser's console through a built-in such
+  as `forEach`, or an awaited call, is not recorded as the page's. Neither
+  is the browser's `ResizeObserver loop` notice.
+- `cargo rahti check` lists every error carried over a restart for a route,
+  with its count and place, and does not count a documentation example
+  fenced `ignore` as an ignored test. `status` and `--json` give a
+  carried error its `called from`. Open server values list their lines in order, a test-run
+  render error is placed at column 1, and a dry run with nothing to change
+  says so.
 
 ## 0.0.114
 

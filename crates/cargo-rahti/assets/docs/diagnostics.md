@@ -69,11 +69,11 @@ A note never changes the code. `notes` lists each one with a `code`, a
 
 ```text
 note[untested] 14 of 17 page route(s) were not loaded under this boot, so nothing is known about them: /account, /billing, …
-    next: load each route your change can reach, then run `cargo rahti status` again
+    next: run `cargo rahti status --visit` to load them in a headless browser (a route with a parameter needs a path: `--visit /teams/7`), or load each route your change can reach and run `cargo rahti status` again
 note[redirected] 2 page route(s) answered with a redirect and were never loaded: / → /dashboard, /signin → /dashboard
     next: nothing to load for a route that always redirects; when one should have rendered (a private page asked for without a session), sign in and load it
 note[no-frame] no animation frame has run since the last load of 1 route(s), …; each page said it was hidden: /dashboard/sales
-    next: show the page, reload it, and test again
+    next: run `cargo rahti status --visit` to load them where they are painted, or show the page, reload it, and test again
 note[build-output] target/ is 11.8 GiB; 7.2 GiB is from replaced versions
     next: cargo rahti clean
 ```
@@ -93,7 +93,11 @@ pages that loaded and about no other. The report says which those are:
   to a new path;
 - `browser.coverage` counts the application's pages (`pages`), those a load
   reached (`loaded`), and lists the rest as `untested`, each by its route
-  pattern (`/customers/{id}` is loaded once any customer page is). The same
+  pattern (`/customers/{id}` is loaded once any customer page is). A load
+  counts for the page the router serves its path with, the most specific
+  pattern it fits: `/editor` loaded is the page `/editor`, not `/{locale}`.
+  A path that is no page now and reported nothing, such as a route since
+  deleted, is not listed in `browser.routes`. The same
   list is `note[untested]`, and the `Result: ok, for the …` line carries the
   two counts;
 - `browser.coverage.redirected` lists each page route that was asked for
@@ -171,12 +175,18 @@ In `--json` each entry of `browser.problems` has:
 
 - `level`, and `message`: what the record said ahead of its stack;
 - `count`: how many records said it, and `routes`: where;
+- `components`: the boundaries that reported it. One failure in several
+  instances of a block, which the runtime numbers (`page_1_1`,
+  `page_1_2`), is one problem quoting the latest message; these name each
+  instance, and `status` prints them as `reported by …` when there are
+  more than one;
 - `at`: the `file.rs:line` places the failing code was written (see "Where
   the Failing Code Was Written"), and `expression`, its source;
 - `atAmbiguous`: `true` when there is more than one place and nothing says
   which ran; `atOthers`: how many more places there are;
 - `blockAt`: for a problem with no `at`, the `file.rs:line` the block the
-  runtime named starts writing client code on;
+  runtime named starts writing client code on: its `<script>`, or without
+  one its first binding;
 - `calledFrom`: the places of the binding or handler that called into the
   script line `at` names;
 - `frames`: the first stack frames that are the application's, without the
@@ -211,13 +221,18 @@ and the note's `cause` repeats it:
 
 - `cause: "hidden"`: the page said it was hidden. Show it, reload it, and
   test again;
-- `cause: "left"`: the page said it was visible and was left before its
-  first frame, which a `left` record says. Load it again and stay on it
-  until it has rendered;
+- `cause: "left"`: the page said it was visible and was left within half a
+  second of its load, before its first frame, which a `left` record says.
+  Load it again and stay on it until it has rendered. A page left later
+  than that with no frame was not being painted, and its cause is
+  `visible`;
 - `cause: "visible"`: the page said it was visible and still got no frame. A
   tab behind another tab says `visible` whenever its window or pane is on
   screen, and so does a covered or throttled window. Bring the page's own
   tab to the front of a window that is on screen, reload it, and test again.
+
+Every cause has the same first remedy, `cargo rahti status --visit`, which
+loads the routes again where they are painted; see "Visiting Pages".
 
 Never read `visibility: visible` as "this page was tested": read
 `animationFrame`. A route under the note earned its "0 errors" on a page
@@ -225,6 +240,48 @@ that was not being painted. The note names its `routes` and goes once a
 frame has run. `cargo rahti check` repeats it under its `server` step. A
 browser test fails on the same condition with the reason: see "A Hidden Page
 Runs No Animation Frames" in `testing.md`.
+
+### Visiting Pages
+
+`cargo rahti status --visit` loads pages in a headless Chrome, Chromium or
+Edge before it reports. That browser is already installed, and its page is
+shown, so every load is painted. With no paths it opens every page route
+under `note[untested]` and every route under `note[no-frame]`. An untested
+route with a parameter, `/teams/{id}`, has no URL to open; the visit names
+it, and you open it by naming a real path: `cargo rahti status --visit /teams/7`.
+Given paths, it opens those and nothing else.
+
+```text
+Visit: opened 4 page(s) in a headless browser
+  /: painted
+  /reports: painted, and reported 1 error(s), listed below
+  /admin: redirected to /signin?next=%2Fadmin, so this page was not loaded
+  /editor: loaded, but no animation frame ran
+  not opened, a URL is needed: /teams/{id}; name a real one, as `cargo rahti status --visit /teams/<id>`
+Server: running at http://127.0.0.1:3000 …
+```
+
+Each page is loaded, given an animation frame, and left open for a moment so
+that what it does at once runs: its effects and its first calls to the
+server. The visit judges nothing. The pages record their loads, frames and
+errors in `.rahti/dev.log` as any browser's do, and the report printed after
+the visit is `status` read again, with the same verdict and exit code.
+A page is `painted` whether or not it then reported an error; the line says
+how many it reported, and the report below lists them. A page that sent the
+browser elsewhere is `redirected`, with the path it landed on, and one that
+answered with an error status, a 404 page or an error boundary, is
+`status` with that `status`: either way the page asked for was not
+rendered. `--json` carries the visit as `visit`: `pages`,
+each with its `path`, an `outcome` of `painted`, `no-frame`, `redirected`
+with `to`, `status` with `status`, or `failed` with a `reason`, and its route's `errors` and
+`warnings`; and `needsUrl`.
+
+The visit has no session. A private page answers with a redirect to the
+sign-in page and is listed under `note[redirected]`; sign in in a browser of
+your own to load it. A visit proves that a page loads and paints with no
+error; it clicks nothing, so behaviour behind an interaction is still a test
+or a browser of your own. `RAHTI_BROWSER` names the browser executable when
+none is found.
 
 ### Script Type Errors
 
@@ -350,7 +407,8 @@ Fields:
   `frame` follows a `load` once an animation frame has run on that page,
   message `animation frame ran`: evidence that the page was being painted,
   and absent for a page that stayed hidden; `left` is written instead when
-  the page is left before that frame;
+  the page is left before that frame, with `afterMs`, how long after its
+  load;
   `native` is a call a page made through the simulated native bridge
   (`?rahti-native=android`, see `native-packaging.md`): its message is the
   command and its payload. `cargo rahti status` and MCP `browser_status` list
@@ -365,7 +423,10 @@ Fields:
   console record (`warn`, `error`) carries none of them;
 - `component`: the boundary the runtime named for the failure, when its
   report carries one, and `block`: that boundary's id as the server wrote
-  it, when the page gave it another;
+  it, when the page gave it another. Children with a `<script>` of their
+  own between a component's tags are a block of their own, written as the
+  block that wrote them followed by `_c` and the line of the component tag
+  (`page_1a2b3c4d_c42`);
 - `focused`: the `pp-component` boundary that held the focused element when
   the record was captured, absent when nothing inside a boundary had focus.
   It says where the user was, not where the failure is;
@@ -376,7 +437,9 @@ Fields:
   `atAmbiguous: true` when there is more than one;
 - `blockAt`: on a record with a `component` and no `at`, the `file.rs:line`
   that block starts writing client code on: its `<script>`, or without one
-  its first binding;
+  its first binding. Children between a component's tags that carry their
+  own `<script>` are a block of their own, so a page's report starts at the
+  page's script and theirs at theirs;
 - `calledFrom`: the places of the binding or handler that called into the
   script line `at` names;
 - `file`: an application file (`src/app/page.rs`): the file of the `at`
@@ -411,9 +474,17 @@ narrowed by each of these that leaves any:
    each place, so two blocks of one file that wrote the same source are told
    apart. The runtime names the block that wrote the code: for a binding in
    children between a component's tags, the page that wrote them;
-2. the files that block is written in;
-3. the files of the route the page was on: its `page.rs` and the layouts
-   around it.
+2. when no place is that block's, the code was handed to it: written in one
+   block and run in another, as fragment-rooted (`<>…</>`) children and a
+   template built in a `let` are. Then the place the page's render handed to
+   that block answers, then the files of the route the page was on — its
+   `page.rs` and the layouts around it — then the files the block is written
+   in;
+3. when places are that block's, the files it is written in, then the
+   route's.
+
+A template edit `cargo rahti restart` or `cargo rahti dev` applied without a
+build places code on the edited file's lines, as it reads now.
 
 Places that are still more than one are all listed with `atAmbiguous`,
 whether they are in one file or several; never read the first as the
@@ -541,7 +612,9 @@ network failure can lose its final batch.
 1. Apply the edit with `cargo rahti restart`.
 2. Reproduce the frontend behavior in a browser whose page is shown, then
    run `cargo rahti status`: a `note[no-frame]` naming the route means the
-   reproduction ran on a page that was not being painted.
+   reproduction ran on a page that was not being painted. To load the
+   affected pages without a browser of your own, run
+   `cargo rahti status --visit` (see "Visiting Pages").
 3. Read the problems `status` lists: each distinct error once, with its
    count, its routes and the `file.rs:line` it was written at. Open that
    line.

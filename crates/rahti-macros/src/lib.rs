@@ -116,7 +116,19 @@ pub fn html(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
                 .clone()
                 .or_else(|| parsed.within_component.clone())
                 .or_else(|| component::identifier(&file));
-            let registrations = match register(&sources, block.as_deref()) {
+            // Children with a `<script>` of their own are named after the
+            // file's block, or the `#[component]`'s outside a convention
+            // file, as `stamp_component_children` names them.
+            let child_base = component::identifier(&file).or_else(|| block.clone());
+            let child_ids: Vec<String> = match &child_base {
+                Some(base) => parsed
+                    .block_lines
+                    .iter()
+                    .map(|&line| rahti_js::template::child_block_id(base, line))
+                    .collect(),
+                None => Vec::new(),
+            };
+            let registrations = match register(&sources, block.as_deref(), &child_ids) {
                 Ok(registrations) => registrations,
                 Err(error) => return error.into(),
             };
@@ -468,7 +480,12 @@ fn stamp(mut parsed: Parsed, file: &str) -> (Vec<Op>, Option<LateName>) {
     // Children written between component tags are their own blocks. Naming
     // them is independent of how this block itself is named, so it happens
     // before any early return.
-    stamp_component_children(&mut parsed.ops, file_id.as_deref(), owner_id.as_deref());
+    stamp_component_children(
+        &mut parsed.ops,
+        file_id.as_deref(),
+        owner_id.as_deref(),
+        &parsed.block_lines,
+    );
 
     // A document's children always land in a deferred `<template pp-component>`
     // — the one injected below or one the layout wrote itself — so they
@@ -615,13 +632,18 @@ fn wrap_children(mut ops: Vec<Op>, children_at: Option<usize>, id: &str) -> Vec<
 /// One with no client code at all stays unnamed (see [`names_fragment`]).
 /// An author-written `pp-component` inside the children turns every
 /// injection off, the same override every block has.
-fn stamp_component_children(ops: &mut [Op], file_id: Option<&str>, owner_id: Option<&str>) {
+fn stamp_component_children(
+    ops: &mut [Op],
+    file_id: Option<&str>,
+    owner_id: Option<&str>,
+    block_lines: &[usize],
+) {
     for op in ops {
         let Op::Component(call) = op else { continue };
         let Some(child) = &mut call.children else {
             continue;
         };
-        stamp_component_children(&mut child.ops, file_id, owner_id);
+        stamp_component_children(&mut child.ops, file_id, owner_id, block_lines);
         if child.declares_component {
             continue;
         }
@@ -657,7 +679,13 @@ fn stamp_component_children(ops: &mut [Op], file_id: Option<&str>, owner_id: Opt
         if !names_fragment(slot, child.has_client_code) {
             continue;
         }
-        write_name(&mut child.ops, slot, id, child.root_owns_events);
+        // Children with a `<script>` of their own are a block of their own,
+        // and take an id of their own: see `child_block_id`.
+        let id = match block_lines.get(child.block.wrapping_sub(1)) {
+            Some(&line) => rahti_js::template::child_block_id(id, line),
+            None => id.to_string(),
+        };
+        write_name(&mut child.ops, slot, &id, child.root_owns_events);
     }
 }
 
@@ -1499,12 +1527,19 @@ fn origin(
 fn register(
     sources: &[parse::ClientSource],
     block: Option<&str>,
+    child_ids: &[String],
 ) -> Result<TokenStream, TokenStream> {
     let mut seen = std::collections::HashSet::new();
     let mut out = TokenStream::new();
     let mut rpc_calls = 0;
     let file = rpc_shapes::current_file();
     for source in sources {
+        // The block the code was written in: a scripted child block's own
+        // id, or the template's.
+        let block = match source.block.checked_sub(1).and_then(|at| child_ids.get(at)) {
+            Some(id) if source.own_scope => Some(id.as_str()),
+            _ => block,
+        };
         out.extend(register_carried(source, &mut seen));
         if let Some(file) = &file {
             out.extend(origin(source, file, source.span.start().line, block));

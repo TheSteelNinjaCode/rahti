@@ -304,3 +304,107 @@ fn the_workspace_documents_answer_a_question_in_its_own_words() {
         );
     }
 }
+
+/// The workspace guide's rules, each `N. …` under "Non-Negotiable
+/// Conventions", as written.
+fn guide_rules() -> Vec<(usize, String)> {
+    let guide = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../AGENTS.md"))
+        .expect("the workspace AGENTS.md");
+    let start = guide
+        .find("## Non-Negotiable Conventions")
+        .expect("the rules section");
+    let body = &guide[start..];
+    let end = body[3..].find("\n## ").map_or(body.len(), |at| at + 3);
+    let mut rules: Vec<(usize, String)> = Vec::new();
+    for line in body[..end].lines().skip(1) {
+        let number = line
+            .split_once(". ")
+            .and_then(|(number, _)| number.parse::<usize>().ok());
+        match number {
+            Some(number) => rules.push((number, line.to_string())),
+            None => {
+                if let Some((_, rule)) = rules.last_mut() {
+                    rule.push('\n');
+                    rule.push_str(line);
+                }
+            }
+        }
+    }
+    rules
+}
+
+/// The `→ document.md "Heading", "Heading"; other.md "Heading"` pointers of
+/// a rule.
+fn pointers(rule: &str) -> Vec<(String, String)> {
+    let Some((_, after)) = rule.split_once('→') else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for part in after.split("; ") {
+        let part = part.trim();
+        let Some((document, headings)) = part.split_once(".md ") else {
+            continue;
+        };
+        for heading in headings.split("\", \"") {
+            out.push((
+                document.trim().to_string(),
+                heading.trim().trim_matches('"').to_string(),
+            ));
+        }
+    }
+    out
+}
+
+/// The guide is read whole before the first edit, so each rule is the rule
+/// itself and a pointer to the one section that holds its detail: a rule
+/// stays within its budget, the guide within its own, and every pointer names
+/// a section that exists, so `cargo rahti docs` finds it.
+#[test]
+fn every_workspace_rule_is_short_and_points_at_a_section_that_exists() {
+    const RULE_WORDS: usize = 80;
+    const GUIDE_WORDS: usize = 4_500;
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let all = read(&root).unwrap();
+    let rules = guide_rules();
+    assert_eq!(
+        rules.iter().map(|(number, _)| *number).collect::<Vec<_>>(),
+        (1..=rules.len()).collect::<Vec<_>>(),
+        "the rules are numbered from 1 without a gap"
+    );
+    for (number, rule) in &rules {
+        let words = rule.split_whitespace().count();
+        assert!(
+            words <= RULE_WORDS,
+            "rule {number} is {words} words:\n{rule}"
+        );
+        let pointed = pointers(rule);
+        assert!(
+            !pointed.is_empty(),
+            "rule {number} points at no section:\n{rule}"
+        );
+        for (document, heading) in pointed {
+            assert!(
+                all.iter()
+                    .any(|section| section.document == document && section.heading == heading),
+                "rule {number} points at {document}.md \"{heading}\", which does not exist"
+            );
+        }
+    }
+    let guide = fs::read_to_string(root.join("AGENTS.md")).unwrap();
+    let words = guide.split_whitespace().count();
+    assert!(words <= GUIDE_WORDS, "AGENTS.md is {words} words");
+}
+
+#[test]
+fn a_rule_pointer_names_each_document_and_heading() {
+    let rule = "7. A rule.\n   → a.md \"One\", \"Two: `x`\"; b-c.md \"Three\"";
+    assert_eq!(
+        pointers(rule),
+        [
+            ("a".to_string(), "One".to_string()),
+            ("a".to_string(), "Two: `x`".to_string()),
+            ("b-c".to_string(), "Three".to_string()),
+        ]
+    );
+    assert!(pointers("8. No pointer.").is_empty());
+}

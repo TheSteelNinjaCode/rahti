@@ -127,6 +127,13 @@ guide: its length, the commands it names, and that it and `rules.md` name
 only documents the project has. A change to what a generator or the guide's
 page writes is proved in a fresh scaffold with `cargo rahti check`.
 
+A new refusal lands with tests for the refusal and for the ordinary code it
+must not catch. A contract the documents teach lands on the demo page
+`src/app/contracts/page.rs` (or a page under it) with its check in
+`src/tests/browser.rs`. A new condition in `cargo rahti status` is a failure
+or a note on purpose, decided in `rahti_build::dev_server::judge`, and lands
+with a test of the exit code.
+
 ### Database change
 
 Run:
@@ -180,6 +187,12 @@ Cover fresh generation, local/version dependencies, dry run, unchanged owned
 files, edited files, deleted files, asset copying, and each database backend's
 cargo feature.
 
+A breaking change is an entry in `BREAKING` in
+`crates/cargo-rahti/src/changes.rs`, with a function that finds the
+construct in a project's source, and the same title under `### Breaking`
+in `changelog.md`, both under the version the change will be released as; a `cargo-rahti` test holds the two
+together.
+
 ### PulsePoint runtime change
 
 Install the new bundle at
@@ -216,6 +229,10 @@ cargo fmt --all -- --check
 cargo check --workspace
 cargo test --workspace
 ```
+
+A build of the workspace has no warnings. `#[allow(dead_code)]` is written
+nowhere by hand, in the framework crates as in the application; an item
+kept ahead of its caller takes `#[expect(dead_code, reason = "…")]`.
 
 Do not “fix” unrelated user changes or generated diffs without tracing their
 inputs. Document intentionally unrun checks and the reason.

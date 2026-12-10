@@ -119,7 +119,10 @@ impl Context {
                     ),
                 ),
                 _ => {
-                    let listed: Vec<String> = lines.iter().map(usize::to_string).collect();
+                    let mut sorted = lines.to_vec();
+                    sorted.sort_unstable();
+                    sorted.dedup();
+                    let listed: Vec<String> = sorted.iter().map(usize::to_string).collect();
                     open(
                         None,
                         format!(

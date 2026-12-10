@@ -747,7 +747,10 @@ fn a_page_loaded_hidden_is_a_note_and_exits_zero() {
         "{out}"
     );
     assert!(
-        out.contains("    next: show the page, reload it, and test again"),
+        out.contains(
+            "    next: run `cargo rahti status --visit` to load them where they are painted, or \
+             show the page, reload it, and test again"
+        ),
         "{out}"
     );
     let _ = fs::remove_dir_all(root);
@@ -838,6 +841,22 @@ fn the_errors_are_listed_once_each_and_before_the_warnings() {
         "{out}"
     );
     let _ = fs::remove_dir_all(root);
+}
+
+/// One failure in several instances of a block says each instance.
+#[test]
+fn a_problem_from_several_instances_names_them() {
+    let problem = json!({
+        "level": "warn", "count": 4, "routes": ["/lab"], "message": "duplicate key",
+        "blockAt": "src/app/lab/page.rs:61", "components": ["page_1_1", "page_1_2"],
+    });
+    assert_eq!(
+        describe_problem(&problem),
+        "  warn ×4 on /lab: duplicate key
+      in the block at src/app/lab/page.rs:61
+     \
+         reported by page_1_1, page_1_2\n"
+    );
 }
 
 /// A place the server could not pin to one file is said as a choice, with
@@ -1172,4 +1191,74 @@ fn a_refused_template_fails_before_a_build() {
     let right = sources.iter().filter(|(path, _)| path.ends_with("c.rs"));
     assert_eq!(refuse_before_building(&root, right), Ok(()));
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn status_reads_visit_and_its_paths() {
+    let options = |args: &[&str]| status_options(args);
+    assert_eq!(options(&[]).unwrap(), StatusOptions::default());
+    let visit = options(&["--visit", "/teams/1", "/", "--json"]).unwrap();
+    assert!(visit.visit && visit.json);
+    assert_eq!(visit.paths, ["/teams/1", "/"]);
+    let unknown = options(&["--visits"]).unwrap_err();
+    assert!(unknown.contains("--visits"), "{unknown}");
+    let loose = options(&["/teams/1"]).unwrap_err();
+    assert!(loose.contains("after `--visit`"), "{loose}");
+}
+
+#[test]
+fn a_visit_says_what_each_page_did_and_what_needs_a_url() {
+    use crate::visit::Outcome;
+    let mut visit = visit_report(
+        &[
+            ("/".to_string(), Outcome::Painted),
+            (
+                "/admin".to_string(),
+                Outcome::Redirected("/signin?next=%2Fadmin".into()),
+            ),
+            ("/teams/0".to_string(), Outcome::Status(404)),
+            ("/slow".to_string(), Outcome::NoFrame),
+            (
+                "/gone".to_string(),
+                Outcome::Failed("net::ERR_CONNECTION_REFUSED".into()),
+            ),
+        ],
+        &["/teams/{id}".to_string()],
+    );
+    count_errors(
+        &mut visit,
+        &json!({ "browser": { "routes": [
+            { "route": "/", "errors": 2, "warnings": 0 },
+            { "route": "/slow", "errors": 0, "warnings": 1 },
+        ] } }),
+    );
+    assert_eq!(visit["pages"][4]["outcome"], "failed");
+    let text = describe_visit(&visit);
+    assert!(text.contains("opened 5 page(s)"), "{text}");
+    assert!(
+        text.contains("/teams/0: answered HTTP 404, so the page asked for was not rendered"),
+        "{text}"
+    );
+    assert!(
+        text.contains("  /: painted, and reported 2 error(s), listed below"),
+        "{text}"
+    );
+    assert!(
+        text.contains("/admin: redirected to /signin?next=%2Fadmin, so this page was not loaded"),
+        "{text}"
+    );
+    assert!(
+        text.contains("/slow: loaded, but no animation frame ran, and reported 1 warning(s)"),
+        "{text}"
+    );
+    assert!(
+        text.contains("/gone: failed: net::ERR_CONNECTION_REFUSED"),
+        "{text}"
+    );
+    assert!(
+        text.contains("name a real one, as `cargo rahti status --visit /teams/<id>`"),
+        "{text}"
+    );
+    let nothing = describe_visit(&visit_report(&[], &[]));
+    assert!(nothing.contains("nothing to open"), "{nothing}");
 }

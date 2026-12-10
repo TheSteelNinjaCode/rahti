@@ -346,3 +346,80 @@ fn nothing_the_compiler_accepts_is_refused() {
     }
     assert!(templates > 100, "only {templates} templates were read");
 }
+
+/// A patch says where each piece of client code the file writes is now and
+/// the line it was compiled at, so the server places a browser error on the
+/// edited file's lines.
+#[test]
+fn a_patch_places_the_client_code_where_the_edit_moved_it() {
+    let edited = PAGE.replace(
+        "<h1 class=\"text-3xl\">\"Counter\"</h1>",
+        "<h1 class=\"text-3xl\">\"Counter\"</h1>\n            <p>\"A new line\"</p>",
+    );
+    let patch = plan("src/app/page.rs", PAGE, &edited).unwrap();
+    let origins = patch["origins"].as_array().unwrap();
+    let count = origins
+        .iter()
+        .find(|origin| origin["key"] == "count")
+        .expect("the binding is listed");
+    assert_eq!(count["kind"], "expression");
+    assert_eq!(count["was"], 9);
+    assert_eq!(count["line"], 10);
+    let added = plan(
+        "src/app/page.rs",
+        PAGE,
+        &PAGE.replace("{count}", "{count * 2}"),
+    )
+    .unwrap();
+    let doubled = added["origins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|origin| origin["key"] == "count * 2")
+        .expect("the new binding is listed");
+    assert_eq!(doubled["line"], 9);
+    assert_eq!(doubled["was"], 5, "new code is placed by its template");
+}
+
+/// Markup added between two component tags lands where the template wrote
+/// nothing of its own, and the message says so instead of quoting nothing.
+#[test]
+fn markup_added_where_the_template_wrote_none_is_named_for_what_it_is() {
+    let error = edit("", "<hr />", &["", "<div>", "</div>"]).unwrap_err();
+    assert!(error.contains("wrote none of its own"), "{error}");
+    assert!(error.contains("<hr />"), "{error}");
+}
+
+/// A refusal names the line the edit changed, not the line `html!` opens on.
+#[test]
+fn a_refused_edit_names_the_line_it_changed() {
+    let page = "fn page(name: String) -> Html {\n    html! {\n        <section>\n            <h1>\"Title\"</h1>\n            <p>@{name}</p>\n        </section>\n    }\n}\n";
+    let edited = page.replace("@{name}", "@{name.len()}");
+    let error = plan("src/app/page.rs", page, &edited).unwrap_err();
+    assert!(error.starts_with("line 5:"), "{error}");
+
+    // Lines added above the change move it; the line is the edited file's.
+    let moved = edited.replace("<section>\n", "<section>\n            <hr />\n");
+    let error = plan("src/app/page.rs", page, &moved).unwrap_err();
+    assert!(error.starts_with("line 4:"), "{error}");
+}
+
+/// A patch says which code is in children with a `<script>` of their own,
+/// by the line their component tag was compiled at: the page keeps the id
+/// `html!` wrote until a build, and the server names the block by it.
+#[test]
+fn a_patch_names_the_child_block_its_code_is_in() {
+    let page = "fn page() -> Html {\n    html! {\n        <main>\n            <p>{own}</p>\n            <Frame>\n                <div>\n                    <p>{inner}</p>\n                    <script>r##\"const [inner] = pp.state(1);\"##</script>\n                </div>\n            </Frame>\n            <script>r##\"const [own] = pp.state(0);\"##</script>\n        </main>\n    }\n}\n";
+    let edited = page.replace("<main>\n", "<main>\n            <h1>\"Lab\"</h1>\n");
+    let patch = plan("src/app/page.rs", page, &edited).unwrap();
+    let origins = patch["origins"].as_array().unwrap();
+    let child_of = |key: &str| {
+        origins
+            .iter()
+            .find(|origin| origin["key"] == key)
+            .map(|origin| origin["child"].clone())
+            .unwrap()
+    };
+    assert_eq!(child_of("own"), Value::Null);
+    assert_eq!(child_of("inner"), 5);
+}

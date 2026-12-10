@@ -183,6 +183,9 @@ fn flatten(ops: Vec<Op>, out: &mut Vec<Part>) {
 struct Template {
     parts: Vec<Part>,
     client: Vec<ClientSource>,
+    /// The line of the component tag of each child block with a `<script>`,
+    /// by block number from 1.
+    block_lines: Vec<usize>,
 }
 
 fn template(body: TokenStream) -> Result<Template, String> {
@@ -195,6 +198,7 @@ fn template(body: TokenStream) -> Result<Template, String> {
     Ok(Template {
         parts,
         client: parsed.client_code,
+        block_lines: parsed.block_lines,
     })
 }
 
@@ -241,9 +245,34 @@ fn edit(old: &str, new: &str, markup: &[&str]) -> Result<Value, String> {
             return Ok(json!({ "find": find, "replace": replace }));
         }
         if whole {
-            return Err("the changed markup cannot be told from markup beside it".to_string());
+            let changed: String = new[prefix..new.len() - suffix].chars().take(60).collect();
+            if old.trim().is_empty() {
+                return Err(format!(
+                    "the change adds markup where the template wrote none of its own, \
+                     between component tags or `@{{…}}` values, so the server has nothing \
+                     to find it by: {changed:?}"
+                ));
+            }
+            return Err(format!(
+                "the markup around the change, {:?}, is written more than once in this \
+                 template, so the server cannot tell which copy changed: {changed:?}",
+                old.chars().take(60).collect::<String>()
+            ));
         }
     }
+}
+
+/// The first line, counted from 1 in the edited file, where `edited` from
+/// line `start` no longer reads as `compiled` does: `compiled` begins at the
+/// same template. `start` when nothing differs.
+fn changed_line(compiled: &[&str], edited: &[&str], start: usize) -> usize {
+    let edited = edited.get(start.saturating_sub(1)..).unwrap_or_default();
+    let same = compiled
+        .iter()
+        .zip(edited)
+        .take_while(|(old, new)| old.trim_end_matches('\r') == new.trim_end_matches('\r'))
+        .count();
+    start + same
 }
 
 /// The client code `now` carries that `compiled` did not, compiled.
@@ -454,11 +483,26 @@ pub fn plan(file: &str, compiled: &str, edited: &str) -> Result<Value, String> {
 
     let mut templates = Vec::new();
     let mut client = Vec::new();
+    let mut origins = Vec::new();
+    let (old_lines, new_lines): (Vec<&str>, Vec<&str>) =
+        (compiled.lines().collect(), edited.lines().collect());
     for (was, is) in was.into_iter().zip(is) {
         let (line, column) = (was.line, was.column);
+        // Where a refusal points: the first line of this template the edit
+        // changed, in the file as it reads now.
+        let at = changed_line(&old_lines[line.saturating_sub(1)..], &new_lines, is.line);
         let (was, is) = (template(was.body)?, template(is.body)?);
+        // The page keeps the ids that were compiled in until a build, and
+        // an edit applied without one cannot add or remove a child block, so
+        // a child block is named by the line its tag was compiled at.
+        origins.extend(code_origins(
+            &was.client,
+            &is.client,
+            &was.block_lines,
+            line,
+        ));
         if was.parts.len() != is.parts.len() {
-            return Err(format!("line {line}: a value or a component changed"));
+            return Err(format!("line {at}: a value or a component changed"));
         }
         let markup: Vec<&str> = was
             .parts
@@ -472,17 +516,15 @@ pub fn plan(file: &str, compiled: &str, edited: &str) -> Result<Value, String> {
         for pair in was.parts.iter().zip(&is.parts) {
             match pair {
                 (Part::Fixed(old), Part::Fixed(new)) if old != new => {
-                    edits.push(
-                        edit(old, new, &markup).map_err(|why| format!("line {line}: {why}"))?,
-                    );
+                    edits.push(edit(old, new, &markup).map_err(|why| format!("line {at}: {why}"))?);
                 }
                 (Part::Fixed(_), Part::Fixed(_)) => {}
                 (Part::Value(old), Part::Value(new)) if old == new => {}
-                _ => return Err(format!("line {line}: a value or a component changed")),
+                _ => return Err(format!("line {at}: a value or a component changed")),
             }
         }
         added_client_code(&was.client, &is.client, &mut client)
-            .map_err(|why| format!("line {line}: {why}"))?;
+            .map_err(|why| format!("line {at}: {why}"))?;
         if !edits.is_empty() {
             templates.push(json!({ "line": line, "column": column, "edits": edits }));
         }
@@ -492,7 +534,50 @@ pub fn plan(file: &str, compiled: &str, edited: &str) -> Result<Value, String> {
         "source": source_mark(edited),
         "templates": templates,
         "client": client,
+        "origins": origins,
     }))
+}
+
+/// Where each piece of client code `now` carries is written, and the line
+/// the build compiled it at: its own line in `compiled`, or `opened`, the
+/// line of the template, for code the edit added. The server places a
+/// browser error on these lines.
+fn code_origins(
+    compiled: &[ClientSource],
+    now: &[ClientSource],
+    block_lines: &[usize],
+    opened: usize,
+) -> Vec<Value> {
+    now.iter()
+        .map(|code| {
+            let was = compiled
+                .iter()
+                .find(|old| old.kind == code.kind && old.key == code.key)
+                .map_or(opened, |old| old.span.start().line);
+            let mut origin = json!({
+                "kind": kind_name(code.kind),
+                "key": code.key,
+                "line": code.span.start().line,
+                "was": was,
+            });
+            // Code in children with a `<script>` of their own is that
+            // block's, which `html!` named after the line of its tag.
+            if code.own_scope
+                && let Some(line) = code.block.checked_sub(1).and_then(|at| block_lines.get(at))
+            {
+                origin["child"] = json!(line);
+            }
+            origin
+        })
+        .collect()
+}
+
+fn kind_name(kind: ClientKind) -> &'static str {
+    match kind {
+        ClientKind::Expression => "expression",
+        ClientKind::Handler => "handler",
+        ClientKind::Script => "script",
+    }
 }
 
 #[cfg(test)]

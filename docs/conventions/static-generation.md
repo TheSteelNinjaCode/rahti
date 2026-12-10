@@ -207,7 +207,8 @@ The scaffold's `.gitignore` ignores `dist/`. The exporter places
 only a non-empty directory carrying that marker; it refuses to erase an
 existing directory it does not own. It also refuses the project root, a
 filesystem root, any output nested inside the public directory, any public
-directory nested inside the output, and symlinked public assets.
+directory nested inside the output, and symlinked public assets. Never
+remove the marker by hand: without it the next build refuses the directory.
 
 The command needs the static-export handoff in `src/main.rs` and stops before
 running the application when the text `static_output()` is absent from that
