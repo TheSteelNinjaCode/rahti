@@ -217,20 +217,17 @@ pub const VSCODE_SETTINGS: &str = r#"{
 ///
 /// The running server watches `public/` itself and needs no help there; a
 /// Rust edit needs a rebuild and a restart, which nothing inside the process
-/// can do. `cargo watch` is that outside thing, and the alias is what makes
-/// `cargo dev` mean "run it the way this project wants" — without the file,
-/// the command in the documentation does not exist in the project.
+/// can do. `cargo rahti dev` is that outside thing, and the alias is what
+/// makes `cargo dev` the command a person types.
 pub const CARGO_CONFIG: &str = r#"[alias]
-# `cargo dev` — rebuild-and-restart, the half of live reload the server
-# cannot do for itself. The running server already watches `public/` and
-# swaps CSS without a recompile; editing Rust needs a rebuild and a
-# restart, so `cargo watch` re-runs `cargo run` on every save and the
-# browser tab reloads itself when the new server comes up.
+# `cargo dev` — run the server and replace it on every edit.
 #
-# Needs cargo-watch installed once per machine:
-#
-#     cargo install cargo-watch
-dev = "watch -w src -w rahti.config.json -x run"
+# The running server already watches `public/` and swaps CSS without a
+# rebuild. An edit inside `html! { … }` is applied to the running server at
+# once and compiled afterwards. Any other Rust edit is built while the
+# running server stays up, then the server is swapped and the browser tab
+# reloads itself. A compile error is shown over the page.
+dev = "rahti dev"
 "#;
 /// MCP client configuration, written only when the project opts in.
 ///
@@ -2058,11 +2055,14 @@ pub fn rules_md(name: &str, db: bool, ws: bool, a2a: bool) -> String {
 
     out.push_str(
         "## Applying an edit\n\n\
-         Nothing you edit is real until the running server is replaced, and you\n\
+         Nothing you edit is real until the running server runs it, and you\n\
          own that step. After every batch of edits, run `cargo rahti check` until\n\
          it says `OK`, then:\n\n\
-         1. `cargo rahti restart`. A compile error leaves the old server running\n\
-            and says so. Do not start a second server, and never force-kill one.\n\
+         1. `cargo rahti restart`. It applies edits that are all inside templates\n\
+            to the running server and compiles them, replaces the server for any\n\
+            other edit, and waits for `cargo dev` when that is running. It exits 0\n\
+            only when the source compiled, and prints the compiler's output when it\n\
+            did not. Do not start a second server, and never force-kill one.\n\
             When it says the linker cannot replace a file another program has\n\
             open, report that line: `.vscode/settings.json` keeps rust-analyzer\n\
             out of `target/`, and you never end a process you did not start.\n\
@@ -2073,7 +2073,7 @@ pub fn rules_md(name: &str, db: bool, ws: bool, a2a: bool) -> String {
             boot with their browser errors, how background jobs are doing, and the\n\
             type errors in every template's `<script>` and in `// @ts-check`\n\
             scripts under `public/js/`. A route it does not list was never\n\
-            opened, so it proves nothing.\n\n\
+            opened since your last edit was applied, so it proves nothing.\n\n\
          `status` exits `0` exactly when nothing failed, and its `Result:` line\n\
          says the same: read that, or `ok` and `failures` in `status --json`.\n\
          A route that reported an error before the last restart stays a failure,\n\

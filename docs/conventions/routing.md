@@ -18,6 +18,46 @@ see `configuration-and-tooling.md`.
 | root `not-found.rs` | `pub async fn not_found() -> Html` | Static/public fallback 404 body |
 | `route.rs` | one or more HTTP method functions | Unwrapped endpoint |
 
+### When a Required Function Does Not Fit
+
+The generated `src/routes.rs` calls these functions, and the build checks
+each against the file that declares it, so the error names that file and
+never asks for an edit to the generated router.
+
+A function that is missing, private, or `async` where the router does not
+await it (or the reverse) stops the build before the compiler runs:
+
+```text
+rahti[RAHTI_PAGE_FORM]: src/app/notes/page.rs declares `fn page() -> Html`, which the generated router cannot call: it is private, and the generated router is another module.
+  Write it as `pub async fn page() -> Html`.
+```
+
+A `page` or a `route.rs` method whose parameters or return type the router
+cannot serve is a compile error on the line of `src/routes.rs` that names
+the file:
+
+```text
+error[E0277]: this `page` function cannot serve its route
+   |
+   |     ::rahti::convention::page("src/app/notes/[id]/page.rs", p_notes_id::page),
+   |                                                             ^^^^^^^^^^^^^^^^ the `page` of the file named on this line
+```
+
+Fix the function in that file:
+
+- a page returns `Html`, `Page<Html>`, or a `rahti::Result` of either; a
+  `route.rs` method returns a response such as a `String`, `Json<T>`,
+  `(StatusCode, Json<T>)`, or a `rahti::Result` of one;
+- each parameter is an extractor: `Path(id): Path<i32>` for a `[id]`
+  segment, `Query(filter): Query<Filter>`, and in a `route.rs`
+  `Json(input): Json<Input>` last. A plain `id: i32` is not one;
+- everything held across an `.await` is `Send`: no `Rc`, `RefCell` borrow or
+  lock guard.
+
+A layout, an error boundary and a loading region are plain function
+pointers, so a wrong parameter there is the compiler's `mismatched types`
+with the signature of the table above as what was expected.
+
 A page, layout, or the root `not-found.rs` may also export
 `pub fn metadata() -> Metadata`. Metadata follows the same layout chain and
 is documented in `metadata-and-seo.md`.

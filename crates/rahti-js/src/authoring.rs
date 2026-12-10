@@ -598,3 +598,22 @@ fn edits(a: &str, b: &str) -> usize {
     }
     rows[a.len()][b.len()]
 }
+
+/// Client code the ahead-of-time compiler refused: a binding, handler or
+/// script that is not JavaScript, or a script that awaits at its top level.
+pub fn not_compiled(kind: crate::template::ClientKind, error: &crate::Error) -> String {
+    use crate::template::ClientKind;
+    if error.message == crate::TOP_LEVEL_AWAIT {
+        return format!("rahti[RAHTI_TOP_LEVEL_AWAIT]: {error}");
+    }
+    let what = match kind {
+        ClientKind::Expression => "this binding",
+        ClientKind::Handler => "this handler",
+        ClientKind::Script => "this script",
+    };
+    format!(
+        "rahti[RAHTI_NOT_JAVASCRIPT]: {what} is not JavaScript the browser can run: {error}.\n  Client \
+         code is compiled into the page ahead of time; write a literal brace as \
+         `&#123;`."
+    )
+}

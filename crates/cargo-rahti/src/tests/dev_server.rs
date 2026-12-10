@@ -1039,3 +1039,137 @@ fn a_sweep_that_found_no_cargo_directory_says_so_rather_than_0_b() {
     let none = describe_sweep(&json!({ "bytes": 0, "directories": [], "unrecognized": [] }));
     assert_eq!(none, "Build output: no cargo build directory here yet.");
 }
+
+/// What a failed build hands to a page is text: the terminal's colours are
+/// taken out, and everything else is kept.
+#[test]
+fn a_diagnostic_is_shown_without_the_terminals_colours() {
+    let coloured = "\u{1b}[1m\u{1b}[38;5;9merror[E0425]\u{1b}[0m: cannot find value `x`";
+    assert_eq!(plain(coloured), "error[E0425]: cannot find value `x`");
+    assert_eq!(
+        plain("  --> src/app/page.rs:4:9"),
+        "  --> src/app/page.rs:4:9"
+    );
+    assert_eq!(plain("a [slice] of text"), "a [slice] of text");
+}
+
+/// `cargo rahti dev` watches the source of every package of the workspace.
+#[test]
+fn every_package_of_the_workspace_has_its_directory_read() {
+    let metadata = json!({
+        "packages": [
+            { "manifest_path": "/work/app/Cargo.toml" },
+            { "manifest_path": "/work/app/crates/kit/Cargo.toml" },
+        ]
+    });
+    assert_eq!(
+        package_directories(&metadata),
+        [
+            PathBuf::from("/work/app"),
+            PathBuf::from("/work/app/crates/kit")
+        ]
+    );
+    assert!(package_directories(&json!({})).is_empty());
+}
+
+/// A status report names the files the server runs through a template patch.
+#[test]
+fn a_status_report_names_patched_files() {
+    let out = describe(&json!({
+        "running": true,
+        "url": "http://localhost:3000",
+        "pid": 7,
+        "boot": "boot-1",
+        "changedFiles": [],
+        "patchedFiles": ["src/app/page.rs"],
+        "next": "Load the routes.",
+    }));
+    assert!(
+        out.contains("Source: current, with template edits applied since boot: src/app/page.rs"),
+        "{out}"
+    );
+}
+
+/// A status report prints what the compiler said of source that does not
+/// compile.
+#[test]
+fn a_status_report_prints_a_failed_build() {
+    let out = describe(&json!({
+        "running": true,
+        "url": "http://localhost:3000",
+        "pid": 7,
+        "boot": "boot-1",
+        "changedFiles": ["src/app/page.rs"],
+        "build": { "state": "failed", "output": "error: rahti[RAHTI_UNKNOWN_NAME]: x\n --> src/app/page.rs:9" },
+        "next": "Fix it.",
+    }));
+    assert!(
+        out.contains("Build: FAILED, the source does not compile:"),
+        "{out}"
+    );
+    assert!(
+        out.contains("    error: rahti[RAHTI_UNKNOWN_NAME]: x"),
+        "{out}"
+    );
+    assert!(out.contains("     --> src/app/page.rs:9"), "{out}");
+}
+
+#[test]
+fn a_duration_with_no_phases_is_only_the_total() {
+    let took = Phases::default().describe(Duration::from_millis(3200));
+    assert_eq!(took, "3.2s.");
+}
+
+/// A watcher is another process that is still running.
+#[test]
+fn a_watcher_is_a_live_process_other_than_this_one() {
+    let root = std::env::temp_dir().join(format!("rahti-watcher-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.join(".rahti")).unwrap();
+    assert_eq!(watcher(&root), None);
+    let write = |pid: u64| fs::write(root.join(WATCHER), json!({ "pid": pid }).to_string());
+    write(u64::from(std::process::id())).unwrap();
+    assert_eq!(watcher(&root), None, "this process is not its own watcher");
+    // No process has this id.
+    write(4_000_000_000).unwrap();
+    assert_eq!(watcher(&root), None);
+}
+
+/// A template `html!` refuses fails before anything is built, in file and
+/// line order, and a project whose templates are right is let through.
+#[test]
+fn a_refused_template_fails_before_a_build() {
+    let root = std::env::temp_dir().join(format!("rahti-refused-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.join("src/app")).unwrap();
+    fs::write(
+        root.join("rahti.config.json"),
+        r#"{"css":{"engine":"plain"}}"#,
+    )
+    .unwrap();
+    let page = |binding: &str| {
+        format!(
+            "pub fn page() -> Html {{\n    html! {{\n        <div>\n            <p>{{{binding}}}</p>\n            \
+             <script>r##\"const [count] = pp.state(0);\"##</script>\n        </div>\n    }}\n}}\n"
+        )
+    };
+    let sources: HashMap<PathBuf, String> = [
+        (root.join("src/app/b.rs"), page("cuont")),
+        (root.join("src/app/a.rs"), page("twMerge(count)")),
+        (root.join("src/app/c.rs"), page("count")),
+    ]
+    .into();
+
+    let found = refused(&root, sources.iter());
+    let places: Vec<_> = found.iter().map(|r| (r.file.as_str(), r.line)).collect();
+    assert_eq!(places, [("src/app/a.rs", 4), ("src/app/b.rs", 4)]);
+    assert!(describe_refusals(&found).contains("  --> src/app/b.rs:4:"));
+
+    let error = refuse_before_building(&root, sources.iter()).unwrap_err();
+    assert!(error.contains("`html!` refuses 2 template(s)"), "{error}");
+    assert!(error.contains("nothing was built or applied"), "{error}");
+
+    let right = sources.iter().filter(|(path, _)| path.ends_with("c.rs"));
+    assert_eq!(refuse_before_building(&root, right), Ok(()));
+    let _ = fs::remove_dir_all(&root);
+}

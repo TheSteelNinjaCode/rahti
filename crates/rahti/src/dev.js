@@ -360,17 +360,122 @@
   const source = new EventSource("/__rahti/dev");
   let boot = null;
 
-  source.addEventListener("boot", (event) => {
-    // First message of the session: remember which server answered.
+  const answered = (id) => {
+    // First answer of the session: remember which server gave it.
     if (boot === null) {
-      boot = event.data;
+      boot = id;
       return;
     }
-    // EventSource reconnected on its own and the id moved, so the process
-    // was rebuilt and restarted underneath us and this page is stale. This
-    // is what makes a `page.rs` edit reach the browser: the server does not
-    // have to survive the restart, only be recognisably different after it.
-    if (boot !== event.data) location.reload();
+    // The id moved, so the process was rebuilt and restarted underneath us
+    // and this page is stale. This is what makes a `page.rs` edit reach the
+    // browser: the server does not have to survive the restart, only be
+    // recognisably different after it.
+    if (boot !== id) location.reload();
+  };
+
+  source.addEventListener("boot", (event) => answered(event.data));
+
+  // The stream ended: the server is being replaced. A browser retries a
+  // refused connection slowly, and each attempt can take seconds to fail, so
+  // the next server is asked for several times a second, each request on its
+  // own. The first one sent after that server listens is answered at once.
+  let asking = null;
+  const stopAsking = () => {
+    clearInterval(asking);
+    asking = null;
+  };
+  const ask = () => {
+    fetch("/__rahti/dev/boot", { cache: "no-store" })
+      .then((response) => (response.ok ? response.text() : ""))
+      .then((id) => {
+        if (!id) return;
+        stopAsking();
+        answered(id);
+      })
+      .catch(() => {});
+  };
+  source.addEventListener("error", () => {
+    if (asking === null && boot !== null) asking = setInterval(ask, 200);
+  });
+  source.addEventListener("open", stopAsking);
+
+  // What the build of the next server is doing, over the page it will
+  // replace: a badge while it runs, the compiler's errors when it fails.
+  // The panel hangs off the root element, so a navigation that replaces the
+  // body leaves it, and everything in it is written as text.
+  let panel = null;
+  const element = (tag, style, text) => {
+    const made = document.createElement(tag);
+    Object.assign(made.style, style);
+    if (text !== undefined) made.textContent = text;
+    return made;
+  };
+  const showBuild = (state, message) => {
+    panel?.remove();
+    panel = null;
+    const type = { fontFamily: "ui-monospace, Consolas, monospace", fontSize: "13px" };
+    if (state === "building" || state === "checking") {
+      panel = element("div", {
+        ...type,
+        position: "fixed",
+        right: "12px",
+        bottom: "12px",
+        zIndex: "2147483647",
+        padding: "6px 10px",
+        borderRadius: "6px",
+        background: "#111827",
+        color: "#f9fafb",
+        boxShadow: "0 2px 8px rgba(0, 0, 0, 0.3)",
+      }, state === "building" ? "Rebuilding…" : "Checking…");
+      panel.setAttribute("role", "status");
+    } else if (state === "failed") {
+      panel = element("div", {
+        ...type,
+        position: "fixed",
+        inset: "0",
+        zIndex: "2147483647",
+        overflow: "auto",
+        padding: "24px",
+        background: "rgba(17, 24, 39, 0.96)",
+        color: "#f9fafb",
+        lineHeight: "1.5",
+      });
+      panel.setAttribute("role", "alert");
+      const dismiss = element("button", {
+        ...type,
+        float: "right",
+        padding: "4px 10px",
+        border: "1px solid #6b7280",
+        borderRadius: "6px",
+        background: "transparent",
+        color: "inherit",
+        cursor: "pointer",
+      }, "Dismiss");
+      dismiss.type = "button";
+      dismiss.addEventListener("click", () => showBuild("ok", ""));
+      panel.append(
+        dismiss,
+        element("div", { fontSize: "16px", fontWeight: "700", color: "#fca5a5" }, "Build failed"),
+        element(
+          "div",
+          { margin: "4px 0 16px", color: "#d1d5db" },
+          "The source does not compile. Fix the error and save.",
+        ),
+        element("pre", { ...type, margin: "0", whiteSpace: "pre-wrap" }, message),
+      );
+    } else {
+      return;
+    }
+    panel.id = "rahti-dev-build";
+    document.documentElement.append(panel);
+  };
+  source.addEventListener("build", (event) => {
+    try {
+      const report = JSON.parse(event.data);
+      showBuild(String(report.state), String(report.message || ""));
+    } catch {
+      // A report this client cannot read shows nothing.
+    }
   });
 
   source.addEventListener("reload", () => location.reload());

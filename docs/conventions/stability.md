@@ -34,7 +34,7 @@ with an entry `cargo rahti upgrade` reports:
 | Routing | The file names `page.rs`, `layout.rs`, `error.rs`, `loading.rs`, `not-found.rs` and `route.rs`, `(group)` and `[name]` segments, `_private` directories, `ROOT_LAYOUT`, `metadata()` and `static_paths()` | `routing.md` |
 | Refusals | The meaning of each `RAHTI_…` code | `cargo rahti explain` |
 | Configuration | The keys of `rahti.config.json` under `"schema": 1`, and the environment variables the documents name | `configuration-and-tooling.md` |
-| CLI | The commands `new`, `upgrade`, `build --static`, `fmt`, `restart`, `stop`, `status`, `check`, `docs`, `explain`, `clean` and `generate`, the flags the documents name, the exit codes of `status` and `check`, and the keys the documents name in `status --json` and `check --json` | `configuration-and-tooling.md`, `diagnostics.md` |
+| CLI | The commands `new`, `upgrade`, `build --static`, `fmt`, `dev`, `restart`, `stop`, `status`, `check`, `docs`, `explain`, `clean` and `generate`, the flags the documents name, the exit codes of `status` and `check`, and the keys the documents name in `status --json` and `check --json` | `configuration-and-tooling.md`, `diagnostics.md` |
 
 ## Experimental
 

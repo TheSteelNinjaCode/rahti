@@ -6,6 +6,7 @@
 //!
 //! Each command reads its own arguments and reports unsupported options.
 
+mod baseline;
 mod changes;
 mod check;
 mod clean;
@@ -18,6 +19,7 @@ mod prompt;
 mod static_build;
 mod templates;
 mod upgrade;
+mod watch;
 mod wiring;
 
 use std::process::ExitCode;
@@ -104,6 +106,7 @@ const COMMANDS: &[(&str, Command)] = &[
     // helper exited with is what this exits with.
     ("native", native::run),
     ("fmt", |args| finish(fmt::run(args))),
+    ("dev", |args| finish(dev_server::run_dev(args))),
     ("restart", |args| finish(dev_server::run_restart(args))),
     ("stop", |args| finish(dev_server::run_stop(args))),
     ("status", |args| finish(dev_server::run_status(args))),
@@ -273,7 +276,8 @@ USAGE:
     cargo rahti upgrade [--dry-run] [--force [path...]] [--db [backend]] [--ws] [--mcp] [--a2a]
     cargo rahti native <command> [options]
     cargo rahti fmt [--check] [path...]
-    cargo rahti restart [--timeout <seconds>]
+    cargo rahti dev [--timeout <seconds>]
+    cargo rahti restart [--build] [--timeout <seconds>]
     cargo rahti stop [--timeout <seconds>]
     cargo rahti status [--json]
     cargo rahti check [--json]
@@ -316,19 +320,36 @@ FMT:
     order; script/style bodies keep their authored formatting.
     --check           Report differences without writing; fail if any differ.
 
+DEV:
+    Run the development server and apply every edit to it: what `cargo dev`
+    runs. It watches the source of every package in the workspace, the
+    configuration, `.env` and the translation catalogs. An edit inside a
+    template is applied to the running server at once and compiled
+    afterwards. Any other edit is built while the running server stays up,
+    so the page keeps working through the build and through a compile error,
+    which the page shows over itself; then the server is stopped gracefully,
+    the new one started, and the page reloads. The server writes to this
+    terminal, and Ctrl+C stops it.
+
+    --timeout <seconds>  How long to wait at each step. Defaults to 60.
+
 RESTART, STOP, STATUS:
-    Apply an edit to the running development server. Restart builds while
-    the old server stays up, so a compile error costs nothing, then stops it
-    gracefully, starts a detached server with its output in
+    Apply an edit to the running development server. When every edit since
+    that server was compiled is inside a template, restart applies them to
+    it and compiles them, and the server is not replaced. Otherwise it
+    builds while the old server stays up, so a compile error costs nothing,
+    then stops it gracefully, starts a detached server with its output in
     .rahti/dev-server.log, and prints the URL once it answers, with how long
-    the compile, link, stop and boot took.
+    the compile, link, stop and boot took. While `cargo rahti dev` is
+    running, restart waits for it to apply the edit and reports the result.
 
     Status says whether the server is running the current source, which routes
     loaded under this boot with their browser errors, how jobs are doing, and
     the type errors `tsc -p jsconfig.json` finds in the templates' scripts and
     in public/js, each on the file, line and column it was written at. It
     exits 0 exactly when nothing failed, and 1 otherwise: a failure is no
-    server, a server running older source, a script type error, an error a
+    server, source that does not compile, a server running older source, a
+    script type error, an error a
     loaded page reported under this boot, or a failed job store. Its `Result:`
     line says which. A `note[…]` (a page that was hidden while it was tested,
     a large build output) is said with its next step and never changes the
@@ -337,6 +358,8 @@ RESTART, STOP, STATUS:
     type error, listing every one. Without TypeScript installed the check
     fails and says how to install it.
 
+    --build              Restart: build and replace the server whatever was
+                         edited.
     --timeout <seconds>  How long to wait at each step. Defaults to 60.
     --json               Print the status report as JSON, with `ok`,
                          `failures` and `notes`.

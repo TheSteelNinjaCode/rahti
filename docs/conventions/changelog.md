@@ -17,6 +17,66 @@ project was last upgraded with and the tool's own, with the `file:line` of
 every place the project uses the construct; see "Scaffold CLI" in
 `configuration-and-tooling.md`.
 
+## 0.0.114
+
+### Added
+
+- `cargo rahti dev` runs the development server and replaces it on every
+  edit, and is what the scaffold's `cargo dev` alias runs. It builds while
+  the running server stays up, so a page keeps working through a build and
+  through a compile error; the server writes to its terminal and Ctrl+C
+  stops it. The alias ran `cargo watch -x run`, which stopped the server
+  before building and needed cargo-watch installed.
+- A compile error is shown over every open page, with the compiler's
+  output, and a build in progress as a `Rebuilding…` badge. `cargo rahti
+  dev` and `cargo rahti restart` both report it.
+- `cargo rahti dev` applies an edit inside `html! { … }` to the running
+  server without a build: markup, literal attributes, bindings, handlers and
+  script bodies. The page reloads in a fraction of a second and shows a
+  `Checking…` badge while the edit is compiled in the background, which
+  reports a compile error over the page and regenerates the stylesheet.
+  Any other edit builds as before, and the terminal says why.
+- `cargo rahti restart` applies edits that are all inside templates to the
+  running server and compiles them, without replacing it, and exits
+  non-zero with the compiler's output when they do not compile.
+  `--build` builds and replaces the server whatever was edited. While
+  `cargo rahti dev` is running, `restart` waits for it and reports the
+  result; the two built the same edit twice.
+- `cargo rahti restart` and `cargo rahti dev` read the edited templates
+  before they build or apply anything, and report what `html!` refuses in
+  the template alone, in well under a second: markup the grammar refuses,
+  client code that is not JavaScript, and a name nothing supplies. A
+  refused edit is not applied to the running server. The compile reported
+  these a few seconds later, after the edit was on the page.
+- A `page`, `layout`, `error`, `loading` or `not_found` function that is
+  missing, private or wrongly `async` is refused by the build with the file
+  that declares it (`RAHTI_PAGE_FORM`, `RAHTI_CONVENTION_FUNCTION`), and a
+  `page` or `route.rs` method the router cannot serve is a compile error
+  that names the convention and the file (`RAHTI_PAGE_FORM`,
+  `RAHTI_ROUTE_FORM`). Both were the web server's own trait error inside
+  the generated `src/routes.rs`.
+- A development server carries errors forward only from a session of the
+  project's server, which a `listening` record in `.rahti/dev.log` marks.
+  A browser test that broke a page on purpose, run while no server was up,
+  left that route `unresolved` for the next server until it was loaded.
+- `status` fails with the code `build` and the compiler's output
+  (`build.output`) when the source does not compile; it said `stale`.
+- A template edit applied to a running server starts the browser evidence
+  again for the routes the edited file renders on: `status` lists those
+  only once loaded since, and one that had reported an error is
+  `unresolved` until it loads again. Every other route keeps what it
+  proved.
+- `status --json` lists `patchedFiles`: files the server runs through such
+  an edit. They are not stale, and `status` waits for an edit's compile to
+  end before it answers.
+
+### Changed
+
+- An open page reloads as soon as a replaced server listens. It waited for
+  the browser's own reconnect, which is seconds.
+- The dev server's `reload` and `css` events carry data. They carried none,
+  which a browser drops, so a change under `public/` reached no open page.
+
 ## 0.0.113
 
 ### Changed

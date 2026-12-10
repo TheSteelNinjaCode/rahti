@@ -153,8 +153,10 @@ pub fn html(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
             }
             state_types::report(&sources);
             let (ops, late) = stamp(parsed, &file);
+            STATICS.take();
             let block = emit(ops, late.as_ref(), finish);
-            quote! {{ #registrations #block }}.into()
+            let record = template_record(late.as_ref());
+            quote! {{ #record #registrations #block }}.into()
         }
         Err(err) => err.to_compile_error().into(),
     }
@@ -1346,8 +1348,57 @@ fn flush(pending: &mut String, body: &mut TokenStream) -> usize {
     }
     let chunk = std::mem::take(pending);
     let len = chunk.len();
-    body.extend(quote! { __rahti.push_str(#chunk); });
+    // A build with debug assertions writes the piece through the template's
+    // record, where a development server can replace its text; a release
+    // build writes the literal and carries no record.
+    let index = STATICS.with_borrow_mut(|statics| {
+        statics.push(chunk.clone());
+        statics.len() - 1
+    });
+    body.extend(quote! {
+        #[cfg(debug_assertions)]
+        ::rahti::hot::fixed(&mut __rahti, &__RAHTI_TEMPLATE, #index);
+        #[cfg(not(debug_assertions))]
+        __rahti.push_str(#chunk);
+    });
     len
+}
+
+thread_local! {
+    /// The static markup of the template being expanded, one piece per
+    /// [`flush`], in the order the pieces are written.
+    static STATICS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The record of a template in a build with debug assertions: where its
+/// `html!` is written and every piece of its static markup, which is what a
+/// development server replaces when the markup is edited.
+fn template_record(late: Option<&LateName>) -> TokenStream {
+    let statics = STATICS.take();
+    let (file, line, column) = match rpc_shapes::current_file() {
+        Some(file) => {
+            let at = proc_macro::Span::call_site();
+            (
+                file,
+                u32::try_from(at.line()).unwrap_or(0),
+                u32::try_from(at.column()).unwrap_or(0),
+            )
+        }
+        None => (String::new(), 0, 0),
+    };
+    let late = late.map_or(0, |late| u32::try_from(late.offset).unwrap_or(u32::MAX));
+    quote! {
+        #[cfg(debug_assertions)]
+        static __RAHTI_TEMPLATE: ::rahti::hot::Template = ::rahti::hot::Template {
+            file: #file,
+            line: #line,
+            column: #column,
+            late: #late,
+            statics: &[#(#statics),*],
+        };
+        #[cfg(debug_assertions)]
+        ::rahti::inventory::submit! { ::rahti::hot::Registered(&__RAHTI_TEMPLATE) }
+    }
 }
 
 /// Register what a `{…}` prop on a component's tag is when that component
@@ -1479,23 +1530,9 @@ fn register(
             }
         };
         let js = compiled.map_err(|error| {
-            let what = match source.kind {
-                parse::ClientKind::Expression => "this binding",
-                parse::ClientKind::Handler => "this handler",
-                parse::ClientKind::Script => "this script",
-            };
-            let msg = if error.message == rahti_js::TOP_LEVEL_AWAIT {
-                format!("rahti[RAHTI_TOP_LEVEL_AWAIT]: {error}")
-            } else {
-                format!(
-                    "rahti[RAHTI_NOT_JAVASCRIPT]: {what} is not JavaScript the browser can run: {error}.\n  Client \
-                     code is compiled into the page ahead of time; write a literal brace as \
-                     `&#123;`."
-                )
-            };
             parse::Error {
                 span: source.span,
-                msg,
+                msg: authoring::not_compiled(source.kind, &error),
             }
             .to_compile_error()
         })?;

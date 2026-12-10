@@ -45,6 +45,7 @@ mod names;
 mod props;
 mod reads;
 mod rpc;
+pub mod scope;
 mod state;
 pub mod template;
 

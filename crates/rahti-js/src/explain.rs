@@ -796,6 +796,37 @@ total!({sum(1, 2)})",
         section: "Rust Signature",
     },
     Entry {
+        code: "RAHTI_PAGE_FORM",
+        meaning: "The generated router awaits `page` and serves what it returns, so it is \
+                  `pub async fn page`, each parameter is an extractor, and it returns \
+                  `Html`, `Page<Html>` or a `rahti::Result` of either. The fix is in the \
+                  page's file, never in `src/routes.rs`.",
+        wrong: "pub async fn page(id: i32) -> Html { … }          // `id` is not an extractor\nfn page() -> Html { … }                            // private, and not async",
+        right: "pub async fn page(Path(id): Path<i32>) -> Html { … }",
+        document: "routing.md",
+        section: "When a Required Function Does Not Fit",
+    },
+    Entry {
+        code: "RAHTI_ROUTE_FORM",
+        meaning: "A `route.rs` method is `pub async fn get`, `post`, `put`, `patch` or \
+                  `delete`. Each parameter is an extractor, the one that reads the body \
+                  last, and it returns a response.",
+        wrong: "pub async fn post(input: Input) -> Row { … }",
+        right: "pub async fn post(Json(input): Json<Input>) -> rahti::Result<Json<Row>> { … }",
+        document: "routing.md",
+        section: "When a Required Function Does Not Fit",
+    },
+    Entry {
+        code: "RAHTI_CONVENTION_FUNCTION",
+        meaning: "A convention file declares the one function the generated router calls \
+                  for it, `pub`: `layout`, `error` and `loading` are called, and \
+                  `not_found` is awaited.",
+        wrong: "pub async fn layout(children: Html) -> Html { … }   // called, not awaited\nfn error(error: ErrorInfo) -> Html { … }             // private",
+        right: "pub fn layout(children: Html) -> Html { … }\npub fn error(error: ErrorInfo) -> Html { … }\npub fn loading() -> Html { … }\npub async fn not_found() -> Html { … }",
+        document: "routing.md",
+        section: "When a Required Function Does Not Fit",
+    },
+    Entry {
         code: "RAHTI_JOB_ARGUMENT",
         meaning: "A job's arguments are stored until a worker runs it, so each type both \
                   serializes and deserializes. Pass ids, not whole records, and never a \

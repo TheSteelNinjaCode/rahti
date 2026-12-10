@@ -11,11 +11,11 @@ fn discovery_keeps_page_scopes_urls_and_component_ownership() {
     let tree = crate::tree::Tree::new("rpc-contracts");
     tree.file(
         "app/page.rs",
-        "#[rpc]\npub fn load(id: u32) -> String { todo!() }",
+        "#[rpc]\npub fn load(id: u32) -> String { todo!() }\npub async fn page() -> Html { todo!() }",
     );
     tree.file(
         "app/other/page.rs",
-        "#[rpc(auth)]\npub fn load(id: u32) -> String { todo!() }",
+        "#[rpc(auth)]\npub fn load(id: u32) -> String { todo!() }\npub async fn page() -> Html { todo!() }",
     );
     tree.file(
         "components/card.rs",
@@ -50,7 +50,7 @@ fn each_rpc_is_listed_with_its_file() {
     let tree = crate::tree::Tree::new("rpc-owners");
     tree.file(
         "app/page.rs",
-        "#[rpc]\npub fn load(id: u32) -> String { todo!() }",
+        "#[rpc]\npub fn load(id: u32) -> String { todo!() }\npub async fn page() -> Html { todo!() }",
     );
     tree.file(
         "components/card.rs",
@@ -88,11 +88,11 @@ fn a_file_that_does_not_parse_is_left_to_the_compiler() {
     let tree = crate::tree::Tree::new("rpc-syntax");
     tree.file(
         "app/page.rs",
-        "#[rpc]\npub fn load(id: u32) -> String { let x = ; todo!() }",
+        "#[rpc]\npub fn load(id: u32) -> String { let x = ; todo!() }\npub async fn page() -> Html { todo!() }",
     );
     tree.file(
         "app/fine/page.rs",
-        "#[rpc]\npub fn save(id: u32) -> String { todo!() }",
+        "#[rpc]\npub fn save(id: u32) -> String { todo!() }\npub async fn page() -> Html { todo!() }",
     );
     let pages = crate::scanner::scan(&tree.path().join("app"));
     let inventory = inventory(&pages.entries, &[], "nowhere/routes.rs", &[]);
@@ -150,11 +150,11 @@ fn contracts_carry_the_shapes_their_file_can_account_for() {
         "app/page.rs",
         "use crate::wire::Contact;\n\
          #[rpc]\npub async fn save(contact: Contact) -> Result<Vec<Contact>> { todo!() }\n\
-         #[rpc]\npub async fn remove(id: i32) -> Result<()> { todo!() }",
+         #[rpc]\npub async fn remove(id: i32) -> Result<()> { todo!() }\npub async fn page() -> Html { todo!() }",
     );
     tree.file(
         "app/other/page.rs",
-        "#[rpc]\npub fn ping() -> bool { true }",
+        "#[rpc]\npub fn ping() -> bool { true }\npub async fn page() -> Html { todo!() }",
     );
     let pages = crate::scanner::scan(&tree.path().join("app"));
     let found = inventory(&pages.entries, &[], "nowhere/routes.rs", &[]);
@@ -259,7 +259,7 @@ fn the_crates_reachable_structs_are_listed_by_path() {
         "#[derive(serde::Serialize)]
          pub struct Row { id: u32 }
          #[derive(serde::Serialize)]
-         struct Local { id: u32 }",
+         struct Local { id: u32 }\npub async fn page() -> Html { todo!() }",
     );
     let routes = tree.path().join("routes.rs");
     let shapes = inventory(&[], &[], &routes.to_string_lossy(), &[]).shapes;
@@ -490,7 +490,7 @@ fn a_file_lists_each_component_it_can_call_with_its_props() {
          use serde::Serialize;
          #[component]
          fn Local() -> Html { html! { <p>{pp.props.label}</p> } }
-         pub fn page() -> Html { todo!() }",
+         pub async fn page() -> Html { todo!() }",
     );
     let pages = crate::scanner::scan(&tree.path().join("app"));
     let routes = tree.path().join("routes.rs");

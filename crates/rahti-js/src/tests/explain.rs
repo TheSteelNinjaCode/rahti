@@ -24,7 +24,7 @@ fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
 fn emitting_sources() -> Vec<(PathBuf, String)> {
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let mut files = Vec::new();
-    for name in ["rahti-js", "rahti-macros", "rahti"] {
+    for name in ["rahti-js", "rahti-macros", "rahti", "rahti-build"] {
         sources(&crates.join(name).join("src"), &mut files);
     }
     files

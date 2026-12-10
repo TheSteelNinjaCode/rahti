@@ -781,3 +781,217 @@ fn an_unresolved_route_fails_and_untested_pages_do_not() {
     );
     assert_eq!(status(&root)["ok"], true);
 }
+
+/// A build report is one request: the token, a length, and the state with
+/// the compiler's output as JSON.
+#[test]
+fn a_build_report_is_sent_with_the_token_and_its_output() {
+    let root = project("build-report");
+    let (address, server) = answer_once("");
+    fs::write(root.join(INFO_PATH), info_json(&address)).unwrap();
+    let info = read_info(&root).unwrap();
+
+    let output = "error[E0425]: cannot find value `x`\n --> src/app/page.rs:4:9";
+    assert_eq!(report_build(&info, BuildState::Failed, output), Ok(200));
+    let request = server.join().unwrap();
+    assert!(
+        request.starts_with("POST /__rahti/dev/build HTTP/1.1\r\n"),
+        "{request}"
+    );
+    assert!(request.contains("x-rahti-dev-token: secret-token"));
+    let (head, body) = request.split_once("\r\n\r\n").unwrap();
+    assert!(
+        head.contains(&format!("Content-Length: {}", body.len())),
+        "{head}"
+    );
+    let body: Value = serde_json::from_str(body).unwrap();
+    assert_eq!(body, json!({ "state": "failed", "message": output }));
+}
+
+#[test]
+fn each_build_state_has_the_word_the_server_reads() {
+    for (state, word) in [
+        (BuildState::Building, "building"),
+        (BuildState::Finished, "ok"),
+    ] {
+        let root = project(&format!("build-state-{word}"));
+        let (address, server) = answer_once("");
+        fs::write(root.join(INFO_PATH), info_json(&address)).unwrap();
+        report_build(&read_info(&root).unwrap(), state, "").unwrap();
+        let request = server.join().unwrap();
+        assert!(
+            request.contains(&format!(r#""state":"{word}""#)),
+            "{request}"
+        );
+    }
+}
+
+/// A file the server took a template patch for is current exactly while it
+/// reads as the patch was made from and that edit has compiled.
+#[test]
+fn a_patched_file_is_current_until_it_is_edited_again() {
+    let root = project("patched");
+    fs::write(root.join("src/app/page.rs"), "fn page() {}").unwrap();
+    fs::write(root.join("src/app/other.rs"), "fn other() {}").unwrap();
+    let changed = || {
+        vec![
+            "src/app/page.rs".to_string(),
+            "src/app/other.rs".to_string(),
+        ]
+    };
+    let mark = crate::hot::source_mark("fn page() {}");
+    let live = |build: Value| json!({ "build": build, "patched": { "src/app/page.rs": mark } });
+
+    let (stale, patched) = unpatched(&root, changed(), &live(Value::Null));
+    assert_eq!(stale, ["src/app/other.rs"]);
+    assert_eq!(patched, ["src/app/page.rs"]);
+
+    // An edit that does not compile, or is still being compiled, is not
+    // source the server can be said to run.
+    for build in ["failed", "checking", "building"] {
+        let (stale, patched) = unpatched(&root, changed(), &live(json!(build)));
+        assert_eq!(stale.len(), 2, "{build}");
+        assert!(patched.is_empty(), "{build}");
+    }
+
+    fs::write(root.join("src/app/page.rs"), "fn page() { }").unwrap();
+    let (stale, patched) = unpatched(&root, changed(), &live(Value::Null));
+    assert_eq!(stale.len(), 2);
+    assert!(patched.is_empty());
+
+    // A server that reports no patches is as it always was.
+    let (stale, _) = unpatched(&root, changed(), &json!({ "boot": "boot-1" }));
+    assert_eq!(stale.len(), 2);
+}
+
+/// Status exits `0` for patched source and not for source nothing runs.
+#[test]
+fn patched_files_do_not_fail_the_verdict() {
+    let mut current = json!({ "running": true, "stale": false, "changedFiles": [],
+        "patchedFiles": ["src/app/page.rs"] });
+    judge(&mut current);
+    assert_eq!(current["ok"], true);
+    let mut stale = json!({ "running": true, "stale": true,
+        "changedFiles": ["src/app/page.rs"], "patchedFiles": [] });
+    judge(&mut stale);
+    assert_eq!(stale["failures"][0]["code"], "stale");
+}
+
+/// Source that does not compile fails the verdict as itself, ahead of the
+/// stale source that comes with it.
+#[test]
+fn a_failed_build_fails_the_verdict_with_its_own_code() {
+    let build = failed_build(&json!({ "build": "failed", "buildOutput": "error: x" }));
+    assert_eq!(build["output"], "error: x");
+    assert!(failed_build(&json!({ "build": "checking" })).is_null());
+    assert!(failed_build(&json!({ "boot": "boot-1" })).is_null());
+
+    let mut report = json!({ "running": true, "stale": true, "build": build });
+    judge(&mut report);
+    assert_eq!(report["ok"], false);
+    assert_eq!(report["failures"][0]["code"], "build");
+    assert_eq!(report["failures"].as_array().unwrap().len(), 1);
+}
+
+fn log(root: &Path, lines: &[Value]) {
+    let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
+    fs::write(root.join(LOG_PATH), text).unwrap();
+}
+
+/// A template patch changes what the server renders, so the evidence starts
+/// again at it: a load made before proves nothing, and an error reported
+/// before stays owed until its route loads again.
+#[test]
+fn a_patch_is_where_the_browser_evidence_starts_again() {
+    let root = project("patch-evidence");
+    let entry = |level: &str, url: &str, at: u64| {
+        json!({ "kind": "browser", "boot": "boot-1", "level": level, "url": url,
+                "receivedAtMs": at, "message": "boom" })
+    };
+    let patch = json!({ "kind": "patch", "boot": "boot-1", "receivedAtMs": 50,
+                        "file": "src/app/page.rs" });
+    log(
+        &root,
+        &[
+            entry("load", "http://localhost:3000/todo", 10),
+            entry("load", "http://localhost:3000/cart", 11),
+            entry("error", "http://localhost:3000/cart", 12),
+            patch.clone(),
+            entry("load", "http://localhost:3000/todo", 60),
+        ],
+    );
+    let report = browser_report(&root, Some("boot-1"));
+    let routes: Vec<&str> = report["routes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|route| route["route"].as_str().unwrap())
+        .collect();
+    assert_eq!(routes, ["/todo"]);
+    assert_eq!(report["routes"][0]["loads"], 1);
+    assert_eq!(report["errors"], 0);
+    assert_eq!(report["unresolved"][0]["route"], "/cart");
+    assert_eq!(report["unresolved"][0]["problems"][0]["message"], "boom");
+
+    // The route loads again with no error: nothing is owed.
+    log(
+        &root,
+        &[
+            entry("load", "http://localhost:3000/cart", 11),
+            entry("error", "http://localhost:3000/cart", 12),
+            patch.clone(),
+            entry("load", "http://localhost:3000/cart", 60),
+        ],
+    );
+    let report = browser_report(&root, Some("boot-1"));
+    assert!(report["unresolved"].as_array().unwrap().is_empty());
+    assert_eq!(report["errors"], 0);
+
+    // A patch another server took says nothing about this one.
+    let mut other = patch;
+    other["boot"] = json!("boot-0");
+    log(
+        &root,
+        &[entry("load", "http://localhost:3000/todo", 10), other],
+    );
+    let report = browser_report(&root, Some("boot-1"));
+    assert_eq!(report["routes"].as_array().unwrap().len(), 1);
+}
+
+/// A patch that names the routes its file renders on starts the evidence
+/// again for those routes only.
+#[test]
+fn a_patch_that_names_its_routes_leaves_the_others_proved() {
+    let root = project("patch-routes");
+    let entry = |level: &str, path: &str, at: u64| {
+        json!({ "kind": "browser", "boot": "boot-1", "level": level,
+                "url": format!("http://localhost:3000{path}"),
+                "receivedAtMs": at, "message": "boom" })
+    };
+    log(
+        &root,
+        &[
+            entry("load", "/todo", 10),
+            entry("load", "/cart", 11),
+            entry("error", "/cart", 12),
+            entry("load", "/about", 13),
+            entry("error", "/about", 14),
+            json!({ "kind": "patch", "boot": "boot-1", "receivedAtMs": 50,
+                    "file": "src/app/cart/page.rs", "routes": ["/cart", "/never-loaded"] }),
+        ],
+    );
+    let report = browser_report(&root, Some("boot-1"));
+    let routes: Vec<&str> = report["routes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|route| route["route"].as_str().unwrap())
+        .collect();
+    assert_eq!(routes, ["/about", "/todo"]);
+    // The error both routes reported is still a problem of the one the
+    // patch did not reach, and owed by the one it did.
+    assert_eq!(report["errors"], 1);
+    assert_eq!(report["problems"][0]["routes"], json!(["/about"]));
+    assert_eq!(report["unresolved"].as_array().unwrap().len(), 1);
+    assert_eq!(report["unresolved"][0]["route"], "/cart");
+}

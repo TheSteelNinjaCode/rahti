@@ -467,14 +467,18 @@ preserve them, and documentation or scaffold changes must teach them.
 
 50. `cargo rahti status` exits `0` exactly when its report is `ok`, which
     `rahti_build::dev_server::judge` decides and nothing else does: a failure
-    is no server, stale source, a script type error, an error a loaded page
+    is no server, source that does not compile, stale source, a script
+    type error, an error a loaded page
     reported, a route that reported an error before the last restart and has
     not been loaded since (`unresolved`), or a failed job store. The verdict
     says how many page routes it covers, and `note[untested]` lists the
     rest. A note (`notes`, printed `note[code]`)
     never changes the code; a new condition is one or the other on purpose
     and lands with a test of the exit code. See "What `status` Exits With" in
-    `docs/conventions/diagnostics.md`.
+    `docs/conventions/diagnostics.md`. `cargo rahti restart` applies edits
+    that are all inside templates to the running server and compiles them,
+    replaces the server for any other edit, waits for `cargo rahti dev` when
+    that is running, and exits `0` only when the source compiled.
 
 51. A page that is not shown gets no animation frames. The dev client
     records each load's `visibility` and a `frame` entry, `status`, `check`
@@ -513,20 +517,25 @@ preserve them, and documentation or scaffold changes must teach them.
   RPC, streaming, uploads, authentication/authorization, caching, validation,
   security, rate limiting, request middleware, observability, jobs,
   scheduling, application time, localization, sockets, statics, live reload,
-  and shutdown.
+  shutdown, a template edit applied to a running development server
+  (`hot.rs`), and the wording of a `page` or `route.rs` function the router
+  cannot serve (`convention.rs`).
 - `crates/rahti-macros/` - `html!`, `#[component]`, `#[rpc]`, `#[job]`, `#[socket]`, and `shapes!`.
 - `crates/rahti-js/` - the template grammar (`template.rs`, with the
   refusals it words in `authoring.rs` and the entry for each refusal's code
   in `explain.rs`), the compile-time JavaScript
   compiler, shared by `html!` and by the build's script check, and the shape
   of each function a script declares (`duplicates.rs`), which the duplicate
-  check compares; the browser compiles nothing.
+  check compares, and the names a block's client code can read
+  (`scope.rs`); the browser compiles nothing.
 - `crates/rahti-build/` - configuration, filesystem scan, router/component
   generation, manifest, CSS, the template-script type-check, the sweep
   of stale cargo build output, the search for client code written twice
-  (`duplicates.rs`), and the lookup of one convention section
-  (`conventions.rs`) or one refusal code (`explain.rs`).
-- `crates/cargo-rahti/` - `cargo rahti new`, `upgrade`, `restart`, `status`,
+  (`duplicates.rs`), the lookup of one convention section
+  (`conventions.rs`) or one refusal code (`explain.rs`), and the patch that
+  applies a template edit to a running development server without a build
+  (`hot.rs`).
+- `crates/cargo-rahti/` - `cargo rahti new`, `upgrade`, `dev`, `restart`, `status`,
   `check`, `fmt`, `docs`, `explain`, `generate page`, `generate component`,
   `clean` and the rest of the
   CLI, plus

@@ -171,6 +171,11 @@ The server runtime exports:
   platform's allowlist in a browser tab, records each `invoke` in
   `.rahti/dev.log` as a `native` entry, and runs the web fallback. It never
   replaces a real bridge and does not exist outside development mode;
+- in the development client, a reload as soon as a replaced server listens
+  (`/__rahti/dev/boot`, asked several times a second once the event stream
+  ends), and the state of the build that will replace the server
+  (`/__rahti/dev/build`): a badge while it runs and the compiler's output
+  over the page when it fails;
 - behind the default `dev-watch` cargo feature: the `public/` filesystem
   watcher. A Windows native debug run serves the checkout and uses the same
   fast asset reload as the web host. Android cannot read the host directory,
@@ -232,7 +237,8 @@ The server runtime exports:
   string literal are compile errors on the template. Nothing reaches the
   client registry or the runtime.
 - `html!` refuses a name client code reads that nothing supplies
-  (`names.rs`): a script's own declarations, `pp` and the window for a
+  (`rahti-js`' `scope.rs`, which `cargo rahti restart` and `dev` run on an
+  edited template before they build): a script's own declarations, `pp` and the window for a
   script; the block's script, the enclosing `pp-for` rows, `pp`, the event
   and the window for a binding or handler in a block with one script. A
   template written inside a server value of a block's own markup is handed
@@ -426,8 +432,9 @@ against it from the file the tag is written in.
   `crates/cargo-rahti/assets/docs/`, which a test holds byte-identical to
   the canonical set here.
 - Every scaffolded project also carries a `.cargo/config.toml` whose `dev`
-  alias makes `cargo dev` rebuild and restart the server on Rust edits via
-  cargo-watch — the half of live reload the running server cannot do itself.
+  alias makes `cargo dev` run `cargo rahti dev`: an edit inside a template
+  is applied to the running server without a build and compiled afterwards,
+  and any other Rust edit rebuilds and replaces the server.
 - Every scaffolded project also carries a `.vscode/settings.json` that gives
   rust-analyzer its own build directory, so the editor never holds a file
   `cargo build` or `cargo rahti restart` has to replace; when a linker is

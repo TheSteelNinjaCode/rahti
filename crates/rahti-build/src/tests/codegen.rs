@@ -316,11 +316,11 @@ fn configuration_reaches_the_generated_file() {
 fn a_page_is_mounted_as_a_get() {
     let out = gen_routes(&app(), &[], &config());
     assert!(
-        out.contains(".route(\"/users\", axum::routing::get("),
+        out.contains(".route(\"/users\", ::rahti::convention::page("),
         "{out}"
     );
     assert!(
-        out.contains(".route(\"/customers/{id}\", axum::routing::get("),
+        out.contains(".route(\"/customers/{id}\", ::rahti::convention::page("),
         "{out}"
     );
 }
@@ -330,8 +330,18 @@ fn a_page_is_mounted_as_a_get() {
 fn a_route_mounts_each_method_it_exports() {
     let out = gen_routes(&app(), &[], &config());
     let line = route_line_for(&out, "/api/health");
-    assert!(line.contains("axum::routing::get("), "{line}");
-    assert!(line.contains(".post("), "{line}");
+    assert!(
+        line.contains("axum::routing::MethodFilter::GET, "),
+        "{line}"
+    );
+    assert!(
+        line.contains(".merge(::rahti::convention::route("),
+        "{line}"
+    );
+    assert!(
+        line.contains("axum::routing::MethodFilter::POST, "),
+        "{line}"
+    );
 }
 
 /// Cosmetic — axum ranks matches itself — but the file is read by people.
@@ -1101,7 +1111,7 @@ fn the_rpcs_answer_the_pages_own_url() {
     );
     // And the page is still a GET.
     assert!(
-        out.contains(".route(\"/users\", axum::routing::get(p_users::page))"),
+        out.contains("::rahti::convention::page(\"src/app/users/page.rs\", p_users::page)"),
         "{out}"
     );
 }

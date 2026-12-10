@@ -602,9 +602,8 @@ fn report(name: &str, tailwind: bool, db: Option<Backend>, ws: bool, mcp: bool, 
     // `local_url` prints once the server is up.
     println!("  Then open http://127.0.0.1:3000 and edit src/app/page.rs.\n");
     println!("  README.md has the project's startup and test instructions.\n");
-    println!("  `cargo dev` runs the same server but rebuilds and restarts it on");
-    println!("  every edit, and the open tab reloads itself. It needs cargo-watch");
-    println!("  installed once: `cargo install cargo-watch`.\n");
+    println!("  `cargo dev` runs the same server, rebuilds and replaces it on every");
+    println!("  edit, and the open tab reloads itself or shows the compile error.\n");
     println!("  AGENTS.md is the short project guide, and docs/conventions/ documents the");
     println!("  framework — written for coding agents and the people beside them,");
     println!("  and kept current by `cargo rahti upgrade`.\n");

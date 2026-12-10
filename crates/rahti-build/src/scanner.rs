@@ -150,6 +150,12 @@ pub fn scan(app_dir: &Path) -> Scan {
             panic!("rahti: {file} exports `cache()`, but page caching belongs only in `page.rs`.");
         }
         match kind {
+            Kind::Page => check_exports(
+                &file,
+                "page",
+                "pub async fn page() -> Html",
+                "render what the route shows",
+            ),
             Kind::Layout => check_exports(
                 &file,
                 "layout",
@@ -167,6 +173,12 @@ pub fn scan(app_dir: &Path) -> Scan {
                 "loading",
                 "pub fn loading() -> Html",
                 "render whatever the reader should see while the next page is fetched",
+            ),
+            Kind::NotFound => check_exports(
+                &file,
+                "not_found",
+                "pub async fn not_found() -> Html",
+                "render what an address nothing answers shows",
             ),
             _ => {}
         }
@@ -948,15 +960,59 @@ fn declared_component(file: &str) -> Option<String> {
 /// Convention files get wired into the router unconditionally, so an empty
 /// or misnamed one would surface as an error inside generated code. Catch it
 /// against the file the author actually wrote.
+///
+/// `signature` is the function as the router calls it, and says whether it
+/// is `async`: a page and the 404 are awaited, a layout, a boundary and a
+/// loading region are called. The types are the compiler's to check.
 fn check_exports(file: &str, func: &str, signature: &str, hint: &str) {
     let src = fs::read_to_string(file).unwrap_or_default();
-    if !src.contains(&format!("fn {func}(")) {
-        panic!(
-            "rahti: {file} exports no {func}.\n  \
+    let coded = match func {
+        "page" => "rahti[RAHTI_PAGE_FORM]",
+        _ => "rahti[RAHTI_CONVENTION_FUNCTION]",
+    };
+    let refuse = |message: String| -> ! { panic!("{}", rahti_js::explain::coded(&message, "")) };
+    let declared = declarations(&src, func);
+    let Some(declaration) = declared
+        .iter()
+        .find(|declaration| declaration.top_level)
+        .or(declared.first())
+    else {
+        // Brought in from another module: the compiler checks what it names.
+        let reexported = src.lines().any(|line| {
+            let line = line.trim_start();
+            line.starts_with("pub use ")
+                && line
+                    .split(|c: char| !c.is_alphanumeric() && c != '_')
+                    .any(|word| word == func)
+        });
+        if reexported {
+            return;
+        }
+        refuse(format!(
+            "{coded}: {file} exports no {func}.\n  \
              Add `{signature}`, and {hint}.\n  \
              Delete the file if this segment needs no {func}."
-        );
-    }
+        ));
+    };
+    let wants_async = signature.contains(" async ");
+    let is_async = declaration
+        .qualifiers
+        .split(' ')
+        .any(|word| word == "async");
+    let why = if !declaration.is_public() {
+        "it is private, and the generated router is another module"
+    } else if wants_async && !is_async {
+        "the router awaits it, and it is not `async`"
+    } else if !wants_async && is_async {
+        "the router calls it without awaiting, and it is `async`"
+    } else {
+        return;
+    };
+    refuse(format!(
+        "{coded}: {file} declares `{}`, which the generated router cannot call: {why}.\n  \
+         Write it as `{signature}`.",
+        declaration.written(func)
+    ));
 }
 
 fn validate(entries: &[Entry]) {

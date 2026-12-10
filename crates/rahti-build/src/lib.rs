@@ -21,6 +21,7 @@ mod db;
 pub mod dev_server;
 pub mod duplicates;
 pub mod explain;
+pub mod hot;
 mod i18n;
 mod jobs;
 mod markup;

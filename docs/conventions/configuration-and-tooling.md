@@ -510,6 +510,12 @@ stylesheets, reloads for other changes, and forwards browser warnings/errors
 to `.rahti/dev.log`. Dev event streams listen to the framework shutdown signal
 so Ctrl+C can complete graceful server shutdown.
 
+The client reloads the page when the server it loaded from has been replaced.
+Each server process has a boot id; a client whose event stream ends asks
+`/__rahti/dev/boot` several times a second and reloads on the first answer
+that carries another id, so a page is reloaded as soon as the new server
+listens.
+
 The filesystem watcher is behind `rahti`'s default `dev-watch` cargo feature.
 Every web project has it. It is a feature because a packaged native
 application has no `public/` on disk to watch — its assets are staged into
@@ -524,20 +530,82 @@ whoever launched it.
 
 That covers everything read at runtime. A Rust edit needs a rebuild and a
 restart, which nothing inside the running process can do, so the scaffold
-writes a `.cargo/config.toml` whose `dev` alias hands the job to `cargo
-watch`:
+writes a `.cargo/config.toml` whose `dev` alias runs `cargo rahti dev`:
 
 ```text
 cargo dev
 ```
 
-It re-runs `cargo run` on every change under `src/` or to
-`rahti.config.json`, and the open tab reloads itself when the new server
-comes up. `public/` is deliberately not on the watch list — the running
-server handles it without a recompile. The alias needs cargo-watch installed
-once per machine: `cargo install cargo-watch`. Plain `cargo run` runs the
-same server without the watcher: restart it yourself after a Rust edit, and
-the browser reload half behaves the same.
+It starts the server and then watches the source of every package in the
+workspace (`src/`, `Cargo.toml`, `build.rs`), `rahti.config.json`, `.env`,
+and the translation catalogs.
+
+An edit that changes only what is inside `html! { … }` — text, elements,
+literal attributes and classes, a `{…}` binding, a handler, the `<script>`
+or `<style>` body — is applied to the running server without a build. The
+open pages reload a fraction of a second after the save and show a
+`Checking…` badge while the edit is then compiled in the background. That
+compile is what `html!` checks, the stylesheet a new class needs, and the
+script type-check; when it fails, the compiler's output is shown over every
+open page, as for any other compile error, and the next save is applied and
+checked again. The printed line says which happened:
+
+```text
+[rahti] Changed: src/app/page.rs
+[rahti] Applied to the running server without a build, in 9 ms. Checking it.
+[rahti] Checked in 3.4s: the edit compiles.
+```
+
+Before either command builds or applies anything, it reads the edited
+templates and reports what `html!` refuses in the template alone: markup the
+grammar refuses, client code that is not JavaScript, and a name client code
+reads that nothing supplies. That takes well under a second, the refusal is
+worded as the compiler words it with its `file.rs:line:column`, and the
+edit is not applied: the server keeps running what it ran, its pages show
+the refusal, and `cargo rahti restart` exits `1`.
+
+```text
+error: rahti[RAHTI_UNKNOWN_NAME]: this binding reads `cuont`, a name nothing gives it. Did you mean `count`?
+  --> src/app/counter/page.rs:24:25
+```
+
+No refusal there does not say the edit compiles. A field read off an rpc's
+response, a prop a component does not take and every other check that
+follows a value into its Rust type are the compiler's, and the compile that
+follows reports them.
+
+Everything Rust evaluates needs a build: code outside the templates, a
+`@{…}` value, a component tag or one of its props, a template added or
+removed. The line names the reason, `Building: src/app/page.rs: Rust outside
+the templates changed.`, and the edit:
+
+1. builds while the running server stays up, so the page keeps working for
+   the whole build, and every open page shows a `Rebuilding…` badge;
+2. on a compile error, leaves that server running and shows the compiler's
+   output over every open page; the next save builds again;
+3. otherwise stops the server the way Ctrl+C does, starts the new one, and
+   the open pages reload.
+
+A new Tailwind class in an edit applied without a build is styled once the
+check has regenerated the stylesheet, a few seconds after the page shows the
+edit; the sheet is swapped in place.
+
+The server is down only between that stop and that start. A save that
+changes nothing the server is built from, such as an edit to a test, builds
+and replaces nothing. A change to `.env` replaces the server without
+rebuilding it. `public/` is not watched: the running server serves it without
+a rebuild.
+
+The server writes to the terminal `cargo dev` runs in, and Ctrl+C there stops
+it. Each replacement prints where its time went, as `cargo rahti restart`
+does. `--timeout <seconds>` bounds each wait and defaults to 60. Plain
+`cargo run` runs the same server with nothing watching: restart it yourself
+after a Rust edit, and the open pages reload the same way.
+
+The build's state reaches the pages through the running server: the tool
+that builds posts it to `/__rahti/dev/build`, which needs the token in
+`.rahti/dev-server.json`. `cargo rahti restart` posts it too, so a compile
+error an agent's restart finds is shown in an open browser tab as well.
 
 The `.rahti` directory is gitignored by both the repository and new-project
 scaffold. It contains generated manifests, CSS scratch files, and the current
@@ -631,19 +699,41 @@ The credential belongs in neither `rahti.config.json` nor `public/llms.txt`.
 ## Applying an Edit
 
 `cargo dev` suits a person watching a browser, and is not a step of an
-agent's work. A coding agent works in batches and has to know when its edit
-is live, so it owns the step:
+agent's work: it never exits. A coding agent works in batches and has to
+know when its edit is live and whether it compiled, so it owns the step,
+whether or not `cargo dev` is running:
 
 ```bash
 cargo rahti restart
 ```
 
-Restart builds the project while the old server stays up, so a compile error
-costs nothing and is reported as "still running the old code". It then stops
-the server the way Ctrl+C does, starts a detached server with its output in
-`.rahti/dev-server.log`, waits for that boot to answer, and prints the URL.
-The server is down only between that stop and that boot. `--timeout <seconds>`
-bounds each wait and defaults to 60.
+Restart makes the running server run the source as it reads now, by the
+cheapest means that does, and exits `0` only when that source compiled:
+
+- **Every edit is inside a template** (`html! { … }`: markup, literal
+  attributes, bindings, handlers, script and style bodies). Restart applies
+  the edits to the running server, then compiles them. The server is not
+  replaced: its boot, its memory and every session signed in to it stay.
+  When the edit does not compile, restart prints the compiler's output and
+  fails, and the server shows the edit as written until the next restart
+  applies the fix.
+- **Anything else was edited.** Restart builds the project while the old
+  server stays up, so a compile error costs nothing and is reported as
+  "still running the old code". It then stops the server the way Ctrl+C
+  does, starts a detached server with its output in `.rahti/dev-server.log`,
+  waits for that boot to answer, and prints the URL. The server is down only
+  between that stop and that boot.
+- **`cargo dev` is running.** It applies each edit itself, so restart waits
+  for it and reports what it did: the server that now runs the current
+  source, or the compiler's output and a failure.
+
+The line restart prints says which happened, and the load step that follows
+is the same each time: a page loaded before the edit proves nothing about
+it. After an edit applied without replacing the server, that is the pages
+the edited file renders on, and `status` still lists the others; see "What
+the Verdict Covers" in `diagnostics.md`. `--build` builds and replaces the server whatever was edited, which is
+how to get a new process. `--timeout <seconds>` bounds each wait and
+defaults to 60.
 
 `restart` and `cargo rahti status` also type-check every template's
 `<script>` and every `// @ts-check` module under `public/js/` with
@@ -666,10 +756,10 @@ contract is such a check. A failed check is never reused. A file in
 The server runs a copy of the built binary under `.rahti/dev-server/`, never
 the file in `target/`. Windows refuses to replace a running executable, and
 the copy is what lets this build, a plain `cargo build`, or `cargo test` run
-beside the server. On Windows a server started another way — `cargo run`,
-`cargo dev` — holds the file in `target/`; for that one restart the
-application's library is built first and the server is stopped before the
-executable is linked.
+beside the server. `cargo dev` runs such a copy too. On Windows a server
+started with `cargo run` holds the file in `target/`; for that one restart
+the application's library is built first and the server is stopped before
+the executable is linked.
 
 A restart never runs `cargo check`. Whether the source compiles is read from
 the build's own diagnostics, so a compile error is reported from the one build
@@ -983,14 +1073,17 @@ Status says whether that server is running the current source. See
 `--timeout <seconds>`.
 
 A dev server writes `.rahti/dev-server.json` with its address, boot id, and a
-token generated for that process. The `/__rahti/dev/status` and
-`/__rahti/dev/shutdown` routes need that token, and exist only in development.
+token generated for that process. The `/__rahti/dev/status`,
+`/__rahti/dev/shutdown`, `/__rahti/dev/build` and `/__rahti/dev/patch` routes
+need that token, and exist only in development.
 These commands, and the MCP status tools, are the only readers. The file is
 gitignored with the rest of `.rahti/`, and no output carries the token.
 
-Do not run `cargo dev` and `cargo rahti restart` together. The watcher starts its
-own server on the next save, and a busy port falls forward to the next free one,
-so two servers would run with only the newest announced.
+`cargo dev` and `cargo rahti restart` work together: while `cargo dev` is
+running, `restart` builds nothing and waits for it. Do not run
+`cargo rahti restart --build` while `cargo dev` is running: both would
+replace the one running server, and a server `restart` started writes to
+`.rahti/dev-server.log`, not to the terminal `cargo dev` runs in.
 
 Never force-kill a dev server or start a second one for fresh code. A forced
 kill skips job drain, and a second server answers on another port while the open
@@ -1164,7 +1257,7 @@ cargo rahti new <name> [--tailwind] [--db [backend]] [--ws] [--mcp] [--a2a] [--l
 cargo rahti build --static [--out <directory>]
 cargo rahti upgrade [-n|--dry-run] [-f|--force [path...]] [--db [backend]] [--ws] [--mcp] [--a2a]
 cargo rahti fmt [--check] [path...]
-cargo rahti restart [--timeout <seconds>]
+cargo rahti restart [--build] [--timeout <seconds>]
 cargo rahti stop [--timeout <seconds>]
 cargo rahti status [--json]
 cargo rahti clean [-n|--dry-run] [--older-than <days>] [--all]
@@ -1545,6 +1638,10 @@ What the lint does not report, and why:
   `cargo rahti restart` and `status`: each template script as the type checker
   reads it, and the check's last result.
 - `.rahti/dev-server.json` - written by the running development server.
+- `.rahti/dev-compiled.json` and `.rahti/dev-watch.json` - written by
+  `cargo rahti restart` and `cargo rahti dev`: the source the running server
+  was compiled from, which a template edit is compared with, and the
+  process of a running `cargo rahti dev`.
 - `.rahti/build-output.json` - written by `cargo rahti restart` and `clean`:
   the build directories as last measured.
 - `public/css/styles.css` - generated/copied but intentionally checked in.

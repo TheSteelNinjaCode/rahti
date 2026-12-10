@@ -605,6 +605,12 @@ fn with_context<T>(f: impl FnOnce(&Context) -> T) -> Option<T> {
     CONTEXT.try_with(|ctx| f(ctx)).ok()
 }
 
+/// Run `f` with the path the current request asked for, if there is one.
+#[cfg(debug_assertions)]
+pub(crate) fn with_request_path<T>(f: impl FnOnce(&str) -> T) -> Option<T> {
+    with_context(|context| f(&context.path))
+}
+
 /// The same, for the two calls that *change* something.
 ///
 /// Reading outside a request is an ordinary answer — nobody is signed in — but

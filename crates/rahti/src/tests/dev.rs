@@ -694,7 +694,7 @@ fn a_restart_carries_the_errors_no_load_has_answered() {
     .map(|line| line.to_string())
     .join("\n");
 
-    let records = carry_over(&earlier, None, "new");
+    let records = carry_over(&served(&earlier), None, "new");
     assert_eq!(carried_routes(&records), ["/waiting", "/todo"]);
     assert_eq!(records[0]["boot"], "new");
     assert_eq!(records[0]["fromBoot"], "older");
@@ -723,7 +723,7 @@ fn reports_that_differ_by_stack_or_value_are_carried_as_one() {
         })
         .collect();
     lines.push(error("[PP-ERROR] something else"));
-    let records = carry_over(&lines.join("\n"), None, "new");
+    let records = carry_over(&served(&lines.join("\n")), None, "new");
     assert_eq!(records.len(), 2);
     assert_eq!(records[0]["count"], 17);
     assert!(
@@ -749,7 +749,7 @@ fn a_repeated_error_is_carried_once_with_its_count() {
         error("broken"),
     ]
     .join("\n");
-    let records = carry_over(&earlier, None, "new");
+    let records = carry_over(&served(&earlier), None, "new");
     assert_eq!(records.len(), 2);
     assert_eq!(records[0]["message"], "broken");
     assert_eq!(records[0]["count"], 3);
@@ -761,7 +761,7 @@ fn a_repeated_error_is_carried_once_with_its_count() {
         .map(Value::to_string)
         .collect::<Vec<_>>()
         .join("\n");
-    assert_eq!(carry_over(&again, None, "newer")[0]["count"], 3);
+    assert_eq!(carry_over(&served(&again), None, "newer")[0]["count"], 3);
 }
 
 /// An error Rahti found while it rendered a page is carried as one a page
@@ -775,7 +775,7 @@ fn a_restart_carries_an_error_found_while_rendering() {
     })
     .to_string();
 
-    let records = carry_over(&earlier, None, "new");
+    let records = carry_over(&served(&earlier), None, "new");
     assert_eq!(carried_routes(&records), ["/orders"]);
     assert_eq!(records[0]["kind"], "carried");
     assert_eq!(records[0]["fromBoot"], "old");
@@ -799,7 +799,7 @@ fn a_route_that_is_no_longer_a_page_is_not_carried() {
     .unwrap();
     assert_eq!(pages, ["/", "/customers/{id}"]);
 
-    let records = carry_over(&lines.join("\n"), Some(&pages), "new");
+    let records = carry_over(&served(&lines.join("\n")), Some(&pages), "new");
     let routes = carried_routes(&records);
     assert!(!routes.contains(&"/repro"), "{routes:?}");
     assert!(routes.contains(&"/customers/7"), "{routes:?}");
@@ -813,4 +813,101 @@ fn a_route_that_is_no_longer_a_page_is_not_carried() {
     assert!(!route_matches("/customers/{id}", "/customers/7/edit"));
     assert!(route_matches("/", "/"));
     assert!(pages_from_manifest("not json").is_none());
+}
+
+// ------------------------------------------------------------------- build
+
+/// A build that started says so and nothing else: there is no output yet.
+#[test]
+fn a_build_that_started_is_an_event_with_no_message() {
+    let event = build_event(br#"{"state":"building","message":"ignored"}"#).unwrap();
+    assert_eq!(event.as_deref(), Some(r#"{"state":"building"}"#));
+}
+
+#[test]
+fn a_failed_build_carries_the_compilers_output() {
+    let event = build_event(br#"{"state":"failed","message":"error[E0425]: x\n --> a.rs:1"}"#)
+        .unwrap()
+        .unwrap();
+    let event: Value = serde_json::from_str(&event).unwrap();
+    assert_eq!(event["state"], "failed");
+    assert_eq!(event["message"], "error[E0425]: x\n --> a.rs:1");
+}
+
+/// A build that finished without replacing the server clears the page.
+#[test]
+fn a_finished_build_clears_the_page() {
+    assert_eq!(build_event(br#"{"state":"ok"}"#), Ok(None));
+}
+
+#[test]
+fn a_build_report_that_is_not_one_is_refused() {
+    assert!(build_event(b"not json").is_err());
+    assert!(build_event(br#"{"state":"exploded"}"#).is_err());
+    assert!(build_event(br#"{"message":"no state"}"#).is_err());
+}
+
+/// The output of a failed build is bounded: it is held for every page that
+/// opens while the build is failing.
+#[test]
+fn a_long_compiler_output_is_cut() {
+    let body = json!({ "state": "failed", "message": "e".repeat(MAX_BUILD_MESSAGE * 2) });
+    let event = build_event(body.to_string().as_bytes()).unwrap().unwrap();
+    assert!(event.len() < MAX_BUILD_MESSAGE + 200, "{}", event.len());
+    assert!(event.contains("[truncated]"));
+}
+
+/// The client asks the next server for itself, and shows a build's state.
+#[test]
+fn the_client_asks_for_the_next_server_and_shows_builds() {
+    let script = client_script();
+    assert!(script.contains(BOOT_PATH), "it asks {BOOT_PATH}");
+    assert!(script.contains(r#"addEventListener("build""#));
+    // Trusted Types is enforced on every page: nothing is written as markup.
+    assert!(!script.contains("innerHTML"));
+}
+
+/// An event with no data never reaches a page's listener.
+#[test]
+fn every_signal_carries_data() {
+    for signal in [Signal::Css, Signal::Reload, Signal::Build] {
+        assert!(!signal_data(signal).is_empty(), "{}", signal.name());
+    }
+}
+
+#[test]
+fn a_build_report_may_say_a_patch_is_being_checked() {
+    let event = build_event(br#"{"state":"checking"}"#).unwrap();
+    assert_eq!(event.as_deref(), Some(CHECKING));
+    assert!(client_script().contains(r#"state === "checking""#));
+}
+
+/// The log of a session the project's server wrote.
+fn served(log: &str) -> String {
+    format!("{}\n{log}", json!({"kind":"listening","boot":"old"}))
+}
+
+/// A test suite that drives the router with no server running writes the
+/// log too, and breaks pages on purpose: its errors are not carried into the
+/// next server, its loads answer for nothing, and what it inherited goes on.
+#[test]
+fn a_session_that_was_not_the_server_carries_only_what_it_inherited() {
+    let earlier = [
+        json!({"kind":"session","boot":"tests"}),
+        json!({"kind":"carried","boot":"tests","fromBoot":"older","route":"/waiting","level":"error","message":"still unknown"}),
+        json!({"kind":"browser","boot":"tests","level":"load","url":"http://x/waiting"}),
+        json!({"kind":"browser","boot":"tests","level":"error","url":"http://x/broken-on-purpose","message":"broken"}),
+        json!({"kind":"render","boot":"tests","level":"error","route":"/rendered","message":"broken"}),
+    ]
+    .map(|line| line.to_string())
+    .join("\n");
+
+    assert_eq!(
+        carried_routes(&carry_over(&earlier, None, "new")),
+        ["/waiting"]
+    );
+    assert_eq!(
+        carried_routes(&carry_over(&served(&earlier), None, "new")),
+        ["/broken-on-purpose", "/rendered"]
+    );
 }

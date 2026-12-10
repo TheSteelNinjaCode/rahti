@@ -1058,3 +1058,57 @@ fn loading_regions_for_different_paths_are_kept() {
         .loading("(marketing)/reports/loading.rs");
     assert_eq!(walk_tree(&tree).entries().len(), 3);
 }
+
+#[test]
+#[should_panic(expected = "rahti[RAHTI_PAGE_FORM]: ")]
+fn a_page_without_its_function_is_refused() {
+    let tree = Tree::new("nopage");
+    tree.file("page.rs", "pub async fn index() -> Html { todo!() }");
+    scan(tree.path());
+}
+
+#[test]
+#[should_panic(
+    expected = "declares `async fn page() -> Html`, which the generated router cannot call: it is private"
+)]
+fn a_private_page_is_refused() {
+    let tree = Tree::new("privatepage");
+    tree.file("page.rs", "async fn page() -> Html { todo!() }");
+    scan(tree.path());
+}
+
+#[test]
+#[should_panic(expected = "the router awaits it, and it is not `async`")]
+fn a_page_that_is_not_async_is_refused() {
+    let tree = Tree::new("syncpage");
+    tree.file("page.rs", "pub fn page() -> Html { todo!() }");
+    scan(tree.path());
+}
+
+#[test]
+#[should_panic(expected = "rahti[RAHTI_CONVENTION_FUNCTION]: ")]
+fn an_async_layout_is_refused() {
+    let tree = Tree::new("asynclayout");
+    tree.page("page.rs").file(
+        "layout.rs",
+        "pub async fn layout(children: Html) -> Html { children }",
+    );
+    scan(tree.path());
+}
+
+#[test]
+#[should_panic(expected = "run: cargo rahti explain RAHTI_CONVENTION_FUNCTION")]
+fn a_not_found_page_that_is_not_async_is_refused() {
+    let tree = Tree::new("syncnotfound");
+    tree.page("page.rs")
+        .file("not-found.rs", "pub fn not_found() -> Html { todo!() }");
+    scan(tree.path());
+}
+
+/// A function brought in from another module is the compiler's to check.
+#[test]
+fn a_reexported_page_is_let_through() {
+    let tree = Tree::new("reexported");
+    tree.file("page.rs", "pub use crate::shared::page;");
+    scan(tree.path());
+}

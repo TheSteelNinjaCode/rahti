@@ -313,6 +313,23 @@ pub fn routes() -> Router {
 }
 
 pub(crate) async fn serve(headers: HeaderMap) -> Response {
+    // A development server that took a template patch serves the code the
+    // patch added with what was compiled.
+    let added = crate::hot::client_code();
+    if !added.is_empty() {
+        let patched = build(inventory::iter::<ClientCode>().chain(added));
+        return (
+            [
+                (
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("text/javascript; charset=utf-8"),
+                ),
+                (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+            ],
+            patched.source,
+        )
+            .into_response();
+    }
     let module = module();
     let etag = HeaderValue::from_str(&module.etag).expect("a hex ETag is a valid header");
     if headers

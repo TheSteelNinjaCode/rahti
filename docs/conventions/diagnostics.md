@@ -56,7 +56,8 @@ is false, each with a `code` and a `message`:
 | `code` | What failed |
 | --- | --- |
 | `not-running` | No development server answers for this project. |
-| `stale` | A source file changed after the server booted. |
+| `build` | The source does not compile. `build.output` is what the compiler said, as `cargo rahti restart` or `cargo rahti dev` last reported it to the running server. |
+| `stale` | A source file changed after the server booted, and the server does not run it as it reads now. A template edit `cargo rahti dev` applied without a build is not stale once it has compiled; `patchedFiles` lists those files. |
 | `scripts` | The script type-check found an error. |
 | `browser` | A page loaded under this boot reported an error: a `console.error`, an uncaught exception, a rejected promise, or a resource that failed to load. Every `[PP-ERROR]` the runtime logs is such a `console.error`: it logs one when the page shows something other than what was written (a ref that stayed `null`, a value it could not render, a dropped render). A `console.warn`, a `[PP-WARN]` included, is counted and fails nothing. An error Rahti found while it rendered a page under this boot counts the same, whether or not a browser loaded the page; see "Render Record". |
 | `unresolved` | A route reported an error before the last restart and has not been loaded under this boot. |
@@ -78,6 +79,9 @@ note[build-output] target/ is 11.8 GiB; 7.2 GiB is from replaced versions
 ```
 
 Branch a script on the exit code or on `ok`, never on the words.
+
+While `cargo rahti dev` is compiling a template edit it has just applied,
+`status` waits for that to end, up to thirty seconds, before it answers.
 
 ### What the Verdict Covers
 
@@ -116,6 +120,15 @@ An error does not go away because the page was not opened again:
   `unresolved` until it loads under the new boot; from then on only what
   that load reports counts. An open tab reloads by itself when the server
   restarts, which is such a load;
+- a template edit applied to the running server without replacing it counts
+  as a restart does for the routes it reaches: the pages a template of the
+  edited file has rendered for under this boot. Their loads made before the
+  edit are not listed, and one that had reported an error is `unresolved`
+  until it loads again; every other route keeps what it proved. An edit to a
+  component reaches each route that rendered it, an edit to a layout each
+  route under it, and an edit to a file no request has rendered, such as a
+  `loading.rs`, reaches every route. A page that is open reloads by itself
+  when the edit is applied, which is such a load;
 - a route whose page file was deleted is dropped, because nothing can load
   it again. Delete a reproduction page, or fix it and load it; leaving it
   unopened does not pass.
@@ -494,6 +507,19 @@ truncates the log:
 ```json
 {"kind":"session","receivedAtMs":1785300000000,"boot":"...","message":"Rahti development diagnostics started"}
 ```
+
+A server that is listening adds one record under it:
+
+```json
+{"kind":"listening","receivedAtMs":1785300000100,"boot":"..."}
+```
+
+A test suite that drives the router while no development server is running
+writes this file too, and never listens as the project's server. The next
+server carries errors only out of a session that has a `listening` record,
+so an error a test caused on purpose does not become an `unresolved` route,
+and a page a test loaded does not answer for one. What such a session had
+inherited as `carried` is carried on.
 
 ## Limits and Failure Behavior
 

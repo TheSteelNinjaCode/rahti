@@ -1,4 +1,4 @@
-//! `cargo rahti restart`, `stop` and `status`.
+//! `cargo rahti restart`, `dev`, `stop` and `status`.
 //!
 //! The apply step of working on a Rahti project. A coding agent cannot press
 //! Ctrl+C and cannot see a terminal it did not open, and nothing it edits is
@@ -33,17 +33,27 @@
 //! On Windows an agent's tool runs each command inside a job object that kills
 //! everything in it when the tool's process tree ends, so the server is
 //! created through WMI, which puts it in no job.
+//!
+//! `cargo rahti dev` is the same replacement run by a person: it watches the
+//! source, replaces the server on every edit, and starts each server as its
+//! own child, so the server writes to that terminal and Ctrl+C there stops
+//! it. Whoever builds tells the running server how the build is going, and
+//! the server shows that on the pages it has open.
 
 use rahti_build::build_output;
-use rahti_build::dev_server::{self, SERVER_LOG_PATH, ServerInfo};
+use rahti_build::dev_server::{self, BuildState, SERVER_LOG_PATH, ServerInfo};
 use rahti_build::script_check;
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader, IsTerminal};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::time::{Duration, Instant, SystemTime};
+
+use crate::baseline;
+use crate::watch::{self, Watched};
 
 const DEFAULT_TIMEOUT_SECS: u64 = 60;
 const LAUNCH_SPEC: &str = ".rahti/dev-launch.json";
@@ -63,6 +73,26 @@ const SERVER_POLL: Duration = Duration::from_millis(25);
 /// there. On Windows that is a `tasklist` run of a third of a second, so it is
 /// the fallback for a server that died without saying so, not the signal.
 const PROCESS_POLL: Duration = Duration::from_millis(500);
+
+/// How often `cargo rahti dev` reads the source tree for an edit.
+const WATCH_POLL: Duration = Duration::from_millis(150);
+
+/// How long the source has to stay as it is before an edit is built: an
+/// editor that saves several files, or formats on save, writes in a burst.
+const WATCH_SETTLE: Duration = Duration::from_millis(60);
+
+/// The most compiler output a failed build hands to the pages that show it.
+const MAX_BUILD_OUTPUT: usize = 48 * 1024;
+/// Where a running `cargo rahti dev` says it is watching, with its process.
+const WATCHER: &str = ".rahti/dev-watch.json";
+/// How long `cargo rahti restart` gives a running `cargo rahti dev` to see
+/// an edit before it reads what the server says of it.
+const WATCHER_SEES: Duration = Duration::from_millis(600);
+/// How long a running `cargo rahti dev` may leave an edit unapplied before
+/// `cargo rahti restart` stops waiting for it.
+const WATCHER_IDLE: Duration = Duration::from_secs(8);
+/// The longest `cargo rahti restart` waits for a build `cargo rahti dev` runs.
+const WATCHER_BUILDS: Duration = Duration::from_secs(900);
 
 pub(crate) fn say(message: &str) {
     println!("[rahti] {message}");
@@ -97,106 +127,80 @@ fn timeout_from(args: &[&str]) -> Result<Duration, String> {
     Ok(Duration::from_secs(seconds))
 }
 
+/// `cargo rahti restart`: make the running server run the source as it
+/// reads now, by the cheapest means that does.
+///
+/// An edit inside a template is applied to the running server and then
+/// compiled, which leaves that server and everything signed in to it as they
+/// are. Any other edit is built while the server stays up and then replaces
+/// it, and `--build` asks for that whatever was edited. When `cargo rahti
+/// dev` is running it applies each edit itself, so this waits for it and
+/// reports what it did.
 pub fn run_restart(args: &[&str]) -> Result<(), String> {
-    let timeout = timeout_from(args)?;
+    let always_build = args.contains(&"--build");
+    let rest: Vec<&str> = args
+        .iter()
+        .copied()
+        .filter(|arg| *arg != "--build")
+        .collect();
+    let timeout = timeout_from(&rest)?;
     let root = project_root()?;
-    let running = running_server(&root);
     let began = Instant::now();
     let mut phases = Phases::default();
     // The build variants cargo reports using, which the sweep below keeps.
     let mut live = HashSet::new();
-    let old_code = |info: &ServerInfo| {
-        format!(
-            "the source does not compile. {} is still running the old code.",
-            info.url
-        )
-    };
-
     let project = Project::read(&root);
-    let built = match &running {
-        Some(info) => {
-            // The server holds cargo's executable, which the linker could not
-            // replace. The library is everything an edit changes, so building
-            // that proves the source compiles and leaves only the link.
-            let target = if holds_cargo_binary(&root, info.pid) && project.library {
-                Target::Library
-            } else {
-                Target::Server
-            };
-            say("Building while the running server stays up.");
-            match build(&root, &project, target, &mut phases, &mut live)? {
-                Built::Executable(executable) => Some(executable),
-                Built::Library => None,
-                // Held by something other than the server: stopping the
-                // server would release nothing and leave nothing running.
-                Built::Locked(file) if !held_by(&file, info.pid) => {
-                    return Err(format!(
-                        "{} {} is still running the old code.",
-                        locked_advice(&file),
-                        info.url
-                    ));
-                }
-                // The source compiled and the link did not: the server holds
-                // a file the linker writes, which only stopping it releases.
-                Built::Locked(_) | Built::LinkFailed => None,
-                Built::Failed => return Err(old_code(info)),
-            }
-        }
-        None => None,
-    };
 
-    if let Some(info) = &running {
-        let stop = Instant::now();
-        stop_server(&root, info, timeout)?;
-        phases.stop = Some(stop.elapsed());
+    let before = running_server(&root).map(|info| info.boot);
+    let following = watcher(&root).filter(|_| !always_build);
+    // A watcher checks each edit it sees; without one, this command does.
+    if following.is_none() {
+        let sources = baseline::capture(&root).sources;
+        refuse_before_building(&root, sources.iter())?;
     }
-    let built = match built {
-        Some(executable) => executable,
-        None => {
-            say("Building.");
-            match build(&root, &project, Target::Server, &mut phases, &mut live)? {
-                Built::Executable(executable) => executable,
-                Built::Locked(file) => {
-                    return Err(format!(
-                        "{} No server is running now.",
-                        locked_advice(&file)
-                    ));
-                }
-                Built::Failed | Built::LinkFailed | Built::Library => {
-                    return Err("the build failed, and no server is running now.".to_string());
-                }
-            }
-        }
-    };
-
-    let boot = Instant::now();
-    let executable = stage(&root, &built)?;
-    let previous = dev_server::read_info(&root).map(|info| info.boot);
-    let info = start(&root, &executable, previous.as_deref(), timeout)?;
-    let _ = fs::write(root.join(STAGED_PID), info.pid.to_string());
-    phases.boot = Some(boot.elapsed());
-
-    say(&format!(
-        "Ready at {} (pid {}, boot {}, output in {SERVER_LOG_PATH})",
-        info.url, info.pid, info.boot
-    ));
-    say(&format!("Took {}", phases.describe(began.elapsed())));
-    // Stale means untouched for days, so measuring a build directory of many
-    // gigabytes on every restart buys nothing: once an hour finds the same.
-    // A lock file written since is an upgrade: the versions it replaced are
-    // swept now, not an hour from now.
-    let last = build_output::report(&root);
-    let swept = if swept_recently(&last, now_ms()) && !lock_written_since(&root, &last) {
-        print!("[rahti] {}", describe_build_output(&last));
-        last
+    let applied = if always_build {
+        None
+    } else if let Some(pid) = following {
+        Some(follow_watcher(&root, pid)?)
     } else {
-        let swept = build_output::sweep(&root, build_output::KEEP, &live, true);
-        say(&describe_sweep(&swept));
-        swept
+        apply_without_build(&root, &project, &mut phases, &mut live).transpose()?
     };
-    if let Some(note) = build_output::note(&swept, build_output::warn_bytes(&root)) {
-        print!("{}", describe_note(&note));
-    }
+    let info = match applied {
+        Some(info) if before.as_deref() == Some(info.boot.as_str()) => {
+            say(&format!(
+                "{} is running the current source (pid {}, boot {}): the server was not \
+                 replaced, and a page the edited files render on proves nothing until it \
+                 is loaded again.",
+                info.url, info.pid, info.boot
+            ));
+            info
+        }
+        Some(info) => {
+            say(&format!(
+                "Ready at {} (pid {}, boot {}): `cargo rahti dev` replaced the server.",
+                info.url, info.pid, info.boot
+            ));
+            info
+        }
+        None => {
+            let replacement = Replacement {
+                root: &root,
+                project: &project,
+                timeout,
+                launch: Launch::Detached,
+                started_from: None,
+            };
+            let (Replaced::Started { info, .. } | Replaced::Unchanged(info)) =
+                replacement.run(&mut phases, &mut live)?;
+            say(&format!(
+                "Ready at {} (pid {}, boot {}, output in {SERVER_LOG_PATH})",
+                info.url, info.pid, info.boot
+            ));
+            info
+        }
+    };
+    say(&format!("Took {}", phases.describe(began.elapsed())));
+    sweep_build_output(&root, &live, true);
 
     // The Rust side is applied whatever this finds: a type error in a script
     // does not stop the server serving it, in `public/js` or in a template.
@@ -218,6 +222,691 @@ pub fn run_restart(args: &[&str]) -> Result<(), String> {
         info.url
     ));
     Ok(())
+}
+
+/// The process of a `cargo rahti dev` watching this project, when one is.
+fn watcher(root: &Path) -> Option<u64> {
+    let record: Value = serde_json::from_str(&fs::read_to_string(root.join(WATCHER)).ok()?).ok()?;
+    let pid = record["pid"].as_u64()?;
+    (pid != u64::from(std::process::id()) && !process_gone(pid)).then_some(pid)
+}
+
+/// Wait for the `cargo rahti dev` at `pid` to apply the edits it is watching
+/// for, and answer the server that then runs the current source.
+///
+/// That command and this one would each build the same edit and replace the
+/// same server. It is already doing it, so what is left for this one is to
+/// say how it went: the compiler's output when the source does not compile,
+/// and the server otherwise.
+fn follow_watcher(root: &Path, pid: u64) -> Result<ServerInfo, String> {
+    say(&format!(
+        "`cargo rahti dev` (pid {pid}) is watching this project and applies each edit \
+         itself: waiting for it."
+    ));
+    std::thread::sleep(WATCHER_SEES);
+    let began = Instant::now();
+    let mut busy = Instant::now();
+    loop {
+        let state = running_server(root)
+            .and_then(|info| Some((dev_server::source_state(root, &info)?, info)));
+        match state {
+            // Building, checking a patched edit, or between two servers.
+            None if began.elapsed() > WATCHER_BUILDS => {
+                return Err(format!(
+                    "`cargo rahti dev` (pid {pid}) has been building for {} minutes. Read \
+                     its terminal.",
+                    WATCHER_BUILDS.as_secs() / 60
+                ));
+            }
+            None => busy = Instant::now(),
+            Some((Ok(stale), info)) if stale.is_empty() => return Ok(info),
+            Some((Ok(stale), info)) if busy.elapsed() > WATCHER_IDLE => {
+                return Err(format!(
+                    "`cargo rahti dev` (pid {pid}) has not applied the edit to {}, and {} is \
+                     running older code. Run `cargo rahti restart --build`.",
+                    stale.join(", "),
+                    info.url
+                ));
+            }
+            Some((Ok(_), _)) => {}
+            Some((Err(output), info)) => {
+                eprint!("{output}");
+                return Err(format!(
+                    "the source does not compile: the compiler's output is above. {} is \
+                     still running, and the next save is applied to it.",
+                    info.url
+                ));
+            }
+        }
+        std::thread::sleep(POLL);
+    }
+}
+
+/// Apply the edits made since the running server was compiled without
+/// replacing it, when every one of them is inside a template, and compile
+/// them. `None` when there is nothing to apply that way: no server, no
+/// record of what it was compiled from, no edit, or an edit that needs a
+/// build, which is said.
+fn apply_without_build(
+    root: &Path,
+    project: &Project,
+    phases: &mut Phases,
+    live: &mut HashSet<String>,
+) -> Option<Result<ServerInfo, String>> {
+    let info = running_server(root)?;
+    let compiled = baseline::read(root).filter(|compiled| compiled.boot == info.boot)?;
+    if !project.library {
+        return None;
+    }
+    let watched = Watched::of(root, &project.packages);
+    let mut edited = compiled.edited(root, &watched);
+    // A file the server was patched for and that reads as compiled again
+    // is not edited, and the server still renders the patch.
+    let patched = dev_server::live_status(&info)?;
+    for name in patched["patched"].as_object().into_iter().flatten() {
+        let path = root.join(name.0);
+        if !edited.contains(&path) {
+            edited.push(path);
+        }
+    }
+    if edited.is_empty() {
+        return None;
+    }
+    say(&format!("Changed: {}", watched.listed(&edited)));
+    let began = Instant::now();
+    if let Err(why) = patch_templates(root, &compiled.sources, &edited) {
+        say(&format!("Building: {why}."));
+        return None;
+    }
+    say(&format!(
+        "Applied to the running server without a build, in {} ms. Checking it.",
+        began.elapsed().as_millis()
+    ));
+    // Always, also when the patch changed nothing a page renders: the edit
+    // before this one may be the one that does not compile.
+    Some(match build(root, project, Target::Library, phases, live) {
+        Ok(Built::Failed(output)) => {
+            let _ = dev_server::report_build(&info, BuildState::Failed, &output);
+            Err(format!(
+                "the edit does not compile: the compiler's output is above. {} shows the \
+                 edit as written, and the next `cargo rahti restart` applies the fix.",
+                info.url
+            ))
+        }
+        Ok(_) => {
+            let _ = dev_server::report_build(&info, BuildState::Finished, "");
+            Ok(info)
+        }
+        Err(message) => {
+            let _ = dev_server::report_build(&info, BuildState::Finished, "");
+            Err(message)
+        }
+    })
+}
+
+/// What `html!` refuses in `sources`, found by reading them: see
+/// `rahti_build::hot::refusals`. In file and line order.
+fn refused<'a>(
+    root: &Path,
+    sources: impl Iterator<Item = (&'a PathBuf, &'a String)>,
+) -> Vec<rahti_build::hot::Refusal> {
+    let engine = rahti_build::hot::css_engine(root);
+    let mut found = Vec::new();
+    for (path, text) in sources {
+        let name = path
+            .strip_prefix(root)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        found.extend(rahti_build::hot::refusals(&name, text, engine.as_deref()));
+    }
+    found.sort_by(|a, b| (&a.file, a.line, a.column).cmp(&(&b.file, b.line, b.column)));
+    found
+}
+
+/// The refusals as the running server shows them and a terminal prints them.
+fn describe_refusals(refusals: &[rahti_build::hot::Refusal]) -> String {
+    refusals
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Fail before anything is built or applied when `html!` refuses a template
+/// of `sources`: the build would end in the same error some seconds later,
+/// and a patch would put the refused edit on the page first. The running
+/// server is told, so its pages and `status` say what this command said.
+fn refuse_before_building<'a>(
+    root: &Path,
+    sources: impl Iterator<Item = (&'a PathBuf, &'a String)>,
+) -> Result<(), String> {
+    let began = Instant::now();
+    let refusals = refused(root, sources);
+    if refusals.is_empty() {
+        return Ok(());
+    }
+    let output = describe_refusals(&refusals);
+    eprint!("{output}");
+    let running = running_server(root);
+    if let Some(info) = &running {
+        let _ = dev_server::report_build(info, BuildState::Failed, &output);
+    }
+    Err(format!(
+        "the source does not compile: `html!` refuses {} template(s), listed above. Found \
+         by reading the source in {} ms; nothing was built or applied{}.",
+        refusals.len(),
+        began.elapsed().as_millis(),
+        match &running {
+            Some(info) => format!(", and {} still runs what it ran", info.url),
+            None => String::new(),
+        }
+    ))
+}
+
+/// Keep the build directory from growing without bound, as part of a
+/// restart. With `always_say` the line is printed whether or not anything
+/// was measured this time; without it, only a sweep that ran is reported.
+fn sweep_build_output(root: &Path, live: &HashSet<String>, always_say: bool) {
+    // Stale means untouched for days, so measuring a build directory of many
+    // gigabytes on every restart buys nothing: once an hour finds the same.
+    // A lock file written since is an upgrade: the versions it replaced are
+    // swept now, not an hour from now.
+    let last = build_output::report(root);
+    let recent = swept_recently(&last, now_ms()) && !lock_written_since(root, &last);
+    if recent && !always_say {
+        return;
+    }
+    let swept = if recent {
+        print!("[rahti] {}", describe_build_output(&last));
+        last
+    } else {
+        let swept = build_output::sweep(root, build_output::KEEP, live, true);
+        say(&describe_sweep(&swept));
+        swept
+    };
+    if let Some(note) = build_output::note(&swept, build_output::warn_bytes(root)) {
+        print!("{}", describe_note(&note));
+    }
+}
+
+/// Where a new server's output goes, and whose process it is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Launch {
+    /// Outlives this command, with its output in the server log.
+    Detached,
+    /// A child of this command, writing to its terminal: Ctrl+C there
+    /// reaches the server, which stops the way it does under `cargo run`.
+    Attached,
+}
+
+/// How a replacement ended, when it did not fail.
+enum Replaced {
+    Started {
+        info: ServerInfo,
+        /// The server's process, when this one started it directly.
+        child: Option<Child>,
+        /// The executable cargo built, which the server runs a copy of.
+        built: PathBuf,
+    },
+    /// The build wrote no new executable, so the running server is current.
+    Unchanged(ServerInfo),
+}
+
+/// When a file was last written.
+fn written(path: &Path) -> Option<SystemTime> {
+    fs::metadata(path).ok()?.modified().ok()
+}
+
+/// One replacement of the running server by a build of the current source.
+struct Replacement<'a> {
+    root: &'a Path,
+    project: &'a Project,
+    timeout: Duration,
+    launch: Launch,
+    /// When the executable the running server was started from was written.
+    /// A build that leaves that file as it is replaces nothing. `None`
+    /// replaces the server whatever the build did.
+    started_from: Option<SystemTime>,
+}
+
+impl Replacement<'_> {
+    /// Build while the old server stays up, stop it, start the new one.
+    ///
+    /// The running server is told how the build goes, and shows it on its
+    /// open pages: that it is building, the compiler's output when the
+    /// source does not compile, and nothing once the build is done.
+    fn run(&self, phases: &mut Phases, live: &mut HashSet<String>) -> Result<Replaced, String> {
+        let Self { root, project, .. } = *self;
+        let source = baseline::capture(root);
+        let running = running_server(root);
+        let tell = |state: BuildState, output: &str| {
+            if let Some(info) = &running {
+                // A server that cannot be told still gets replaced.
+                let _ = dev_server::report_build(info, state, output);
+            }
+        };
+
+        let built = match &running {
+            Some(info) => {
+                // The server holds cargo's executable, which the linker could
+                // not replace. The library is everything an edit changes, so
+                // building that proves the source compiles and leaves only
+                // the link.
+                let target = if holds_cargo_binary(root, info.pid) && project.library {
+                    Target::Library
+                } else {
+                    Target::Server
+                };
+                say("Building while the running server stays up.");
+                tell(BuildState::Building, "");
+                let built = build(root, project, target, phases, live);
+                if built.is_err() {
+                    tell(BuildState::Finished, "");
+                }
+                match built? {
+                    Built::Executable(executable)
+                        if self.started_from.is_some()
+                            && written(&executable) == self.started_from =>
+                    {
+                        tell(BuildState::Finished, "");
+                        source.record(root, &info.boot);
+                        return Ok(Replaced::Unchanged(info.clone()));
+                    }
+                    Built::Executable(executable) => Some(executable),
+                    Built::Library => None,
+                    // Held by something other than the server: stopping the
+                    // server would release nothing and leave nothing running.
+                    Built::Locked(file) if !held_by(&file, info.pid) => {
+                        let advice = locked_advice(&file);
+                        tell(BuildState::Failed, &advice);
+                        return Err(format!(
+                            "{advice} {} is still running the old code.",
+                            info.url
+                        ));
+                    }
+                    // The source compiled and the link did not: the server
+                    // holds a file the linker writes, which only stopping it
+                    // releases.
+                    Built::Locked(_) | Built::LinkFailed => None,
+                    Built::Failed(output) => {
+                        tell(BuildState::Failed, &output);
+                        return Err(format!(
+                            "the source does not compile. {} is still running the old code.",
+                            info.url
+                        ));
+                    }
+                }
+            }
+            None => None,
+        };
+
+        if let Some(info) = &running {
+            let stop = Instant::now();
+            stop_server(root, info, self.timeout)?;
+            phases.stop = Some(stop.elapsed());
+        }
+        let built = match built {
+            Some(executable) => executable,
+            None => {
+                say("Building.");
+                match build(root, project, Target::Server, phases, live)? {
+                    Built::Executable(executable) => executable,
+                    Built::Locked(file) => {
+                        return Err(format!(
+                            "{} No server is running now.",
+                            locked_advice(&file)
+                        ));
+                    }
+                    Built::Failed(_) | Built::LinkFailed | Built::Library => {
+                        return Err("the build failed, and no server is running now.".to_string());
+                    }
+                }
+            }
+        };
+
+        let boot = Instant::now();
+        let executable = stage(root, &built)?;
+        let previous = dev_server::read_info(root).map(|info| info.boot);
+        let (info, child) = start(
+            root,
+            &executable,
+            previous.as_deref(),
+            self.timeout,
+            self.launch,
+        )?;
+        let _ = fs::write(root.join(STAGED_PID), info.pid.to_string());
+        source.record(root, &info.boot);
+        phases.boot = Some(boot.elapsed());
+        Ok(Replaced::Started { info, child, built })
+    }
+}
+
+/// `cargo rahti dev`: run the server, and replace it on every edit.
+///
+/// Each replacement is a restart: the build runs while the old server stays
+/// up, so the page keeps working through it and through a compile error,
+/// which the page shows. The server is a child of this command and writes
+/// to its terminal, and Ctrl+C reaches both.
+pub fn run_dev(args: &[&str]) -> Result<(), String> {
+    let timeout = timeout_from(args)?;
+    let root = project_root()?;
+    let project = Project::read(&root);
+    let watched = Watched::of(&root, &project.packages);
+    let mut seen = watched.snapshot();
+    // The source the running server was compiled from, which an edit to a
+    // template is compared with, and which server that is.
+    let mut compiled = baseline::capture(&root).sources;
+    let mut compiled_boot = String::new();
+    let _ = fs::write(
+        root.join(WATCHER),
+        json!({ "pid": std::process::id() }).to_string(),
+    );
+    let checker = Checker::start(&root, &project);
+    // The servers this command started, kept until each has exited.
+    let mut servers: Vec<Child> = Vec::new();
+    let mut started_from = None;
+
+    let mut replace = |forced: bool, started_from: &mut Option<SystemTime>| {
+        let began = Instant::now();
+        let mut phases = Phases::default();
+        let mut live = HashSet::new();
+        let mut current = false;
+        let replacement = Replacement {
+            root: &root,
+            project: &project,
+            timeout,
+            launch: Launch::Attached,
+            started_from: if forced { None } else { *started_from },
+        };
+        match replacement.run(&mut phases, &mut live) {
+            Ok(Replaced::Started { info, child, built }) => {
+                current = true;
+                *started_from = written(&built);
+                servers.extend(child);
+                say(&format!(
+                    "Ready at {} in {}",
+                    info.url,
+                    phases.describe(began.elapsed())
+                ));
+                sweep_build_output(&root, &live, false);
+                // The page is already reloading: a type error in a script is
+                // said here and stops nothing.
+                let scripts = script_check::run(&root);
+                if scripts["status"] == "failed" {
+                    print!("{}", describe_scripts(&scripts));
+                }
+            }
+            Ok(Replaced::Unchanged(info)) => {
+                current = true;
+                say(&format!(
+                    "Nothing the server runs changed. {} is current.",
+                    info.url
+                ));
+            }
+            Err(message) => eprintln!("[rahti] error: {message}"),
+        }
+        servers.retain_mut(|server| !matches!(server.try_wait(), Ok(Some(_))));
+        current
+    };
+
+    let read = baseline::capture(&root).sources;
+    if replace(true, &mut started_from) {
+        compiled = read;
+        compiled_boot = running_boot(&root);
+    }
+    watched.absorb_generated(&mut seen);
+    say(
+        "Watching the source. An edit to a template's markup is applied at once; any other \
+         edit is built and replaces the server. Ctrl+C stops it.",
+    );
+    loop {
+        std::thread::sleep(WATCH_POLL);
+        let mut now = watched.snapshot();
+        if now == seen {
+            continue;
+        }
+
+        loop {
+            std::thread::sleep(WATCH_SETTLE);
+            let settled = watched.snapshot();
+            if settled == now {
+                break;
+            }
+            now = settled;
+        }
+        let mut edited = watch::changed(&seen, &now);
+        seen = now;
+        // The check of a patched edit builds, and a build writes the router
+        // and the module lists: that is not an edit.
+        edited.retain(|path| !watched.is_generated(path));
+        if edited.is_empty() {
+            continue;
+        }
+        say(&format!("Changed: {}", watched.listed(&edited)));
+        let began = Instant::now();
+        // What `html!` refuses is known before a build, and is not applied.
+        // The library is still built, for the compiler's whole account.
+        let texts = baseline::capture(&root).sources;
+        let refusals = refused(
+            &root,
+            texts.iter().filter(|(path, _)| edited.contains(path)),
+        );
+        if !refusals.is_empty() && project.library {
+            let output = describe_refusals(&refusals);
+            eprint!("{output}");
+            eprintln!(
+                "[rahti] error: the edit does not compile, found in {} ms. It was not applied.",
+                began.elapsed().as_millis()
+            );
+            if let Some(info) = running_server(&root) {
+                let _ = dev_server::report_build(&info, BuildState::Failed, &output);
+            }
+            checker.check();
+            continue;
+        }
+        let patched = if !project.library {
+            Err("the project has no library to check an edit with".to_string())
+        } else if running_boot(&root) != compiled_boot {
+            Err("another command replaced the server".to_string())
+        } else {
+            patch_templates(&root, &compiled, &edited)
+        };
+        match patched {
+            Ok(true) => {
+                say(&format!(
+                    "Applied to the running server without a build, in {} ms. Checking it.",
+                    began.elapsed().as_millis()
+                ));
+                checker.check();
+                continue;
+            }
+            Ok(false) => {
+                say("Nothing a page renders changed.");
+                // The edit before this one may be what did not compile.
+                checker.check();
+                continue;
+            }
+            Err(why) => say(&format!("Building: {why}.")),
+        }
+        checker.set_aside();
+        let environment = edited.iter().any(|path| watched.is_environment(path));
+        let read = baseline::capture(&root).sources;
+        if replace(environment, &mut started_from) {
+            compiled = read;
+            compiled_boot = running_boot(&root);
+        }
+        watched.absorb_generated(&mut seen);
+    }
+}
+
+/// The boot of the server running now, or nothing when none is.
+fn running_boot(root: &Path) -> String {
+    running_server(root)
+        .map(|info| info.boot)
+        .unwrap_or_default()
+}
+
+/// How long the check of a patched edit waits for another edit before it
+/// builds.
+const CHECK_SETTLE: Duration = Duration::from_millis(150);
+
+#[derive(Default)]
+struct Checking {
+    /// An edit was patched in and nothing has compiled it yet.
+    wanted: bool,
+    /// A build is running.
+    building: bool,
+    /// The command is building the same source itself and reports that
+    /// build: a check that ends now says nothing.
+    aside: bool,
+}
+
+/// The compile of edits that reached the server as template patches.
+///
+/// A patch puts an edit on the page before anything has compiled it, so what
+/// `html!` refuses, the stylesheet a new class needs and a script's types are
+/// all still owed. This builds the project's library on a thread of its own
+/// once the edits pause, and tells the server how it went: the pages show the
+/// compiler's output when the edit does not compile, and nothing when it
+/// does. The build script runs first, which is what regenerates the
+/// stylesheet.
+struct Checker {
+    state: Arc<(Mutex<Checking>, Condvar)>,
+}
+
+impl Checker {
+    fn start(root: &Path, project: &Project) -> Self {
+        let state = Arc::new((Mutex::new(Checking::default()), Condvar::new()));
+        let (root, project, shared) = (root.to_path_buf(), project.clone(), Arc::clone(&state));
+        std::thread::spawn(move || {
+            let (lock, changed) = &*shared;
+            loop {
+                let mut checking = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                while !checking.wanted {
+                    checking = changed
+                        .wait(checking)
+                        .unwrap_or_else(PoisonError::into_inner);
+                }
+                drop(checking);
+                std::thread::sleep(CHECK_SETTLE);
+                let mut checking = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                if !checking.wanted {
+                    continue;
+                }
+                checking.wanted = false;
+                checking.building = true;
+                drop(checking);
+
+                let began = Instant::now();
+                let built = build(
+                    &root,
+                    &project,
+                    Target::Library,
+                    &mut Phases::default(),
+                    &mut HashSet::new(),
+                );
+
+                let mut checking = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                checking.building = false;
+                // An edit patched in while this ran is checked by the next
+                // build, and a rebuild that set this aside reports itself.
+                let superseded = checking.wanted || checking.aside;
+                changed.notify_all();
+                drop(checking);
+                if superseded {
+                    continue;
+                }
+                let Some(info) = running_server(&root) else {
+                    continue;
+                };
+                match built {
+                    Ok(Built::Failed(output)) => {
+                        let _ = dev_server::report_build(&info, BuildState::Failed, &output);
+                        eprintln!(
+                            "[rahti] error: the edit does not compile: the compiler's output is above."
+                        );
+                    }
+                    Ok(_) => {
+                        let _ = dev_server::report_build(&info, BuildState::Finished, "");
+                        say(&format!(
+                            "Checked in {:.1}s: the edit compiles.",
+                            began.elapsed().as_secs_f64()
+                        ));
+                        let scripts = script_check::run(&root);
+                        if scripts["status"] == "failed" {
+                            print!("{}", describe_scripts(&scripts));
+                        }
+                    }
+                    Err(message) => {
+                        let _ = dev_server::report_build(&info, BuildState::Finished, "");
+                        eprintln!("[rahti] error: {message}");
+                    }
+                }
+            }
+        });
+        Self { state }
+    }
+
+    /// Compile what was just patched in, once the edits pause.
+    fn check(&self) {
+        let (lock, changed) = &*self.state;
+        let mut checking = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        checking.wanted = true;
+        checking.aside = false;
+        changed.notify_all();
+    }
+
+    /// Drop a check that has not started and wait for one that has: the
+    /// caller is about to build the same source itself.
+    fn set_aside(&self) {
+        let (lock, changed) = &*self.state;
+        let mut checking = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        checking.wanted = false;
+        checking.aside = true;
+        while checking.building {
+            checking = changed
+                .wait(checking)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+}
+
+/// Apply an edit to the running server without building, when every edited
+/// file changed only in the markup and client code of its templates: see
+/// `rahti_build::hot`. Answers whether a page can render differently for it,
+/// which an edit to a comment does not do. The error is why the edit needs a
+/// build.
+fn patch_templates(
+    root: &Path,
+    compiled: &HashMap<PathBuf, String>,
+    edited: &[PathBuf],
+) -> Result<bool, String> {
+    let info = running_server(root).ok_or("no server is running")?;
+    let mut patches = Vec::new();
+    for path in edited {
+        let name = path
+            .strip_prefix(root)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let was = compiled
+            .get(path)
+            .ok_or_else(|| format!("{name} is not a file the server was compiled from"))?;
+        let now = fs::read_to_string(path).map_err(|_| format!("{name} was removed"))?;
+        patches.push(
+            rahti_build::hot::plan(&name, was, &now).map_err(|why| format!("{name}: {why}"))?,
+        );
+    }
+    let mut changed = false;
+    for patch in patches {
+        match dev_server::send_patch(&info, &patch)? {
+            (204, _) => {}
+            (205, _) => changed = true,
+            (_, why) => return Err(why),
+        }
+    }
+    Ok(changed)
 }
 
 pub fn run_stop(args: &[&str]) -> Result<(), String> {
@@ -340,13 +1029,31 @@ pub(crate) fn describe(report: &Value) -> String {
         ),
     );
     let changed = list(&report["changedFiles"]);
-    if changed.is_empty() {
+    let patched = list(&report["patchedFiles"]);
+    if changed.is_empty() && !patched.is_empty() {
+        line(
+            &mut out,
+            format!(
+                "Source: current, with template edits applied since boot: {}",
+                patched.join(", ")
+            ),
+        );
+    } else if changed.is_empty() {
         line(&mut out, "Source: current".to_string());
     } else {
         line(
             &mut out,
             format!("Source: STALE, changed since boot: {}", changed.join(", ")),
         );
+    }
+    if report["build"]["state"] == "failed" {
+        line(
+            &mut out,
+            "Build: FAILED, the source does not compile:".to_string(),
+        );
+        for said in text(&report["build"], "output").lines() {
+            line(&mut out, format!("    {said}"));
+        }
     }
 
     let browser = &report["browser"];
@@ -933,6 +1640,9 @@ impl Phases {
         .into_iter()
         .filter_map(|(name, duration)| Some(format!("{name} {}", seconds(duration?))))
         .collect::<Vec<_>>();
+        if parts.is_empty() {
+            return format!("{}.", seconds(total));
+        }
         format!("{}: {}.", seconds(total), parts.join(", "))
     }
 }
@@ -1001,8 +1711,9 @@ enum Built {
     Executable(PathBuf),
     /// The project's library, which is all that was asked for.
     Library,
-    /// The source did not compile, or its build script refused it.
-    Failed,
+    /// The source did not compile, or its build script refused it: what
+    /// the compiler said, as plain text.
+    Failed(String),
     /// The source compiled and the linker failed.
     LinkFailed,
     /// The linker could not replace this file because a process has it open.
@@ -1054,13 +1765,21 @@ fn build(
     let stderr = child.stderr.take().ok_or("cargo gave no error stream")?;
     let diagnostics = std::thread::spawn(move || {
         let mut locked = None;
+        let mut output = String::new();
         for line in BufReader::new(stderr).lines().map_while(Result::ok) {
             if let Some(file) = locked_file(&line) {
                 locked = Some(file);
             }
-            eprintln!("{}", readable(&line));
+            let line = readable(&line);
+            eprintln!("{line}");
+            let line = plain(&line);
+            // Progress is not part of what went wrong.
+            if output.len() < MAX_BUILD_OUTPUT && !line.trim_start().starts_with("Compiling ") {
+                output.push_str(&line);
+                output.push('\n');
+            }
         }
-        locked
+        (locked, output)
     });
 
     let stdout = child.stdout.take().ok_or("cargo gave no output stream")?;
@@ -1088,12 +1807,12 @@ fn build(
     }
 
     let status = child.wait().map_err(|error| error.to_string())?;
-    let locked = diagnostics.join().ok().flatten();
+    let (locked, output) = diagnostics.join().unwrap_or_default();
     if !status.success() {
         return Ok(match locked {
             Some(file) => Built::Locked(file),
             None if link_errors && !source_errors => Built::LinkFailed,
-            None => Built::Failed,
+            None => Built::Failed(output),
         });
     }
     // A restart that builds twice says what both cost.
@@ -1163,6 +1882,25 @@ pub(crate) fn readable(line: &str) -> std::borrow::Cow<'_, str> {
         line.len() - kept.len()
     )
     .into()
+}
+
+/// A diagnostic line without the terminal's colours, for a place that shows
+/// text: `ESC [ … letter` is a colour or a cursor move.
+pub(crate) fn plain(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        if c != '\u{1b}' {
+            out.push(c);
+        } else if chars.next() == Some('[') {
+            for c in chars.by_ref() {
+                if c.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        }
+    }
+    out
 }
 
 /// The file a linker diagnostic says it could not open for writing: the
@@ -1273,13 +2011,16 @@ fn holders(_file: &Path) -> Vec<(u64, String)> {
 }
 
 /// What cargo's metadata says a restart builds in the project.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Project {
     /// The binary `cargo run` starts, when the metadata names one; `None`
     /// leaves the choice to the build's own report.
     server: Option<String>,
     /// Whether the package has a library target to build on its own.
     library: bool,
+    /// The directory of every package in the workspace: the source an edit
+    /// to rebuilds the server.
+    packages: Vec<PathBuf>,
 }
 
 impl Project {
@@ -1297,10 +2038,22 @@ impl Project {
             Some(Self {
                 server: server_binary_in(&metadata, &manifest),
                 library: has_library_in(&metadata, &manifest),
+                packages: package_directories(&metadata),
             })
         };
         read().unwrap_or_default()
     }
+}
+
+/// The directory of each package the metadata lists.
+fn package_directories(metadata: &Value) -> Vec<PathBuf> {
+    metadata["packages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|package| package["manifest_path"].as_str())
+        .filter_map(|manifest| Some(Path::new(manifest).parent()?.to_path_buf()))
+        .collect()
 }
 
 /// The package whose manifest is `manifest`.
@@ -1362,13 +2115,15 @@ fn artifact_executable(line: &str) -> Option<PathBuf> {
     message["executable"].as_str().map(PathBuf::from)
 }
 
-/// Start `executable` detached and wait for a boot that is not `previous`.
+/// Start `executable` and wait for a boot that is not `previous`. Answers
+/// with the server's process when this one started it directly.
 fn start(
     root: &Path,
     executable: &Path,
     previous: Option<&str>,
     timeout: Duration,
-) -> Result<ServerInfo, String> {
+    launch: Launch,
+) -> Result<(ServerInfo, Option<Child>), String> {
     let log = root.join(SERVER_LOG_PATH);
     if let Some(parent) = log.parent() {
         fs::create_dir_all(parent).map_err(|error| error.to_string())?;
@@ -1376,9 +2131,18 @@ fn start(
 
     let mut direct = None;
     let _ = fs::remove_file(root.join(LAUNCHED_PID));
-    if !launch_outside_job(root, executable, &log) {
-        direct = Some(spawn_detached(root, executable, &log, &environment())?);
+    match launch {
+        Launch::Attached => direct = Some(spawn_attached(root, executable)?),
+        Launch::Detached if launch_outside_job(root, executable, &log) => {}
+        Launch::Detached => {
+            direct = Some(spawn_detached(root, executable, &log, &environment())?);
+        }
     }
+    // An attached server wrote to this terminal, not to the log.
+    let output = |so_far: &str| match launch {
+        Launch::Attached => "Its output is above.".to_string(),
+        Launch::Detached => format!("Its output{so_far}:\n{}", tail(&log)),
+    };
 
     let deadline = Instant::now() + timeout;
     let mut process_asked = Instant::now();
@@ -1389,7 +2153,7 @@ fn start(
             && Some(info.boot.as_str()) != previous
             && dev_server::live_status(&info).is_some()
         {
-            return Ok(info);
+            return Ok((info, direct));
         }
         // A child this process spawned is asked directly, which is free. A
         // server launched outside it is found through the process list, so
@@ -1398,18 +2162,14 @@ fn start(
             process_asked = Instant::now();
             server_exited(root, &mut direct)
         } {
-            return Err(format!(
-                "the server exited during startup. Its output:\n{}",
-                tail(&log)
-            ));
+            return Err(format!("the server exited during startup. {}", output("")));
         }
         std::thread::sleep(SERVER_POLL);
     }
     Err(format!(
-        "the server did not become ready within {}s. Is RAHTI_DEV turned off? Output so \
-         far:\n{}",
+        "the server did not become ready within {}s. Is RAHTI_DEV turned off? {}",
         timeout.as_secs(),
-        tail(&log)
+        output(" so far")
     ))
 }
 
@@ -1435,6 +2195,17 @@ fn environment() -> Vec<(String, String)> {
         // fresh process must not inherit `cargo run`'s view of the world.
         .filter(|(name, _)| !name.starts_with("CARGO"))
         .collect()
+}
+
+/// Start the server as a child that shares this command's terminal.
+fn spawn_attached(root: &Path, executable: &Path) -> Result<Child, String> {
+    Command::new(executable)
+        .current_dir(root)
+        .env_clear()
+        .envs(environment())
+        .stdin(Stdio::null())
+        .spawn()
+        .map_err(|error| format!("cannot start {}: {error}", executable.display()))
 }
 
 fn spawn_detached(

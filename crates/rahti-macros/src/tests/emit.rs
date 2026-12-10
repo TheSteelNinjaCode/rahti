@@ -1344,3 +1344,40 @@ fn an_origin_names_the_file_and_line_and_is_left_out_of_a_release_build() {
     // The block that wrote it, which the runtime names when the code fails.
     assert!(out.contains("component : \"page_teams\""), "{out}");
 }
+
+/// A build with debug assertions writes each piece of static markup through
+/// the template's record, where a development server can replace it, and a
+/// release build writes the literal.
+#[test]
+fn static_markup_is_written_through_the_template_record_in_a_debug_build() {
+    STATICS.take();
+    let ops = ops_of(
+        r#"<main><p>"hello "@{name}"."</p></main>"#,
+        "src/lib/widgets.rs",
+    );
+    let out = emit(ops, None, Finish::Carry(Vec::new(), String::new())).to_string();
+    let record = template_record(None).to_string();
+    assert_eq!(out.matches(":: rahti :: hot :: fixed").count(), 2, "{out}");
+    assert_eq!(
+        out.matches("# [cfg (not (debug_assertions))] __rahti . push_str")
+            .count(),
+        2,
+        "{out}"
+    );
+    assert!(out.contains("& __RAHTI_TEMPLATE , 0usize"), "{out}");
+    assert!(out.contains("& __RAHTI_TEMPLATE , 1usize"), "{out}");
+    // The record holds the pieces in the order they are written, and
+    // nothing of it exists in a release build.
+    let (first, second) = (record.find("hello").unwrap(), record.find(".</p>").unwrap());
+    assert!(first < second, "{record}");
+    assert_eq!(
+        record.matches("# [cfg (debug_assertions)]").count(),
+        2,
+        "{record}"
+    );
+    assert!(
+        record.contains(":: rahti :: hot :: Registered (& __RAHTI_TEMPLATE)"),
+        "{record}"
+    );
+    assert!(STATICS.take().is_empty());
+}

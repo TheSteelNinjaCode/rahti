@@ -15,7 +15,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 /// Written by a dev server once it can be reached.
 pub const INFO_PATH: &str = ".rahti/dev-server.json";
@@ -27,6 +27,8 @@ pub const SERVER_LOG_PATH: &str = ".rahti/dev-server.log";
 const TOKEN_HEADER: &str = "x-rahti-dev-token";
 const STATUS_PATH: &str = "/__rahti/dev/status";
 const SHUTDOWN_PATH: &str = "/__rahti/dev/shutdown";
+const BUILD_PATH: &str = "/__rahti/dev/build";
+const PATCH_PATH: &str = "/__rahti/dev/patch";
 const TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_RESPONSE: u64 = 1024 * 1024;
 const MAX_CHANGED_FILES: usize = 20;
@@ -69,7 +71,7 @@ pub fn read_info(root: &Path) -> Option<ServerInfo> {
 /// boot the file names: a stale file from a crash, or another program that
 /// took the port.
 pub fn live_status(info: &ServerInfo) -> Option<Value> {
-    let (status, body) = request(info, "GET", STATUS_PATH).ok()?;
+    let (status, body) = request(info, "GET", STATUS_PATH, "").ok()?;
     if status != 200 {
         return None;
     }
@@ -79,13 +81,50 @@ pub fn live_status(info: &ServerInfo) -> Option<Value> {
 
 /// Ask a server to stop the way Ctrl+C does. Answers the HTTP status.
 pub fn request_shutdown(info: &ServerInfo) -> Result<u16, String> {
-    request(info, "POST", SHUTDOWN_PATH).map(|(status, _)| status)
+    request(info, "POST", SHUTDOWN_PATH, "").map(|(status, _)| status)
+}
+
+/// What a build of the next server is doing, for [`report_build`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BuildState {
+    /// The build started.
+    Building,
+    /// The source did not compile: the pages show the compiler's output.
+    Failed,
+    /// The build ended and the server stays: the pages show nothing.
+    Finished,
+}
+
+/// Tell a running server what the build of its replacement is doing, so the
+/// pages it has open can show it. `output` is the compiler's own text for a
+/// failed build. Answers the HTTP status.
+pub fn report_build(info: &ServerInfo, state: BuildState, output: &str) -> Result<u16, String> {
+    let state = match state {
+        BuildState::Building => "building",
+        BuildState::Failed => "failed",
+        BuildState::Finished => "ok",
+    };
+    let body = json!({ "state": state, "message": output }).to_string();
+    request(info, "POST", BUILD_PATH, &body).map(|(status, _)| status)
+}
+
+/// Hand a running server a template patch from [`crate::hot::plan`]. Answers
+/// the HTTP status, and with a refusal the server's reason: `205` when pages
+/// render differently now, `204` when the edit changed nothing they render,
+/// `409` when the patch does not fit what the server was compiled from.
+pub fn send_patch(info: &ServerInfo, patch: &Value) -> Result<(u16, String), String> {
+    request(info, "POST", PATCH_PATH, &patch.to_string())
 }
 
 /// One HTTP/1.1 exchange over a plain socket. The server is on this machine
 /// and speaks fixed-length bodies, so an HTTP client would be a dependency in
 /// every project that enables MCP for the sake of thirty lines.
-fn request(info: &ServerInfo, method: &str, path: &str) -> Result<(u16, String), String> {
+fn request(
+    info: &ServerInfo,
+    method: &str,
+    path: &str,
+    body: &str,
+) -> Result<(u16, String), String> {
     let address = info
         .address
         .to_socket_addrs()
@@ -100,11 +139,14 @@ fn request(info: &ServerInfo, method: &str, path: &str) -> Result<(u16, String),
         .map_err(|error| error.to_string())?;
     let head = format!(
         "{method} {path} HTTP/1.1\r\nHost: {}\r\n{TOKEN_HEADER}: {}\r\n\
-         Content-Length: 0\r\nConnection: close\r\n\r\n",
-        info.address, info.token
+         Content-Type: application/json\r\nContent-Length: {}\r\n\
+         Connection: close\r\n\r\n",
+        info.address,
+        info.token,
+        body.len()
     );
     stream
-        .write_all(head.as_bytes())
+        .write_all(format!("{head}{body}").as_bytes())
         .map_err(|error| error.to_string())?;
 
     let mut raw = Vec::new();
@@ -260,8 +302,10 @@ pub fn browser_report(root: &Path, boot: Option<&str>) -> Value {
             continue;
         };
         let kind = entry.get("kind").and_then(Value::as_str).unwrap_or("");
-        if !matches!(kind, "browser" | "render" | "carried" | "redirect")
-            || boot.is_some_and(|boot| entry.get("boot").and_then(Value::as_str) != Some(boot))
+        if !matches!(
+            kind,
+            "browser" | "render" | "carried" | "redirect" | "patch"
+        ) || boot.is_some_and(|boot| entry.get("boot").and_then(Value::as_str) != Some(boot))
         {
             continue;
         }
@@ -275,6 +319,42 @@ pub fn browser_report(root: &Path, boot: Option<&str>) -> Value {
             .and_then(Value::as_u64)
             .unwrap_or(0);
         let message = entry.get("message").and_then(Value::as_str).unwrap_or("");
+        // A template patch changed what the server renders on the routes
+        // it names, or on every route when it names none: what such a page
+        // showed before proves nothing now. A route that had loaded
+        // answered for the errors carried to it, and one that reported an
+        // error carries it until it loads again, as across a restart.
+        if kind == "patch" {
+            let named: Option<Vec<&str>> = entry["routes"]
+                .as_array()
+                .map(|routes| routes.iter().filter_map(Value::as_str).collect());
+            let reached = |route: &str| named.as_ref().is_none_or(|named| named.contains(&route));
+            carried.retain(|route, _| {
+                !reached(route) || routes.get(route).is_none_or(|seen| seen.loads == 0)
+            });
+            for problem in &mut problems {
+                let (gone, kept): (Vec<String>, Vec<String>) = std::mem::take(&mut problem.routes)
+                    .into_iter()
+                    .partition(|route| reached(route));
+                problem.routes = kept;
+                for route in gone.iter().filter(|_| !problem.warning) {
+                    carried.entry(route.clone()).or_default().push(json!({
+                        "level": problem.level,
+                        "message": problem.message,
+                        "shape": problem.shape,
+                        "count": problem.count,
+                        "at": problem.at,
+                        "atAmbiguous": problem.at_ambiguous,
+                        "expression": problem.expression,
+                        "fromBoot": Value::Null,
+                    }));
+                }
+            }
+            problems.retain(|problem| !problem.routes.is_empty());
+            routes.retain(|route, _| !reached(route));
+            redirects.retain(|route, _| !reached(route));
+            continue;
+        }
         if kind == "redirect" {
             let to = entry.get("to").and_then(Value::as_str).unwrap_or("");
             redirects.insert(route_of(url).to_string(), to.to_string());
@@ -781,7 +861,8 @@ pub fn status(root: &Path) -> Value {
         return report;
     };
 
-    let changed = changed_since(root, info.started_at_ms);
+    let live = settled(&info, live);
+    let (changed, patched) = unpatched(root, changed_since(root, info.started_at_ms), &live);
     let stale = !changed.is_empty();
     let browser = browser_report(root, Some(&info.boot));
     notes.extend(browser["notes"].as_array().into_iter().flatten().cloned());
@@ -793,6 +874,8 @@ pub fn status(root: &Path) -> Value {
         "startedAtMs": info.started_at_ms,
         "stale": stale,
         "changedFiles": changed,
+        "patchedFiles": patched,
+        "build": failed_build(&live),
         "browser": browser,
         "jobs": live.get("jobs"),
         "scripts": scripts,
@@ -801,6 +884,10 @@ pub fn status(root: &Path) -> Value {
     });
     judge(&mut report);
     let next = match report["failures"][0]["code"].as_str() {
+        Some("build") => {
+            "The source does not compile, and the compiler's output is in this report \
+             (`build.output` in `--json`). Fix the error it names, then run `cargo rahti restart`."
+        }
         Some("stale") => {
             "The server is running old code. Run `cargo rahti restart`, then load the affected routes."
         }
@@ -833,11 +920,73 @@ pub fn status(root: &Path) -> Value {
     report
 }
 
+/// How long `status` waits for the check of a template patch to end.
+const CHECK_WAIT: Duration = Duration::from_secs(30);
+
+/// The server's account once the check of a template patch has ended, or
+/// what it says when [`CHECK_WAIT`] has passed. `cargo rahti dev` compiles a
+/// patched edit right after applying it, and a verdict read in between would
+/// be about source nothing has compiled.
+fn settled(info: &ServerInfo, mut live: Value) -> Value {
+    let began = Instant::now();
+    while live["build"] == "checking" && began.elapsed() < CHECK_WAIT {
+        std::thread::sleep(Duration::from_millis(100));
+        match live_status(info) {
+            Some(now) => live = now,
+            None => break,
+        }
+    }
+    live
+}
+
+/// The build the server was last told of, when it failed: the compiler's
+/// output, which `cargo rahti dev` and `cargo rahti restart` hand the server
+/// they leave running.
+fn failed_build(live: &Value) -> Value {
+    if live["build"] != "failed" {
+        return Value::Null;
+    }
+    json!({ "state": "failed", "output": live["buildOutput"] })
+}
+
+/// What the server at `info` does not run as the source reads now: `Ok` with
+/// the files, none when it is current, and `Err` with the compiler's output
+/// when the last build it was told of failed. `None` while a build or the
+/// check of a template patch is still running, or nothing answers.
+pub fn source_state(root: &Path, info: &ServerInfo) -> Option<Result<Vec<String>, String>> {
+    let live = live_status(info)?;
+    match live["build"].as_str() {
+        Some("failed") => Some(Err(live["buildOutput"].as_str().unwrap_or("").to_string())),
+        Some(_) => None,
+        None => {
+            let changed = changed_since(root, info.started_at_ms);
+            Some(Ok(unpatched(root, changed, &live).0))
+        }
+    }
+}
+
+/// `changed` split in two: the files the server does not run as they read
+/// now, and the files it does, because it took a template patch made from
+/// exactly this text and that edit has since compiled.
+fn unpatched(root: &Path, changed: Vec<String>, live: &Value) -> (Vec<String>, Vec<String>) {
+    if !live["build"].is_null() {
+        return (changed, Vec::new());
+    }
+    changed.into_iter().partition(|file| {
+        let mark = fs::read_to_string(root.join(file))
+            .ok()
+            .map(|text| crate::hot::source_mark(&text));
+        mark.as_deref()
+            .is_none_or(|mark| live["patched"][file] != mark)
+    })
+}
+
 /// Write the verdict into a status report: `failures`, each with a `code`
 /// and a `message`, and `ok`, which is true exactly when there are none.
 ///
 /// This is the whole exit-code contract of `cargo rahti status`. A failure is
-/// no server, a server running older source, a script type error, an error a
+/// no server, source that does not compile, a server running older source,
+/// a script type error, an error a
 /// loaded page reported under this boot, a route that reported one before
 /// the last restart and has not been loaded since, or a job store that
 /// failed. A note — the size of the build output, a page that was not
@@ -854,7 +1003,9 @@ pub fn judge(report: &mut Value) {
             "no development server is running".to_string(),
         );
     }
-    if report["stale"] == true {
+    if report["build"]["state"] == "failed" {
+        fail("build", "the source does not compile".to_string());
+    } else if report["stale"] == true {
         fail(
             "stale",
             "the server was built before the source last changed".to_string(),

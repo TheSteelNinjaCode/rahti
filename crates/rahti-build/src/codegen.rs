@@ -88,17 +88,27 @@ fn route_line(entry: &Entry, url: &str) -> String {
             for (i, method) in entry.methods.iter().enumerate() {
                 if i == 0 {
                     chain.push_str(&format!(
-                        "axum::routing::{method}({}::{method})",
+                        "::rahti::convention::route(\"{}\", axum::routing::MethodFilter::{}, {}::{method})",
+                        entry.file,
+                        method.to_uppercase(),
                         entry.module
                     ));
                 } else {
-                    chain.push_str(&format!(".{method}({}::{method})", entry.module));
+                    chain.push_str(&format!(
+                        ".merge(::rahti::convention::route(\"{}\", axum::routing::MethodFilter::{}, {}::{method}))",
+                        entry.file,
+                        method.to_uppercase(),
+                        entry.module
+                    ));
                 }
             }
             chain
         }
         _ => {
-            let mut route = format!("axum::routing::get({}::page)", entry.module);
+            let mut route = format!(
+                "::rahti::convention::page(\"{}\", {}::page)",
+                entry.file, entry.module
+            );
             if entry.metadata {
                 route.push_str(&format!(
                     ".layer(axum::middleware::map_response(|res| \

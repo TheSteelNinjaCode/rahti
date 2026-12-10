@@ -10,15 +10,20 @@
 //!   Nothing inside a running process can observe that.
 //!
 //! The second case is handled by not trying to survive it. Every boot gets a
-//! fresh id, handed to the browser over SSE. `EventSource` reconnects on its
-//! own, so when the watcher respawns the server the client sees a different
-//! id and reloads. That means the watcher has to *run* the server, not just
-//! check it — plain `cargo watch` type-checks and leaves nothing listening.
-//! The alias in `.cargo/config.toml` is the one to use:
+//! fresh id, handed to the browser over SSE and answered at
+//! `/__rahti/dev/boot`. A client that loses its stream asks that address
+//! several times a second, so it reloads as soon as a server with a different
+//! id answers. `cargo rahti dev`, which the `cargo dev` alias in
+//! `.cargo/config.toml` runs, is what rebuilds and replaces the server:
 //!
 //! ```text
 //! cargo dev
 //! ```
+//!
+//! A build takes seconds and can fail, and the page should say so. Whoever
+//! builds tells the running server at `/__rahti/dev/build`, and the server
+//! passes it to every open page as a `build` event: a badge while the build
+//! runs, the compiler's errors over the page when it fails.
 //!
 //! A coding agent cannot press Ctrl+C or watch a tab, so a dev server also
 //! describes itself. [`announce`] writes `.rahti/dev-server.json` with its
@@ -37,8 +42,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 #[cfg(feature = "dev-watch")]
-use std::time::{Duration, Instant};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::Instant;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::Json;
 use axum::Router;
@@ -68,6 +73,17 @@ const LOG_PATH: &str = ".rahti/dev.log";
 const LOG_INGEST_PATH: &str = "/__rahti/dev/log";
 const STATUS_PATH: &str = "/__rahti/dev/status";
 const SHUTDOWN_PATH: &str = "/__rahti/dev/shutdown";
+const BOOT_PATH: &str = "/__rahti/dev/boot";
+const BUILD_PATH: &str = "/__rahti/dev/build";
+const PATCH_PATH: &str = "/__rahti/dev/patch";
+/// The longest template patch taken.
+const MAX_PATCH_BODY: usize = 2 * 1024 * 1024;
+/// The longest build report taken, and the longest compiler output shown.
+const MAX_BUILD_BODY: usize = 256 * 1024;
+const MAX_BUILD_MESSAGE: usize = 64 * 1024;
+/// How long a browser waits before it opens the event stream again. Its own
+/// default is seconds, which a restart would spend on a page that is ready.
+const RECONNECT: Duration = Duration::from_millis(250);
 const SERVER_INFO_PATH: &str = ".rahti/dev-server.json";
 const TOKEN_HEADER: &str = "x-rahti-dev-token";
 const MAX_LOG_BODY: usize = 128 * 1024;
@@ -131,13 +147,16 @@ fn boot_id() -> &'static str {
 #[derive(Debug, Clone, Copy)]
 #[cfg_attr(
     all(not(feature = "dev-watch"), not(test)),
-    expect(dead_code, reason = "only the `public/` watcher sends a signal")
+    expect(dead_code, reason = "only the `public/` watcher sends these two")
 )]
 enum Signal {
     /// Stylesheets only — swap them in place.
     Css,
     /// Anything else under `public/`.
     Reload,
+    /// A build of the next server started, failed or finished: show what
+    /// [`BUILD`] holds.
+    Build,
 }
 
 impl Signal {
@@ -145,6 +164,7 @@ impl Signal {
         match self {
             Signal::Css => "css",
             Signal::Reload => "reload",
+            Signal::Build => "build",
         }
     }
 }
@@ -182,9 +202,20 @@ pub fn routes(public_dir: PathBuf) -> Router {
     );
     println!("Rahti dev: browser/backend diagnostics -> {LOG_PATH}");
 
+    let builds = tx.clone();
+    let patches = tx.clone();
     Router::new()
         .route(SSE_PATH, get(move || stream(tx.subscribe())))
         .route(SCRIPT_PATH, get(script))
+        .route(BOOT_PATH, get(boot))
+        .route(
+            BUILD_PATH,
+            post(move |headers, body| build_report(builds.clone(), headers, body)),
+        )
+        .route(
+            PATCH_PATH,
+            post(move |headers, body| template_patch(patches.clone(), headers, body)),
+        )
         .route(LOG_INGEST_PATH, post(browser_log))
         .route(STATUS_PATH, get(status))
         .route(SHUTDOWN_PATH, post(shutdown))
@@ -242,6 +273,13 @@ pub(crate) fn announce(listener: &tokio::net::TcpListener) {
         Ok(()) => {
             ANNOUNCED.store(true, Ordering::Release);
             DIAGNOSTICS_ACTIVE.store(true, Ordering::Release);
+            // What marks this session as the project's server: see
+            // `carry_over`.
+            append_diagnostic(json!({
+                "kind": "listening",
+                "receivedAtMs": now_millis(),
+                "boot": boot_id(),
+            }));
         }
         Err(error) => eprintln!("rahti dev: cannot write {SERVER_INFO_PATH}: {error}"),
     }
@@ -263,6 +301,9 @@ async fn status(headers: HeaderMap) -> Response {
         "boot": boot_id(),
         "pid": std::process::id(),
         "startedAtMs": STARTED_AT_MS.get(),
+        "build": build_state(),
+        "buildOutput": build_output(),
+        "patched": crate::hot::patched(),
         "jobs": crate::jobs::status().await,
     }))
     .into_response()
@@ -275,6 +316,140 @@ async fn shutdown(headers: HeaderMap) -> Response {
     }
     crate::shutdown::begin();
     StatusCode::ACCEPTED.into_response()
+}
+
+/// Which server this is, for a page whose event stream ended: a different
+/// answer than the one it loaded under means it is stale.
+async fn boot() -> Response {
+    let mut response = boot_id().into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+/// The build every open page is told about, as the `build` event's data:
+/// `{"state":"building"}` or `{"state":"failed","message":"…"}`. `None` when
+/// there is nothing to show.
+static BUILD: Mutex<Option<String>> = Mutex::new(None);
+
+/// What a `build` event carries when there is nothing to show.
+const BUILD_CLEAR: &str = r#"{"state":"ok"}"#;
+
+/// What a `build` event carries while a template patch this server took is
+/// being compiled by the tool that sent it.
+const CHECKING: &str = r#"{"state":"checking"}"#;
+
+/// What the event for `signal` carries. A browser drops an event that
+/// carries no data, so a signal with nothing to say carries its own name.
+fn signal_data(signal: Signal) -> String {
+    match signal {
+        Signal::Build => build_data().unwrap_or_else(|| BUILD_CLEAR.to_string()),
+        Signal::Css | Signal::Reload => signal.name().to_string(),
+    }
+}
+
+/// What the compiler said of a build that failed.
+fn build_output() -> Option<String> {
+    let report: Value = serde_json::from_str(&build_data()?).ok()?;
+    Some(report["message"].as_str()?.to_string())
+}
+
+/// `building`, `checking` or `failed`, or `None` when no build is reported.
+fn build_state() -> Option<String> {
+    let report: Value = serde_json::from_str(&build_data()?).ok()?;
+    Some(report["state"].as_str()?.to_string())
+}
+
+/// The event data for a build report, `None` for one that clears the page.
+///
+/// A report is `{"state": "building" | "checking" | "failed" | "ok", "message": "…"}`,
+/// and the message is the compiler's output, shown as text.
+fn build_event(body: &[u8]) -> Result<Option<String>, &'static str> {
+    let report: Value =
+        serde_json::from_slice(body).map_err(|_| "rahti dev: build report is not JSON")?;
+    let message = report.get("message").and_then(Value::as_str).unwrap_or("");
+    match report.get("state").and_then(Value::as_str) {
+        Some("ok") => Ok(None),
+        Some("building") => Ok(Some(json!({ "state": "building" }).to_string())),
+        Some("checking") => Ok(Some(CHECKING.to_string())),
+        Some("failed") => Ok(Some(
+            json!({ "state": "failed", "message": limit(message, MAX_BUILD_MESSAGE) }).to_string(),
+        )),
+        _ => Err("rahti dev: build state must be building, checking, failed or ok"),
+    }
+}
+
+/// Take a build report from the tool that is building, and show it on every
+/// open page. Only a caller that can read `.rahti/dev-server.json` is heard.
+async fn build_report(tx: broadcast::Sender<Signal>, headers: HeaderMap, body: Bytes) -> Response {
+    if !authorized(&headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    if body.len() > MAX_BUILD_BODY {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    }
+    let event = match build_event(&body) {
+        Ok(event) => event,
+        Err(message) => return (StatusCode::BAD_REQUEST, message).into_response(),
+    };
+    if let Ok(mut build) = BUILD.lock() {
+        *build = event;
+    }
+    // Fails only when no page is open, which is not an error.
+    let _ = tx.send(Signal::Build);
+    StatusCode::NO_CONTENT.into_response()
+}
+
+/// Take an edit to one file's templates from the development tool and
+/// reload every open page: see [`crate::hot`]. A patch that does not fit what
+/// was compiled changes nothing and is answered `409` with the reason, and
+/// the tool builds instead. `205` says pages render differently now and the
+/// tool owes the edit a compile; `204` says the edit changed nothing a page
+/// renders.
+async fn template_patch(
+    tx: broadcast::Sender<Signal>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if !authorized(&headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    if body.len() > MAX_PATCH_BODY {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    }
+    let Ok(patch) = serde_json::from_slice::<Value>(&body) else {
+        return (StatusCode::BAD_REQUEST, "rahti dev: patch is not JSON").into_response();
+    };
+    match crate::hot::apply(&patch) {
+        Ok(false) => StatusCode::NO_CONTENT.into_response(),
+        Ok(true) => {
+            // Nothing has compiled the edit yet: the tool does that next and
+            // reports how it went.
+            if let Ok(mut build) = BUILD.lock() {
+                *build = Some(CHECKING.to_string());
+            }
+            // What a page showed before this is not what it shows now: the
+            // record is where the evidence of a status report starts again.
+            // `routes` is the pages a template of the file has rendered for,
+            // and `null` when that is not known, which is every page.
+            append_diagnostic(json!({
+                "kind": "patch",
+                "receivedAtMs": now_millis(),
+                "boot": boot_id(),
+                "file": patch["file"],
+                "routes": patch["file"].as_str().and_then(crate::hot::routes_rendering),
+            }));
+            let _ = tx.send(Signal::Reload);
+            StatusCode::RESET_CONTENT.into_response()
+        }
+        Err(why) => (StatusCode::CONFLICT, why).into_response(),
+    }
+}
+
+/// The data of a `build` event sent now.
+fn build_data() -> Option<String> {
+    BUILD.lock().ok().and_then(|build| build.clone())
 }
 
 /// Make the browser revalidate instead of trusting its own cache.
@@ -1087,7 +1262,16 @@ fn init_diagnostics() {
 ///
 /// A route that is no longer a page of the application (`pages`, the
 /// manifest's page URLs) is dropped: nothing can load it again.
+///
+/// Only a session of the project's server, which leaves a `listening` record,
+/// says anything about a route. A test suite that drives the router with no
+/// server running writes this log too, and breaks pages on purpose: what it
+/// reported is not carried, a page it loaded answers for nothing, and what
+/// was carried into it is carried on.
 fn carry_over(earlier: &str, pages: Option<&[String]>, boot: &str) -> Vec<Value> {
+    let served = earlier.lines().any(|line| {
+        serde_json::from_str::<Value>(line).is_ok_and(|record| record["kind"] == "listening")
+    });
     let mut loaded = std::collections::HashSet::new();
     let mut order: Vec<String> = Vec::new();
     let mut reported: std::collections::HashMap<String, Vec<Value>> = Default::default();
@@ -1106,6 +1290,7 @@ fn carry_over(earlier: &str, pages: Option<&[String]>, boot: &str) -> Vec<Value>
                 route_of(entry.get("url").and_then(Value::as_str).unwrap_or("")).to_string()
             });
         let records = match (kind, level) {
+            ("browser" | "render", _) if !served => continue,
             ("browser", "load") => {
                 loaded.insert(route);
                 continue;
@@ -1252,11 +1437,22 @@ async fn stream(
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     // The boot id goes out first so a client that reconnects after a
     // restart learns about it immediately rather than on the next edit.
-    let boot = tokio_stream::once(Ok(Event::default().event("boot").data(boot_id())));
+    let boot = tokio_stream::once(Ok(Event::default()
+        .event("boot")
+        .data(boot_id())
+        .retry(RECONNECT)));
+    // A page opened while a build is failing shows the failure too.
+    let building = tokio_stream::iter(
+        build_data().map(|data| Ok(Event::default().event(Signal::Build.name()).data(data))),
+    );
 
     let updates = BroadcastStream::new(rx)
         .filter_map(Result::ok)
-        .map(|signal| Ok(Event::default().event(signal.name()).data("")));
+        .map(|signal| {
+            Ok(Event::default()
+                .event(signal.name())
+                .data(signal_data(signal)))
+        });
 
     // A stream that stays pending until shutdown, then yields one `None`.
     //
@@ -1274,6 +1470,7 @@ async fn stream(
     // Wrapping every event in `Some` and merging the `None` gives the stream
     // a terminator, and `map_while` stops the moment it arrives.
     let events = boot
+        .chain(building)
         .chain(updates)
         .map(Some)
         .merge(stop)
