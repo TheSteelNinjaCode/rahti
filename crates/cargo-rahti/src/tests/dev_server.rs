@@ -804,7 +804,7 @@ fn the_errors_are_listed_once_each_and_before_the_warnings() {
         })
     };
     let mut lines: Vec<Value> = (0..25)
-        .map(|index| json!({"kind":"browser","boot":"boot-1","level":"warn","url":"http://x/teams","message":format!("warning {index}")}))
+        .map(|index| json!({"kind":"browser","boot":"boot-1","level":"warn","url":"http://x/teams","message":format!("warning {}", "w".repeat(index + 1))}))
         .collect();
     lines.extend((0..9).map(|_| failed("/teams")));
     lines.push(failed("/teams/7"));
@@ -838,6 +838,57 @@ fn the_errors_are_listed_once_each_and_before_the_warnings() {
         "{out}"
     );
     let _ = fs::remove_dir_all(root);
+}
+
+/// A place the server could not pin to one file is said as a choice, with
+/// how many more there are, and a script line names the binding that called
+/// it; an unresolved error reported several times is one line.
+#[test]
+fn an_uncertain_place_is_said_as_one() {
+    let problem = json!({
+        "level": "error", "count": 1, "routes": ["/lab"], "message": "tick is not defined",
+        "at": ["src/app/a/page.rs:1", "src/app/b/page.rs:2"],
+        "atAmbiguous": true, "atOthers": 3,
+        "calledFrom": ["src/app/a/page.rs:7"],
+    });
+    assert_eq!(
+        describe_problem(&problem),
+        "  error on /lab: tick is not defined\n      \
+         at one of: src/app/a/page.rs:1, src/app/b/page.rs:2 and 3 more\n     \
+         called from src/app/a/page.rs:7\n"
+    );
+
+    let root = served_project("unresolved-counted", FUTURE);
+    write_log(
+        &root,
+        &[json!({
+            "kind": "carried", "boot": "boot-1", "fromBoot": "boot-0", "route": "/todo",
+            "level": "uncaught", "message": "boom", "count": 4,
+        })],
+    );
+    let out = describe(&status_report(&root));
+    assert!(out.contains("      uncaught ×4: boom\n"), "{out}");
+    let _ = fs::remove_dir_all(root);
+}
+
+/// A report with no load under this boot is `ok` for the server and says
+/// that no page is verified, in the verdict itself.
+#[test]
+fn a_verdict_with_no_load_says_no_page_is_verified() {
+    let mut report = json!({
+        "ok": true,
+        "browser": { "coverage": { "pages": 3, "loaded": 0, "untested": ["/a", "/b", "/c"] } },
+    });
+    assert_eq!(
+        describe_verdict(&report),
+        "Result: ok for the server; none of the 3 page route(s) was loaded under this boot, \
+         so no page is verified\n"
+    );
+    report["browser"]["coverage"]["loaded"] = json!(2);
+    assert_eq!(
+        describe_verdict(&report),
+        "Result: ok, for the 2 of 3 page route(s) loaded under this boot\n"
+    );
 }
 
 /// A route that reported an error before the last restart and has not been

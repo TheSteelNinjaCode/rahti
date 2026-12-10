@@ -9,6 +9,14 @@
 //! html! { <Frame>@{shaped}</Frame> … <script>…</script> }  // `Frame`'s
 //! ```
 //!
+//! Fragment-rooted children between a component's tags are the same case
+//! written in one place: they read the component that places them, which
+//! `html!` cannot see into from the tag.
+//!
+//! ```ignore
+//! <Frame><><i>{tick}</i></></Frame>                        // `Frame`'s
+//! ```
+//!
 //! Which block that is, is known when the page renders. In a build with
 //! debug assertions the `Html` such a template makes carries each name it
 //! reads with the `file.rs:line` that wrote it, every block that writes the
@@ -32,6 +40,10 @@ pub struct Binding {
     pub name: &'static str,
     pub file: &'static str,
     pub line: u32,
+    /// Written in fragment-rooted children between a component's tags,
+    /// which read the component that places them; `false` for a template
+    /// built on its own.
+    pub children: bool,
 }
 
 /// A block with a scope of its own, which answers for what it places.
@@ -170,20 +182,40 @@ pub fn settle(seen: Seen, placer: &'static Placer) {
 /// renders it, and the forms that give the name a scope.
 #[cfg(debug_assertions)]
 pub(crate) fn message(binding: &Binding, placer: &Placer) -> String {
-    let Binding { name, file, line } = binding;
+    let Binding {
+        name,
+        file,
+        line,
+        children,
+    } = binding;
     let block = match placer.block {
         Some(block) => format!("`{block}`, written at {}:{}", placer.file, placer.line),
         None => format!("the block written at {}:{}", placer.file, placer.line),
     };
+    let why = if *children {
+        format!(
+            "Fragment-rooted (`<>…</>`) children between a component's tags read the scope \
+             of the component that places them, not the block that writes them. That \
+             component's `<script>` declares no `{name}`, so the binding throws a \
+             ReferenceError on the page.\n  Root the children in an element, \
+             `<Card><p>{{{name}}}</p></Card>`, which reads the writer's state; or pass the \
+             value as a prop, `<Card {name}={{{name}}} />`, and read `pp.props.{name}` in \
+             the component."
+        )
+    } else {
+        format!(
+            "A template with no `<script>` reads the scope of whichever block places it. \
+             This one was built on its own — bound to a `let`, or returned by a function — \
+             and placed in a block whose `<script>` declares no `{name}`, so the binding \
+             throws a ReferenceError on the page.\n  Write the markup where its scope is \
+             written. For a component, between its tags, `<Card><p>{{{name}}}</p></Card>`, \
+             which reads the writer's state; or pass the value as a prop, \
+             `<Card {name}={{{name}}} />`, and read `pp.props.{name}` in the component."
+        )
+    };
     format!(
         "rahti[RAHTI_UNSCOPED_BINDING]: `{name}`, read at {file}:{line}, is not declared by \
-         the block that renders it: {block}.\n  A template with no `<script>` reads the scope \
-         of whichever block places it. This one was built on its own — bound to a `let`, or \
-         returned by a function — and placed in a block whose `<script>` declares no \
-         `{name}`, so the binding throws a ReferenceError on the page.\n  Write the markup \
-         where its scope is written. For a component, between its tags, \
-         `<Card><p>{{{name}}}</p></Card>`, which reads the writer's state; or pass the value \
-         as a prop, `<Card {name}={{{name}}} />`, and read `pp.props.{name}` in the \
-         component.\n  run: cargo rahti explain RAHTI_UNSCOPED_BINDING"
+         the block that renders it: {block}.\n  {why}\n  run: cargo rahti explain \
+         RAHTI_UNSCOPED_BINDING"
     )
 }

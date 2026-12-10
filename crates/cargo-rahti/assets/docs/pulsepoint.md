@@ -577,6 +577,34 @@ to write. No browser has to load the page. `cargo rahti status` and
 The page is still served; the binding throws in the browser. A release
 build, and a server with development mode off, look for nothing.
 
+Children rooted in `<>…</>` are reported the same way. They read the scope
+of the component that places them, so a name of the writer's in them,
+`<Frame><><i>{tick}</i></></Frame>`, is a `ReferenceError` in a `Frame` that
+has a `<script>`; root the children in an element and they read the writer:
+
+```rust
+<Frame><><i>{tick}</i></></Frame>        // `Frame`'s scope: reported
+<Frame><i>{tick}</i></Frame>             // the writer's `tick`
+```
+
+A template built in a `let` or a helper inside a `#[component]` belongs to
+that component: element-rooted children it writes between another
+component's tags read the component's own state, as they would written in
+its returned markup.
+
+```rust
+#[component]
+fn Holder() -> Html {
+    let nested = html! { <Plain><i>{held}</i></Plain> };   // `Holder`'s `held`
+    html! {
+        <div>
+            @{nested}
+            <script>r##"const [held] = pp.state("held");"##</script>
+        </div>
+    }
+}
+```
+
 What is reported, for a template built on its own:
 
 - handed to a component with a `<script>`: between its tags, as a prop, by
@@ -692,7 +720,7 @@ window.format = format;
 ```
 
 ```javascript
-// public/js/main.js, beside its other imports and before the mount
+// public/js/app.js, which main.js imports before the mount
 import "./format.js";
 ```
 
@@ -725,9 +753,11 @@ html! {
   that type: `window.format.mony(…)` and a wrong argument are errors at the
   binding. Without the declaration the name is known and its members are
   open.
-- **Import it from `main.js`**, by relative path, so it is loaded and
-  published before `pp.mount()`. Restart the server after adding an import:
-  the preload list is read at startup.
+- **Import it from `public/js/app.js`**, by relative path, so it is loaded
+  and published before `pp.mount()`. `app.js` is the application's file for
+  its own imports; `main.js` imports it and stays as the scaffold wrote it,
+  so `cargo rahti upgrade` keeps the entry current. Restart the server after
+  adding an import: the preload list is read at startup.
 - **Pure functions only.** A helper takes what it needs as arguments and
   returns a value. It calls no hook: `pp.state`, `pp.effect` and the rest
   belong to a block's own script. Something with state or markup is a
@@ -809,7 +839,7 @@ value whose type is not a plain string or number — most surprises reported as
 | `0` | `0` | falsy but printed |
 | `NaN` | `NaN` | |
 | an array | each item rendered by these same rules, concatenated with no separator | `[1, null, 2]` → `12` |
-| an object, function, or symbol | nothing, plus a `[PP-WARN]` console line | React throws here; PulsePoint omits and warns |
+| an object, function, or symbol | nothing, plus a `[PP-ERROR]` console line that fails `cargo rahti status` | React throws here; PulsePoint omits the value and reports it |
 
 The boolean row is the one that costs time. A value seeded from Rust as
 `false`, or an `Option::None` seeded as `null`, arrives in the browser
@@ -931,8 +961,9 @@ write it or select on it.
 ```
 
 **`pp-for` collections.** A non-iterable collection renders no rows and logs a
-`[PP-WARN]`; `null` and `undefined` render no rows silently. Binding a value
-that is an object rather than an array is therefore a blank list, not an error.
+`[PP-ERROR]`; `null` and `undefined` render no rows silently. Binding a value
+that is an object rather than an array is therefore a blank list and a
+reported error.
 
 ### Events
 
@@ -1036,7 +1067,7 @@ compile as usual. Page and layout roots are not checked.
 A handler in children written between component tags runs in the scope of
 the block that **wrote** it, not the component it renders inside, so the
 function it calls must be declared in that block's script.
-`[PP-ERROR] Handler failed: TypeError: fn is not a function` from a handler
+`[PP-ERROR] Handler failed: fn() TypeError: fn is not a function` from a handler
 that clearly fired means the function lives in the wrong script — moving the element into a wrapper component does not
 change its owner, and neither does `pp.portal`.
 
@@ -1819,12 +1850,16 @@ the function the template is written in binds `name` exactly once, above the
 template, in one of these ways:
 
 ```rust
-pub async fn page(owner: String, limit: u32) -> rahti::Result<Html> {   // a parameter
+pub async fn page(owner: String, Path(id): Path<i32>) -> rahti::Result<Html> {   // a parameter, an extractor
     let label: &str = "Projects";                                        // a declared type
     let rows = projects::list(&owner).await?;                            // a function of this crate
+    let Some(first) = projects::find(id).await? else {                   // what its `Option` holds
+        return Ok(Html::empty());
+    };
     let filter = Filter { open: true, owner: None };                     // a struct written out
     let page_size = 20;                                                  // a literal
     let (cards, total): (Vec<Card>, u64) = tokio::try_join!(a(), b())?;  // a declared tuple
+    let admin = rahti::authorization::allows("projects.manage");         // a function of Rahti
     Ok(html! {
         <section>
             <script>r##"
@@ -1852,9 +1887,23 @@ makes it uncertain which one a template reads. A script inside a closure the
 template calls, or in a `macro_rules!`, has no values typed. Nothing is
 guessed.
 
-A parameter written as a pattern, `Path(slug): Path<String>`, types the
-pattern and not the name, so `@{slug}` is open until a `let` names it:
+An extractor parameter names its value's type: `Path(id): Path<i32>` is
+`id: i32`, and `Path((team, id)): Path<(String, i32)>` types both names. Any
+other parameter pattern, `Form { slug, .. }: Form`, types the pattern and not
+the name, so `@{slug}` is open until a `let` names it:
 `let slug: String = slug;`.
+
+`let Some(name) = … else { … };` and `let Ok(name) = … else { … };` bind what
+the `Option` or `Result` holds, over a plain call or a name typed above. A
+`let` that rebinds its own name, `let Some(row) = row else { … };` or
+`let slug: String = slug;`, replaces that name and is not a second binding.
+
+The Rahti functions a page binds a value from are known by their signatures:
+`rahti::authorization::allows` and `allows_resource`,
+`rahti::auth::is_authenticated`, `rahti::asset`, `rahti::app_url`, and
+`rahti::i18n::t`, `t_with`, `localized_path` and `scoped_path`, written in
+full or brought in with `use rahti::…`. A function of another crate is open;
+give its `let` a type.
 
 To have a value typed, give its `let` a type:
 `let rows: Vec<Project> = session.projects().await?;`. `cargo rahti status`
@@ -1935,7 +1984,10 @@ script receives, hooks included. See "Typed Contracts" in
 
 The runtime reports what it could not do as a console line that starts
 `[PP-ERROR]` or `[PP-WARN]`; in development each one is also a line of
-`.rahti/dev.log`, beside the file of the component it names. `html!` refuses
+`.rahti/dev.log`, beside the file of the component it names. A `[PP-ERROR]`
+means the page shows something other than what was written, and fails
+`cargo rahti status` and `check` for its route. A `[PP-WARN]` means the page
+is right and something about it is worth changing, and fails nothing. `html!` refuses
 most causes at compile time, so a message that does appear usually means one
 of the causes below. Fix the cause in the template; never catch, silence or
 work around the message.
@@ -1943,22 +1995,25 @@ work around the message.
 | Message begins | Cause | Fix |
 | --- | --- | --- |
 | `[PP-ERROR] Template Expression Failed: "…"` | the binding threw while rendering, most often a field read off `null` or `undefined` before data arrived | start the state with the shape the markup reads, or write `{user?.name}`; a throw inside a `pp.errorBoundary` reaches that boundary instead |
-| `[PP-ERROR] Handler failed:` | the handler threw. `TypeError: … is not a function` means the function is declared in another block's script | declare the function in the block that wrote the element; see "Events" |
+| `[PP-ERROR] Handler failed: <the handler>` | the handler threw; its source follows the colon. `TypeError: … is not a function` means the function is declared in another block's script | declare the function in the block that wrote the element; see "Events" |
 | `[PP-ERROR] Unregistered client code`, `Unregistered client handler`, `Unregistered component script`, `Component script unavailable` | the page carries client code that the registry it loaded does not hold: the server is older than the source, or markup was built outside `html!` | `cargo rahti restart`, then a full page load; write client code in `html!` only |
 | `[PP-ERROR] Component "…" has more than one <script> of its own` | two component scripts landed in one boundary | one `<script>` inside each block's root; see "One Script, Inside Its Block" in `rendering-and-components.md` |
 | `[PP-ERROR] Fragment component "…" was not mounted` | a `<>…</>` block with client code under `<select>`, `<optgroup>` or `<colgroup>`, or rows written into a `<table>` with no `<tbody>` | give the block one root element, or write the `<tbody>`; see "Component Boundaries" |
 | `[PP-ERROR] Render Cycle Failed`, `effect failed for component "…"`, `Error boundary …` | the script, an effect or a cleanup threw | read the error that follows the message; see "Error Boundaries" in `pulsepoint-hooks.md` |
 | `[PP-ERROR] The "pulsepoint" Trusted Types policy could not be created` | the Content-Security-Policy was replaced without `trusted-types pulsepoint` | restore the directive; see `security-middleware.md` |
 | `[PP-WARN] Prop "…" on component "…" is written {{…}}` | an object literal written straight inside a binding's braces | wrap it in parentheses, `options={({ dense: true })}`, or build the object in the script |
-| `[PP-WARN] Failed to evaluate prop expression "{…}" for component "…"` | a `{…}` prop on a component tag threw in the writer's scope | fix the expression where the tag is written |
+| `[PP-ERROR] Failed to evaluate prop expression "{…}" for component "…"` | a `{…}` prop on a component tag threw in the writer's scope | fix the expression where the tag is written |
 | `[PP-WARN] Duplicate key values detected: …` | two rows of one `pp-for` have the same `key` | key each row by an id that is unique in the list |
-| `[PP-WARN] pp-for collection is not an array or iterable:` | the collection is an object, a number or a string | bind an array; `null` and `undefined` render no rows |
-| `[PP-WARN] Invalid pp-for directive skipped`, `pp-for currently expects identifier loop variables` | the directive is not `item in items` or `(item, index) in items` | write one of the two forms; destructure inside the row |
-| `[PP-WARN] Invalid template child of type "…" was omitted` | a binding in text evaluated to an object, a function or a symbol | render a string or a number: `{user.name}`, not `{user}` |
-| `[PP-WARN] Could not resolve pp-ref="…"` | the name in `pp-ref={…}` is not a ref of the block that wrote it | declare `const name = pp.ref(null)` in that block's script |
+| `[PP-ERROR] pp-for collection is not an array or iterable:` | the collection is an object, a number or a string | bind an array; `null` and `undefined` render no rows |
+| `[PP-ERROR] Invalid pp-for directive skipped`, `pp-for currently expects identifier loop variables` | the directive is not `item in items` or `(item, index) in items` | write one of the two forms; destructure inside the row |
+| `[PP-ERROR] Invalid template child of type "…" was omitted` | a binding in text evaluated to an object, a function or a symbol | render a string or a number: `{user.name}`, not `{user}` |
+| `[PP-ERROR] Could not resolve pp-ref="…"` | the name in `pp-ref={…}` is not a ref of the block that wrote it, so the ref stays `null` | declare `const name = pp.ref(null)` in that block's script |
+| `[PP-ERROR] Failed attribute interpolation for {…}` | a `{…}` inside an attribute value threw | fix the expression where the attribute is written |
 | `[PP-WARN] … changed from uncontrolled to controlled` (or the reverse) | a field got `value={…}` on one render and not on another | choose `value={…}` with `oninput`, or `defaultvalue={…}`; see "Forms" |
-| `[PP-WARN] Hook order changed`, `… hook … was called outside an active render`, `… returned a Promise` | a hook called conditionally, late, or an `async` effect | see "Diagnostics a Hook Logs" in `pulsepoint-hooks.md` |
-| `[PP-WARN] Maximum update depth exceeded`, `Synchronous rerender limit exceeded`, `Runaway renders for component "…"` | state set on every render, or an effect that sets state it depends on | see "Effects" in `pulsepoint-hooks.md` |
+| `[PP-ERROR] Hook order changed` | a hook called conditionally: the block's state is mixed up from that render on | see "Diagnostics a Hook Logs" in `pulsepoint-hooks.md` |
+| `[PP-WARN] … hook … was called outside an active render`, `… returned a Promise` | a hook called late, or an `async` effect | see "Diagnostics a Hook Logs" in `pulsepoint-hooks.md` |
+| `[PP-ERROR] Maximum update depth exceeded`, `Synchronous rerender limit exceeded` | state set on every render, or an effect that sets state it depends on; the runtime dropped a render | see "Effects" in `pulsepoint-hooks.md` |
+| `[PP-WARN] Runaway renders for component "…"` | a block rendering more than 300 times in a second; nothing is dropped | see "Effects" in `pulsepoint-hooks.md` |
 | `[PP-WARN] Loop row patching was abandoned`, `Loop row reuse was abandoned`, `Nested boundary content reuse was abandoned` | a list fell back to a full render; the page is correct, and slower | see `pulsepoint-performance.md` |
 
 A page that shows no message and still does nothing is usually not being

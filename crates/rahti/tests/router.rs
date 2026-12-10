@@ -566,12 +566,81 @@ async fn kept() -> Html {
     }
 }
 
+/// A component with a scope of its own that builds part of its markup on
+/// its own, around a script-less component: what it writes between that
+/// component's tags is its own to read.
+#[component]
+fn Holder() -> Html {
+    let nested = html! {
+        <Plain>
+            <i>{held}</i>
+        </Plain>
+    };
+    html! {
+        <div class="holder">
+            @{nested}
+            @{if true {
+                html! {
+                    <Plain>
+                        <b>{held}</b>
+                    </Plain>
+                }
+            } else {
+                Html::empty()
+            }}
+            <script>r##"const [held] = pp.state(1);"##</script>
+        </div>
+    }
+}
+
+/// Fragment-rooted children read the component that places them: a name of
+/// the writer's is not declared there, through a script-less component too,
+/// while the placing component's own names and loop rows are.
+async fn fragments() -> Html {
+    html! {
+        <main>
+            <Frame>
+                <>
+                    <i>{fragmentTick}</i>
+                    <button onclick={fragmentSave()}>"Save"</button>
+                </>
+            </Frame>
+            <Frame>
+                <Plain>
+                    <>
+                        <i>{throughFragment}</i>
+                    </>
+                </Plain>
+            </Frame>
+            <Plain>
+                <>
+                    <i>{ownTick}{pp.props.label}</i>
+                </>
+            </Plain>
+            <Frame>
+                <>
+                    <b>{inner}</b>
+                    <Plain>
+                        <i>{ownTick}</i>
+                    </Plain>
+                </>
+            </Frame>
+            <Holder />
+            <script>r##"
+                const [fragmentTick, throughFragment, ownTick] = [1, 2, 3];
+                function fragmentSave() {}
+            "##</script>
+        </main>
+    }
+}
+
 /// The two pages behind the session guard, as the generated router has
 /// every page: it is what knows which request a page renders for.
 fn scoped() -> Router {
     Router::new()
         .route("/handed", get(handed))
         .route("/kept", get(kept))
+        .route("/fragments", get(fragments))
         .layer(rahti::auth_guard())
 }
 
@@ -597,6 +666,48 @@ fn reported(route: &str) -> Vec<String> {
         .collect();
     names.sort();
     names
+}
+
+/// Fragment-rooted children between a component's tags read the component
+/// that places them, so a name of the writer's is reported there as the page
+/// renders, with the form that fixes it. Element-rooted children a component
+/// builds in a `let`, or writes inline, are owned by that component and not
+/// by the file it is declared in.
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn fragment_children_that_read_the_writer_are_reported() {
+    let body = render("/fragments").await;
+    assert_eq!(
+        reported("/fragments"),
+        ["fragmentSave", "fragmentTick", "throughFragment"]
+    );
+    let errors = rahti::testing::render_errors();
+    let error = errors
+        .iter()
+        .find(|error| error.route == "/fragments" && error.message.contains("`fragmentTick`"))
+        .expect("the report");
+    assert!(error.at.contains("tests/router.rs:"), "{error:?}");
+    assert!(
+        error
+            .message
+            .contains("Fragment-rooted (`<>…</>`) children"),
+        "{error:?}"
+    );
+
+    // What `Holder` writes between `Plain`'s tags reads `Holder`: both the
+    // template in its `let` and the one written inline name it as owner.
+    let owner = body
+        .split("pp-component=\"holder_")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .map(|hash| format!("holder_{hash}"))
+        .expect("the holder");
+    assert_eq!(
+        body.matches(&format!("<template pp-owner=\"{owner}\">"))
+            .count(),
+        2,
+        "{body}"
+    );
 }
 
 /// A template with no `<script>` reads the scope of the block that renders

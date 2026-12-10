@@ -200,7 +200,13 @@ struct Problem {
     warning: bool,
     level: String,
     message: String,
+    /// The message with every number replaced, which is what two reports of
+    /// one failure share when the message quotes a value.
+    shape: String,
     at: Value,
+    at_others: Value,
+    at_ambiguous: Value,
+    called_from: Value,
     expression: Value,
     file: Value,
     frames: Vec<String>,
@@ -217,6 +223,9 @@ impl Problem {
             "count": self.count,
             "routes": self.routes,
             "at": self.at,
+            "atOthers": self.at_others,
+            "atAmbiguous": self.at_ambiguous,
+            "calledFrom": self.called_from,
             "expression": self.expression,
             "file": self.file,
             "frames": self.frames,
@@ -240,13 +249,14 @@ pub fn browser_report(root: &Path, boot: Option<&str>) -> Value {
     let mut routes: BTreeMap<String, RouteSeen> = BTreeMap::new();
     let mut problems: Vec<Problem> = Vec::new();
     let mut carried: BTreeMap<String, Vec<Value>> = BTreeMap::new();
-    let mut native = Vec::new();
+    let mut redirects: BTreeMap<String, String> = BTreeMap::new();
+    let mut native: Vec<Value> = Vec::new();
     for line in text.lines() {
         let Ok(entry) = serde_json::from_str::<Value>(line) else {
             continue;
         };
         let kind = entry.get("kind").and_then(Value::as_str).unwrap_or("");
-        if !matches!(kind, "browser" | "render" | "carried")
+        if !matches!(kind, "browser" | "render" | "carried" | "redirect")
             || boot.is_some_and(|boot| entry.get("boot").and_then(Value::as_str) != Some(boot))
         {
             continue;
@@ -261,28 +271,60 @@ pub fn browser_report(root: &Path, boot: Option<&str>) -> Value {
             .and_then(Value::as_u64)
             .unwrap_or(0);
         let message = entry.get("message").and_then(Value::as_str).unwrap_or("");
+        if kind == "redirect" {
+            let to = entry.get("to").and_then(Value::as_str).unwrap_or("");
+            redirects.insert(route_of(url).to_string(), to.to_string());
+            continue;
+        }
         if kind == "carried" {
             let route = entry
                 .get("route")
                 .and_then(Value::as_str)
                 .unwrap_or_else(|| route_of(url));
-            carried.entry(route.to_string()).or_default().push(json!({
-                "level": level,
-                "message": headline(message),
-                "at": entry.get("at"),
-                "expression": entry.get("expression"),
-                "fromBoot": entry.get("fromBoot"),
-            }));
+            let headline = headline(message);
+            let shape = shape(&headline);
+            let place = entry.get("at").cloned().unwrap_or(Value::Null);
+            let problems = carried.entry(route.to_string()).or_default();
+            // One failure written several times is one line with a count.
+            let known = problems.iter_mut().find(|problem| {
+                problem["level"] == level && problem["shape"] == shape && problem["at"] == place
+            });
+            match known {
+                Some(problem) => {
+                    problem["count"] = json!(problem["count"].as_u64().unwrap_or(1) + 1);
+                }
+                None => problems.push(json!({
+                    "level": level,
+                    "message": headline,
+                    "shape": shape,
+                    "count": entry.get("count").and_then(Value::as_u64).unwrap_or(1),
+                    "at": place,
+                    "atAmbiguous": entry.get("atAmbiguous"),
+                    "expression": entry.get("expression"),
+                    "fromBoot": entry.get("fromBoot"),
+                })),
+            }
             continue;
         }
         // What a page asked a simulated native bridge for: evidence, like a
         // load, and never a problem.
         if level == "native" {
-            native.push(json!({
-                "route": route_of(url),
-                "message": entry.get("message"),
-                "atMs": at,
-            }));
+            // The same call on the same route, said once with a count.
+            let known = native.iter_mut().find(|call| {
+                call["route"] == route_of(url) && call.get("message") == entry.get("message")
+            });
+            match known {
+                Some(call) => {
+                    call["count"] = json!(call["count"].as_u64().unwrap_or(1) + 1);
+                    call["atMs"] = json!(at);
+                }
+                None => native.push(json!({
+                    "route": route_of(url),
+                    "message": entry.get("message"),
+                    "count": 1,
+                    "atMs": at,
+                })),
+            }
             continue;
         }
         let path = route_of(url);
@@ -307,18 +349,28 @@ pub fn browser_report(root: &Path, boot: Option<&str>) -> Value {
         }
 
         let headline = headline(message);
+        let shape = shape(&headline);
         let place = entry.get("at").cloned().unwrap_or(Value::Null);
         let known = problems.iter_mut().find(|problem| {
-            problem.level == level && problem.message == headline && problem.at == place
+            problem.level == level && problem.shape == shape && problem.at == place
         });
         let problem = match known {
-            Some(problem) => problem,
+            Some(problem) => {
+                // The latest report's words: the value it quotes is current.
+                problem.message = headline;
+                problem
+            }
             None => {
+                let field = |name: &str| entry.get(name).cloned().unwrap_or(Value::Null);
                 problems.push(Problem {
                     warning: level == "warn",
                     level: level.to_string(),
                     message: headline,
+                    shape,
                     at: place,
+                    at_others: field("atOthers"),
+                    at_ambiguous: field("atAmbiguous"),
+                    called_from: field("calledFrom"),
                     expression: entry.get("expression").cloned().unwrap_or(Value::Null),
                     file: entry.get("file").cloned().unwrap_or(Value::Null),
                     frames: frames(&entry),
@@ -355,12 +407,20 @@ pub fn browser_report(root: &Path, boot: Option<&str>) -> Value {
     let unresolved: Vec<Value> = carried
         .into_iter()
         .filter(|(route, _)| routes.get(route).is_none_or(|seen| seen.loads == 0))
-        .map(|(route, problems)| json!({ "route": route, "problems": problems }))
+        .map(|(route, mut problems)| {
+            for problem in &mut problems {
+                if let Some(problem) = problem.as_object_mut() {
+                    problem.remove("shape");
+                }
+            }
+            json!({ "route": route, "problems": problems })
+        })
         .collect();
 
-    let coverage = coverage(root, &routes);
+    let coverage = coverage(root, &routes, &redirects);
     let mut notes: Vec<Value> = Vec::new();
     notes.extend(untested_note(&coverage));
+    notes.extend(redirected_note(&coverage));
     notes.extend(unpainted_notes(&routes));
     json!({
         "boot": boot,
@@ -385,6 +445,26 @@ pub fn browser_report(root: &Path, boot: Option<&str>) -> Value {
         "notes": notes,
         "native": native.split_off(native.len().saturating_sub(MAX_NATIVE_CALLS)),
     })
+}
+
+/// What two reports of one failure have in common when the message quotes a
+/// value that changed between them: the message with each run of digits
+/// replaced. `probe 0 failed` and `probe 12 failed` are one problem.
+fn shape(headline: &str) -> String {
+    let mut shape = String::with_capacity(headline.len());
+    let mut in_number = false;
+    for c in headline.chars() {
+        if c.is_ascii_digit() {
+            if !in_number {
+                shape.push('0');
+            }
+            in_number = true;
+        } else {
+            in_number = false;
+            shape.push(c);
+        }
+    }
+    shape
 }
 
 /// What a message says before its stack: the lines ahead of the first frame,
@@ -450,7 +530,15 @@ fn frames(entry: &Value) -> Vec<String> {
 /// Which pages of the application a load under this boot reached, from the
 /// build manifest's page routes. `Null` when there is no manifest to read:
 /// then nothing is known about what was not loaded.
-fn coverage(root: &Path, routes: &BTreeMap<String, RouteSeen>) -> Value {
+///
+/// A page nothing loaded whose URL the server answered with a redirect is
+/// `redirected`, with where it sent the browser, and not `untested`: no
+/// browser can load a page that is never sent.
+fn coverage(
+    root: &Path,
+    routes: &BTreeMap<String, RouteSeen>,
+    redirects: &BTreeMap<String, String>,
+) -> Value {
     let Some(pages) = manifest_pages(root) else {
         return Value::Null;
     };
@@ -459,10 +547,24 @@ fn coverage(root: &Path, routes: &BTreeMap<String, RouteSeen>) -> Value {
             .iter()
             .any(|(path, seen)| seen.loads > 0 && route_matches(page, path))
     };
-    let untested: Vec<&String> = pages.iter().filter(|page| !loaded(page)).collect();
+    let redirect = |page: &str| {
+        redirects
+            .iter()
+            .find(|(path, _)| route_matches(page, path))
+            .map(|(_, to)| to.as_str())
+    };
+    let mut untested = Vec::new();
+    let mut redirected = Vec::new();
+    for page in pages.iter().filter(|page| !loaded(page)) {
+        match redirect(page) {
+            Some(to) => redirected.push(json!({ "route": page, "to": to })),
+            None => untested.push(page),
+        }
+    }
     json!({
         "pages": pages.len(),
-        "loaded": pages.len() - untested.len(),
+        "loaded": pages.len() - untested.len() - redirected.len(),
+        "redirected": redirected,
         "untested": untested,
     })
 }
@@ -516,6 +618,37 @@ fn untested_note(coverage: &Value) -> Option<Value> {
             listed_routes(untested),
         ),
         "next": "load each route your change can reach, then run `cargo rahti status` again",
+    }))
+}
+
+/// The note for pages that were asked for and only ever redirected: where
+/// each went, so a guard that sent a private page to the sign-in form is not
+/// mistaken for a page that works.
+fn redirected_note(coverage: &Value) -> Option<Value> {
+    let redirected = coverage["redirected"].as_array()?;
+    if redirected.is_empty() {
+        return None;
+    }
+    let listed: Vec<Value> = redirected
+        .iter()
+        .map(|page| {
+            json!(format!(
+                "{} → {}",
+                page["route"].as_str().unwrap_or(""),
+                page["to"].as_str().unwrap_or("")
+            ))
+        })
+        .collect();
+    Some(json!({
+        "code": "redirected",
+        "routes": redirected.iter().map(|page| page["route"].clone()).collect::<Vec<_>>(),
+        "message": format!(
+            "{} page route(s) answered with a redirect and were never loaded: {}",
+            redirected.len(),
+            listed_routes(&listed),
+        ),
+        "next": "nothing to load for a route that always redirects; when one should have \
+                 rendered (a private page asked for without a session), sign in and load it",
     }))
 }
 
@@ -646,22 +779,27 @@ pub fn status(root: &Path) -> Value {
             "The server is running old code. Run `cargo rahti restart`, then load the affected routes."
         }
         Some("scripts") => {
-            "The server is running the current source, but the scripts have type errors (see \
-             `scripts`). Fix them, then run `cargo rahti status` again."
+            "The server is running the current source, but the scripts have type errors, each \
+             listed in this report (`scripts` in `--json`). Fix them, then run `cargo rahti status` again."
         }
         Some("browser") => {
-            "The server is running the current source, and a page it served reported an error \
-             (see `browser.problems`, each with the `file.rs:line` it was written at when that \
-             is known). Fix the cause, run `cargo rahti restart`, and load the route again."
+            "The server is running the current source, and a page it served reported an error, \
+             listed in this report with the `file.rs:line` it was written at when that is \
+             known (`browser.problems` in `--json`). Fix the cause, run `cargo rahti restart`, and load the route again."
         }
         Some("unresolved") => {
             "The server is running the current source, but a route that reported an error \
-             before the last restart has not been loaded since (see `browser.unresolved`). \
-             Load each such route: it passes once it loads under this boot with no error."
+             before the last restart has not been loaded since: each is listed in this \
+             report as `unresolved` (`browser.unresolved` in `--json`). Load each such route: it passes once it loads under this boot with no error."
         }
         Some("jobs") => {
-            "The server is running the current source, but its job store failed (see \
-             `jobs.storeError`). Apply the job migrations, then run `cargo rahti restart`."
+            "The server is running the current source, but its job store failed with the \
+             store error in this report (`jobs.storeError` in `--json`). Apply the job migrations, then run `cargo rahti restart`."
+        }
+        _ if report["browser"]["coverage"]["loaded"] == 0 => {
+            "The server is running the current source, and no page has been loaded under this \
+             boot, so nothing shows a page working. Load each affected route in a browser that \
+             is shown, then run `cargo rahti status` again."
         }
         _ => "The server is running the current source. Load the affected routes to verify them.",
     };
@@ -677,7 +815,8 @@ pub fn status(root: &Path) -> Value {
 /// loaded page reported under this boot, a route that reported one before
 /// the last restart and has not been loaded since, or a job store that
 /// failed. A note — the size of the build output, a page that was not
-/// painted, the pages nothing loaded — is never one.
+/// painted, the pages nothing loaded, a page that only redirected — is
+/// never one.
 pub fn judge(report: &mut Value) {
     let mut failures = Vec::new();
     let mut fail = |code: &str, message: String| {

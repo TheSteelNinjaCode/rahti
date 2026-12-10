@@ -299,7 +299,9 @@ fn stamp_body(body: TokenStream, id: &str, name: &str, span: Span) -> Result<Tok
         .rposition(|tt| matches!(tt, TokenTree::Punct(p) if p.as_char() == ';'))
         .map_or(0, |i| i + 1);
 
-    let head: TokenStream = toks[..tail].iter().cloned().collect();
+    // What the function builds before its markup is written in the
+    // component without being its root.
+    let head = within(toks[..tail].iter().cloned().collect(), id);
     let mut found = 0usize;
     let stamped = stamp(
         toks[tail..].iter().cloned().collect(),
@@ -342,7 +344,49 @@ enum Rule {
     AfterReturn,
 }
 
-/// Rewrite `html! { … }` into `html! { @component "id" … }`.
+/// Rewrite every `html! { … }` into `html! { @within "id" … }`: a template
+/// the component builds on its own, whose owned children are the
+/// component's. A template written inline in another is told by that one.
+fn within(stream: TokenStream, id: &str) -> TokenStream {
+    let toks: Vec<TokenTree> = stream.into_iter().collect();
+    let mut out = TokenStream::new();
+    let mut i = 0;
+    while i < toks.len() {
+        if is_html_call(&toks, i) {
+            let TokenTree::Group(markup) = &toks[i + 2] else {
+                unreachable!("checked by is_html_call");
+            };
+            out.extend(toks[i..i + 2].iter().cloned());
+            out.extend([TokenTree::Group(directive(
+                markup,
+                crate::parse::WITHIN_DIRECTIVE,
+                id,
+            ))]);
+            i += 3;
+            continue;
+        }
+        match &toks[i] {
+            TokenTree::Group(g) => {
+                let mut rebuilt = Group::new(g.delimiter(), within(g.stream(), id));
+                rebuilt.set_span(g.span());
+                out.extend([TokenTree::Group(rebuilt)]);
+            }
+            tt => out.extend([tt.clone()]),
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Whether the tokens at `i` are `html ! { … }`.
+fn is_html_call(toks: &[TokenTree], i: usize) -> bool {
+    matches!(&toks[i], TokenTree::Ident(ident) if ident == "html")
+        && matches!(toks.get(i + 1), Some(TokenTree::Punct(p)) if p.as_char() == '!')
+        && matches!(toks.get(i + 2), Some(TokenTree::Group(_)))
+}
+
+/// Rewrite `html! { … }` into `html! { @component "id" … }`, and under
+/// [`Rule::AfterReturn`] every other one into `html! { @within "id" … }`.
 fn stamp(stream: TokenStream, id: &str, rule: Rule, found: &mut usize) -> TokenStream {
     let toks: Vec<TokenTree> = stream.into_iter().collect();
     let mut out = TokenStream::new();
@@ -350,9 +394,7 @@ fn stamp(stream: TokenStream, id: &str, rule: Rule, found: &mut usize) -> TokenS
     let mut returning = false;
 
     while i < toks.len() {
-        let is_html_call = matches!(&toks[i], TokenTree::Ident(ident) if ident == "html")
-            && matches!(toks.get(i + 1), Some(TokenTree::Punct(p)) if p.as_char() == '!')
-            && matches!(toks.get(i + 2), Some(TokenTree::Group(_)));
+        let is_html_call = is_html_call(&toks, i);
 
         let take = is_html_call
             && match rule {
@@ -366,10 +408,25 @@ fn stamp(stream: TokenStream, id: &str, rule: Rule, found: &mut usize) -> TokenS
             };
             *found += 1;
             out.extend(toks[i..i + 2].iter().cloned());
-            out.extend([TokenTree::Group(directive(markup, id))]);
+            out.extend([TokenTree::Group(directive(markup, "component", id))]);
             // Deliberately not recursing into the block we just named: an
             // `html!` interpolated inside it renders below this root, and the
             // root already carries the name.
+            i += 3;
+            returning = false;
+            continue;
+        }
+        // Not the markup the function returns: a template built on its own.
+        if is_html_call {
+            let TokenTree::Group(markup) = &toks[i + 2] else {
+                unreachable!("checked above");
+            };
+            out.extend(toks[i..i + 2].iter().cloned());
+            out.extend([TokenTree::Group(directive(
+                markup,
+                crate::parse::WITHIN_DIRECTIVE,
+                id,
+            ))]);
             i += 3;
             returning = false;
             continue;
@@ -391,9 +448,11 @@ fn stamp(stream: TokenStream, id: &str, rule: Rule, found: &mut usize) -> TokenS
     out
 }
 
-/// A copy of the markup group with `@component "id"` written in front.
-fn directive(markup: &Group, id: &str) -> Group {
-    let mut stream = quote! { @component #id };
+/// A copy of the markup group with `@component "id"` or `@within "id"`
+/// written in front.
+fn directive(markup: &Group, directive: &str, id: &str) -> Group {
+    let directive = proc_macro2::Ident::new(directive, Span::call_site());
+    let mut stream = quote! { @#directive #id };
     stream.extend(markup.stream());
     let mut group = Group::new(markup.delimiter(), stream);
     group.set_span(markup.span());

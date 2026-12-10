@@ -96,6 +96,19 @@ fn rustfmt(paths: &[PathBuf], check: bool) -> Result<Vec<String>, String> {
         if !check && Path::new("rahti.config.json").exists() {
             rahti_build::write_component_modules();
         }
+        // The route table names a deleted page the same way. Only a build
+        // rewrites it, so run the build script; whether the crate then
+        // compiles is not this command's question.
+        if !missing_routes(Path::new(".")).is_empty() {
+            eprintln!(
+                "[rahti] fmt: src/routes.rs names a file that is gone; rebuilding the route table"
+            );
+            let _ = std::process::Command::new(crate::dev_server::cargo_program())
+                .args(["check", "--quiet"])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
         command = std::process::Command::new(crate::dev_server::cargo_program());
         command.arg("fmt");
         if check {
@@ -139,6 +152,21 @@ fn rustfmt(paths: &[PathBuf], check: bool) -> Result<Vec<String>, String> {
         "rustfmt failed: {}",
         String::from_utf8_lossy(&output.stderr).trim()
     ))
+}
+
+/// The files the generated route table declares with `#[path = "…"]` that
+/// are not on disk: a page or layout deleted since the last build.
+pub(crate) fn missing_routes(root: &Path) -> Vec<String> {
+    let src = root.join("src");
+    let Ok(routes) = fs::read_to_string(src.join("routes.rs")) else {
+        return Vec::new();
+    };
+    routes
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("#[path = \"")?.strip_suffix("\"]"))
+        .filter(|file| !src.join(file).exists())
+        .map(str::to_string)
+        .collect()
 }
 
 /// The edition a manifest names, which rustfmt needs when it is handed files

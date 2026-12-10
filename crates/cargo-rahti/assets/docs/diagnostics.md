@@ -58,7 +58,7 @@ is false, each with a `code` and a `message`:
 | `not-running` | No development server answers for this project. |
 | `stale` | A source file changed after the server booted. |
 | `scripts` | The script type-check found an error. |
-| `browser` | A page loaded under this boot reported an error: a `console.error`, an uncaught exception, a rejected promise, or a resource that failed to load. A `console.warn` is counted and fails nothing. An error Rahti found while it rendered a page under this boot counts the same, whether or not a browser loaded the page; see "Render Record". |
+| `browser` | A page loaded under this boot reported an error: a `console.error`, an uncaught exception, a rejected promise, or a resource that failed to load. Every `[PP-ERROR]` the runtime logs is such a `console.error`: it logs one when the page shows something other than what was written (a ref that stayed `null`, a value it could not render, a dropped render). A `console.warn`, a `[PP-WARN]` included, is counted and fails nothing. An error Rahti found while it rendered a page under this boot counts the same, whether or not a browser loaded the page; see "Render Record". |
 | `unresolved` | A route reported an error before the last restart and has not been loaded under this boot. |
 | `jobs` | The durable job store failed. |
 
@@ -69,6 +69,8 @@ A note never changes the code. `notes` lists each one with a `code`, a
 ```text
 note[untested] 14 of 17 page route(s) were not loaded under this boot, so nothing is known about them: /account, /billing, …
     next: load each route your change can reach, then run `cargo rahti status` again
+note[redirected] 2 page route(s) answered with a redirect and were never loaded: / → /dashboard, /signin → /dashboard
+    next: nothing to load for a route that always redirects; when one should have rendered (a private page asked for without a session), sign in and load it
 note[no-frame] no animation frame has run since the last load of 1 route(s), …; each page said it was hidden: /dashboard/sales
     next: show the page, reload it, and test again
 note[build-output] target/ is 11.8 GiB; 7.2 GiB is from replaced versions
@@ -89,7 +91,18 @@ pages that loaded and about no other. The report says which those are:
   reached (`loaded`), and lists the rest as `untested`, each by its route
   pattern (`/customers/{id}` is loaded once any customer page is). The same
   list is `note[untested]`, and the `Result: ok, for the …` line carries the
-  two counts.
+  two counts;
+- `browser.coverage.redirected` lists each page route that was asked for
+  under this boot and answered every time with a redirect, as
+  `{route, to}`. Such a route is not `untested`: no load of it can ever be
+  recorded, so `note[redirected]` says where it went instead. A private page
+  asked for without a session is listed the same way, which is why the note
+  names the destination: sign in and load it.
+
+When no page was loaded at all the verdict says so in words,
+`Result: ok for the server; none of the 17 page route(s) was loaded under
+this boot, so no page is verified`. The exit code is still `0`: nothing
+failed, and nothing about a page is known.
 
 Load every route a change can reach before reading `ok` as "it works".
 
@@ -121,12 +134,34 @@ Browser: 2 route(s) loaded, 10 error(s), 1 warning(s)
   warn on /teams: slow render
 ```
 
+Records that differ only in a number are one problem: `probe 0 failed`,
+`probe 1 failed` and `probe 2 failed` are listed once, `×3`, with the last
+message. `browser.unresolved` is listed the same way, each entry of a
+route's `problems` with its `count`.
+
+A place the report is not sure of is said as one. When the failing source is
+written in several files and nothing says which ran, the line reads
+`at one of: a.rs:12, b.rs:40` and no file is named; places left out of the
+list are counted, `and 3 more`. A failure inside a script function names the
+line that threw, and `called from` names the binding or handler that called
+it:
+
+```text
+  error on /lab: [PP-ERROR] Handler failed: save() TypeError: …
+      at src/app/lab/page.rs:271
+     called from src/app/lab/page.rs:157
+```
+
 In `--json` each entry of `browser.problems` has:
 
 - `level`, and `message`: what the record said ahead of its stack;
 - `count`: how many records said it, and `routes`: where;
 - `at`: the `file.rs:line` places the failing code was written (see "Where
   the Failing Code Was Written"), and `expression`, its source;
+- `atAmbiguous`: `true` when those places are in more than one file and
+  nothing says which ran; `atOthers`: how many more places there are;
+- `calledFrom`: the places of the binding or handler that called into the
+  script line `at` names;
 - `frames`: the first stack frames that are the application's, without the
   minified runtime's;
 - `lastAtMs`: when it was last recorded.
@@ -276,7 +311,7 @@ separate contract in `production-observability.md`.
 Example:
 
 ```json
-{"kind":"browser","receivedAtMs":1785300000000,"boot":"...","level":"error","message":"[PP-ERROR] Handler failed: ...","stack":"Error: console.error\n ...","url":"http://127.0.0.1:3000/dashboard","component":"page_7db1cef0 (section)","expression":"save()","at":["src/app/dashboard/page.rs:31"],"file":"src/app/dashboard/page.rs","timestamp":"2026-07-29T12:00:00.000Z"}
+{"kind":"browser","receivedAtMs":1785300000000,"boot":"...","level":"error","message":"[PP-ERROR] Handler failed: save() ...","stack":"Error: console.error\n ...","url":"http://127.0.0.1:3000/dashboard","component":"page_7db1cef0 (section)","expression":"save()","at":["src/app/dashboard/page.rs:31"],"file":"src/app/dashboard/page.rs","timestamp":"2026-07-29T12:00:00.000Z"}
 ```
 
 Fields:
@@ -310,14 +345,20 @@ Fields:
   when the record was captured, `""` when nothing inside a boundary has
   focus. It says where the user was, not where the failure is;
 - `reportedComponent`: the boundary the runtime itself named for the
-  failure, when its report carries one;
+  failure, when its report carries one, and `reportedBlock`: that boundary's
+  id as the server wrote it, when the page gave it another;
 - `expression`: the source of the binding or handler that failed, as it is
   written in the template, when the record says which;
 - `at`: the places that code was written, each `file.rs:line`, at most five,
-  with `atOthers` counting the rest;
-- `file`: an application file (`src/app/page.rs`): the file of the first
-  `at` place, otherwise the file of the component the runtime named,
-  otherwise the file of `component` or of a `/_rahti/client.js` frame;
+  with `atOthers` counting the rest, and `atAmbiguous: true` when they are
+  in more than one file;
+- `calledFrom`: the places of the binding or handler that called into the
+  script line `at` names;
+- `file`: an application file (`src/app/page.rs`): the file of the `at`
+  places when they share one, otherwise the file of the component the
+  runtime named, otherwise the file of `component` or of a
+  `/_rahti/client.js` frame. A record whose places are in several files
+  names no file;
 - `timestamp`: browser capture time.
 
 ### Where the Failing Code Was Written
@@ -339,8 +380,19 @@ its code is given `at` from that record, by the first of these that it has:
 ```
 
 Open `at` first. The same source written in several templates
-(`{open}`, `{item.name}`) has several places: `at` lists them, narrowed to
-the component the runtime named when it named one. A script's place is its
+(`{open}`, `{item.name}`) has several places, and one of them ran. They are
+narrowed by the first of these that leaves any:
+
+1. the block the runtime named for the failure, which `html!` recorded with
+   each place. The runtime names the block that wrote the code: for a
+   binding in children between a component's tags, the page that wrote them;
+2. the files of the route the page was on: its `page.rs` and the layouts
+   around it.
+
+Places that are still in more than one file are all listed with
+`atAmbiguous`; never read the first as the answer. A frame inside a script
+gives the line that threw as `at`, and the binding or handler that called
+the script as `calledFrom`. A script's place is its
 `<script>` line plus the frame's line inside the script, which is exact for
 a script whose `@{…}` values each sit on one line.
 
@@ -364,6 +416,7 @@ records, rewritten as `carried`, at the top of the new log.
 
 `boot` is the server that carried it, `fromBoot` the one that recorded it,
 and `route` the path it happened on; the console's own `stack` is left out.
+The same error recorded several times is carried once, with `count`.
 A route that loaded under the earlier boot and reported nothing is not
 carried, a route that is carried and still not loaded is carried again, and
 a route that is no longer a page is dropped. `status` reports carried routes
@@ -389,6 +442,18 @@ what pages report, list it under `browser.problems` with its `at`, and a
 restart carries it like a browser error. The one such error is
 `RAHTI_UNSCOPED_BINDING`; "Names a Block Can Read" in `pulsepoint.md` says
 what is and is not reported.
+
+## Redirect Record
+
+A `GET` the server answers with a redirect is written once per pair of path
+and destination, so that `status` can tell a route that only redirects from
+one nobody opened:
+
+```json
+{"kind":"redirect","boot":"...","url":"/signin","to":"/dashboard"}
+```
+
+See `browser.coverage.redirected` under "What the Verdict Covers".
 
 ## Server Record
 

@@ -347,3 +347,20 @@ fn list(items: &[String]) -> Html {
     fs::remove_file(&page).unwrap();
     fs::remove_dir(&root).unwrap();
 }
+
+#[test]
+fn a_route_table_that_names_a_deleted_page_is_found() {
+    let root = std::env::temp_dir().join(format!("rahti-fmt-routes-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.join("src/app/kept")).unwrap();
+    fs::write(root.join("src/app/kept/page.rs"), "").unwrap();
+    fs::write(
+        root.join("src/routes.rs"),
+        "#[path = \"app/kept/page.rs\"]\nmod p_kept;\n    #[path = \"app/gone/page.rs\"]\n    mod p_gone;\n",
+    )
+    .unwrap();
+
+    assert_eq!(missing_routes(&root), ["app/gone/page.rs"]);
+    assert!(missing_routes(&root.join("no-project")).is_empty());
+    let _ = fs::remove_dir_all(&root);
+}

@@ -238,6 +238,9 @@ pub struct Browser {
     next_id: u64,
     console: Vec<ConsoleEntry>,
     pointer: (f64, f64),
+    /// The `fetch` and XHR requests the page has sent and not yet had an
+    /// answer to, as `(request id, "METHOD url")`.
+    pending: Vec<(String, String)>,
 }
 
 /// Serve a router on a free loopback port for a browser to load, the way the
@@ -400,6 +403,7 @@ impl Browser {
             next_id: 0,
             console: Vec::new(),
             pointer: (0.0, 0.0),
+            pending: Vec::new(),
         };
 
         let target = browser
@@ -426,6 +430,9 @@ impl Browser {
         // The browser reports a Content Security Policy violation on this
         // domain rather than the console's, so enable it to see one.
         browser.command("Log.enable", json!({}), true).await?;
+        // Requests are followed so that `settle` knows when the page has
+        // heard back from the server.
+        browser.command("Network.enable", json!({}), true).await?;
         browser
             .command(
                 "Emulation.setDeviceMetricsOverride",
@@ -458,6 +465,8 @@ impl Browser {
         if let Some(error) = navigated["errorText"].as_str().filter(|e| !e.is_empty()) {
             return fail(format!("cannot load {url}: {error}"));
         }
+        // What the page before this one was still waiting for is gone with it.
+        self.pending.clear();
         self.wait_for("document.readyState === 'complete'").await?;
         self.expect_animation_frame()
             .await
@@ -568,6 +577,63 @@ impl Browser {
                 ));
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// Wait until the page has heard back from the server: every `fetch` and
+    /// XHR it sent has been answered, and the page has had two animation
+    /// frames to render what came back.
+    ///
+    /// This is what a test of an optimistic update waits for. The page shows
+    /// its guess at once, so a [`Browser::wait_for`] on that state passes
+    /// before the server has answered, and proves nothing about a refusal
+    /// that rolls the guess back. Call `settle` after the action, then
+    /// assert what the page shows:
+    ///
+    /// ```ignore
+    /// browser.click("[data-move='done']").await.unwrap();
+    /// browser.settle().await.unwrap();
+    /// assert_eq!(browser.text("#column-todo .card").await.unwrap(), "Refused card");
+    /// ```
+    ///
+    /// An `rpc` call, a streamed response and an upload are all requests it
+    /// waits for; an event stream and a WebSocket stay open and are not.
+    /// Fails after [`TIMEOUT`] naming the requests still unanswered.
+    pub async fn settle(&mut self) -> BrowserResult<()> {
+        self.settle_within(TIMEOUT).await
+    }
+
+    /// [`Browser::settle`], up to `timeout`.
+    pub async fn settle_within(&mut self, timeout: Duration) -> BrowserResult<()> {
+        const FRAMES: &str = "new Promise((resolve) => requestAnimationFrame(() => \
+                              requestAnimationFrame(() => setTimeout(() => resolve(true), 0))))";
+        let started = Instant::now();
+        let mut quiet = false;
+        loop {
+            // Evaluating reads the events that arrived meanwhile, and the two
+            // frames give a response's handler time to render, or to send the
+            // request that follows from it.
+            self.eval::<bool>(FRAMES).await?;
+            if self.pending.is_empty() {
+                if quiet {
+                    return Ok(());
+                }
+                quiet = true;
+                continue;
+            }
+            quiet = false;
+            if started.elapsed() > timeout {
+                let waiting: Vec<&str> =
+                    self.pending.iter().map(|(_, what)| what.as_str()).collect();
+                return fail(format!(
+                    "waited {timeout:?} for the page to settle and {} request(s) had no answer: \
+                     {}{}",
+                    waiting.len(),
+                    waiting.join(", "),
+                    self.errors_suffix()
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
 
@@ -918,6 +984,25 @@ impl Browser {
                     level: "exception".into(),
                     text: exception_text(&event["params"]["exceptionDetails"]),
                 });
+            }
+            Some("Network.requestWillBeSent") => {
+                let params = &event["params"];
+                let kind = params["type"].as_str().unwrap_or_default();
+                if kind == "Fetch" || kind == "XHR" {
+                    let id = params["requestId"].as_str().unwrap_or_default().to_string();
+                    let what = format!(
+                        "{} {}",
+                        params["request"]["method"].as_str().unwrap_or("GET"),
+                        params["request"]["url"].as_str().unwrap_or_default()
+                    );
+                    // A redirect sends the same id again.
+                    self.pending.retain(|(pending, _)| *pending != id);
+                    self.pending.push((id, what));
+                }
+            }
+            Some("Network.loadingFinished" | "Network.loadingFailed") => {
+                let id = event["params"]["requestId"].as_str().unwrap_or_default();
+                self.pending.retain(|(pending, _)| pending != id);
             }
             // A blocked script, `eval`, handler or connection: the page's
             // security policy refused it, which the page cannot catch and

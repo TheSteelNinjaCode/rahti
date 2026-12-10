@@ -114,6 +114,7 @@ pub fn html(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
             let block = parsed
                 .forced_component
                 .clone()
+                .or_else(|| parsed.within_component.clone())
                 .or_else(|| component::identifier(&file));
             let registrations = match register(&sources, block.as_deref()) {
                 Ok(registrations) => registrations,
@@ -452,10 +453,15 @@ fn stamp(mut parsed: Parsed, file: &str) -> (Vec<Op>, Option<LateName>) {
     let file_id = component::identifier(file);
     // The scope children between component tags read is the block they were
     // written in — the page named after the file, or the `#[component]`
-    // function whose name was handed down. That is the id an owner wrap
+    // function whose name was handed down, to its root or to a template
+    // written within it. That is the id an owner wrap
     // carries, and the name a `#[component]`'s scripted or fragment-rooted
     // child blocks take; static child blocks are named by the file alone.
-    let owner_id = parsed.forced_component.clone().or_else(|| file_id.clone());
+    let owner_id = parsed
+        .forced_component
+        .clone()
+        .or_else(|| parsed.within_component.clone())
+        .or_else(|| file_id.clone());
 
     // Children written between component tags are their own blocks. Naming
     // them is independent of how this block itself is named, so it happens
@@ -711,6 +717,29 @@ impl Finish {
     }
 }
 
+/// The names fragment-rooted children read from the component that places
+/// them, each as the `rahti::unscoped::Binding` their markup carries there.
+fn handed_bindings(reads: &[parse::ClientSource]) -> Vec<TokenStream> {
+    let Some(file) = rpc_shapes::current_file() else {
+        return Vec::new();
+    };
+    let mut seen = Vec::new();
+    let mut bindings = Vec::new();
+    for unknown in names::handed(reads) {
+        let span = rpc_calls::Locator::new(&reads[unknown.source]).span(&unknown.span);
+        let line = u32::try_from(span.start().line).unwrap_or(0);
+        if seen.contains(&(unknown.name.clone(), line)) {
+            continue;
+        }
+        seen.push((unknown.name.clone(), line));
+        let name = unknown.name;
+        bindings.push(quote! {
+            ::rahti::unscoped::Binding { name: #name, file: #file, line: #line, children: true }
+        });
+    }
+    bindings
+}
+
 /// The values a template writes, by the block whose markup they go into:
 /// which `rahti::unscoped::Seen` notes what each carries.
 struct Placements {
@@ -776,7 +805,7 @@ fn emit(ops: Vec<Op>, late: Option<&LateName>, finish: Finish) -> TokenStream {
             }
             if !bindings.is_empty() {
                 let bindings = bindings.iter().map(|(name, line)| {
-                    quote! { ::rahti::unscoped::Binding { name: #name, file: #file, line: #line } }
+                    quote! { ::rahti::unscoped::Binding { name: #name, file: #file, line: #line, children: false } }
                 });
                 after.extend(quote! {
                     let __rahti_html = ::rahti::unscoped::bind(__rahti_html, &[#(#bindings),*]);
@@ -1081,6 +1110,13 @@ fn emit_block(
                         // are a scope of their own or are shipped to a
                         // block this template does not write.
                         let handed = !child.owned && !child.has_script;
+                        // What fragment-rooted children read themselves is
+                        // the placing component's to answer for.
+                        let reads = if handed {
+                            handed_bindings(&child.reads)
+                        } else {
+                            Vec::new()
+                        };
                         placements.children += 1;
                         let own = quote::format_ident!("__rahti_seen_{}", placements.children);
                         let mut written = 0;
@@ -1090,7 +1126,7 @@ fn emit_block(
                             placements,
                             (&own, &mut written),
                         );
-                        match (written > 0, handed) {
+                        let block = match (written > 0, handed) {
                             (false, _) => block,
                             (true, true) => quote! {{
                                 let mut #own = ::rahti::unscoped::Seen::new();
@@ -1101,6 +1137,13 @@ fn emit_block(
                                 let mut #own = ::rahti::unscoped::Seen::new();
                                 #block
                             }},
+                        };
+                        if reads.is_empty() {
+                            block
+                        } else {
+                            quote! {
+                                ::rahti::unscoped::bind(#block, &[#(#reads),*])
+                            }
                         }
                     };
                     fields.extend(quote! { children: #block, });
@@ -1369,7 +1412,12 @@ fn register_carried(
 /// Record where a piece of client code was written, for a build with debug
 /// assertions only: a development diagnostic names this `file.rs:line` when
 /// the code fails on a page, and a release build compiles none of it in.
-fn origin(source: &parse::ClientSource, file: &str, line: usize) -> TokenStream {
+fn origin(
+    source: &parse::ClientSource,
+    file: &str,
+    line: usize,
+    block: Option<&str>,
+) -> TokenStream {
     let kind = match source.kind {
         parse::ClientKind::Expression => quote! { Expression },
         parse::ClientKind::Handler => quote! { Handler },
@@ -1377,6 +1425,7 @@ fn origin(source: &parse::ClientSource, file: &str, line: usize) -> TokenStream 
     };
     let key = &source.key;
     let line = u32::try_from(line).unwrap_or(0);
+    let component = block.unwrap_or("");
     quote! {
         #[cfg(debug_assertions)]
         ::rahti::inventory::submit! {
@@ -1385,6 +1434,7 @@ fn origin(source: &parse::ClientSource, file: &str, line: usize) -> TokenStream 
                 key: #key,
                 file: #file,
                 line: #line,
+                component: #component,
             }
         }
     }
@@ -1406,7 +1456,7 @@ fn register(
     for source in sources {
         out.extend(register_carried(source, &mut seen));
         if let Some(file) = &file {
-            out.extend(origin(source, file, source.span.start().line));
+            out.extend(origin(source, file, source.span.start().line, block));
         }
         if !seen.insert((source.kind, source.key.clone())) {
             continue;

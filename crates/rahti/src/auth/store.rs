@@ -249,6 +249,17 @@ pub async fn conformance<S: SessionStore>(store: &S) {
         }
     }
 
+    // A store that cannot be reached breaks every rule below, at whichever
+    // one happens to ask first. Say that once, and say what to do.
+    if let Err(error) = store.is_live(&name("reachable"), NOW).await {
+        panic!(
+            "session store contract: the store cannot be asked anything: {error}. \
+             `conformance` needs the store working before its first rule: for a store kept \
+             in a database, connect and migrate first, which a test suite does by awaiting \
+             its `setup()` on the line before this call"
+        );
+    }
+
     // Left over from a run that panicked part way.
     for subject in ["ada", "grace"] {
         revoke_subject(store, subject).await;
@@ -473,6 +484,11 @@ mod tests {
             self.rows.insert(session)
         }
         fn is_live<'a>(&'a self, id: &'a str, now: u64) -> SessionStoreFuture<'a, bool> {
+            if self.rule == "unreachable" {
+                return Box::pin(async {
+                    Err(SessionStoreError("the database is not connected".into()))
+                });
+            }
             if self.rule == "expiry" {
                 // Live at the expiry itself: `<=` where the contract says `<`.
                 return self.rows.is_live(id, now.saturating_sub(1));
@@ -528,6 +544,10 @@ mod tests {
             (
                 "insert",
                 "`is_live` is false for a session that was just inserted",
+            ),
+            (
+                "unreachable",
+                "the store cannot be asked anything: the database is not connected",
             ),
             ("expiry", "`is_live` is true at the expiry itself"),
             (

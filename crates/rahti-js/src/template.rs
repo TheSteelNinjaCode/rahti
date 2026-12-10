@@ -115,6 +115,8 @@ pub struct ClientSource {
     pub component: Option<String>,
     /// Written between a component's tags, at any depth.
     pub in_children: bool,
+    /// How many component tags' children the code is written inside.
+    pub children_depth: usize,
 }
 
 /// What a binding is written on.
@@ -563,6 +565,11 @@ pub struct ChildBlock {
     /// renders in the scope of the block that wrote it. Set when the block
     /// is stamped; see `stamp_component_children` in `lib.rs`.
     pub owned: bool,
+    /// The bindings and handlers of fragment-rooted children, which read the
+    /// scope of the component that places them: the block's own, without
+    /// those written between a deeper component's tags. Empty for children
+    /// rooted in an element.
+    pub reads: Vec<ClientSource>,
 }
 
 /// Where a block's name lands, which decides how it is written there.
@@ -612,8 +619,14 @@ pub struct Parsed {
     /// owner it resolves against the parent and throws before it can run.
     pub root_owns_events: bool,
     /// The name a `#[component]` fn handed down, which beats the one derived
-    /// from the file path. See [`component_directive`](Parser::component_directive).
+    /// from the file path. See [`named_directive`](Parser::named_directive).
     pub forced_component: Option<String>,
+    /// The `#[component]` the template is written in without being its
+    /// root: a template bound to a `let` in the function, or written inline
+    /// in its markup. The attribute says so with a leading `@within "name"`.
+    /// It is the block the template's owned children read, where a template
+    /// outside any component reads the block named after its file.
+    pub within_component: Option<String>,
     /// The attribute names written on the block's root element, when the
     /// root is an element and no spread can add to them: every prop the
     /// block can ever be given.
@@ -694,6 +707,7 @@ pub fn parse(input: TokenStream) -> Result<Parsed, Error> {
         root_close_at: None,
         inner_spread: false,
         in_children: 0,
+        owner: None,
         root_carry_at: None,
         root_attributes: None,
         root_element: None,
@@ -704,7 +718,11 @@ pub fn parse(input: TokenStream) -> Result<Parsed, Error> {
         next_block: 1,
     };
     let inline = parser.inline_directive();
-    let forced_component = parser.component_directive();
+    let forced_component = parser.named_directive("component");
+    let within_component = parser.named_directive(WITHIN_DIRECTIVE);
+    parser.owner = forced_component
+        .clone()
+        .or_else(|| within_component.clone());
     parser.refuse_string_template()?;
     let mut ops = Vec::new();
     parser.nodes(&mut ops)?;
@@ -764,6 +782,7 @@ pub fn parse(input: TokenStream) -> Result<Parsed, Error> {
         declares_component: parser.declares_component,
         root_owns_events: parser.root_owns_events,
         forced_component,
+        within_component,
         root_attributes: parser.root_attributes,
         root_element: parser.root_element,
         renders_document,
@@ -781,6 +800,10 @@ pub fn parse(input: TokenStream) -> Result<Parsed, Error> {
 /// template's markup.
 const INLINE_DIRECTIVE: &str = "inline";
 
+/// What `#[component]` and `html!` write, with the component's name, in
+/// front of a template written in a component that is not its root.
+pub const WITHIN_DIRECTIVE: &str = "within";
+
 /// Tell each `html! { … }` written in a server value that it renders where
 /// the value stands, and collect the code it reads this block's scope with.
 ///
@@ -797,9 +820,15 @@ const INLINE_DIRECTIVE: &str = "inline";
 /// and handlers come back in `code`, with the `pp-for`s the value is written
 /// in, to be checked against this block's script. A template with a script
 /// is a block of its own and reads nothing of this one.
+///
+/// `owner` is the `#[component]` this block is written in, when it is in
+/// one: the inline template is told with `@within`, so that what it writes
+/// between a component's tags is owned by that component and not by the
+/// file.
 fn place_inline(
     stream: TokenStream,
     loops: &[String],
+    owner: Option<&str>,
     code: &mut Vec<ClientSource>,
 ) -> TokenStream {
     let toks: Vec<TokenTree> = stream.into_iter().collect();
@@ -829,6 +858,10 @@ fn place_inline(
             }
             let directive = proc_macro2::Ident::new(INLINE_DIRECTIVE, markup.span());
             let mut marked = quote::quote! { @ #directive };
+            if let Some(owner) = owner {
+                let within = proc_macro2::Ident::new(WITHIN_DIRECTIVE, markup.span());
+                marked.extend(quote::quote! { @ #within #owner });
+            }
             marked.extend(markup.stream());
             let mut marked = proc_macro2::Group::new(markup.delimiter(), marked);
             marked.set_span(markup.span());
@@ -841,7 +874,7 @@ fn place_inline(
             TokenTree::Group(group) => {
                 let mut inner = proc_macro2::Group::new(
                     group.delimiter(),
-                    place_inline(group.stream(), loops, code),
+                    place_inline(group.stream(), loops, owner, code),
                 );
                 inner.set_span(group.span());
                 out.extend([TokenTree::Group(inner)]);
@@ -1156,6 +1189,9 @@ struct Parser {
     inner_spread: bool,
     /// How many component tags' children the parser is inside.
     in_children: usize,
+    /// The `#[component]` the template is written in, as its root or within
+    /// it: what a template written inline in this one is told.
+    owner: Option<String>,
     /// Where the open tag of the template's root element ends: the op the
     /// rest of the tag is written into, and how much of it the tag has
     /// already taken. [`Op::CarryProps`] goes there.
@@ -1220,19 +1256,21 @@ impl Parser {
         written
     }
 
-    /// Read a leading `@component "name"`, if there is one.
+    /// Read a leading `@component "name"` or `@within "name"`, if there is
+    /// one.
     ///
-    /// Nobody writes this by hand — `#[component]` injects it in front of the
-    /// markup so the block knows the name of the function it was written in,
-    /// which is the one thing a proc macro cannot see from the inside. `@`
-    /// opens nothing in the grammar, so a block that starts with one is
-    /// unambiguously the attribute talking.
-    fn component_directive(&mut self) -> Option<String> {
+    /// Nobody writes these by hand. `#[component]` injects `@component` in
+    /// front of the markup the function ends with, so the block knows the
+    /// name of the function it was written in, which is the one thing a proc
+    /// macro cannot see from the inside; every other template in the
+    /// function is told `@within`. `@` opens nothing in the grammar, so a
+    /// block that starts with one is unambiguously the attribute talking.
+    fn named_directive(&mut self, directive: &str) -> Option<String> {
         if !self.is_punct(0, '@') {
             return None;
         }
         match (self.peek_at(1), self.peek_at(2)) {
-            (Some(TokenTree::Ident(id)), Some(TokenTree::Literal(lit))) if id == "component" => {
+            (Some(TokenTree::Ident(id)), Some(TokenTree::Literal(lit))) if id == directive => {
                 let name = unquote(&lit.to_string())?;
                 self.next();
                 self.next();
@@ -1294,7 +1332,12 @@ impl Parser {
                     } else if self.in_children == 0 {
                         // Written in this block's own markup: a template
                         // inside the value renders in this block.
-                        let value = place_inline(g.stream(), &self.loops, &mut self.nested_code);
+                        let value = place_inline(
+                            g.stream(),
+                            &self.loops,
+                            self.owner.as_deref(),
+                            &mut self.nested_code,
+                        );
                         ops.push(Op::Text(value));
                     } else {
                         // Between a component's tags the value is handed to
@@ -1781,6 +1824,7 @@ impl Parser {
             element: None,
             component: None,
             in_children: self.in_children > 0,
+            children_depth: self.in_children,
         });
         Ok(())
     }
@@ -1831,6 +1875,7 @@ impl Parser {
                 _ => None,
             },
             in_children: self.in_children > 0,
+            children_depth: self.in_children,
         });
     }
 
@@ -1990,9 +2035,14 @@ impl Parser {
         self.in_children -= 1;
         // Fragment-rooted children read the component's scope, not this
         // block's: their names are not this block's names.
+        let mut child_reads = Vec::new();
         if matches!(self.roots.as_slice(), [Root::Fragment(..)]) {
+            let depth = self.in_children + 1;
             for code in &mut self.client_code[first_child_code..] {
                 code.foreign = true;
+                if code.children_depth == depth && code.kind != ClientKind::Script {
+                    child_reads.push(code.clone());
+                }
             }
         } else if self.scripts > 0 {
             // Children that carry a `<script>` are a block with a scope of
@@ -2077,6 +2127,7 @@ impl Parser {
                 root_owns_events: child_owns_events && single_root,
                 has_client_code: child_client_code,
                 owned: false,
+                reads: child_reads,
             }),
         }));
         Ok(())
@@ -2465,6 +2516,7 @@ impl Parser {
                             element: None,
                             component: None,
                             in_children: self.in_children > 0,
+                            children_depth: self.in_children,
                         });
                     }
                     if name == COMPONENT_ATTR && !crate::is_valid_js_identifier(&value) {

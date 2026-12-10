@@ -456,6 +456,36 @@ fn an_untouched_config_round_trips_byte_identically() {
     assert_eq!(before, after);
 }
 
+/// A rewrite that changes nothing does not write: the file keeps the
+/// modification time it had, so a running development server is not made
+/// stale by an upgrade that had nothing to do.
+#[test]
+fn a_rewrite_that_changes_nothing_leaves_the_file_untouched() {
+    let mut ledger = Ledger::new();
+    ledger.insert("build.rs".to_string(), sha256::hex(b""));
+    let root = config_dir(&ledger);
+    let path = root.join("rahti.config.json");
+
+    // A file nobody may write: a write would fail, and none is attempted.
+    let mut permissions = fs::metadata(&path).unwrap().permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(&path, permissions.clone()).unwrap();
+    let outcome = rewrite_config(&root, &ledger, VERSION, None, false, false, false);
+    // A change is still written, so the same call with one fails here.
+    let changed = rewrite_config(&root, &ledger, "0.0.1", None, false, false, false);
+
+    #[expect(
+        clippy::permissions_set_readonly_false,
+        reason = "the scratch file is deleted on the next line"
+    )]
+    permissions.set_readonly(false);
+    fs::set_permissions(&path, permissions).unwrap();
+    let _ = fs::remove_dir_all(&root);
+
+    outcome.expect("nothing to write");
+    assert!(changed.is_err(), "a changed config is written");
+}
+
 /// A hand-written config may carry no `createdWith` at all; the rewrite
 /// leaves it that way rather than inventing a key in someone else's file.
 #[test]
@@ -873,4 +903,44 @@ fn a_project_without_browser_tests_gains_no_driver() {
     let _ = fs::remove_dir_all(&root);
     assert!(!wiring.browser_feature);
     assert!(!manifest.contains("browser-test"), "{manifest}");
+}
+
+/// A project whose own browser tests open their browser another way is not
+/// given `open()`: nothing would call it, and an unused function is a
+/// warning the upgrade would have added.
+#[test]
+fn a_suite_that_never_calls_open_is_not_given_it() {
+    let root = project_with(&[
+        (
+            "Cargo.toml",
+            "[package]\nname = \"demo\"\n\n[dependencies]\nrahti = \"0.0.7\"\n\n\
+             [dev-dependencies]\nrahti = { version = \"0.0.7\", features = [\"browser-test\"] }\n",
+        ),
+        ("src/tests/mod.rs", "mod support;\n\nmod browser;\n"),
+        ("src/tests/support.rs", "pub(super) async fn setup() {}\n"),
+        (
+            "src/tests/browser.rs",
+            "async fn launch() -> Option<rahti::browser::Browser> { None }\n",
+        ),
+    ]);
+    let mut ledger = Ledger::new();
+    ledger.insert("build.rs".to_string(), sha256::hex(b""));
+    crate::new::write_config(&root, true, None, false, false, false, &ledger)
+        .expect("a written config");
+    let config = Config::read(&root).expect("a readable project");
+    let plan = Plan {
+        yours: vec![
+            TESTS_MOD.to_string(),
+            TESTS_SUPPORT.to_string(),
+            BROWSER_TESTS.to_string(),
+        ],
+        ..Plan::default()
+    };
+
+    let wiring = wire(&root, &config, &plan, false).expect("a wired project");
+    let support = fs::read_to_string(root.join(TESTS_SUPPORT)).unwrap();
+    let _ = fs::remove_dir_all(&root);
+    assert!(wiring.tests.is_empty(), "{:?}", wiring.tests);
+    assert!(wiring.manual.is_empty());
+    assert_eq!(support, "pub(super) async fn setup() {}\n");
 }

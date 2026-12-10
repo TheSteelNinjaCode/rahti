@@ -1693,6 +1693,19 @@ async fn the_database_connects_and_migrates() {
     )
 }
 
+/// `public/js/app.js`: where an application imports its own client modules.
+/// `main.js` imports it before the first mount, so an application never has
+/// to edit `main.js`, which then stays the scaffold's across upgrades.
+pub const APP_JS: &str = "\
+// The application's own client modules, loaded before the first mount.
+// Import each one here by relative path, a shared helper for instance:
+//
+//   import \"./format.js\";
+//
+// This file is yours. `main.js` imports it and is the scaffold's: leave it as
+// it is and `cargo rahti upgrade` keeps it current.
+";
+
 /// `main.js`, with the Tailwind helper only where there is Tailwind.
 pub fn main_js(tailwind: bool) -> String {
     let mut out = String::from(
@@ -1708,6 +1721,11 @@ pub fn main_js(tailwind: bool) -> String {
     if tailwind {
         out.push_str("import { twMerge } from \"./tailwind-merge.mjs\";\n");
     }
+    out.push_str(
+        "// The application's own modules. Add an import to `app.js`, never here: this\n\
+         // file is the scaffold's, and `cargo rahti upgrade` keeps it current.\n\
+         import \"./app.js\";\n",
+    );
 
     out.push_str("\nconst pp = (globalThis).pp;\n");
 
@@ -2430,7 +2448,9 @@ pub fn rules_md(name: &str, db: bool, ws: bool, a2a: bool) -> String {
          (`cargo rahti generate component <Name>`, with `--field` for one\n\
          that wraps a native input) or, for a function that renders nothing,\n\
          a `// @ts-check` module under `public/js/` that publishes it on the\n\
-         window and is imported by `public/js/main.js`. `cargo rahti check`\n\
+         window and is imported by `public/js/app.js`, the file for the\n\
+         application's own imports; `public/js/main.js` is the scaffold's\n\
+         and is never edited. `cargo rahti check`\n\
          fails on a script function written in more than one template\n\
          (`RAHTI_DUPLICATE_CLIENT_CODE`), whatever each copy is called. See\n\
          \"Write It Once\" in `docs/conventions/rendering-and-components.md`\n\
@@ -2842,8 +2862,8 @@ pub fn rules_md(name: &str, db: bool, ws: bool, a2a: bool) -> String {
         "Link a file that ships in `public/` through\n\
          `rahti::asset(\"/css/styles.css\")`: in production the URL carries a\n\
          version and is cached for a year. Never write a `/_rahti/v/…` URL or\n\
-         a `<link rel=\"modulepreload\">` by hand, and keep the relative\n\
-         imports in `public/js/main.js`. The router compresses every response\n\
+         a `<link rel=\"modulepreload\">` by hand, and keep the imports of\n\
+         `public/js/main.js` and `public/js/app.js` relative. The router compresses every response\n\
          once, and a public file once per process: add no compression layer\n\
          and commit no `.br` or `.gz` copies.\n\
          See \"Versioned asset URLs\" and \"Response compression\" in\n\

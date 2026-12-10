@@ -351,17 +351,32 @@ The application entry `public/js/main.js`:
    handler and component script `html!` compiled — before anything mounts;
 3. for a Tailwind project, imports `./tailwind-merge.mjs` and assigns its
    `twMerge` export to `globalThis.twMerge`;
-4. calls `pp.mount()` after DOM readiness.
+4. imports `./app.js`, the application's own modules;
+5. calls `pp.mount()` after DOM readiness.
 
 Keep the registry import first after the runtime and publish the Tailwind
 helper before mounting. PulsePoint runs only registered code; mounting
 without the registry leaves bindings inert.
 
+`main.js` is the scaffold's and `public/js/app.js` is yours. Import a module
+of your own from `app.js`, never from `main.js`:
+
+```javascript
+// public/js/app.js
+import "./format.js";
+import "./office/store.js";
+```
+
+`cargo rahti upgrade` rewrites a scaffold file only while it is as the
+scaffold wrote it. An edited `main.js` is kept as yours from then on, and
+what a later release changes in the entry no longer reaches the project;
+`app.js` is the file meant to be edited.
+
 The imports are relative on purpose. A layout loads the entry through
 `rahti::asset("/js/main.js")`, and a relative import is fetched beside the
 entry: under the same versioned URL in production, and at the plain path in
 development and in a static export. `../_rahti/client.js` reaches the client
-registry both ways. Write a module of your own the same way,
+registry both ways. Write a module of your own the same way, in `app.js`:
 `import "./office/store.js";`. An import written from the root
 (`"/js/office/store.js"`) still works and is revalidated on each page load
 instead of being kept.
@@ -369,20 +384,21 @@ instead of being kept.
 ### Module preloads
 
 The browser learns what `main.js` imports only after `main.js` arrives. The
-generated router therefore reads `public/js/main.js` once at startup and the
-root layout writes one `<link rel="modulepreload" href="…" />` per import at
-the top of the `<head>` of every document that loads `main.js`, so the
-runtime, the client registry and the entry are fetched together.
+generated router therefore reads `public/js/main.js` once at startup, and
+`public/js/app.js` when the entry imports it, and the root layout writes one
+`<link rel="modulepreload" href="…" />` per import at the top of the
+`<head>` of every document that loads `main.js`, so the runtime, the client
+registry, the application's modules and the entry are fetched together.
 
-- Static `import` declarations that load from this origin are preloaded, the
-  first 16 in source order: a relative specifier (`"./…"`, `"../…"`) and a
+- Static `import` declarations of `main.js`, then of `app.js`, that load
+  from this origin are preloaded, the first 16 in source order: a relative specifier (`"./…"`, `"../…"`) and a
   path from the root (`"/js/…"`). Bare and cross-origin specifiers and dynamic
   `import(…)` are not.
 - In a document that loads the versioned entry, a relative import is
   preloaded under the same version, which is the URL the browser then
   imports. A root path is preloaded as written.
 - The list is read when the server starts. After adding or removing an import
-  in `main.js`, restart the server to refresh it.
+  in `app.js`, restart the server to refresh it.
 - Do not write these links by hand. A root layout that writes any
   `rel="modulepreload"` link of its own receives none from the framework.
 

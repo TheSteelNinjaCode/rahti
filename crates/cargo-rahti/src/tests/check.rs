@@ -358,7 +358,7 @@ fn the_summary_and_the_json_say_the_same() {
     report.finish("fmt", String::new(), Vec::new());
     report.finish(
         "build",
-        "no errors, no warnings".to_string(),
+        String::new(),
         vec![Problem {
             step: "build",
             severity: "error",
@@ -652,4 +652,44 @@ pub(crate) mod admin;
     let mut report = Report::default();
     report.finish("tests", "3 passed".to_string(), problems);
     assert!(!report.ok(), "tests that never run fail the check");
+}
+
+/// What passing tests wrote is read too: a browser test that ran nothing,
+/// and a binding a test rendered in a block that does not declare it.
+#[test]
+fn a_skipped_browser_test_and_a_rendered_error_are_said() {
+    let stdout = "\
+---- app_tests::browser::the_button_counts stdout ----
+rahti browser test skipped: no Chrome, Chromium or Edge found (set RAHTI_BROWSER)
+
+---- app_tests::pages::the_lab_renders stdout ----
+rahti[RAHTI_UNSCOPED_BINDING]: `tick`, read at src/app/lab/page.rs:78, is not declared by the block that renders it: `frame`, written at src/components/frame.rs:9.
+  A template with no `<script>` reads the scope of whichever block places it.
+rahti[RAHTI_UNSCOPED_BINDING]: `tick`, read at src/app/lab/page.rs:78, is not declared by the block that renders it: `frame`, written at src/components/frame.rs:9.
+";
+    let (skipped, notes) = test_notes(stdout);
+    assert_eq!(skipped, 1);
+    assert_eq!(notes.len(), 1, "the same render is one note");
+    let note = &notes[0];
+    assert_eq!(note.severity, "note");
+    assert_eq!((note.file.as_str(), note.line), ("src/app/lab/page.rs", 78));
+    assert_eq!(note.code, "RAHTI_UNSCOPED_BINDING");
+    assert!(note.next.contains("render_errors()"), "{}", note.next);
+
+    assert_eq!(tests_detail(41, 0), "41 passed");
+    assert!(
+        tests_detail(41, 3).starts_with("41 passed, 3 of them browser test(s) that were skipped"),
+        "{}",
+        tests_detail(41, 3)
+    );
+}
+
+/// A failed check still says what held: how many tests passed.
+#[test]
+fn a_failed_check_keeps_its_count() {
+    let mut report = Report::default();
+    let (_, problems) = test_failures(TEST_OUTPUT, root());
+    report.finish("tests", tests_detail(6, 0), problems);
+    let said = report.describe();
+    assert!(said.contains("tests    1 problem (6 passed)"), "{said}");
 }

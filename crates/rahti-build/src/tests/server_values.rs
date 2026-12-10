@@ -145,7 +145,7 @@ fn an_open_value_says_why_it_is_open() {
     tree.file("store.rs", "pub fn pick<T>() -> T { todo!() }\n");
     let page = r###"use crate::store;
 const LIMIT: u32 = 20;
-pub async fn page(session: Session, Path(slug): Path<String>, extra: Option<u8>) -> Html {
+pub async fn page(session: Session, Form { slug, .. }: Form, extra: Option<u8>) -> Html {
     let method = session.projects();
     let field = session.user;
     let made = vec![1, 2];
@@ -402,4 +402,101 @@ pub(crate) struct Team { pub id: u32 }
 struct Plain { id: u32 }
 "###;
     assert!(private_values(page).is_empty());
+}
+
+#[test]
+fn an_extractor_a_let_else_and_a_rahti_function_say_what_a_value_is() {
+    let page = r###"use crate::store;
+use rahti::authorization::allows;
+use rahti::i18n;
+pub async fn page(
+    Path(id): Path<i32>,
+    Path((team, seat)): Path<(String, u8)>,
+    Query(wrapped): Other<bool>,
+    found: Option<store::Project>,
+) -> rahti::Result<Html> {
+    let Some(found) = found else { return Ok(Html::empty()); };
+    let Some(first) = store::first().await? else { return Ok(Html::empty()); };
+    let Some((left, right)) = pair() else { return Ok(Html::empty()); };
+    let admin = allows("projects.manage");
+    let owner = rahti::authorization::allows("projects.own");
+    let title = i18n::t("title");
+    let signed_in = rahti::auth::is_authenticated();
+    let mine = allows_mine("x");
+    Ok(html! {
+        <section>
+            <script>r##"const id = @{id};"##</script>
+        </section>
+    })
+}
+"###;
+    let types = types(
+        "server-values-plain-forms",
+        LIB,
+        "#[derive(serde::Serialize)]\npub struct Project { pub id: i64 }\n\
+         pub async fn first() -> rahti::Result<Option<Project>> { todo!() }\n",
+        page,
+        &[
+            "id",
+            "team",
+            "seat",
+            "wrapped",
+            "Json(&found)",
+            "Json(&first)",
+            "left",
+            "admin",
+            "owner",
+            "title",
+            "signed_in",
+            "mine",
+        ],
+    );
+    let typed = |index: usize| types[index].as_deref();
+    // An extractor's pattern, one name or a tuple of them.
+    assert_eq!(typed(0), Some("number"));
+    assert_eq!(typed(1), Some("string"));
+    assert_eq!(typed(2), Some("number"));
+    // A pattern that is not its type's own wrapper says nothing.
+    assert_eq!(typed(3), None);
+    // `let Some(name) = name else`, and the same over a call.
+    assert_eq!(typed(4), Some("Project"));
+    assert_eq!(typed(5), Some("Project"));
+    assert_eq!(typed(6), None);
+    // A function of Rahti, through a `use` or written in full.
+    assert_eq!(typed(7), Some("boolean"));
+    assert_eq!(typed(8), Some("boolean"));
+    assert_eq!(typed(9), Some("string"));
+    assert_eq!(typed(10), Some("boolean"));
+    // A name that only looks like one is not.
+    assert_eq!(typed(11), None);
+}
+
+/// The table of Rahti functions is written by hand, so each entry is held
+/// to the signature in the `rahti` crate's source.
+#[test]
+fn each_rahti_function_returns_what_the_table_says() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../rahti/src");
+    for (path, ty) in RAHTI_FUNCTIONS {
+        let segments: Vec<&str> = path.split("::").collect();
+        let name = segments[segments.len() - 1];
+        let file = match segments.as_slice() {
+            ["rahti", "asset"] => "assets.rs".to_string(),
+            ["rahti", "app_url"] => "app_url.rs".to_string(),
+            ["rahti", module, _] => format!("{module}.rs"),
+            other => panic!("{other:?} has no file"),
+        };
+        let source = std::fs::read_to_string(root.join(&file)).unwrap();
+        let returns = match *ty {
+            "boolean" => "-> bool {",
+            "string" => "-> String {",
+            "string | null" => "-> Option<String> {",
+            other => panic!("{other} has no Rust type here"),
+        };
+        let declared = source.lines().any(|line| {
+            (line.starts_with(&format!("pub fn {name}("))
+                || line.starts_with(&format!("pub fn {name}<")))
+                && line.ends_with(returns)
+        });
+        assert!(declared, "`{path}` is not `{returns}` in {file}");
+    }
 }

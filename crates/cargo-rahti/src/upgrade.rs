@@ -211,7 +211,7 @@ pub fn run(args: &[&str]) -> Result<(), String> {
                 fs::create_dir_all(parent)
                     .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
             }
-            fs::write(&full, contents).map_err(|e| format!("cannot write {path}: {e}"))?;
+            write_changed(&full, contents).map_err(|e| format!("cannot write {path}: {e}"))?;
         }
     }
 
@@ -236,8 +236,9 @@ pub fn run(args: &[&str]) -> Result<(), String> {
         ledger.insert("Cargo.toml".to_string(), sha256::hex(&unix(bytes.as_ref())));
     }
 
-    // Written even when nothing else was, because `upgradedWith` moves with
-    // the tool that last touched the project.
+    // Read even when nothing else was written, because `upgradedWith` moves
+    // with the tool that last touched the project; the file is written only
+    // when that, a feature or the ledger changed it.
     rewrite_config(
         &root,
         &ledger,
@@ -271,6 +272,20 @@ pub fn run(args: &[&str]) -> Result<(), String> {
         );
     }
     verify(&root)
+}
+
+/// Write `contents` to `path` unless the file already holds exactly that.
+///
+/// A file written with the bytes it had is a file whose modification time
+/// moved for nothing: a running development server reads that as source
+/// newer than itself, `cargo rahti status` reports it stale, and the restart
+/// that follows forgets every page loaded under the old boot. An upgrade
+/// that changes nothing therefore touches nothing.
+pub(crate) fn write_changed(path: &Path, contents: impl AsRef<[u8]>) -> std::io::Result<()> {
+    if fs::read(path).is_ok_and(|current| current == contents.as_ref()) {
+        return Ok(());
+    }
+    fs::write(path, contents)
 }
 
 /// Hold the upgraded project to `cargo rahti check`'s standard before saying
@@ -622,7 +637,7 @@ fn wire(root: &Path, config: &Config, plan: &Plan, dry_run: bool) -> Result<Wiri
 
     if manifest != original {
         if !dry_run {
-            fs::write(&path, &manifest).map_err(|e| format!("cannot write Cargo.toml: {e}"))?;
+            write_changed(&path, &manifest).map_err(|e| format!("cannot write Cargo.toml: {e}"))?;
         }
         wiring.manifest = Some(manifest.into_bytes());
     }
@@ -638,7 +653,7 @@ fn wire(root: &Path, config: &Config, plan: &Plan, dry_run: bool) -> Result<Wiri
             && let Some(amended) = wiring::with_database_url(&current, backend)
         {
             if !dry_run {
-                fs::write(&full, amended).map_err(|e| format!("cannot write {name}: {e}"))?;
+                write_changed(&full, amended).map_err(|e| format!("cannot write {name}: {e}"))?;
             }
             wiring.env.push(name.to_string());
         }
@@ -713,7 +728,7 @@ fn wire_tests(root: &Path, plan: &Plan, dry_run: bool, wiring: &mut Wiring) -> R
         if dry_run {
             return Ok(());
         }
-        fs::write(root.join(path), text).map_err(|e| format!("cannot write {path}: {e}"))
+        write_changed(&root.join(path), text).map_err(|e| format!("cannot write {path}: {e}"))
     };
 
     if !plan.writes(TESTS_MOD) {
@@ -736,7 +751,12 @@ fn wire_tests(root: &Path, plan: &Plan, dry_run: bool, wiring: &mut Wiring) -> R
         }
     }
 
-    if !plan.writes(TESTS_SUPPORT) {
+    // The helper is for the browser tests this project has. One that opens
+    // its browser another way is given nothing: an unused function is a
+    // `dead_code` warning the upgrade would have added.
+    let calls_open = plan.writes(BROWSER_TESTS)
+        || fs::read_to_string(root.join(BROWSER_TESTS)).is_ok_and(|tests| tests.contains("open("));
+    if calls_open && !plan.writes(TESTS_SUPPORT) {
         match fs::read_to_string(root.join(TESTS_SUPPORT)) {
             Ok(support) if support.contains("fn open(") => {}
             // `open()` calls the suite's `setup()`; a harness without one is
@@ -933,7 +953,7 @@ fn rewrite_config(
     let raw = record_features(raw, added_db, added_ws, added_mcp, added_a2a);
     let raw = replace_scaffold(&raw, ledger)?;
 
-    fs::write(&path, raw).map_err(|e| format!("cannot write rahti.config.json: {e}"))
+    write_changed(&path, raw).map_err(|e| format!("cannot write rahti.config.json: {e}"))
 }
 
 /// The config with `upgradedWith` saying this tool's version.

@@ -31,6 +31,12 @@ const ENTRY_URL: &str = "/js/main.js";
 /// The entry, inside the public directory.
 const ENTRY_FILE: &str = "js/main.js";
 
+/// The module the entry imports for the application's own modules, as the
+/// URL it loads and as the file inside the public directory. Its imports
+/// are the application's shared helpers, and are preloaded with the entry's.
+const APPLICATION_URL: &str = "/js/app.js";
+const APPLICATION_FILE: &str = "js/app.js";
+
 /// What marks a document that already names its own preloads.
 const AUTHORED: &str = "rel=\"modulepreload\"";
 
@@ -59,7 +65,14 @@ pub(crate) fn install(public_dir: &Path, prefix: Option<&str>) {
     let Ok(source) = std::fs::read_to_string(public_dir.join(ENTRY_FILE)) else {
         return;
     };
-    let imports = static_imports(&source);
+    let mut imports = static_imports(&source);
+    // One level further for the application's module: what it imports is
+    // what the entry would have imported itself.
+    if imports.iter().any(|import| import.path == APPLICATION_URL)
+        && let Ok(application) = std::fs::read_to_string(public_dir.join(APPLICATION_FILE))
+    {
+        join(&mut imports, static_imports(&application));
+    }
     if imports.is_empty() {
         return;
     }
@@ -74,6 +87,15 @@ pub(crate) fn install(public_dir: &Path, prefix: Option<&str>) {
             )
         }),
     });
+}
+
+/// Add `more` to `imports`, without repeats and within the link budget.
+fn join(imports: &mut Vec<Import>, more: Vec<Import>) {
+    for import in more {
+        if imports.len() < MAX_LINKS && !imports.iter().any(|seen| seen.path == import.path) {
+            imports.push(import);
+        }
+    }
 }
 
 /// The links to write into `html`, if it is a document they belong in.

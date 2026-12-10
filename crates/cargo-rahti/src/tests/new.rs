@@ -244,6 +244,19 @@ fn a_plain_project_carries_nothing_of_tailwind() {
 
     let main_js = tree.read("public/js/main.js");
     assert!(!main_js.contains("twMerge"), "{main_js}");
+    // The application's own imports have a file of their own, which the
+    // entry loads before it mounts.
+    assert!(main_js.contains("import \"./app.js\";"), "{main_js}");
+    assert!(
+        main_js.find("./app.js").unwrap() < main_js.find("pp?.mount").unwrap(),
+        "{main_js}"
+    );
+    assert!(ledger.contains_key("public/js/app.js"));
+    let app_js = tree.read("public/js/app.js");
+    assert!(
+        app_js.lines().all(|line| line.starts_with("//")),
+        "the starter imports nothing:\n{app_js}"
+    );
 
     let globals = tree.read("src/app/globals.css");
     assert!(!globals.contains("tailwindcss"), "{globals}");

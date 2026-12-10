@@ -183,10 +183,17 @@ impl Report {
                 },
                 Outcome::Passed if step.detail.is_empty() => "ok".to_string(),
                 Outcome::Passed => format!("ok ({})", step.detail),
-                Outcome::Failed => match self.count(step.name) {
-                    1 => "1 problem".to_string(),
-                    n => format!("{n} problems"),
-                },
+                Outcome::Failed => {
+                    let count = match self.count(step.name) {
+                        1 => "1 problem".to_string(),
+                        n => format!("{n} problems"),
+                    };
+                    if step.detail.is_empty() {
+                        count
+                    } else {
+                        format!("{count} ({})", step.detail)
+                    }
+                }
                 Outcome::Skipped(reason) => format!("skipped: {reason}"),
             };
             out.push_str(&format!("{:<8} {state}\n", step.name));
@@ -240,7 +247,13 @@ pub(crate) fn static_report(root: &Path) -> Result<Report, String> {
     let build = build_problems(root)?;
     let built = !build.iter().any(|problem| problem.severity == "error");
     report.finish("fmt", String::new(), fmt_problems(root));
-    report.finish("build", "no errors, no warnings".to_string(), build);
+    // What a failed check carries in brackets is what did hold.
+    let clean = if build.is_empty() {
+        "no errors, no warnings"
+    } else {
+        ""
+    };
+    report.finish("build", clean.to_string(), build);
     if built {
         report.finish("tests", String::new(), orphan_tests(root));
     }
@@ -362,10 +375,10 @@ pub fn run(args: &[&str]) -> Result<(), String> {
 
     if built {
         progress("cargo test");
-        let (passed, mut problems) = test_problems(&root)?;
+        let (detail, mut problems) = test_problems(&root)?;
         problems.extend(orphan_tests(&root));
         problems.extend(picker_notes(&root));
-        report.finish("tests", format!("{passed} passed"), problems);
+        report.finish("tests", detail, problems);
     } else {
         report.skip("tests", "the build has errors");
     }
@@ -661,9 +674,18 @@ pub(crate) fn explain_code(text: &str) -> Option<&str> {
     rahti_build::explain::code_of(text)
 }
 
-fn test_problems(root: &Path) -> Result<(u64, Vec<Problem>), String> {
+fn test_problems(root: &Path) -> Result<(String, Vec<Problem>), String> {
+    // `--show-output` prints what a passing test wrote too, which is where a
+    // skipped browser test and a render error say so.
     let output = Command::new(cargo_program())
-        .args(["test", "--no-fail-fast", "--color", "never"])
+        .args([
+            "test",
+            "--no-fail-fast",
+            "--color",
+            "never",
+            "--",
+            "--show-output",
+        ])
         .current_dir(root)
         .output()
         .map_err(|error| format!("cannot run `cargo test`: {error}"))?;
@@ -681,7 +703,66 @@ fn test_problems(root: &Path) -> Result<(u64, Vec<Problem>), String> {
             next: "run `cargo test` and read its output".to_string(),
         });
     }
-    Ok((passed, problems))
+    let (skipped, rendered) = test_notes(&stdout);
+    problems.extend(rendered);
+    Ok((tests_detail(passed, skipped), problems))
+}
+
+/// `41 passed`, and how many browser tests ran nothing.
+pub(crate) fn tests_detail(passed: u64, skipped: usize) -> String {
+    match skipped {
+        0 => format!("{passed} passed"),
+        n => format!(
+            "{passed} passed, {n} of them browser test(s) that were skipped: no Chrome, \
+             Chromium or Edge was found"
+        ),
+    }
+}
+
+/// What the tests that passed said: how many browser tests were skipped for
+/// want of a browser, and a note for each binding a test rendered in a block
+/// that does not declare its name.
+///
+/// Such a render writes the same error into `.rahti/dev.log` that fails
+/// `status` for its route, and a test that expects it reads it with
+/// `rahti::testing::render_errors()`.
+pub(crate) fn test_notes(stdout: &str) -> (usize, Vec<Problem>) {
+    const RENDERED: &str = "rahti[RAHTI_UNSCOPED_BINDING]: ";
+    let skipped = stdout
+        .lines()
+        .filter(|line| line.starts_with("rahti browser test skipped"))
+        .count();
+    let mut notes: Vec<Problem> = Vec::new();
+    for line in stdout.lines() {
+        let Some(said) = line.strip_prefix(RENDERED) else {
+            continue;
+        };
+        // "`tick`, read at src/app/page.rs:12, is not declared by …"
+        let place = said
+            .split("read at ")
+            .nth(1)
+            .and_then(|rest| rest.split(',').next())
+            .unwrap_or_default();
+        let (file, at) = place.rsplit_once(':').unwrap_or((place, "0"));
+        let message = format!("a test rendered this binding: {said}");
+        if notes.iter().any(|note| note.message == message) {
+            continue;
+        }
+        notes.push(Problem {
+            step: "tests",
+            severity: "note",
+            file: file.to_string(),
+            line: at.parse().unwrap_or(0),
+            column: 0,
+            code: "RAHTI_UNSCOPED_BINDING".to_string(),
+            message,
+            next: "fix the binding, or in a test that renders it on purpose assert \
+                   `rahti::testing::render_errors()`; `cargo rahti explain \
+                   RAHTI_UNSCOPED_BINDING`"
+                .to_string(),
+        });
+    }
+    (skipped, notes)
 }
 
 /// How many tests passed, and one problem per test that failed, placed at
@@ -969,8 +1050,10 @@ pub(crate) fn server_problems(status: &Value) -> Vec<Problem> {
             Some(count) if count > 1 => format!(" ×{count}"),
             _ => String::new(),
         };
+        // Code written in several files names no one place to open.
         let (file, line) = entry["at"][0]
             .as_str()
+            .filter(|_| entry["atAmbiguous"] != true)
             .and_then(|at| at.rsplit_once(':'))
             .map_or((String::new(), 0), |(file, line)| {
                 (file.to_string(), line.parse().unwrap_or(0))
@@ -979,9 +1062,14 @@ pub(crate) fn server_problems(status: &Value) -> Vec<Problem> {
             file,
             "browser",
             format!(
-                "{} reported{count}: {}",
+                "{} reported{count}: {}{}",
                 routes.join(", "),
-                entry["message"].as_str().unwrap_or("")
+                entry["message"].as_str().unwrap_or(""),
+                if entry["atAmbiguous"] == true {
+                    crate::dev_server::written_at(entry)
+                } else {
+                    String::new()
+                }
             ),
             "fix the cause, run `cargo rahti restart`, and load the route again; the whole \
              record is in .rahti/dev.log",

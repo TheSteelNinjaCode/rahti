@@ -1329,10 +1329,18 @@ fn an_origin_names_the_file_and_line_and_is_left_out_of_a_release_build() {
     )
     .unwrap_or_else(|msg| panic!("{msg}"));
     let parsed = parse::parse(tokens).unwrap_or_else(|e| panic!("{}", e.msg));
-    let out = origin(&parsed.client_code[0], "src/app/teams/page.rs", 42).to_string();
+    let out = origin(
+        &parsed.client_code[0],
+        "src/app/teams/page.rs",
+        42,
+        Some("page_teams"),
+    )
+    .to_string();
     assert!(out.contains("# [cfg (debug_assertions)]"), "{out}");
     assert!(out.contains("ClientOrigin"), "{out}");
     assert!(out.contains("key : \"team.name\""), "{out}");
     assert!(out.contains("file : \"src/app/teams/page.rs\""), "{out}");
     assert!(out.contains("line : 42u32"), "{out}");
+    // The block that wrote it, which the runtime names when the code fails.
+    assert!(out.contains("component : \"page_teams\""), "{out}");
 }

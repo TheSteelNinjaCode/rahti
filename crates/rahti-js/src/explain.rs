@@ -265,7 +265,7 @@ pub const ENTRIES: &[Entry] = &[
         return new Intl.NumberFormat(\"en-US\", { style: \"currency\", currency: \"USD\" }).format(value);
     }
 \"##</script>",
-        right: "// public/js/format.js, imported by public/js/main.js
+        right: "// public/js/format.js, imported by public/js/app.js
 // @ts-check
 window.format = {
     /** @param {number} value */
@@ -520,7 +520,9 @@ total!({sum(1, 2)})",
                   no `<script>` renders in the scope of whichever block places it. Built on \
                   its own, in a `let` or a function, and handed to a component that has a \
                   `<script>`, between its tags or as a prop, it reads that component's \
-                  scope, not the block that wrote it. `html!` compiles such a template; in \
+                  scope, not the block that wrote it. Children rooted in `<>…</>` between a \
+                  component's tags read that component's scope too, and are reported the \
+                  same way. `html!` compiles such a template; in \
                   development Rahti follows it and reports the name while the page is \
                   rendered, in `.rahti/dev.log` for the route, with the `file.rs:line` of \
                   the binding and the block that rendered it. Write the markup between the \

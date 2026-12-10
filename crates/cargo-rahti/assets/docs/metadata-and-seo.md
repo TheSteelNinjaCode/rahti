@@ -173,8 +173,9 @@ a new document. Every root response therefore carries the resolved managed
 head in a hidden `rahti-metadata` template. The scaffolded client entry
 copies that set into `document.head` after navigation.
 
-Keep `public/js/main.js` when customizing client startup, or preserve its
-client registry import and its metadata synchronization. A full browser load needs no JavaScript for SEO:
+Keep `public/js/main.js` as the scaffold wrote it, and import your own
+modules from `public/js/app.js`. An entry written by hand preserves the
+client registry import and the metadata synchronization. A full browser load needs no JavaScript for SEO:
 the same tags are already rendered directly in the server response's head.
 
 Crossing into a different root layout performs a full load. Each

@@ -68,6 +68,9 @@ pub struct ClientOrigin {
     pub file: &'static str,
     /// The line the code starts on.
     pub line: u32,
+    /// The boundary id of the block that wrote it, as `pp-component` names
+    /// it on the page; empty when the template is no block of its own.
+    pub component: &'static str,
 }
 
 inventory::collect!(ClientOrigin);
@@ -226,6 +229,21 @@ impl Origins {
         ))
     }
 
+    /// The files whose blocks render as the boundary a page called `id`.
+    /// The runtime numbers the instances of one block (`card_3b91f0ae_2`),
+    /// so an id names a block exactly or with such a number after it.
+    pub(crate) fn files_of_component(&self, id: &str) -> Vec<&'static str> {
+        let mut files: Vec<&'static str> = self
+            .written
+            .iter()
+            .filter(|origin| is_instance_of(id, origin.component))
+            .map(|origin| origin.file)
+            .collect();
+        files.sort_unstable();
+        files.dedup();
+        files
+    }
+
     fn places(&self, matches: impl Fn(&ClientOrigin) -> bool, add: usize) -> Vec<String> {
         let mut places: Vec<String> = self
             .written
@@ -236,6 +254,22 @@ impl Origins {
         places.sort();
         places.dedup();
         places
+    }
+}
+
+/// Whether the boundary a page called `id` is an instance of the block
+/// `html!` named `component`: the name itself, or the name and the number
+/// the runtime gave that instance.
+pub(crate) fn is_instance_of(id: &str, component: &str) -> bool {
+    if component.is_empty() {
+        return false;
+    }
+    match id.strip_prefix(component) {
+        Some("") => true,
+        Some(rest) => rest
+            .strip_prefix('_')
+            .is_some_and(|number| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit())),
+        None => false,
     }
 }
 

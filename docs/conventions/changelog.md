@@ -17,10 +17,97 @@ project was last upgraded with and the tool's own, with the `file:line` of
 every place the project uses the construct; see "Scaffold CLI" in
 `configuration-and-tooling.md`.
 
+## 0.0.112
+
+### Breaking
+
+- A runtime report that means the page is not what was written is a
+  `[PP-ERROR]`, and fails `cargo rahti status` and `check` for its route.
+  These were `[PP-WARN]` and sat under a green verdict: an unresolved
+  `pp-ref`, a missing captured ref, `Invalid template child`, a `pp-for`
+  collection that is not iterable or a directive that was skipped, a failed
+  attribute interpolation or prop expression, `Hook order changed`,
+  `Maximum update depth exceeded`, `Synchronous rerender limit exceeded`,
+  an owned-template expansion past 32 levels, and a ref attachment or
+  cleanup that failed. `Runaway renders`, the abandoned-reuse reports and
+  the hook-usage warnings stay `[PP-WARN]`. See "Reading a Runtime Message"
+  in `pulsepoint.md`.
+- Fragment-rooted children that read a name of the block that wrote them
+  fail `cargo rahti status` and `check` for their route,
+  `RAHTI_UNSCOPED_BINDING`. They compiled, passed the render check and threw
+  in the browser. See "Names a Block Can Read" in `pulsepoint.md`.
+- A template built in a `let` inside a `#[component]` belongs to that
+  component. Its children between another component's tags were shipped to
+  the block of the file, so in a component with a script they read nothing
+  and threw. See "Names a Block Can Read" in `pulsepoint.md`.
+- An application's own client modules are imported by `public/js/app.js`,
+  and `public/js/main.js` is the scaffold's. `main.js` was the only place an
+  import could go, so the first shared helper turned the entry into an
+  edited file `cargo rahti upgrade` no longer kept current. The scaffold now
+  writes an `app.js` that is the application's, `main.js` imports it before
+  the first mount, and the preload list follows its imports. See "Shared
+  Client Helpers" in `pulsepoint.md`.
+
+### Added
+
+- `rahti::browser::Browser::settle()` waits until every `fetch` and XHR the
+  page sent has been answered, for a test of an optimistic update that the
+  server rolls back; `testing.md` has "Testing an Optimistic Update".
+- `cargo rahti status` lists a page route that only ever answered with a
+  redirect under `browser.coverage.redirected` and `note[redirected]`, and
+  no longer as `untested`; the development log has a `redirect` record.
+- A browser record carries `atAmbiguous` when the failing source is written
+  in several files and nothing says which ran, and `calledFrom` for the
+  binding or handler that called into a script line.
+- A server value is typed from an extractor parameter
+  (`Path(id): Path<i32>`), from `let Some(x) = … else`, and from the Rahti
+  functions a page binds a value from (`rahti::authorization::allows` and
+  the others "Typed server values" lists).
+- `cargo rahti check` says how many tests passed beside a failure, how many
+  browser tests were skipped for want of a browser, and notes a binding a
+  test rendered outside its scope.
+
+### Changed
+
+- The runtime keeps a scripted block's loop row after its parent renders,
+  binds a caller's `pp-ref` on a component tag inside another component's
+  children and in a loop row, binds a root's own ref whose name the writer
+  gives to a plain value, reuses rows whose keys hold quotes, angle brackets
+  or braces, and runs a handler written in children in its writer's scope
+  whatever the holder declares.
+- A failed handler is one console line, `[PP-ERROR] Handler failed: <the
+  handler> <the error>`; the `Code:` line that followed it is gone. Every
+  runtime report carries the block that wrote the failing code.
+- A browser error's place is narrowed by the block the runtime named, then
+  by the route's own files, and is never another route's file. Reports that
+  differ only in a number are one problem, and `browser.unresolved` lists
+  each error once with its `count`.
+- `cargo rahti status` with no page loaded says `no page is verified` in its
+  verdict.
+- `cargo rahti upgrade` rewrites no file whose bytes it would not change,
+  so a second run leaves the server current.
+- The 0.0.98 entry lists only tests that expect a 404 without a session.
+- `cargo rahti fmt` rebuilds the route table when it names a deleted page.
+- `cargo rahti build --static` writes no request record for the pages it
+  renders.
+- `rahti::auth::conformance` says at once when its store cannot be reached.
+
 ## 0.0.111
 
 ### Breaking
 
+- A binding rendered in a block whose script does not declare the name it
+  reads fails `cargo rahti status` and `check` for its route,
+  `RAHTI_UNSCOPED_BINDING`. A `let piece = html! { <p>{tick}</p> }` or a
+  helper function renders in the scope of whichever block places it; handed
+  to a component with a `<script>` it read that component's scope and failed
+  in the browser. In a build with debug assertions the `Html` carries the
+  names it reads, and the block that renders it writes a `render` error to
+  `.rahti/dev.log` for a name its script does not declare, with the
+  binding's `file.rs:line`: `status` and `check` fail on the route without a
+  browser, and `rahti::testing::render_errors()` lists it in a test. See
+  "Names a Block Can Read" in `pulsepoint.md` and "Render Record" in
+  `diagnostics.md`.
 - A template written inside a server value of a block's markup is checked
   against that block's script. In
   `@{if admin { html! { … } } else { Html::empty() }}` a binding or handler
@@ -54,17 +141,6 @@ every place the project uses the construct; see "Scaffold CLI" in
 
 ### Added
 
-- A binding that a template built on its own reads in the wrong block is
-  reported in development as the page renders, `RAHTI_UNSCOPED_BINDING`. A
-  `let piece = html! { <p>{tick}</p> }` or a helper function renders in the
-  scope of whichever block places it; handed to a component with a
-  `<script>` it read that component's scope and failed in the browser. In a
-  build with debug assertions the `Html` carries the names it reads, and the
-  block that renders it writes a `render` error to `.rahti/dev.log` for a
-  name its script does not declare, with the binding's `file.rs:line`:
-  `status` and `check` fail on the route without a browser, and
-  `rahti::testing::render_errors()` lists it in a test. See "Names a Block
-  Can Read" in `pulsepoint.md` and "Render Record" in `diagnostics.md`.
 - `cargo rahti build --static` writes a page that redirects to a page the
   export writes as a redirect document, so a `/` that redirects to a locale
   has a `dist/index.html`. Every other redirect is skipped with its real

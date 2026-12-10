@@ -7,11 +7,13 @@
 //! the source leaves no room for doubt:
 //!
 //! ```ignore
-//! pub async fn page(session: Session) -> Result<Html> {        // a parameter
+//! pub async fn page(session: Session, Path(id): Path<i32>) -> Result<Html> {   // a parameter, an extractor
 //!     let limit: u32 = 20;                                      // a declared type
 //!     let rows = projects::list(&session.id).await?;            // a function's return type
 //!     let filter = Filter { open: true };                       // a struct written out
 //!     let (cards, total): (Vec<Card>, u64) = tokio::try_join!(…)?;   // a declared tuple
+//!     let Some(first) = projects::first(&session.id).await? else { … };   // what the `Option` holds
+//!     let admin = rahti::authorization::allows("projects.manage");       // a Rahti function
 //!     html! { … <script>r##" const rows = @{Json(&rows)}; "##</script> … }
 //! }
 //! ```
@@ -61,6 +63,9 @@ pub struct Context {
     /// The names bound once by the function's own `let` or parameter in a
     /// form that states no type: the line, and what the form is.
     untyped: HashMap<String, (usize, &'static str)>,
+    /// The names the file brings in from `rahti` with `use`, each with the
+    /// path it stands for.
+    imports: std::sync::Arc<HashMap<String, Vec<String>>>,
 }
 
 /// What a parameter written as a pattern is called in [`Context::untyped`].
@@ -83,14 +88,84 @@ pub struct Open {
 pub fn contexts(source: &str) -> HashMap<(usize, usize), Context> {
     let mut functions = Functions::default();
     if let Ok(file) = syn::parse_file(source) {
+        let mut imports = HashMap::new();
+        for item in &file.items {
+            if let syn::Item::Use(item) = item {
+                imported(&item.tree, &mut Vec::new(), &mut imports);
+            }
+        }
+        functions.imports = std::sync::Arc::new(imports);
         functions.visit_file(&file);
     }
     functions.found
 }
 
+/// The names a `use` of `rahti` brings in: `use rahti::authorization::allows;`
+/// is `allows`, and `use rahti::authorization;` is `authorization`.
+fn imported(tree: &syn::UseTree, prefix: &mut Vec<String>, out: &mut HashMap<String, Vec<String>>) {
+    let from_rahti = |prefix: &[String]| prefix.first().is_some_and(|first| first == "rahti");
+    match tree {
+        syn::UseTree::Path(path) => {
+            prefix.push(path.ident.to_string());
+            imported(&path.tree, prefix, out);
+            prefix.pop();
+        }
+        syn::UseTree::Group(group) => {
+            for tree in &group.items {
+                imported(tree, prefix, out);
+            }
+        }
+        syn::UseTree::Name(name) if from_rahti(prefix) => {
+            let mut path = prefix.clone();
+            path.push(name.ident.to_string());
+            out.insert(name.ident.to_string(), path);
+        }
+        syn::UseTree::Rename(rename) if from_rahti(prefix) => {
+            let mut path = prefix.clone();
+            path.push(rename.ident.to_string());
+            out.insert(rename.rename.to_string(), path);
+        }
+        _ => {}
+    }
+}
+
+/// What a function of `rahti` returns as JSON, for the ones a page binds a
+/// server value from. The build reads this crate's source and not Rahti's,
+/// so these are written down; a test holds each to its signature.
+pub(crate) const RAHTI_FUNCTIONS: &[(&str, &str)] = &[
+    ("rahti::authorization::allows", "boolean"),
+    ("rahti::authorization::allows_resource", "boolean"),
+    ("rahti::auth::is_authenticated", "boolean"),
+    ("rahti::asset", "string"),
+    ("rahti::app_url", "string | null"),
+    ("rahti::i18n::t", "string"),
+    ("rahti::i18n::t_with", "string"),
+    ("rahti::i18n::localized_path", "string"),
+    ("rahti::i18n::scoped_path", "string"),
+];
+
+/// The JSON a call of a Rahti function is, when `path` names one of
+/// [`RAHTI_FUNCTIONS`] in full or through a `use` of the file.
+fn rahti_call(path: &syn::Path, imports: &HashMap<String, Vec<String>>) -> Option<&'static str> {
+    let mut segments: Vec<String> = path
+        .segments
+        .iter()
+        .map(|segment| segment.ident.to_string())
+        .collect();
+    if let Some(full) = segments.first().and_then(|first| imports.get(first)) {
+        segments.splice(0..1, full.iter().cloned());
+    }
+    let written = segments.join("::");
+    RAHTI_FUNCTIONS
+        .iter()
+        .find(|(name, _)| *name == written)
+        .map(|(_, ty)| *ty)
+}
+
 #[derive(Default)]
 struct Functions {
     found: HashMap<(usize, usize), Context>,
+    imports: std::sync::Arc<HashMap<String, Vec<String>>>,
 }
 
 impl Functions {
@@ -111,8 +186,13 @@ impl Functions {
                 let line = pattern.ident.span().start().line;
                 body.lines.entry(name.clone()).or_default().push(line);
                 bound.insert(name, (0, Binding::Typed(input.ty.clone())));
+            } else if let Some(typed) = extracted(&input.pat, &input.ty) {
+                // `Path(id): Path<i32>` says what `id` is.
+                for (name, line, ty) in typed {
+                    body.lines.entry(name.clone()).or_default().push(line);
+                    bound.insert(name, (0, Binding::Typed(Box::new(ty))));
+                }
             } else {
-                // `Path(slug): Path<String>` types the pattern, not the name.
                 for (name, line) in names(&input.pat) {
                     untyped.insert(name, (line, PARAMETER_PATTERN));
                 }
@@ -125,10 +205,19 @@ impl Functions {
             let line = local.let_token.span.start().line;
             let (name, binding) = match &local.pat {
                 Pat::Type(typed) => match (&*typed.pat, &*typed.ty) {
-                    (Pat::Ident(pattern), _) => (
-                        pattern.ident.to_string(),
-                        Some(Binding::Typed(typed.ty.clone())),
-                    ),
+                    (Pat::Ident(pattern), _) => {
+                        let name = pattern.ident.to_string();
+                        // `let slug: String = slug;` replaces the name it
+                        // reads, which is one binding from here on.
+                        if local
+                            .init
+                            .as_ref()
+                            .is_some_and(|init| reads(&init.expr, &name))
+                        {
+                            replaces(&mut body.lines, &name, line);
+                        }
+                        (name, Some(Binding::Typed(typed.ty.clone())))
+                    }
                     // `let (rows, total): (Vec<Row>, u64) = …;`
                     (Pat::Tuple(names), Type::Tuple(types))
                         if names.elems.len() == types.elems.len() =>
@@ -160,12 +249,24 @@ impl Functions {
                     pattern.ident.to_string(),
                     local.init.as_ref().and_then(|init| initial(&init.expr)),
                 ),
-                _ => {
-                    for (name, line) in names(&local.pat) {
-                        untyped.insert(name, (line, "a pattern with no declared type"));
+                // `let Some(row) = find(id).await? else { … };`
+                pattern => match (unwrapped(pattern), &local.init) {
+                    (Some(name), Some(init)) if init.diverge.is_some() => {
+                        let held = held(&init.expr, &bound);
+                        // `let Some(row) = row else { … }` replaces the name
+                        // it reads, which is one binding from here on.
+                        if held.is_some() && reads(&init.expr, &name) {
+                            replaces(&mut body.lines, &name, line);
+                        }
+                        (name, held)
                     }
-                    continue;
-                }
+                    _ => {
+                        for (name, line) in names(&local.pat) {
+                            untyped.insert(name, (line, "a pattern with no declared type"));
+                        }
+                        continue;
+                    }
+                },
             };
             match binding {
                 Some(binding) => {
@@ -187,6 +288,7 @@ impl Functions {
             bindings: bound,
             lines: body.lines,
             untyped,
+            imports: self.imports.clone(),
         };
         for script in body.scripts {
             self.found.insert(script, context.clone());
@@ -245,6 +347,120 @@ fn direct_scripts(tokens: TokenStream, out: &mut Vec<(usize, usize)>) {
             let start = literal.span().start();
             out.push((start.line, start.column));
         }
+    }
+}
+
+/// The names an extractor's pattern binds with the type each one has:
+/// `Path(id): Path<i32>` is `id: i32`, and `Path((team, id)): Path<(String,
+/// i32)>` is one name per element. `None` for any other pattern.
+fn extracted(pattern: &Pat, ty: &Type) -> Option<Vec<(String, usize, Type)>> {
+    let Pat::TupleStruct(pattern) = pattern else {
+        return None;
+    };
+    let Type::Path(ty) = ty else {
+        return None;
+    };
+    let wrapper = ty.path.segments.last()?;
+    if pattern.qself.is_some()
+        || pattern.path.segments.last()?.ident != wrapper.ident
+        || pattern.elems.len() != 1
+    {
+        return None;
+    }
+    let syn::PathArguments::AngleBracketed(arguments) = &wrapper.arguments else {
+        return None;
+    };
+    let mut types = arguments.args.iter().filter_map(|argument| match argument {
+        syn::GenericArgument::Type(ty) => Some(ty),
+        _ => None,
+    });
+    let (inner, None) = (types.next()?, types.next()) else {
+        return None;
+    };
+    let named = |pattern: &Pat, ty: &Type| match pattern {
+        Pat::Ident(name) if name.subpat.is_none() => Some((
+            name.ident.to_string(),
+            name.ident.span().start().line,
+            ty.clone(),
+        )),
+        _ => None,
+    };
+    match (&pattern.elems[0], inner) {
+        (Pat::Tuple(names), Type::Tuple(types)) if names.elems.len() == types.elems.len() => names
+            .elems
+            .iter()
+            .zip(&types.elems)
+            .map(|(name, ty)| named(name, ty))
+            .collect(),
+        (name, ty) => Some(vec![named(name, ty)?]),
+    }
+}
+
+/// Whether a `let`'s value is exactly `name`.
+fn reads(expr: &Expr, name: &str) -> bool {
+    matches!(expr, Expr::Path(path) if path.path.is_ident(name))
+}
+
+/// A `let` on `line` that binds `name` from `name` itself: the binding above
+/// it, when there is exactly one, is no longer a second one.
+fn replaces(lines: &mut HashMap<String, Vec<usize>>, name: &str, line: usize) {
+    if let Some(lines) = lines.get_mut(name)
+        && lines.len() == 2
+    {
+        lines.retain(|bound| *bound >= line);
+    }
+}
+
+/// The name `Some(name)` or `Ok(name)` binds.
+fn unwrapped(pattern: &Pat) -> Option<String> {
+    let Pat::TupleStruct(pattern) = pattern else {
+        return None;
+    };
+    let wrapper = pattern.path.get_ident()?;
+    if (wrapper != "Some" && wrapper != "Ok") || pattern.elems.len() != 1 {
+        return None;
+    }
+    match &pattern.elems[0] {
+        Pat::Ident(name) if name.subpat.is_none() => Some(name.ident.to_string()),
+        _ => None,
+    }
+}
+
+/// What `let Some(name) = <expr> else { … };` says `name` is: what the
+/// `Option` or `Result` of a plain call holds, or of a name bound above with
+/// a declared type or from such a call.
+fn held(expr: &Expr, bound: &HashMap<String, (usize, Binding)>) -> Option<Binding> {
+    let source = match expr {
+        Expr::Path(path) => bound.get(&path.path.get_ident()?.to_string())?.1.clone(),
+        _ => initial(expr)?,
+    };
+    match source {
+        Binding::Call {
+            path,
+            awaited,
+            tried,
+        } => Some(Binding::Call {
+            path,
+            awaited,
+            tried: tried + 1,
+        }),
+        Binding::Typed(ty) => {
+            let Type::Path(wrapper) = &*ty else {
+                return None;
+            };
+            let last = wrapper.path.segments.last()?;
+            if last.ident != "Option" && last.ident != "Result" {
+                return None;
+            }
+            let syn::PathArguments::AngleBracketed(arguments) = &last.arguments else {
+                return None;
+            };
+            arguments.args.iter().find_map(|argument| match argument {
+                syn::GenericArgument::Type(ty) => Some(Binding::Typed(Box::new(ty.clone()))),
+                _ => None,
+            })
+        }
+        Binding::Literal(_) => None,
     }
 }
 
@@ -441,24 +657,33 @@ pub fn slot_type(
             path,
             awaited,
             tried,
-        } => scope.call_shape(path, *awaited, *tried).ok_or_else(|| {
-            let path = path
-                .segments
-                .iter()
-                .map(|segment| segment.ident.to_string())
-                .collect::<Vec<_>>()
-                .join("::");
-            open(
-                Some(name),
-                Some(*bound_on),
-                format!(
-                    "`{name}` is bound on line {bound_on} from a call to `{path}`, whose \
+        } => scope
+            .call_shape(path, *awaited, *tried)
+            .or_else(|| {
+                let ty = rahti_call(path, &context.imports).filter(|_| !*awaited && *tried == 0)?;
+                Some(Shape {
+                    typescript: ty.to_string(),
+                    status: Status::Resolved,
+                })
+            })
+            .ok_or_else(|| {
+                let path = path
+                    .segments
+                    .iter()
+                    .map(|segment| segment.ident.to_string())
+                    .collect::<Vec<_>>()
+                    .join("::");
+                open(
+                    Some(name),
+                    Some(*bound_on),
+                    format!(
+                        "`{name}` is bound on line {bound_on} from a call to `{path}`, whose \
                      return type the build could not read: the function is generic, is not \
                      declared in this crate, or is awaited or tried differently from its \
                      signature: write `let {name}: Type = …;`"
-                ),
-            )
-        })?,
+                    ),
+                )
+            })?,
         Binding::Literal(ty) => Shape {
             typescript: ty.to_string(),
             status: Status::Resolved,

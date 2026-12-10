@@ -401,6 +401,17 @@ where
         let state = self.state;
         let policy = &state.0.policy;
         if !policy.enabled {
+            // Development: the one thing kept is where a page's URL was
+            // redirected, which `cargo rahti status` reads.
+            if crate::dev::enabled() && request.method() == Method::GET {
+                let uri = request.uri().clone();
+                let response = self.inner.call(request);
+                return Box::pin(async move {
+                    let response = response.await?;
+                    note_redirect(&uri, &response);
+                    Ok(response)
+                });
+            }
             return Box::pin(self.inner.call(request));
         }
 
@@ -443,6 +454,19 @@ where
             Ok(response)
         })
     }
+}
+
+/// Tell the development log that `uri` was answered with a redirect.
+fn note_redirect<B>(uri: &axum::http::Uri, response: &Response<B>) {
+    if !response.status().is_redirection() {
+        return;
+    }
+    let to = response
+        .headers()
+        .get(axum::http::header::LOCATION)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("");
+    crate::dev::record_redirect(uri.path(), to);
 }
 
 fn should_observe(state: ObservabilityState, request: &mut Request) -> bool {
@@ -640,6 +664,12 @@ fn request_record(
     status: StatusCode,
     elapsed: Duration,
 ) {
+    // A static export asks the router for every page it writes. Those are
+    // not visitors, and its report already names each page; a failure is
+    // still said.
+    if !status.is_server_error() && crate::assets::is_exporting() {
+        return;
+    }
     let slow = elapsed >= policy.slow_request;
     let level = if status.is_server_error() {
         "error"

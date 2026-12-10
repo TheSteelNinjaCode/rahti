@@ -945,7 +945,7 @@ written decides which block that is.
 | The same spread written as anything but a plain name (`@{..pick(bindings)}`), or in a block whose root is not an element | a value is refused at render: it would be the component's, where the caller's names do not exist | — |
 | Children written between component tags, without a `<script>` of their own | the block that wrote them | the writer's |
 | Children that carry their own `<script>` | the children's own block | none |
-| Children rooted in `<>…</>`, and `Html` built in Rust | the component that places them with `@{children}` | that component's |
+| Children rooted in `<>…</>`, and `Html` built in Rust | the component that places them with `@{children}`. A name that component does not declare is reported in development as the page is rendered (`RAHTI_UNSCOPED_BINDING`) | that component's |
 | A template with no `<script>`, written inside a server value of a block's own markup (`@{if … { html! { … } } …}`) | the block it is written in | that block's |
 | A template with no `<script>` built on its own: in a `let`, in a function, or as the markup of a page or layout | the block that renders it: the writer's, or the component it was handed to when that component has a `<script>`. A name that block does not declare is reported in development as the page is rendered (`RAHTI_UNSCOPED_BINDING`) | that block's |
 

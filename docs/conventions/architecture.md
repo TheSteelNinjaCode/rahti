@@ -182,8 +182,8 @@ The server runtime exports:
   one request to the next (see `testing.md`);
 - behind the optional `browser-test` cargo feature: `rahti::browser`, a
   headless Chrome, Chromium or Edge driver for application tests — `serve`,
-  `Browser::launch`, trusted input, `eval`, `wait_for`, and `errors` (see
-  `testing.md`);
+  `Browser::launch`, trusted input, `eval`, `wait_for`, `settle` (every
+  request the page sent has been answered), and `errors` (see `testing.md`);
 - the macros re-exported from `rahti-macros` — `html!`, `#[component]`,
   `#[rpc]`, `#[job]`, `shapes!`, and `#[socket]` only when `ws` is
   enabled, so the error for a socket without the feature names the feature
@@ -345,9 +345,10 @@ It also exports `template_scripts`, which the check runs first: every
 to `.rahti/check/` as the function the runtime runs it as, typed with its
 file's contracts, and a compiler error in one is mapped back to the Rust
 file, line and column. `server_values` gives each `@{…}` of a script a type
-when the enclosing function binds the name once and plainly — a parameter, a
-declared type, a call to a function of the crate with a declared return type,
-a struct literal — and leaves every other value `any`, recording for each
+when the enclosing function binds the name once and plainly — a parameter,
+an extractor's pattern, a declared type, a call to a function of the crate
+with a declared return type or to one of the Rahti functions it lists, a
+`let Some(…) = … else`, a struct literal — and leaves every other value `any`, recording for each
 one the file, line and column of its `@{…}`, the line its name is bound on,
 and which of those forms it is not, which `status`, `check` and MCP
 `server_status` list. `markup` writes each
@@ -554,7 +555,10 @@ The current implementation covers:
   directory and the client registry in a file's URL, served `immutable` for a
   year under the current version and `no-cache` under any other, with plain
   paths in development and static export;
-- module preloads: the static imports of `public/js/main.js`, read once at
+- `public/js/app.js`, the application's file for its own client imports,
+  which the scaffold's `main.js` imports before the first mount;
+- module preloads: the static imports of `public/js/main.js` and of the
+  `app.js` it imports, read once at
   startup and written as `<link rel="modulepreload">` into every document
   that loads the entry, under the entry's version when it has one;
 

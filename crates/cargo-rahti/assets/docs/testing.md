@@ -497,6 +497,10 @@ application is served beside the browser that loads it.
 - `eval::<T>(js)` reads a value back; `wait_for(js)` polls a condition for up
   to 30 seconds and, when it gives up, names the condition and any page
   errors. `wait_for_within(js, timeout)` takes its own limit.
+- `settle()` waits until every `fetch` and XHR the page sent has been
+  answered and two animation frames have run since, and when it gives up
+  names the requests still unanswered. An event stream and a WebSocket stay
+  open and are not waited for. See "Testing an Optimistic Update" below.
 - `is_open(selector)` is whether the browser reports the element open with
   `:open`: the picker of a date, time, colour or file input or of a
   `<select>`, a `<details>`, a `<dialog>`. `show_picker(selector)` opens a
@@ -511,6 +515,40 @@ application is served beside the browser that loads it.
   so the suite still passes on a machine that has none. Set
   `RAHTI_BROWSER_REQUIRED=1` where the browser suite must run (CI, a release
   check): a missing browser then fails the test instead of skipping it.
+
+### Testing an Optimistic Update
+
+A page that updates optimistically shows its guess before the server has
+answered, and takes it back when the server refuses. `wait_for` on the
+guessed state passes at once, so a test that waits for it and stops has not
+seen the answer: it passes whether the server accepted or refused.
+
+Wait for the answer with `settle()`, then assert what the page shows:
+
+```rust
+#[tokio::test]
+async fn a_refused_move_goes_back() {
+    let Some((mut browser, origin)) = open().await else {
+        return;
+    };
+    browser.goto(&format!("{origin}/board")).await.unwrap();
+
+    // The server refuses this move; the card shows in "Done" for a moment.
+    browser.click("#card-7 [data-move='done']").await.unwrap();
+    browser.settle().await.unwrap();
+
+    assert_eq!(browser.text("#todo .card").await.unwrap(), "Locked card");
+    assert!(browser.errors().is_empty(), "{:?}", browser.errors());
+}
+```
+
+- Call `settle()` after the action, before the assertion. It returns once
+  no request is in flight, so the page is showing what the server decided.
+- Assert the final state with `text` or `eval`, never with `wait_for`: a
+  wait is satisfied by the guess.
+- To prove the guess itself, `wait_for` it first and `settle()` after.
+- An update that arrives later over a socket or an event stream has no
+  request to wait for; wait for what it changes with `wait_for_text`.
 
 ### Adding Browser Tests to a Project That Has None
 
@@ -543,8 +581,9 @@ each line:
    suite fails to compile with an `E0433` that cannot find `browser` in
    `rahti`.
 2. **`mod browser;` in `src/tests/mod.rs`**, beside the other areas. Without
-   it `src/tests/browser.rs` is a file nothing compiles: no error, and the
-   test count does not change.
+   it `src/tests/browser.rs` is a file nothing compiles: `cargo test` gives
+   no error and its test count does not change, and `cargo rahti check`
+   fails on the file no `mod` line declares.
 3. **The `open()` helper in `src/tests/support.rs`**, as written above. It
    calls `setup()`, so the page is served under the policies the
    application installs.

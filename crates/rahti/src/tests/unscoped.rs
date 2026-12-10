@@ -9,11 +9,13 @@ static ORPHAN: [Binding; 2] = [
         name: "orphanTick",
         file: "src/app/page.rs",
         line: 12,
+        children: false,
     },
     Binding {
         name: "orphanStep",
         file: "src/app/page.rs",
         line: 13,
+        children: false,
     },
 ];
 
@@ -88,5 +90,42 @@ fn the_bindings_a_value_carries_are_not_part_of_the_value() {
         std::mem::size_of::<Seen>() == 0,
         !cfg!(debug_assertions),
         "a release build keeps nothing"
+    );
+}
+
+/// The report says which of the two forms was written: a template built on
+/// its own, or fragment-rooted children, each with the form to write.
+#[cfg(debug_assertions)]
+#[test]
+fn the_report_names_the_form_that_was_written() {
+    let built = message(&ORPHAN[0], &FRAME);
+    assert!(built.contains("built on its own"), "{built}");
+    let children = Binding {
+        name: "fragmentTick",
+        file: "src/app/page.rs",
+        line: 30,
+        children: true,
+    };
+    let said = message(&children, &FRAME);
+    assert!(
+        said.starts_with(
+            "rahti[RAHTI_UNSCOPED_BINDING]: `fragmentTick`, read at src/app/page.rs:30, is not \
+             declared by the block that renders it: `frame_1`, written at \
+             src/components/frame.rs:9."
+        ),
+        "{said}"
+    );
+    assert!(
+        said.contains("Fragment-rooted (`<>…</>`) children"),
+        "{said}"
+    );
+    assert!(
+        said.contains("<Card><p>{fragmentTick}</p></Card>"),
+        "{said}"
+    );
+    assert!(!said.contains("built on its own"), "{said}");
+    assert!(
+        said.ends_with("run: cargo rahti explain RAHTI_UNSCOPED_BINDING"),
+        "{said}"
     );
 }

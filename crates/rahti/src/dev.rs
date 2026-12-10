@@ -531,6 +531,7 @@ fn browser_entries(body: &[u8]) -> Result<Vec<Value>, &'static str> {
             "source",
             "component",
             "reportedComponent",
+            "reportedBlock",
             "expression",
             "timestamp",
             "visibility",
@@ -545,14 +546,10 @@ fn browser_entries(body: &[u8]) -> Result<Vec<Value>, &'static str> {
             }
         }
 
-        if let Some(file) = source_file(&entry, component_files()) {
+        if let Some(file) = source_file(&entry, written()) {
             entry.insert("file".into(), Value::String(file));
         }
-        locate(
-            &mut entry,
-            crate::client::Origins::linked(),
-            component_files(),
-        );
+        locate(&mut entry, crate::client::Origins::linked(), written());
 
         entry
             .entry("level")
@@ -574,20 +571,17 @@ fn browser_entries(body: &[u8]) -> Result<Vec<Value>, &'static str> {
 /// (main)`), or by a stack frame in the client registry —
 /// `at page_33bf1147 (…/_rahti/client.js:12:5)` — whose function `html!`
 /// names after the component's boundary.
-fn source_file(
-    entry: &Map<String, Value>,
-    files: &std::collections::HashMap<String, String>,
-) -> Option<String> {
-    if files.is_empty() {
+fn source_file(entry: &Map<String, Value>, written: &Written) -> Option<String> {
+    if written.components.is_empty() {
         return None;
     }
     let named = entry
         .get("component")
         .and_then(Value::as_str)
         .and_then(|component| component.split_whitespace().next())
-        .and_then(|id| files.get(id));
+        .and_then(|id| written.file_of(id));
     if let Some(file) = named {
-        return Some(file.clone());
+        return Some(file.to_string());
     }
     ["stack", "message", "source"]
         .iter()
@@ -596,7 +590,7 @@ fn source_file(
         .filter(|line| line.contains(crate::client::PATH))
         .filter_map(|line| line.trim().strip_prefix("at "))
         .filter_map(|frame| frame.split(" (").next())
-        .find_map(|id| files.get(id).cloned())
+        .find_map(|id| written.file_of(id).map(str::to_string))
 }
 
 /// Name the Rust lines the failing client code of a browser diagnostic was
@@ -610,17 +604,25 @@ fn source_file(
 ///    `line` — the code that threw, and inside a script the line it threw on;
 /// 2. `expression`, the failing code's source as the runtime reported it;
 /// 3. the source the runtime quotes in its message: `Template Expression
-///    Failed: "…"`, `Failed to eval "…"`, and the `Code: …` line it logs
-///    after a handler failed.
+///    Failed: "…"` and `Failed to eval "…"`.
 ///
-/// One source written in several templates has several places. They are
-/// narrowed to the component the runtime named — `reportedComponent`, or
-/// `component "…"` in its message — when that leaves any.
-fn locate(
-    entry: &mut Map<String, Value>,
-    origins: &crate::client::Origins,
-    files: &std::collections::HashMap<String, String>,
-) {
+/// One source written in several templates has several places, and only one
+/// of them ran. They are narrowed, by the first of these that leaves any:
+///
+/// 1. the block the runtime named — `reportedBlock`, the id as the server
+///    wrote it, else `reportedComponent`, else `component "…"` in its
+///    message — which `html!` recorded with each place;
+/// 2. the files of the route the page was on: its `page.rs` and the layouts
+///    around it. Code a page hands to a component is rendered by that
+///    component and written in the page.
+///
+/// Places still in more than one file are all written, with `atAmbiguous`:
+/// nothing says which one ran, so no `file` is named from them.
+///
+/// A frame inside a script names the line that threw. When the runtime also
+/// reported the binding or handler that called into the script, its places
+/// are `calledFrom`.
+fn locate(entry: &mut Map<String, Value>, origins: &crate::client::Origins, written: &Written) {
     let text = |field: &str| entry.get(field).and_then(Value::as_str).unwrap_or("");
     let framed = [text("message"), text("stack")]
         .iter()
@@ -637,37 +639,58 @@ fn locate(
     let reported = (!text("expression").is_empty())
         .then(|| text("expression").to_string())
         .or_else(|| quoted_source(text("message"), origins));
-    let (expression, mut places) = match framed {
-        Some((source, places)) => (source.map(str::to_string).or(reported), places),
-        None => {
-            let places = reported
-                .as_deref()
-                .map(|source| origins.of_source(source))
-                .unwrap_or_default();
-            (reported, places)
-        }
+    let of_reported = |reported: &Option<String>| {
+        reported
+            .as_deref()
+            .map(|source| origins.of_source(source))
+            .unwrap_or_default()
+    };
+    let (expression, mut places, mut called_from) = match framed {
+        // The frame is the reported code itself.
+        Some((Some(source), places)) => (Some(source.to_string()), places, Vec::new()),
+        // The frame is a line of a script the reported code called into.
+        Some((None, places)) => (reported.clone(), places, of_reported(&reported)),
+        None => (reported.clone(), of_reported(&reported), Vec::new()),
     };
 
-    let component_file = reported_component(entry)
-        .and_then(|id| files.get(&id))
-        .cloned();
-    if let Some(file) = &component_file {
-        let prefix = format!("{file}:");
-        if places.iter().any(|place| place.starts_with(&prefix)) {
-            places.retain(|place| place.starts_with(&prefix));
+    let component = reported_component(entry);
+    let mut component_files: Vec<String> = component
+        .iter()
+        .flat_map(|id| origins.files_of_component(id))
+        .map(str::to_string)
+        .collect();
+    if let Some(file) = component.as_deref().and_then(|id| written.file_of(id))
+        && !component_files.iter().any(|known| known == file)
+    {
+        component_files.push(file.to_string());
+    }
+    let route_files = written.files_of_route(route_of(text("url")));
+    for places in [&mut places, &mut called_from] {
+        if !narrow(places, &component_files) {
+            narrow(places, route_files);
         }
     }
+    called_from.retain(|place| !places.contains(place));
 
     if let Some(expression) = expression {
         entry.insert("expression".into(), Value::String(expression));
     }
-    let file = places
-        .first()
-        .and_then(|place| place.rsplit_once(':'))
-        .map(|(file, _)| file.to_string())
-        .or(component_file);
+    let ambiguous = places
+        .iter()
+        .any(|place| file_of(place) != file_of(&places[0]));
+    let file = match ambiguous {
+        false => places.first().map(|place| file_of(place).to_string()),
+        true => None,
+    }
+    .or_else(|| component_files.first().cloned());
     if let Some(file) = file {
         entry.insert("file".into(), Value::String(file));
+    } else if ambiguous {
+        // A file named before the places were known is one guess among them.
+        entry.remove("file");
+    }
+    if ambiguous {
+        entry.insert("atAmbiguous".into(), json!(true));
     }
     if places.len() > MAX_ORIGINS {
         entry.insert("atOthers".into(), json!(places.len() - MAX_ORIGINS));
@@ -676,6 +699,26 @@ fn locate(
     if !places.is_empty() {
         entry.insert("at".into(), json!(places));
     }
+    called_from.truncate(MAX_ORIGINS);
+    if !called_from.is_empty() {
+        entry.insert("calledFrom".into(), json!(called_from));
+    }
+}
+
+/// The file of a `file.rs:line` place.
+fn file_of(place: &str) -> &str {
+    place.rsplit_once(':').map_or(place, |(file, _)| file)
+}
+
+/// Keep the places written in one of `files`, when any is. Answers whether
+/// it narrowed.
+fn narrow(places: &mut Vec<String>, files: &[String]) -> bool {
+    let within = |place: &String| files.iter().any(|file| file == file_of(place));
+    if !places.iter().any(within) {
+        return false;
+    }
+    places.retain(within);
+    true
 }
 
 /// The line of the client registry a stack frame is on:
@@ -712,61 +755,115 @@ fn quoted_source(message: &str, origins: &crate::client::Origins) -> Option<Stri
             .or_else(|| ends.first().map(|end| &rest[..*end]))
             .map(str::to_string);
     }
-    message
-        .strip_prefix("Code: ")
-        .filter(|code| origins.knows(code))
-        .map(str::to_string)
+    None
 }
 
 /// The component boundary the runtime named for a failure: the record's
-/// `reportedComponent`, or the `component "…"` its message carries.
+/// `reportedBlock`, the id the server wrote; else its `reportedComponent`,
+/// the id the page gave that boundary; else the `component "…"` its message
+/// carries.
 fn reported_component(entry: &Map<String, Value>) -> Option<String> {
     let text = |field: &str| entry.get(field).and_then(Value::as_str).unwrap_or("");
-    let named = match text("reportedComponent") {
-        "" => text("message")
+    let named = match (text("reportedBlock"), text("reportedComponent")) {
+        ("", "") => text("message")
             .split_once("component \"")?
             .1
             .split('"')
             .next()?,
-        named => named,
+        ("", named) | (named, _) => named,
     };
     named.split_whitespace().next().map(str::to_string)
 }
 
-/// Boundary id → source file, from `.rahti/manifest.json`, read once. Empty
-/// when there is no manifest (a test, a binary run outside its project).
-fn component_files() -> &'static std::collections::HashMap<String, String> {
-    static FILES: OnceLock<std::collections::HashMap<String, String>> = OnceLock::new();
-    FILES.get_or_init(|| {
+/// What the build manifest says was written where: the file of each route,
+/// layout, error boundary and loading region by its boundary id, and the
+/// files a page URL is rendered from.
+#[derive(Debug, Default)]
+struct Written {
+    components: std::collections::HashMap<String, String>,
+    /// Each page's URL pattern, with its `page.rs` and then its layouts.
+    routes: Vec<(String, Vec<String>)>,
+}
+
+impl Written {
+    /// The file whose block renders as the boundary a page called `id`.
+    fn file_of(&self, id: &str) -> Option<&str> {
+        self.components
+            .iter()
+            .find(|(component, _)| crate::client::is_instance_of(id, component))
+            .map(|(_, file)| file.as_str())
+    }
+
+    /// The files the page at `path` is rendered from: the route with the
+    /// most literal segments wins, as the router decides.
+    fn files_of_route(&self, path: &str) -> &[String] {
+        let literal = |pattern: &str| pattern.split('/').filter(|s| !s.starts_with('{')).count();
+        self.routes
+            .iter()
+            .filter(|(pattern, _)| route_matches(pattern, path))
+            .max_by_key(|(pattern, _)| literal(pattern))
+            .map_or(&[], |(_, files)| files.as_slice())
+    }
+}
+
+/// The build manifest in `.rahti/manifest.json`, read once. Empty when
+/// there is none (a test, a binary run outside its project).
+fn written() -> &'static Written {
+    static WRITTEN: OnceLock<Written> = OnceLock::new();
+    WRITTEN.get_or_init(|| {
         std::fs::read_to_string(Path::new(".rahti").join("manifest.json"))
-            .map(|json| files_from_manifest(&json))
+            .map(|json| written_from_manifest(&json))
             .unwrap_or_default()
     })
 }
 
 /// The `component` → `file` pairs of every route, layout, error boundary and
-/// loading region in a build manifest.
-fn files_from_manifest(json: &str) -> std::collections::HashMap<String, String> {
-    let mut files = std::collections::HashMap::new();
+/// loading region in a build manifest, and the files of each page.
+fn written_from_manifest(json: &str) -> Written {
+    let mut written = Written::default();
     let Ok(manifest) = serde_json::from_str::<Value>(json) else {
-        return files;
+        return written;
     };
-    for section in ["routes", "layouts", "errors", "loading"] {
-        for item in manifest
+    let items = |section: &str| {
+        manifest
             .get(section)
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
-        {
+    };
+    for section in ["routes", "layouts", "errors", "loading"] {
+        for item in items(section) {
             if let (Some(component), Some(file)) = (
                 item.get("component").and_then(Value::as_str),
                 item.get("file").and_then(Value::as_str),
             ) {
-                files.insert(component.to_string(), file.to_string());
+                written
+                    .components
+                    .insert(component.to_string(), file.to_string());
             }
         }
     }
-    files
+    for route in items("routes") {
+        let (Some("page"), Some(url), Some(file)) = (
+            route.get("kind").and_then(Value::as_str),
+            route.get("url").and_then(Value::as_str),
+            route.get("file").and_then(Value::as_str),
+        ) else {
+            continue;
+        };
+        let mut files = vec![file.to_string()];
+        for layout in items("layouts") {
+            let wraps = layout
+                .get("wraps")
+                .and_then(Value::as_array)
+                .is_some_and(|wraps| wraps.iter().any(|wrapped| wrapped == url));
+            if let (true, Some(file)) = (wraps, layout.get("file").and_then(Value::as_str)) {
+                files.push(file.to_string());
+            }
+        }
+        written.routes.push((url.to_string(), files));
+    }
+    written
 }
 
 fn source_of(entry: &Value) -> String {
@@ -820,6 +917,37 @@ pub(crate) fn record_server(level: &str, target: &str, message: &str) {
         "level": level,
         "target": target,
         "message": limit(message, MAX_LOG_FIELD),
+    }));
+}
+
+/// Record that the server answered a page's URL with a redirect, once per
+/// path and destination.
+///
+/// A page that always redirects is never sent, so no browser can load it
+/// and `cargo rahti status` would list it as untested for ever. With this
+/// record the report says where it went instead.
+pub(crate) fn record_redirect(path: &str, to: &str) {
+    static SEEN: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+    /// The most distinct redirects a process writes down.
+    const MAX_REDIRECTS: usize = 512;
+    if !DIAGNOSTICS_ACTIVE.load(Ordering::Acquire) {
+        return;
+    }
+    {
+        let Ok(mut seen) = SEEN.lock() else {
+            return;
+        };
+        if seen.len() >= MAX_REDIRECTS || seen.iter().any(|(from, at)| from == path && at == to) {
+            return;
+        }
+        seen.push((path.to_string(), to.to_string()));
+    }
+    append_diagnostic(json!({
+        "kind": "redirect",
+        "receivedAtMs": now_millis(),
+        "boot": boot_id(),
+        "url": limit(path, MAX_LOG_FIELD),
+        "to": limit(to, MAX_LOG_FIELD),
     }));
 }
 
@@ -976,7 +1104,16 @@ fn carry_over(earlier: &str, pages: Option<&[String]>, boot: &str) -> Vec<Value>
             order.push(route.clone());
         }
         let records = records.entry(route).or_default();
-        if records.len() < MAX_CARRIED_PER_ROUTE {
+        // One error reported several times is carried once, with how often.
+        let same = |known: &&mut Value| {
+            ["level", "message", "at"]
+                .iter()
+                .all(|field| known.get(*field) == entry.get(*field))
+        };
+        let times = |record: &Value| record.get("count").and_then(Value::as_u64).unwrap_or(1);
+        if let Some(known) = records.iter_mut().find(same) {
+            known["count"] = json!(times(known) + times(&Value::Object(entry)));
+        } else if records.len() < MAX_CARRIED_PER_ROUTE {
             records.push(Value::Object(entry));
         }
     }

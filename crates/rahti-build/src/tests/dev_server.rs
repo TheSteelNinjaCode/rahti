@@ -389,11 +389,13 @@ fn write_log(root: &Path, lines: &[Value]) {
 fn every_counted_error_is_listed_ahead_of_the_warnings() {
     let root = project("errors-first");
     let mut lines = Vec::new();
+    // Distinct words: messages that differ only by a number are one problem.
+    let word = |index: u8| char::from(b'a' + index).to_string().repeat(3);
     for index in 0..5 {
-        lines.push(json!({"kind":"browser","boot":"b","level":"error","url":"http://x/a","message":format!("error {index}")}));
+        lines.push(json!({"kind":"browser","boot":"b","level":"error","url":"http://x/a","message":format!("error {}", word(index))}));
     }
     for index in 0..30 {
-        lines.push(json!({"kind":"browser","boot":"b","level":"warn","url":"http://x/a","message":format!("warning {index}")}));
+        lines.push(json!({"kind":"browser","boot":"b","level":"warn","url":"http://x/a","message":format!("warning {}", word(index % 26).repeat(1 + usize::from(index / 26)))}));
     }
     write_log(&root, &lines);
 
@@ -422,7 +424,53 @@ fn every_counted_error_is_listed_ahead_of_the_warnings() {
     assert_eq!(listed(true), 20);
     assert_eq!(report["omitted"]["warnings"], 10);
     // The warnings kept are the most recent ones.
-    assert_eq!(problems.last().unwrap()["message"], "warning 29");
+    assert_eq!(problems.last().unwrap()["message"], "warning dddddd");
+}
+
+/// A message that quotes a value is one problem however the value changes,
+/// said in its latest words; a different place keeps it apart.
+#[test]
+fn reports_that_differ_only_by_a_number_are_one_problem() {
+    let root = project("shapes");
+    let probe = |value: u8, at: &str| {
+        json!({"kind":"browser","boot":"b","level":"error","url":"http://x/lab",
+               "message": format!("probe {value} failed after {value}0ms"), "at": [at]})
+    };
+    write_log(
+        &root,
+        &[
+            probe(0, "src/app/lab/page.rs:9"),
+            probe(1, "src/app/lab/page.rs:9"),
+            probe(12, "src/app/lab/page.rs:9"),
+            probe(3, "src/app/lab/page.rs:40"),
+        ],
+    );
+    let report = browser_report(&root, Some("b"));
+    assert_eq!(report["errors"], 4);
+    let problems = report["problems"].as_array().unwrap();
+    assert_eq!(problems.len(), 2, "{problems:?}");
+    assert_eq!(problems[0]["count"], 3);
+    assert_eq!(problems[0]["message"], "probe 12 failed after 120ms");
+    assert_eq!(problems[1]["count"], 1);
+}
+
+/// What the server says about a place it could not pin down reaches the
+/// report: several files wrote the code, and a script line names its caller.
+#[test]
+fn an_ambiguous_place_and_a_caller_reach_the_report() {
+    let root = project("ambiguous");
+    write_log(
+        &root,
+        &[json!({
+            "kind":"browser","boot":"b","level":"error","url":"http://x/lab","message":"x",
+            "at": ["src/app/a/page.rs:1", "src/app/b/page.rs:2"],
+            "atAmbiguous": true, "atOthers": 4, "calledFrom": ["src/app/a/page.rs:7"],
+        })],
+    );
+    let problem = &browser_report(&root, Some("b"))["problems"][0];
+    assert_eq!(problem["atAmbiguous"], true);
+    assert_eq!(problem["atOthers"], 4);
+    assert_eq!(problem["calledFrom"], json!(["src/app/a/page.rs:7"]));
 }
 
 /// One entry per distinct error, with how often and where it happened, its
@@ -500,7 +548,7 @@ fn the_pages_nothing_loaded_are_listed_as_untested() {
     let report = browser_report(&root, Some("b"));
     assert_eq!(
         report["coverage"],
-        json!({ "pages": 4, "loaded": 1, "untested": ["/", "/todo", "/docs/{*slug}"] })
+        json!({ "pages": 4, "loaded": 1, "redirected": [], "untested": ["/", "/todo", "/docs/{*slug}"] })
     );
     let note = &report["notes"][0];
     assert_eq!(note["code"], "untested");
@@ -521,6 +569,55 @@ fn the_pages_nothing_loaded_are_listed_as_untested() {
     assert!(whole["notes"].as_array().unwrap().is_empty());
     fs::remove_file(root.join(".rahti/manifest.json")).unwrap();
     assert_eq!(browser_report(&root, Some("b"))["coverage"], Value::Null);
+}
+
+/// A page the server only ever answered with a redirect is not `untested`:
+/// no browser can load it. It is `redirected`, with where it went, until a
+/// load reaches it.
+#[test]
+fn a_page_that_only_redirects_is_redirected_and_not_untested() {
+    let root = project("redirected");
+    manifest(&root, &["/", "/signin", "/board/{id}", "/about"]);
+    write_log(
+        &root,
+        &[
+            json!({"kind":"redirect","boot":"b","url":"/","to":"/en"}),
+            json!({"kind":"redirect","boot":"b","url":"/board/7","to":"/signin"}),
+            json!({"kind":"redirect","boot":"old","url":"/about","to":"/"}),
+            json!({"kind":"redirect","boot":"b","url":"/signin","to":"/board"}),
+            json!({"kind":"browser","boot":"b","level":"load","url":"http://x/signin"}),
+        ],
+    );
+    let report = browser_report(&root, Some("b"));
+    assert_eq!(
+        report["coverage"],
+        json!({
+            "pages": 4,
+            "loaded": 1,
+            "redirected": [
+                { "route": "/", "to": "/en" },
+                { "route": "/board/{id}", "to": "/signin" },
+            ],
+            "untested": ["/about"],
+        })
+    );
+    let notes = report["notes"].as_array().unwrap();
+    assert_eq!(notes[0]["code"], "untested");
+    assert_eq!(notes[0]["routes"], json!(["/about"]));
+    assert_eq!(notes[1]["code"], "redirected");
+    assert_eq!(notes[1]["routes"], json!(["/", "/board/{id}"]));
+    assert!(
+        notes[1]["message"]
+            .as_str()
+            .unwrap()
+            .ends_with("never loaded: / → /en, /board/{id} → /signin"),
+        "{}",
+        notes[1]
+    );
+    // A redirect is a note: it fails nothing.
+    let mut verdict = json!({ "running": true, "browser": report });
+    judge(&mut verdict);
+    assert_eq!(verdict["ok"], true);
 }
 
 /// An error the server carried across a restart is unresolved until its
@@ -544,12 +641,36 @@ fn a_carried_error_is_unresolved_until_its_route_loads() {
             "problems": [{
                 "level": "error",
                 "message": "broken",
+                "count": 1,
                 "at": ["src/app/todo/page.rs:3"],
+                "atAmbiguous": null,
                 "expression": null,
                 "fromBoot": "a",
             }],
         }])
     );
+
+    // The same error carried several times is one line with a count, and a
+    // value its message quotes does not make it another.
+    let again = |message: &str| {
+        let mut record = carried.clone();
+        record["message"] = json!(message);
+        record
+    };
+    write_log(
+        &root,
+        &[
+            carried.clone(),
+            carried.clone(),
+            again("broken"),
+            again("other 1"),
+            again("other 2"),
+        ],
+    );
+    let problems = browser_report(&root, Some("b"))["unresolved"][0]["problems"].clone();
+    assert_eq!(problems.as_array().unwrap().len(), 2, "{problems}");
+    assert_eq!(problems[0]["count"], 3);
+    assert_eq!(problems[1]["count"], 2);
 
     write_log(
         &root,

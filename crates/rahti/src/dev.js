@@ -55,21 +55,27 @@
     return name ? `${name} (${element})` : element;
   };
 
-  // The runtime's own account of a failure. A value it hands to the console
-  // or throws may carry `expression`, the exact source of the binding or
-  // handler that failed, and `component`, the boundary it failed in; the
-  // server resolves the first to the Rust line it was written on. The
-  // focused element's boundary stays in `component`, which says where the
-  // user was.
+  // The runtime's own account of a failure. The last value it hands to the
+  // console, or the error it throws, may carry `expression`, the exact
+  // source of the binding or handler that failed, `component`, the boundary
+  // it failed in, and `block`, that boundary's id as the server wrote it
+  // when the page gave it another; the server resolves these to the Rust
+  // line the code was written on. A value before the last is what failed,
+  // and may be anything. The focused element's boundary stays in
+  // `component`, which says where the user was.
   const reported = (values) => {
     const found = {};
-    for (const value of values) {
+    for (let index = values.length - 1; index >= 0; index -= 1) {
+      const value = values[index];
       if (!value || typeof value !== "object") continue;
       if (typeof value.expression === "string" && !found.expression) {
         found.expression = limit(value.expression);
       }
       if (typeof value.component === "string" && !found.reportedComponent) {
         found.reportedComponent = limit(value.component);
+        if (typeof value.block === "string") {
+          found.reportedBlock = limit(value.block);
+        }
       }
     }
     return found;

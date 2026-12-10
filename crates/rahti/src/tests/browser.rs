@@ -476,3 +476,70 @@ fn a_refusal_reads_as_a_list_of_matches() {
     assert!(!none_usable.contains("can be clicked:"), "{none_usable}");
     assert!(!none_usable.contains("more"), "{none_usable}");
 }
+
+/// An optimistic page: it shows its guess at once and takes it back when the
+/// server, 300 ms later, refuses.
+const OPTIMISTIC: &str = r#"<!doctype html>
+<html><body>
+<p id="where">todo</p>
+<button id="move" onclick="
+  document.getElementById('where').textContent = 'done';
+  fetch('/move', { method: 'POST' }).then((reply) => {
+    if (!reply.ok) document.getElementById('where').textContent = 'todo';
+  });
+">Move</button>
+<button id="hang" onclick="fetch('/never')">Hang</button>
+</body></html>"#;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn settle_waits_for_the_answer_an_optimistic_update_is_still_owed() {
+    use axum::http::StatusCode;
+    use axum::routing::post;
+
+    let app = Router::new()
+        .route("/", get(|| async { Html(OPTIMISTIC) }))
+        .route(
+            "/move",
+            post(|| async {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                StatusCode::CONFLICT
+            }),
+        )
+        .route(
+            "/never",
+            get(|| async {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                StatusCode::OK
+            }),
+        );
+    let addr = serve(app).await;
+    let Some(mut browser) = Browser::launch().await.expect("the browser starts") else {
+        return;
+    };
+    browser.goto(&format!("http://{addr}/")).await.unwrap();
+
+    // The guess is on the page at once, which is why a wait on it proves
+    // nothing about the refusal.
+    browser.click("#move").await.unwrap();
+    browser
+        .wait_for("document.getElementById('where').textContent === 'done'")
+        .await
+        .unwrap();
+
+    browser.settle().await.unwrap();
+    assert_eq!(browser.text("#where").await.unwrap(), "todo");
+
+    // A page with nothing in flight settles at once.
+    browser.settle().await.unwrap();
+
+    // A request that never answers is named.
+    browser.click("#hang").await.unwrap();
+    let error = browser
+        .settle_within(Duration::from_millis(400))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("1 request(s) had no answer"), "{error}");
+    assert!(error.contains("GET http://"), "{error}");
+    assert!(error.contains("/never"), "{error}");
+}

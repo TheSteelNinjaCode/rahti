@@ -163,7 +163,12 @@ preserve them, and documentation or scaffold changes must teach them.
     built on its own reads the block that renders it. It compiles; in
     development the block that renders it reports a name its script does
     not declare (`RAHTI_UNSCOPED_BINDING`, in `.rahti/dev.log`, `status`
-    and `rahti::testing::render_errors()`). A template written inside a
+    and `rahti::testing::render_errors()`); fragment-rooted children that
+    read a name of their writer are reported the same way, and a template
+    built in a `let` inside a `#[component]` belongs to that component. A
+    runtime `[PP-ERROR]` means the page is not what was written and fails
+    `status`; a `[PP-WARN]` fails nothing. An application's own client
+    imports go in `public/js/app.js`, never `main.js`. A template written inside a
     server value of a block's own markup is part of that block and is
     name-checked against its script. Children that carry their own `<script>` are
     a block of their own: one parent element (or a `<>…</>` fragment) with

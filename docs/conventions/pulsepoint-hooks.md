@@ -123,7 +123,7 @@ html! {
 - An effect that sets state on every run re-renders forever: effects and
   state flushes are both microtasks, so the page would freeze. After 50
   renders in a row driven only by state set inside `pp.effect`, PulsePoint
-  drops the next render and logs `[PP-WARN] Maximum update depth exceeded
+  drops the next render and logs `[PP-ERROR] Maximum update depth exceeded
   for component "…"`, which reaches `.rahti/dev.log`. The cause is a missing
   dependency array or a dependency rebuilt each render.
 - That counter follows a chain only while it stays *synchronously inside* a
@@ -209,17 +209,18 @@ instead (see "Stable Callbacks That Read Current State" above).
 ## Diagnostics a Hook Logs
 
 Each of these reaches `.rahti/dev.log`. The line names the component, and
-the fix is in that block's script.
+the fix is in that block's script. A `[PP-ERROR]` fails `cargo rahti status`
+for the route: the runtime dropped a render or mixed up the block's state.
 
 | Line | Cause |
 | --- | --- |
-| `[PP-WARN] Hook order changed for component "…"` | a hook inside an `if`, a loop, or after an early `return`; call every hook on every render, in the same order |
+| `[PP-ERROR] Hook order changed for component "…"` | a hook inside an `if`, a loop, or after an early `return`; call every hook on every render, in the same order |
 | `[PP-WARN] … hook for component "…" was called outside an active render` | a hook called from a handler, a timer, or an effect; call it in the script body |
 | `[PP-WARN] … hook for component "…" was called after the component was disposed` | a hook called from code that outlived its component |
 | `[PP-WARN] … dependencies for component "…" must be an array or omitted` | a dependency argument that is not an array |
 | `[PP-WARN] … returned a Promise` | an `async` effect function; an effect returns a cleanup or nothing, so run the `async` work inside it |
 | `[PP-WARN] pp.context(...) should be called while component "…" is rendering` | a context read inside a handler; read it in the script body and close over the value |
-| `[PP-WARN] Synchronous rerender limit exceeded for component "…"` | state set during the script body or in a `pp.layoutEffect` on every pass |
+| `[PP-ERROR] Synchronous rerender limit exceeded for component "…"` | state set during the script body or in a `pp.layoutEffect` on every pass |
 
 Setting state in the script body or in a `pp.layoutEffect` re-renders
 synchronously, before the browser paints. After 25 such passes in a row the

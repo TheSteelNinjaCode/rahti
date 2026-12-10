@@ -410,8 +410,9 @@ pub(crate) fn describe(report: &Value) -> String {
             line(
                 &mut out,
                 format!(
-                    "      {}: {}{}",
+                    "      {}{}: {}{}",
                     text(problem, "level"),
+                    times(problem),
                     text(problem, "message"),
                     written_at(problem)
                 ),
@@ -422,7 +423,8 @@ pub(crate) fn describe(report: &Value) -> String {
         line(
             &mut out,
             format!(
-                "  native (simulated) on {}: {}",
+                "  native (simulated){} on {}: {}",
+                times(call),
                 text(call, "route"),
                 text(call, "message")
             ),
@@ -488,6 +490,12 @@ pub(crate) fn describe_verdict(report: &Value) -> String {
     match report["ok"].as_bool() {
         // An `ok` says what it is about: the pages loaded under this boot.
         Some(true) => match &report["browser"]["coverage"] {
+            // No load is no evidence, and the verdict must not read as any.
+            coverage if coverage.is_object() && coverage["loaded"] == 0 => out.push_str(&format!(
+                "Result: ok for the server; none of the {} page route(s) was loaded under \
+                     this boot, so no page is verified\n",
+                coverage["pages"]
+            )),
             coverage if coverage.is_object() => out.push_str(&format!(
                 "Result: ok, for the {} of {} page route(s) loaded under this boot\n",
                 coverage["loaded"], coverage["pages"]
@@ -523,10 +531,7 @@ pub(crate) fn describe_note(note: &Value) -> String {
 /// it said, the Rust line its code was written on, and the frames of its
 /// stack that are the application's.
 fn describe_problem(problem: &Value) -> String {
-    let count = match problem["count"].as_u64() {
-        Some(count) if count > 1 => format!(" ×{count}"),
-        _ => String::new(),
-    };
+    let count = times(problem);
     let mut out = format!(
         "  {}{count} on {}: {}\n",
         text(problem, "level"),
@@ -537,20 +542,42 @@ fn describe_problem(problem: &Value) -> String {
     if !at.is_empty() {
         out.push_str(&format!("     {at}\n"));
     }
+    let callers = list(&problem["calledFrom"]);
+    if !callers.is_empty() {
+        out.push_str(&format!("     called from {}\n", callers.join(", ")));
+    }
     for frame in list(&problem["frames"]) {
         out.push_str(&format!("      {frame}\n"));
     }
     out
 }
 
-/// ` at src/app/page.rs:12`, with each further place the same code was
-/// written; empty when the record names none.
-fn written_at(problem: &Value) -> String {
+/// ` ×3` for what was reported more than once.
+fn times(counted: &Value) -> String {
+    match counted["count"].as_u64() {
+        Some(count) if count > 1 => format!(" ×{count}"),
+        _ => String::new(),
+    }
+}
+
+/// ` at src/app/page.rs:12`; empty when the record names no place. Code
+/// written in several files, of which nothing says which ran, is
+/// ` at one of: a.rs:1, b.rs:2`, and places left out are counted.
+pub(crate) fn written_at(problem: &Value) -> String {
     let places = list(&problem["at"]);
     if places.is_empty() {
         return String::new();
     }
-    format!(" at {}", places.join(", "))
+    let lead = if problem["atAmbiguous"] == true {
+        " at one of: "
+    } else {
+        " at "
+    };
+    let more = match problem["atOthers"].as_u64() {
+        Some(others) if others > 0 => format!(" and {others} more"),
+        _ => String::new(),
+    };
+    format!("{lead}{}{more}", places.join(", "))
 }
 
 /// The `Scripts:` line and one line per type error, each written the way an

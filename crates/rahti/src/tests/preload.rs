@@ -35,6 +35,29 @@ fn static_imports_are_read_in_order_without_repeats() {
     );
 }
 
+/// What the application's module imports joins the entry's own imports,
+/// once each and within the budget.
+#[test]
+fn the_applications_module_adds_its_imports_to_the_entrys() {
+    let mut imports = static_imports(r#"import "./pp-reactive-v2.min.js"; import "./app.js";"#);
+    join(
+        &mut imports,
+        static_imports(r#"import "./format.js"; import "./pp-reactive-v2.min.js";"#),
+    );
+    let paths: Vec<&str> = imports.iter().map(|import| import.path.as_str()).collect();
+    assert_eq!(
+        paths,
+        ["/js/pp-reactive-v2.min.js", "/js/app.js", "/js/format.js"]
+    );
+    assert!(imports.iter().all(|import| import.relative));
+
+    let many = (0..MAX_LINKS + 4)
+        .map(|index| format!("import \"/js/m{index}.js\";"))
+        .collect::<String>();
+    join(&mut imports, static_imports(&many));
+    assert_eq!(imports.len(), MAX_LINKS);
+}
+
 #[test]
 fn only_same_origin_static_imports_are_preloaded() {
     let source = r#"

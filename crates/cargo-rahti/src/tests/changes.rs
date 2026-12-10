@@ -134,6 +134,31 @@ fn a_404_test_is_found_under_an_all_private_policy() {
     );
     let _ = fs::remove_dir_all(root);
 
+    // A test that signs in still gets its 404: only the request made with no
+    // session is listed, function by function.
+    let suite = "\
+#[tokio::test]
+async fn another_tenants_workspace_is_a_404() {
+    let mut browser = signed_in(ADA).await;
+    for (url, want) in [
+        (\"/w/globex\", StatusCode::NOT_FOUND),
+        (\"/w/nowhere\", StatusCode::NOT_FOUND),
+    ] {}
+}
+
+#[tokio::test]
+async fn an_unknown_url_is_the_404_page() {
+    let res = get(\"/nowhere\").await;
+    assert_eq!(res.status, StatusCode::NOT_FOUND);
+}
+
+async fn with_a_cookie() {
+    let res = get_with(\"/nowhere\", &cookie).await;
+    assert_eq!(res.status, StatusCode::NOT_FOUND);
+}
+";
+    assert_eq!(expects_a_404_signed_out(suite), [13]);
+
     // An image source that cannot load, and ones that can.
     assert_eq!(
         writes_an_image_that_cannot_load(
@@ -312,4 +337,24 @@ fn changes_are_listed_newest_first() {
         .collect();
     assert!(versions.iter().all(Option::is_some));
     assert!(versions.windows(2).all(|pair| pair[0] >= pair[1]));
+}
+
+#[test]
+fn an_import_added_to_main_js_is_found_and_the_scaffolds_are_not() {
+    let root = std::env::temp_dir().join(format!("rahti-changes-main-js-{}", std::process::id()));
+    let js = root.join("public/js");
+    std::fs::create_dir_all(&js).unwrap();
+    std::fs::write(
+        js.join("main.js"),
+        "import \"./pp-reactive-v2.min.js\";\nimport \"../_rahti/client.js\";\n\
+         import { twMerge } from \"./tailwind-merge.mjs\";\nimport \"./format.js\";\n\
+         import \"./app.js\";\n",
+    )
+    .unwrap();
+    assert_eq!(
+        imports_its_own_modules_in_main_js(&root),
+        ["public/js/main.js:4"]
+    );
+    assert!(imports_its_own_modules_in_main_js(&root.join("absent")).is_empty());
+    let _ = std::fs::remove_dir_all(&root);
 }

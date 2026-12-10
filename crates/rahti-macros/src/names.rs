@@ -266,6 +266,37 @@ pub fn unscoped(sources: &[ClientSource]) -> Vec<Unknown> {
     found
 }
 
+/// Every name the bindings and handlers of fragment-rooted children read
+/// from the scope of the component that places them, in source order:
+/// `sources` is [`ChildBlock::reads`](crate::parse::ChildBlock).
+///
+/// As in [`unscoped`], what is the same in every scope is not among them.
+pub fn handed(sources: &[ClientSource]) -> Vec<Unknown> {
+    let published = published(std::env::var(CSS_ENGINE_ENV).ok().as_deref());
+    let mut found = Vec::new();
+    for (index, source) in sources.iter().enumerate() {
+        let Some((code, place, known)) = markup_code(source, HashSet::new()) else {
+            continue;
+        };
+        for (name, span) in rahti_js::free_names(code, &source.source) {
+            if known.contains(name.as_str())
+                || published.contains(&name.as_str())
+                || rahti_js::is_global(&name)
+            {
+                continue;
+            }
+            found.push(Unknown {
+                source: index,
+                place,
+                name,
+                span,
+                known: Vec::new(),
+            });
+        }
+    }
+    found
+}
+
 /// What a value placed in the template's own block can read there: the
 /// names its script declares and the rows of its loops. `own_scope` is
 /// [`Parsed::own_scope`](crate::parse::Parsed) and `loops` its `pp-for`s.

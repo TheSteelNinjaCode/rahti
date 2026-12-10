@@ -62,6 +62,56 @@ const CLOSING_CHECKS: &str = "the checks this command ends with name each place"
 /// Every such change, newest first.
 pub(crate) const BREAKING: &[Change] = &[
     Change {
+        version: "0.0.112",
+        title: "A runtime report that means the page is not what was written is a \
+                `[PP-ERROR]`, and fails `cargo rahti status` and `check` for its route",
+        now: "Fix the cause the message names: a `pp-ref` no script declares, an object \
+              rendered as text, a `pp-for` over something that is not a list, a prop or \
+              attribute expression that throws, a hook called conditionally, state set on \
+              every render. A browser test that asserts `errors()` is empty now fails on \
+              them too. `[PP-WARN]` is left for a page that is right.",
+        document: "pulsepoint.md",
+        section: "Reading a Runtime Message",
+        uses: Uses::Elsewhere("`cargo rahti status`, after each page has loaded"),
+    },
+    Change {
+        version: "0.0.112",
+        title: "Fragment-rooted children that read a name of the block that wrote them fail \
+                `cargo rahti status` and `check` for their route, `RAHTI_UNSCOPED_BINDING`",
+        now: "Root the children in an element, `<Frame><i>{tick}</i></Frame>`, which reads \
+              the writer's state, or pass the value as a prop. `<Frame><><i>{tick}</i></></Frame>` \
+              reads `Frame`'s scope and always threw in the browser.",
+        document: "pulsepoint.md",
+        section: "Names a Block Can Read",
+        uses: Uses::Elsewhere(
+            "`cargo rahti status` after each page has rendered, and \
+             `rahti::testing::render_errors()` in a test",
+        ),
+    },
+    Change {
+        version: "0.0.112",
+        title: "A template built in a `let` inside a `#[component]` belongs to that component",
+        now: "Children such a template writes between another component's tags read the \
+              component's own state. They used to be given to the block of the file the \
+              component is written in, which in a page file is the page. Declare the name \
+              in the component's script, or pass it as a prop.",
+        document: "pulsepoint.md",
+        section: "Names a Block Can Read",
+        uses: Uses::Elsewhere("`cargo rahti status`, after each page has loaded"),
+    },
+    Change {
+        version: "0.0.112",
+        title: "An application's own client modules are imported by `public/js/app.js`, and \
+                `public/js/main.js` is the scaffold's",
+        now: "Move each import you added to `public/js/main.js` into `public/js/app.js`, by \
+              the same relative path, then take the scaffold's `main.js` back with `cargo \
+              rahti upgrade --force public/js/main.js`. `main.js` imports `app.js` before the \
+              first mount, and an edited `main.js` is yours and is no longer kept current.",
+        document: "pulsepoint.md",
+        section: "Shared Client Helpers",
+        uses: Uses::Project(imports_its_own_modules_in_main_js),
+    },
+    Change {
         version: "0.0.111",
         title: "`cargo rahti check` fails on a `.rs` file under `src/tests/` that no `mod` \
                 line declares",
@@ -94,6 +144,21 @@ pub(crate) const BREAKING: &[Change] = &[
     },
     Change {
         version: "0.0.111",
+        title: "A binding rendered in a block whose script does not declare the name it reads \
+                fails `cargo rahti status` and `check` for its route, `RAHTI_UNSCOPED_BINDING`",
+        now: "A template built on its own, in a `let` or a helper function, reads the block \
+              that renders it. Write it inside the markup of the block whose state it reads, \
+              or hand the value on as a prop. The error names the binding's `file.rs:line` as \
+              the page renders, in a build with debug assertions.",
+        document: "pulsepoint.md",
+        section: "Names a Block Can Read",
+        uses: Uses::Elsewhere(
+            "`cargo rahti status` after each page has rendered, and \
+             `rahti::testing::render_errors()` in a test",
+        ),
+    },
+    Change {
+        version: "0.0.111",
         title: "A template written inside a server value of a block's markup is checked against \
                 that block's script",
         now: "In `@{if admin { html! { … } } else { Html::empty() }}` a binding or handler that \
@@ -122,7 +187,7 @@ pub(crate) const BREAKING: &[Change] = &[
               `createdWith` in a project no upgrade has touched.",
         document: "configuration-and-tooling.md",
         section: "Scaffold CLI",
-        uses: Uses::Elsewhere("rahti.config.json, which this command has just written"),
+        uses: Uses::Elsewhere("rahti.config.json, which `cargo rahti upgrade` writes"),
     },
     Change {
         version: "0.0.111",
@@ -433,9 +498,37 @@ fn binds_a_client_value(line: &str) -> bool {
         .any(|(at, _)| !line[..at].ends_with('@'))
 }
 
-/// The test lines that expect `404 Not Found`, in a project whose policy
-/// makes every route private: the tests an unknown URL now answers with a
-/// redirect to sign in.
+/// The lines of `public/js/main.js` that import a module the scaffold's
+/// `main.js` does not: the application's own.
+fn imports_its_own_modules_in_main_js(root: &Path) -> Vec<String> {
+    const ENTRY: &str = "public/js/main.js";
+    const SCAFFOLD: [&str; 4] = [
+        "./pp-reactive-v2.min.js",
+        "../_rahti/client.js",
+        "./tailwind-merge.mjs",
+        "./app.js",
+    ];
+    let Ok(source) = fs::read_to_string(root.join(ENTRY)) else {
+        return Vec::new();
+    };
+    source
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| {
+            let line = line.trim_start();
+            line.starts_with("import ")
+                && !SCAFFOLD
+                    .iter()
+                    .any(|module| line.contains(&format!("\"{module}\"")))
+        })
+        .map(|(index, _)| format!("{ENTRY}:{}", index + 1))
+        .collect()
+}
+
+/// The test lines that expect `404 Not Found` from a request made without a
+/// session, in a project whose policy makes every route private: the tests
+/// an unknown URL now answers with a redirect to sign in. A test that signs
+/// in still gets its 404 and is not listed.
 fn expects_a_404_under_a_private_policy(root: &Path) -> Vec<String> {
     let private = fs::read_to_string(root.join("src/auth.rs")).is_ok_and(|policy| {
         policy.lines().any(|line| {
@@ -446,9 +539,56 @@ fn expects_a_404_under_a_private_policy(root: &Path) -> Vec<String> {
     if !private {
         return Vec::new();
     }
-    places(root, &["src/tests", "tests"], |source| {
-        lines_with(source, |line| line.contains("StatusCode::NOT_FOUND"))
-    })
+    places(root, &["src/tests", "tests"], expects_a_404_signed_out)
+}
+
+/// The lines of a test file that expect `StatusCode::NOT_FOUND` in a
+/// function that never mentions a session: no sign-in, cookie or login.
+fn expects_a_404_signed_out(source: &str) -> Vec<usize> {
+    let lines: Vec<&str> = source.lines().collect();
+    let indent = |line: &str| line.len() - line.trim_start().len();
+    let opens_a_function = |line: &str| {
+        let line = line.trim_start();
+        let line = line.strip_prefix("pub(crate) ").unwrap_or(line);
+        let line = line.strip_prefix("pub ").unwrap_or(line);
+        let line = line.strip_prefix("async ").unwrap_or(line);
+        line.starts_with("fn ")
+    };
+    let mentions_a_session = |line: &str| {
+        let line = line.to_ascii_lowercase();
+        ["sign", "session", "cookie", "login", "log_in", "auth"]
+            .iter()
+            .any(|word| line.contains(word))
+    };
+    let mut found = Vec::new();
+    for (at, line) in lines.iter().enumerate() {
+        if !line.contains("StatusCode::NOT_FOUND") {
+            continue;
+        }
+        // The function the line is in: from the nearest `fn` above it that
+        // is indented less, to the next line indented no more than that `fn`.
+        let Some(start) = (0..at)
+            .rev()
+            .find(|above| opens_a_function(lines[*above]) && indent(lines[*above]) < indent(line))
+        else {
+            found.push(at + 1);
+            continue;
+        };
+        let depth = indent(lines[start]);
+        let end = (at + 1..lines.len())
+            .find(|below| {
+                let text = lines[*below];
+                !text.trim().is_empty() && indent(text) <= depth && text.trim() != "}"
+            })
+            .unwrap_or(lines.len());
+        if !lines[start..end]
+            .iter()
+            .any(|line| mentions_a_session(line))
+        {
+            found.push(at + 1);
+        }
+    }
+    found
 }
 
 /// The lines that give an image a source that cannot load: `"data:,"`, or a

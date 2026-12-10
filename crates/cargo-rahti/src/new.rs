@@ -188,6 +188,7 @@ pub fn project_files(
             "public/js/main.js".into(),
             t::main_js(tailwind).into_bytes(),
         ),
+        ("public/js/app.js".into(), t::APP_JS.into()),
         (
             "public/js/pp-reactive-v2.min.js".into(),
             t::PP_RUNTIME.into(),

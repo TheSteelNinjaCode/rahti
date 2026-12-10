@@ -109,8 +109,13 @@ pub(crate) fn exporting(on: bool) {
     EXPORTING.store(on, Ordering::Relaxed);
 }
 
+/// Whether a static export is driving the router.
+pub(crate) fn is_exporting() -> bool {
+    EXPORTING.load(Ordering::Relaxed)
+}
+
 fn active_prefix() -> Option<&'static str> {
-    if EXPORTING.load(Ordering::Relaxed) {
+    if is_exporting() {
         return None;
     }
     ACTIVE_PREFIX.get().map(String::as_str)
