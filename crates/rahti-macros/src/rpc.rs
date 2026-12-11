@@ -247,12 +247,15 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> Result<TokenStream, Error
         #[doc(hidden)]
         pub async fn #shim(__req: ::rahti::axum::extract::Request) -> ::rahti::RpcResponse {
             #check_auth
+            // What the request's layers put in its extensions, readable in
+            // the function with `rahti::rpc_extension`.
+            let __extensions = ::rahti::__rpc_extensions(&__req);
             let #binding = match #read_call {
                 ::core::result::Result::Ok(call) => call,
                 ::core::result::Result::Err(response) => return response,
             };
             #(#reads)*
-            #answer
+            ::rahti::__rpc_scope(__extensions, async move { #answer }).await
         }
 
         #registration

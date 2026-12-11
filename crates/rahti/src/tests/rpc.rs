@@ -1,6 +1,7 @@
 //! The rpc wire: what a call has to carry, and what comes back.
 
 use super::*;
+use crate::upload::{DEFAULT_MAX_JSON, MAX_JSON_ENV};
 use axum::body::{Body, Bytes, to_bytes};
 use axum::http::Request;
 use axum::response::IntoResponse;
@@ -153,6 +154,17 @@ async fn a_payload_that_is_not_an_object_is_refused() {
     let (status, body) = refused(call("greet", "[1, 2]")).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert!(body.contains("not a JSON object"), "{body}");
+}
+
+/// Arguments over the JSON limit are a 413 that names both ways past it:
+/// an `RpcFile` for data the size of a file, and the variable for the limit.
+#[tokio::test]
+async fn a_payload_over_the_json_limit_names_the_ways_past_it() {
+    let big = format!("{{\"graph\":\"{}\"}}", "x".repeat(DEFAULT_MAX_JSON));
+    let (status, body) = refused(call("save", &big)).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert!(body.contains("RpcFile"), "{body}");
+    assert!(body.contains(MAX_JSON_ENV), "{body}");
 }
 
 #[tokio::test]
@@ -668,7 +680,7 @@ async fn a_large_file_spills_on_its_way_in() {
     let limits = Limits {
         file: 1 << 20,
         spill_at: 64,
-        value: MAX_BODY,
+        value: DEFAULT_MAX_JSON,
     };
     let mut call = parsed_within(
         upload(
@@ -698,7 +710,7 @@ async fn a_file_over_the_per_file_limit_is_refused() {
     let limits = Limits {
         file: 8,
         spill_at: 4,
-        value: MAX_BODY,
+        value: DEFAULT_MAX_JSON,
     };
     let req = upload(
         "receive",
@@ -1061,4 +1073,25 @@ async fn a_stream_with_nothing_in_it_is_an_empty_answer() {
         rpc_stream(RpcStream::from_iter(Vec::<u8>::new())).status(),
         StatusCode::OK
     );
+}
+
+/// What a layer put in a request's extensions, an rpc reads while it runs,
+/// and nothing outside one.
+#[tokio::test]
+async fn an_rpc_reads_its_requests_extensions_while_it_runs() {
+    #[derive(Clone, Debug, PartialEq)]
+    struct Tenant(&'static str);
+
+    let mut req = call("members", "{}");
+    req.extensions_mut().insert(Tenant("acme"));
+    let extensions = __rpc_extensions(&req);
+    let _call = parsed(req).await;
+
+    let read = __rpc_scope(extensions, async {
+        tokio::task::yield_now().await;
+        (rpc_extension::<Tenant>(), rpc_extension::<String>())
+    })
+    .await;
+    assert_eq!(read, (Some(Tenant("acme")), None));
+    assert_eq!(rpc_extension::<Tenant>(), None);
 }

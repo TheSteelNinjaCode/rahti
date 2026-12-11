@@ -488,3 +488,59 @@ fn the_browser_test_feature_lands_on_the_dev_dependency() {
     );
     assert!(with_browser_test("[package]\nname = \"x\"\n").is_err());
 }
+
+/// A test build's feature for a crate the application already depends on is
+/// a `[dev-dependencies]` line of its own, added once.
+#[test]
+fn a_test_feature_joins_dev_dependencies_once() {
+    let manifest =
+        "[dependencies]\nsea-orm = { version = \"2\" }\n\n[dev-dependencies]\ntower = \"0.5\"\n";
+    let line = "sea-orm = { version = \"2\", features = [\"sqlx-sqlite\"] }";
+    let amended = with_test_feature(manifest, "sea-orm", line).expect("added");
+    let tests = amended
+        .split("[dev-dependencies]")
+        .nth(1)
+        .unwrap_or_default();
+    assert!(tests.contains(line), "{amended}");
+    assert_eq!(
+        with_test_feature(&amended, "sea-orm", line),
+        None,
+        "{amended}"
+    );
+    // `sea-orm-migration` is not `sea-orm`.
+    assert!(
+        with_test_feature(&amended, "sea-orm-migration", "sea-orm-migration = \"2\"").is_some()
+    );
+}
+
+/// A server's example is written commented out, so a fresh project starts
+/// without its database instead of failing on an account no server has; a
+/// SQLite file needs no server and is live. Either way an upgrade sees the
+/// variable and adds no second section.
+#[test]
+fn a_servers_example_is_commented_out_and_counted() {
+    for backend in [Backend::Postgres, Backend::MySql] {
+        let env = t::database_env(backend);
+        let example = format!("# DATABASE_URL=\"{}\"", t::database_url(backend));
+        assert!(env.contains(&example), "{env}");
+        assert!(
+            !env.lines().any(|line| line.starts_with("DATABASE_URL")),
+            "{env}"
+        );
+        assert_eq!(with_database_url(&env, backend), None, "{env}");
+    }
+    let sqlite = t::database_env(Backend::Sqlite);
+    assert!(sqlite.contains("\nDATABASE_URL=\"sqlite://"), "{sqlite}");
+}
+
+/// `src/db.rs` recognises the scaffold's server examples, so the two lists
+/// cannot drift apart.
+#[test]
+fn the_connection_names_the_scaffolds_examples() {
+    for backend in [Backend::Postgres, Backend::MySql] {
+        let example = format!("\"{}\"", t::database_url(backend));
+        assert!(t::DB_RS.contains(&example), "{backend:?}");
+    }
+    assert!(t::DB_RS.contains("is still the scaffold's example"));
+    assert!(t::DB_RS.contains("DATABASE_URL is not set"));
+}

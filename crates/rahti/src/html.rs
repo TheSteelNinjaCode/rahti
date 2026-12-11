@@ -122,6 +122,7 @@ pub struct PageBody;
 
 impl IntoResponse for Html {
     fn into_response(self) -> Response {
+        crate::unscoped::unplaced(&self.1);
         let mut res = self.0.into_response();
         res.headers_mut().insert(
             header::CONTENT_TYPE,
@@ -708,24 +709,49 @@ pub fn render_deferred_children(children: &Html, out: &mut String) {
     out.push_str(&html[from..]);
 }
 
+/// A block with client code, with every brace reference a value carried
+/// raised one layer, as [`render_deferred_children`] raises a document's.
+///
+/// The runtime compiles such a block from the DOM wherever it lands — in a
+/// layout's chrome outside `@{children}` as much as inside them — and the
+/// browser's parse turns a single-layer `&#123;` into a bare `{` there, which
+/// the runtime would read as an expression. Raised, the parse leaves
+/// `&#123;`, and the runtime renders a brace. A reference already raised
+/// passes through, so a block placed in another, or in a document's deferred
+/// children, comes out the same. Most blocks carry no brace reference and are
+/// handed back untouched.
+#[doc(hidden)]
+pub fn raise_braces(block: Html) -> Html {
+    let bytes = block.as_str().as_bytes();
+    if !memchr::memchr_iter(b'&', bytes).any(|at| brace_reference_len(&bytes[at..]).is_some()) {
+        return block;
+    }
+    let mut out = String::new();
+    render_deferred_children(&block, &mut out);
+    Html::from_raw(out)
+}
+
 /// Room a document's buffer is given beyond the page it wraps. See
 /// [`render_document_children`].
 const DOCUMENT_ROOM: usize = 2048;
 
 /// Write a root layout's children inside the layout's boundary, named `id`.
 ///
-/// Children with no client code are written as they are, inside a
-/// layout-invisible `<pp-fragment>` — the element the client runtime turns
-/// the deferred template into — so the page shows, and reads, without
-/// JavaScript. Any other children go into a deferred `<template>` through
+/// Children with no client code are written live, inside a layout-invisible
+/// `<pp-fragment>` — the element the client runtime turns the deferred
+/// template into — so the page shows, and reads, without JavaScript. The
+/// fragment is marked `pp-static`: the runtime keeps its markup as served and
+/// never compiles it, so a brace in its text is a character, whoever wrote it.
+/// Any other children go into a deferred `<template>` through
 /// [`render_deferred_children`]: the browser then never sees a `{…}` in an
 /// attribute, a URL or a table before the runtime has rendered it.
 ///
-/// Client code is anything the runtime would evaluate or mount: a `{`, a
-/// `<script>`, a `<template>` (a loop or children owned by another block),
-/// and a brace reference in either encoding layer, which the runtime reads
-/// back from live markup as a bare brace. A `<style>` body is CSS, and its
-/// braces decide nothing.
+/// Client code is anything the runtime would evaluate or mount: a bare `{`,
+/// a `<script>`, a `<template>` (a loop or children owned by another block).
+/// A brace reference is not: it is text — a value's brace, or one an author
+/// wrote as `&#123;` — and a live page shows it through
+/// [`render_live_children`]. A `<style>` body is CSS, and its braces decide
+/// nothing.
 #[doc(hidden)]
 pub fn render_document_children(children: &Html, id: &str, out: &mut String) {
     // Room for the page, and for what the wrap writes into the finished
@@ -741,19 +767,55 @@ pub fn render_document_children(children: &Html, id: &str, out: &mut String) {
     } else {
         out.push_str("<pp-fragment style=\"display:contents\" pp-component=\"");
         out.push_str(id);
-        out.push_str("\">");
-        out.push_str(children.as_str());
+        out.push_str("\" pp-static>");
+        render_live_children(children.as_str(), out);
         out.push_str("</pp-fragment>");
     }
+}
+
+/// Write children with no client code where the browser shows them as they
+/// are: every brace reference one encoding layer down.
+///
+/// `html!` sends a brace an author wrote doubled, `&amp;#123;`, for the
+/// runtime to read back inside a deferred template. Served live, nothing reads
+/// it back, so it goes out as `&#123;`, which the browser shows as `{` — the
+/// brace a value carries already arrives that way. Bodies the browser never
+/// decodes, `<script>` and `<style>`, are written as they are.
+fn render_live_children(html: &str, out: &mut String) {
+    let bytes = html.as_bytes();
+    // As in `render_deferred_children`: from one `&` to the next.
+    let mut from = 0;
+    let mut past = 0;
+    let mut outside = 0;
+    for at in memchr::memchr_iter(b'&', bytes) {
+        if at < past {
+            continue;
+        }
+        let doubled = bytes
+            .get(at + 1..at + 5)
+            .is_some_and(|name| name.eq_ignore_ascii_case(b"amp;"));
+        if !doubled || brace_reference_len(&bytes[at + 4..]).is_none() {
+            continue;
+        }
+        if let Some(end) = raw_text_around(html, &mut outside, at) {
+            past = end;
+            continue;
+        }
+        // `&amp;#123;` → `&#123;`: keep the `&`, drop the `amp;`.
+        out.push_str(&html[from..=at]);
+        from = at + 5;
+        past = from;
+    }
+    out.push_str(&html[from..]);
 }
 
 /// Whether `html` holds anything the client runtime evaluates or mounts. See
 /// [`render_document_children`].
 ///
 /// Every page passes through here, so the scan looks only for what is rare:
-/// the two tags, whole, and a `{` or `&`. Tags are read only around a brace
-/// found, to tell a `<style>` body from markup. `html!` writes element names
-/// in lower case — an upper-case tag is a component call — so the tags are
+/// the two tags, whole, and a `{`. Tags are read only around a brace found,
+/// to tell a `<style>` body from markup. `html!` writes element names in
+/// lower case — an upper-case tag is a component call — so the tags are
 /// matched as written, in either case for trusted markup.
 fn has_client_code(html: &str) -> bool {
     // A searcher is built once: building one costs more than running it over
@@ -769,8 +831,8 @@ fn has_client_code(html: &str) -> bool {
     let mut outside = 0;
     // Where a `<style>` body the scan found itself in ends.
     let mut past = 0;
-    for at in memchr::memchr2_iter(b'{', b'&', bytes) {
-        if at < past || (bytes[at] == b'&' && !names_brace(&html[at..])) {
+    for at in memchr::memchr_iter(b'{', bytes) {
+        if at < past {
             continue;
         }
         match raw_text_around(html, &mut outside, at) {
@@ -780,19 +842,6 @@ fn has_client_code(html: &str) -> bool {
         }
     }
     false
-}
-
-/// A brace reference at the start of `tail`, as a value writes it (`&#123;`)
-/// or raised one layer, as `html!` writes an authored one (`&amp;#123;`).
-fn names_brace(tail: &str) -> bool {
-    let tail = tail.as_bytes();
-    if brace_reference_len(tail).is_some() {
-        return true;
-    }
-    // `&amp;` and then the rest of a reference, as if after its own `&`.
-    tail.get(1..5)
-        .is_some_and(|name| name.eq_ignore_ascii_case(b"amp;"))
-        && brace_reference_len(&tail[4..]).is_some()
 }
 
 /// The length of the brace reference `tail` starts with, if it starts with

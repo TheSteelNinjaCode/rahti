@@ -52,6 +52,45 @@ pub fn with_dev_dependency(manifest: &str, name: &str, line: &str) -> Option<Str
     Some(append_to_table(manifest, "[dev-dependencies]", line))
 }
 
+/// The manifest with `line` added to `[dev-dependencies]` unless that table
+/// already declares `name`. Unlike [`with_dev_dependency`], a crate declared
+/// in `[dependencies]` still gains the line: it is how a test build adds a
+/// feature to a dependency the application ships without.
+pub fn with_test_feature(manifest: &str, name: &str, line: &str) -> Option<String> {
+    if declares_in(manifest, "dev-dependencies", name) {
+        return None;
+    }
+    Some(append_to_table(manifest, "[dev-dependencies]", line))
+}
+
+/// Whether the `[table]` named declares `name`, as a key or as its own
+/// `[table.name]`.
+fn declares_in(manifest: &str, table: &str, name: &str) -> bool {
+    let own = format!("[{table}.{name}]");
+    let mut current = String::new();
+    for line in manifest.lines() {
+        let line = line.trim();
+        if line == own {
+            return true;
+        }
+        if let Some(header) = line
+            .strip_prefix('[')
+            .and_then(|rest| rest.strip_suffix(']'))
+        {
+            current = header.trim().to_string();
+            continue;
+        }
+        if current == table
+            && line
+                .strip_prefix(name)
+                .is_some_and(|rest| rest.trim_start().starts_with('='))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// The manifest with the scaffold's development profile at its end, or `None`
 /// when it already says anything about profiles.
 ///
@@ -401,15 +440,19 @@ fn is_older(pinned: &str, current: &str) -> bool {
     false
 }
 
-/// A `.env` with `DATABASE_URL` in it, or `None` if it already has one.
+/// A `.env` with `DATABASE_URL` in it, or `None` if it already has one,
+/// set or commented out as the scaffold writes a server's example.
 ///
 /// Prepended rather than appended, which is where `cargo rahti new` puts it:
 /// the section is a heading and a value, and a connection string under the
 /// "AUTHENTICATION AND SESSIONS" heading reads as one of its settings.
 pub fn with_database_url(env: &str, backend: Backend) -> Option<String> {
-    let present = env
-        .lines()
-        .any(|l| l.trim_start().starts_with("DATABASE_URL"));
+    let present = env.lines().any(|l| {
+        l.trim_start()
+            .trim_start_matches('#')
+            .trim_start()
+            .starts_with("DATABASE_URL")
+    });
     if present {
         return None;
     }

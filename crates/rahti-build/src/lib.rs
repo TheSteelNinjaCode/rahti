@@ -389,6 +389,53 @@ fn socket_list(entries: &[scanner::Entry], components: &[components::Rpc]) -> Ve
     sockets
 }
 
+/// Pages whose `pub fn cache()` can never take effect, with the line it is
+/// declared on: with localization on, a page outside a root `[locale]`
+/// segment negotiates its language per request, and every such request
+/// bypasses the page cache. A file is named from `root`; a project the build
+/// would refuse lists nothing, since the build says why.
+pub fn pages_never_cached(root: &Path) -> Vec<(String, usize)> {
+    let Ok(raw) = fs::read_to_string(root.join(CONFIG_PATH)) else {
+        return Vec::new();
+    };
+    let quiet = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    let scanned = std::panic::catch_unwind(|| {
+        let config = parse_config(&raw);
+        config
+            .i18n
+            .is_some()
+            .then(|| scanner::scan(&root.join(&config.app_dir)).entries)
+    });
+    std::panic::set_hook(quiet);
+    let Ok(Some(entries)) = scanned else {
+        return Vec::new();
+    };
+    let localized = |url: &str| {
+        ["/{locale}", "/{lang}"]
+            .iter()
+            .any(|root| url == *root || url.starts_with(&format!("{root}/")))
+    };
+    entries
+        .into_iter()
+        .filter(|entry| {
+            entry.kind == route::Kind::Page
+                && entry.page_cache
+                && !entry.urls.iter().all(|url| localized(url))
+        })
+        .map(|entry| {
+            let file = Path::new(&entry.file);
+            let line = fs::read_to_string(file)
+                .unwrap_or_default()
+                .lines()
+                .position(|line| line.contains("fn cache"))
+                .map_or(0, |at| at + 1);
+            let named = file.strip_prefix(root).unwrap_or(file);
+            (named.to_string_lossy().replace('\\', "/"), line)
+        })
+        .collect()
+}
+
 fn load_config() -> Config {
     let raw = match fs::read_to_string(CONFIG_PATH) {
         Ok(raw) => raw,

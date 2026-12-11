@@ -421,3 +421,29 @@ fn a2a_reserves_its_paths_only_when_enabled() {
         );
     }
 }
+
+/// With localization on, a page's `cache()` applies only under a root
+/// `[locale]` segment: elsewhere every request negotiates its language and
+/// bypasses the cache, and the page is named with the line of `cache`.
+#[test]
+fn a_cache_that_localization_bypasses_is_named() {
+    const CACHED: &str =
+        "pub async fn page() -> Html { todo!() }\npub fn cache() -> PageCache { todo!() }";
+    let tree = Tree::new("never-cached");
+    tree.file(
+        "rahti.config.json",
+        r#"{"i18n":{"locales":["en"],"default":"en"}}"#,
+    )
+    .file("src/app/news/page.rs", CACHED)
+    .file("src/app/[locale]/feed/page.rs", CACHED)
+    .page("src/app/plain/page.rs");
+    assert_eq!(
+        pages_never_cached(tree.path()),
+        [("src/app/news/page.rs".to_string(), 2)]
+    );
+
+    let tree = Tree::new("cached-without-i18n");
+    tree.file("rahti.config.json", "{}")
+        .file("src/app/news/page.rs", CACHED);
+    assert!(pages_never_cached(tree.path()).is_empty());
+}

@@ -560,6 +560,9 @@ fn code_origins(
                 "line": code.span.start().line,
                 "was": was,
             });
+            if let Some(attribute) = &code.attribute {
+                origin["attribute"] = json!(attribute);
+            }
             // Code in children with a `<script>` of their own is that
             // block's, which `html!` named after the line of its tag.
             if code.own_scope

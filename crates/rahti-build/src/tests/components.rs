@@ -171,6 +171,24 @@ fn a_file_name_starting_with_a_digit_is_refused() {
     scan(tree.path());
 }
 
+/// Legal as a module, but its `non_snake_case` warning would land in the
+/// generated `mod.rs`: refused at the file, with the name to rename it to.
+#[test]
+#[should_panic(expected = "Rename it `node_card.rs`")]
+fn a_pascal_case_file_name_is_refused_with_its_snake_case_name() {
+    let tree = Tree::new("pascal");
+    tree.file("NodeCard.rs", "");
+    scan(tree.path());
+}
+
+#[test]
+fn a_snake_case_name_keeps_acronyms_and_digits_together() {
+    assert_eq!(snake_case("NodeCard"), "node_card");
+    assert_eq!(snake_case("HTTPStatus"), "http_status");
+    assert_eq!(snake_case("Grid2Cell"), "grid2_cell");
+    assert_eq!(snake_case("my_Card"), "my_card");
+}
+
 #[test]
 #[should_panic(expected = "named after a Rust keyword")]
 fn a_keyword_file_name_is_refused() {

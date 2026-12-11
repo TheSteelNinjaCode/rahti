@@ -62,6 +62,16 @@ const CLOSING_CHECKS: &str = "the checks this command ends with name each place"
 /// Every such change, newest first.
 pub(crate) const BREAKING: &[Change] = &[
     Change {
+        version: "0.0.116",
+        title: "A component file whose name is not snake_case is refused at the build",
+        now: "Rename `NodeCard.rs` to `node_card.rs`; the component inside keeps its \
+              PascalCase name, and the refusal names the file to rename to. The name compiled \
+              before with a `non_snake_case` warning on the generated `mod.rs`.",
+        document: "rendering-and-components.md",
+        section: "Components",
+        uses: Uses::Elsewhere(CLOSING_CHECKS),
+    },
+    Change {
         version: "0.0.112",
         title: "A runtime report that means the page is not what was written is a \
                 `[PP-ERROR]`, and fails `cargo rahti status` and `check` for its route",

@@ -93,11 +93,6 @@ const CSRF_COOKIE: &str = "pp_csrf";
 /// name is fixed: it does not depend on what a proxy forwards as `Host`.
 const HOST_CSRF_COOKIE: &str = "__Host-pp_csrf";
 
-/// Arguments arrive as one JSON object built in the browser. Generous for
-/// that, and small enough that a misdirected upload is refused rather than
-/// buffered — an upload comes the other way, as multipart.
-const MAX_BODY: usize = 1024 * 1024;
-
 // How large an upload may be lives in `upload.rs` with the rest of the
 // limits: `max_upload` for the body as a whole, which the generated router
 // hangs on the rpc routes as an `axum::extract::DefaultBodyLimit` so an
@@ -116,6 +111,52 @@ pub struct RpcBody;
 /// What an `#[rpc]` shim returns. An ordinary response; named so generated
 /// code reads as what it is.
 pub type RpcResponse = Response;
+
+tokio::task_local! {
+    static EXTENSIONS: std::sync::Arc<axum::http::Extensions>;
+}
+
+/// A value the request carried in its extensions, read inside an `#[rpc]`.
+///
+/// Application middleware installed with `rahti::request_pipeline` puts
+/// request context — a tenant, a feature flag set — in the request's
+/// extensions, where a page or a `route.rs` takes it as `Extension<T>`. An
+/// rpc takes no request; it reads the same value with this, while it runs:
+///
+/// ```ignore
+/// #[rpc]
+/// pub async fn members() -> rahti::Result<Vec<Member>> {
+///     let tenant = rahti::rpc_extension::<Arc<Tenant>>()
+///         .ok_or_else(|| rahti::Error::unauthorized("no tenant"))?;
+///     tenant.members().await
+/// }
+/// ```
+///
+/// `None` outside an rpc, for a type no layer inserted, and in the body of a
+/// stream after the rpc returned it: read what a stream needs first.
+pub fn rpc_extension<T: Clone + Send + Sync + 'static>() -> Option<T> {
+    EXTENSIONS
+        .try_with(|extensions| extensions.get::<T>().cloned())
+        .ok()
+        .flatten()
+}
+
+/// The extensions an rpc's shim scopes its function in; see
+/// [`rpc_extension`]. Copied, because reading the call still needs them: an
+/// upload's body limit travels there.
+#[doc(hidden)]
+pub fn __rpc_extensions(request: &Request) -> std::sync::Arc<axum::http::Extensions> {
+    std::sync::Arc::new(request.extensions().clone())
+}
+
+/// Run an rpc's function with its request's extensions readable.
+#[doc(hidden)]
+pub async fn __rpc_scope<F: std::future::Future>(
+    extensions: std::sync::Arc<axum::http::Extensions>,
+    function: F,
+) -> F::Output {
+    EXTENSIONS.scope(extensions, function).await
+}
 
 /// One call, parsed and checked.
 ///
@@ -313,10 +354,16 @@ impl RpcCall {
             return Self::from_multipart(name, Request::from_parts(parts, body)).await;
         }
 
-        let bytes = to_bytes(body, MAX_BODY).await.map_err(|_| {
+        let limit = crate::upload::max_json();
+        let bytes = to_bytes(body, limit).await.map_err(|_| {
             json_error(
                 StatusCode::PAYLOAD_TOO_LARGE,
-                format!("rahti: the payload for `{name}` is larger than {MAX_BODY} bytes."),
+                format!(
+                    "rahti: the payload for `{name}` is larger than {limit} bytes. Data the \
+                     size of a file travels as one: take an `RpcFile` parameter and pass a \
+                     `File` or `Blob` to it. `{}` raises this limit.",
+                    crate::upload::MAX_JSON_ENV
+                ),
             )
         })?;
 
@@ -394,7 +441,7 @@ impl RpcCall {
         let mut parser = Box::new(multer::Multipart::new(body.into_data_stream(), boundary));
 
         let mut args = Map::new();
-        let limits = Limits::from_env(MAX_BODY);
+        let limits = Limits::from_env(crate::upload::max_json());
 
         loop {
             let mut part = match parser.next_field().await {
@@ -468,7 +515,7 @@ impl RpcCall {
     // The `Err` is the finished response, returned as-is; see `arg`.
     #[allow(clippy::result_large_err)]
     async fn from_multipart(name: String, req: Request) -> Result<Self, Response> {
-        Self::from_multipart_within(name, req, Limits::from_env(MAX_BODY)).await
+        Self::from_multipart_within(name, req, Limits::from_env(crate::upload::max_json())).await
     }
 
     /// The same, against limits the caller chose — which is how the spill is

@@ -79,6 +79,49 @@ fn a_value_carries_its_bindings_to_the_block_that_renders_it() {
     );
 }
 
+static UNPLACED: [Binding; 1] = [Binding {
+    name: "unplacedOnline",
+    file: "src/app/t/page.rs",
+    line: 41,
+    children: false,
+}];
+
+/// Markup that still carries names when it becomes a response was placed by
+/// no block with a script: every block up to the page's root is script-less,
+/// so nothing declares them, and each is reported.
+#[test]
+fn a_page_that_still_carries_bindings_reports_them() {
+    let side = bind(Html::from_raw("<span>{online}</span>".into()), &UNPLACED);
+    let mut seen = Seen::new();
+    see(&side, &mut seen);
+    let page = carry(Html::from_raw("<aside></aside>".into()), seen);
+    let _ = axum::response::IntoResponse::into_response(page);
+    if !cfg!(debug_assertions) {
+        assert_eq!(reported("unplacedOnline"), 0);
+        return;
+    }
+    assert_eq!(reported("unplacedOnline"), 1);
+    let errors = crate::testing::render_errors();
+    let error = errors
+        .iter()
+        .find(|error| error.message.contains("`unplacedOnline`"))
+        .unwrap();
+    assert_eq!(error.at, "src/app/t/page.rs:41");
+    assert!(
+        error.message.contains(
+            "is not declared by the block that renders it: no block: every block that \
+             places it, up to the page's root, has no `<script>`"
+        ),
+        "{error:?}"
+    );
+    assert!(
+        error
+            .message
+            .contains("placed by no block with a `<script>`"),
+        "{error:?}"
+    );
+}
+
 /// What a value carries is not part of it.
 #[test]
 fn the_bindings_a_value_carries_are_not_part_of_the_value() {
@@ -98,7 +141,7 @@ fn the_bindings_a_value_carries_are_not_part_of_the_value() {
 #[cfg(debug_assertions)]
 #[test]
 fn the_report_names_the_form_that_was_written() {
-    let built = message(&ORPHAN[0], &FRAME);
+    let built = message(&ORPHAN[0], Some(&FRAME));
     assert!(built.contains("built on its own"), "{built}");
     let children = Binding {
         name: "fragmentTick",
@@ -106,7 +149,7 @@ fn the_report_names_the_form_that_was_written() {
         line: 30,
         children: true,
     };
-    let said = message(&children, &FRAME);
+    let said = message(&children, Some(&FRAME));
     assert!(
         said.starts_with(
             "rahti[RAHTI_UNSCOPED_BINDING]: `fragmentTick`, read at src/app/page.rs:30, is not \

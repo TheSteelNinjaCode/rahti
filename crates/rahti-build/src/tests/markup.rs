@@ -223,3 +223,116 @@ fn a_binding_is_placed_where_it_is_written() {
         "{line}"
     );
 }
+
+/// Children between component tags that carry a `<script>` are a block of
+/// their own, paired with that script; a template holding two is checked in
+/// both, and code the page writes outside them reads neither.
+#[test]
+fn each_scripted_child_block_is_paired_with_its_own_script() {
+    let source = r###"fn page() -> Html { html! {
+        <main>
+            <p>{outside}</p>
+            <Card>
+                <form onsubmit={submit(event)}>
+                    <input value={draft} />
+                    <script>r##"const [draft, setDraft] = pp.state(""); function submit(event) {}"##</script>
+                </form>
+            </Card>
+            <Card>
+                <ul>
+                    <template pp-for="request in requests">
+                        <li><button onclick={decide(request, true)}>{request.name}</button></li>
+                    </template>
+                    <script>r##"const [requests] = pp.state([]); function decide(request, ok) {}"##</script>
+                </ul>
+            </Card>
+        </main>
+    } }"###;
+    let found = by_script(TokenStream::from_str(source).unwrap());
+    assert_eq!(found.len(), 2, "one entry per scripted block");
+    let mut blocks: Vec<(usize, Vec<String>)> = found
+        .into_iter()
+        .map(|((line, _), items)| (line, items.into_iter().map(|i| i.code).collect()))
+        .collect();
+    blocks.sort();
+    let (first, second) = (&blocks[0].1, &blocks[1].1);
+    assert!(first.contains(&"void (draft);".to_string()), "{first:#?}");
+    assert!(
+        first.iter().any(|line| line.contains("submit(event)")),
+        "{first:#?}"
+    );
+    assert!(
+        !first.iter().any(|line| line.contains("request")),
+        "{first:#?}"
+    );
+    assert!(
+        second.contains(&"void (requests);".to_string()),
+        "{second:#?}"
+    );
+    assert!(
+        second
+            .iter()
+            .any(|line| line.contains("decide(request, true)")),
+        "{second:#?}"
+    );
+    assert!(
+        !second.iter().any(|line| line.contains("draft")),
+        "{second:#?}"
+    );
+    assert!(
+        !blocks
+            .iter()
+            .flat_map(|(_, lines)| lines)
+            .any(|line| line.contains("outside")),
+        "{blocks:#?}"
+    );
+}
+
+/// Children with a script of their own, written in a row of the writer's
+/// `pp-for`, read the row's variable but not the writer's collection: the
+/// loop's variable is declared, and the collection is the writer's to check.
+#[test]
+fn a_scripted_child_in_the_writers_loop_declares_the_row_variable() {
+    let source = r###"fn page() -> Html { html! {
+        <main>
+            <template pp-for="team in teams">
+                <div key={team.id}>
+                    <Shell>
+                        <div>
+                            <span>{team.name}{local}</span>
+                            <script>r##"const [local] = pp.state(0);"##</script>
+                        </div>
+                    </Shell>
+                </div>
+            </template>
+            <script>r##"const teams = [{ id: 1, name: "a" }];"##</script>
+        </main>
+    } }"###;
+    let found = by_script(TokenStream::from_str(source).unwrap());
+    let child = found
+        .values()
+        .find(|items| items.iter().any(|item| item.code.contains("local")))
+        .expect("the child block");
+    for item in child {
+        assert!(!item.code.contains("of (teams)"), "{}", item.code);
+    }
+    assert!(
+        child.iter().any(|item| item
+            .code
+            .contains("const team = /** @type {any} */ (undefined)")
+            && item.code.contains("team.name")),
+        "{:#?}",
+        child.iter().map(|item| &item.code).collect::<Vec<_>>()
+    );
+    let writer = found
+        .values()
+        .find(|items| items.iter().any(|item| item.code.contains("team.id")))
+        .expect("the writer");
+    assert!(
+        writer
+            .iter()
+            .any(|item| item.code.contains("for (const team of (teams))")),
+        "{:#?}",
+        writer.iter().map(|item| &item.code).collect::<Vec<_>>()
+    );
+}

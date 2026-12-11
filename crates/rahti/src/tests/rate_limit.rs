@@ -132,6 +132,11 @@ fn only_real_files_beneath_public_are_exempt() {
     assert!(!public_file(&root, "/css/missing.css"));
     assert!(!public_file(&root, "/../secret"));
     assert!(!public_file(&root, "/%2e%2e/secret"));
+    // A directory is the file server's to answer (an index, a redirect);
+    // only a path with nothing there is known to be a 404.
+    assert_eq!(public_path(&root, "/css"), PublicPath::Other);
+    assert_eq!(public_path(&root, "/css/missing.css"), PublicPath::Missing);
+    assert_eq!(public_path(&root, "/../secret"), PublicPath::Missing);
 
     fs::remove_dir_all(&root).unwrap();
     fs::remove_file(&outside).unwrap();
@@ -312,19 +317,24 @@ async fn a_routed_path_is_never_a_public_file() {
 fn a_public_file_answer_already_on_the_request_is_used() {
     let state = state(PathBuf::from("a-public-directory-that-does-not-exist"));
     let policy = RateLimit::default();
-    let request = |known: Option<bool>| {
+    let request = |known: Option<PublicPath>| {
         let mut request = Request::builder()
             .uri("/css/app.css")
             .body(Body::empty())
             .unwrap();
         if let Some(known) = known {
-            request.extensions_mut().insert(PublicFile(known));
+            request.extensions_mut().insert(known);
         }
         request
     };
 
-    assert!(exempt(&policy, &state, &request(Some(true))));
-    assert!(!exempt(&policy, &state, &request(Some(false))));
+    assert!(exempt(&policy, &state, &request(Some(PublicPath::File))));
+    assert!(!exempt(
+        &policy,
+        &state,
+        &request(Some(PublicPath::Missing))
+    ));
+    assert!(!exempt(&policy, &state, &request(Some(PublicPath::Other))));
     // Nothing recorded: this layer asks, and the file is not there.
     assert!(!exempt(&policy, &state, &request(None)));
 }

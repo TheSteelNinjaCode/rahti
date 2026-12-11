@@ -176,8 +176,13 @@ and leaves an already supported locale prefix unchanged.
 
 Authentication policies remain application-relative. A policy entry
 `/account` also protects `/en/account` and `/es/account`; sign-in and
-post-authentication targets are localized on the way out. Keep `next=`
-pointing at the concrete localized URL.
+post-authentication targets are localized on the way out. On a URL that
+names its locale they always are. On one that negotiated it, such as `/`, a
+target is localized when the application serves it only under `[locale]`:
+with `signin: "/signin"` and the page at `src/app/[locale]/signin/page.rs`,
+a visitor signed out on `/` is sent to `/es/signin?next=/`, and a target
+an unprefixed route serves is left as written. Keep `next=` pointing at
+the concrete localized URL.
 
 A page RPC posts to the page's current URL, so it inherits the same locale and
 may translate its response. Components rendered by the server use the same

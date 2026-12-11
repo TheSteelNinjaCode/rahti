@@ -296,8 +296,8 @@ on the document element — that would make PulsePoint treat the whole document,
 `@{children}` instead, in one of two forms decided as each page renders.
 
 A page with client code — a `<script>`, a `{…}` binding or handler, a
-`pp-for` loop, children another block owns, or a brace reference a value
-wrote — is served inside a deferred template, so the browser never meets a
+`pp-for` loop, or children another block owns — is served inside a deferred
+template, so the browser never meets a
 `{…}` in a URL, an SVG attribute or a table before PulsePoint renders it:
 
 ```html
@@ -309,14 +309,17 @@ element PulsePoint makes of that template, and reads without JavaScript —
 for a crawler, a reader that runs no script, and the first paint:
 
 ```html
-<body><pp-fragment style="display:contents" pp-component="layout_74cbcab0"><!-- the page --></pp-fragment></body>
+<body><pp-fragment style="display:contents" pp-component="layout_74cbcab0" pp-static><!-- the page --></pp-fragment></body>
 ```
+
+`pp-static` tells PulsePoint the page holds no client code: it keeps the
+markup as served and never compiles it.
 
 The hydration cloak on `<body>` is lifted for a browser that runs no script by
 a `<noscript>` style Rahti adds to every document's `<head>`. Braces inside a
-`<style>` body are CSS and leave a page static; a page that shows a brace as
-text is served deferred, because the runtime reads live markup back as a bare
-brace.
+`<style>` body are CSS and leave a page static. A brace a page shows as text —
+a value's, or one written `"&#123;"` — leaves it static too, so text a user
+wrote never decides whether a public page reads without JavaScript.
 
 The name is the one derived from the layout's path, the same name the manifest
 reports and the `X-PP-Root-Layout` header sends. Nothing is written by hand and
@@ -368,6 +371,17 @@ An application may have more than one. Two shapes are supported:
 
 The marker must be written on a line of its own, exactly as above; the build
 text-scans for it. A layout that declares it must render a complete document.
+
+`@{children}` may be written between a component's tags, for a provider
+that wraps every page:
+
+```rust,ignore
+<body><Toasts>@{children}</Toasts></body>
+```
+
+The boundary is then wherever that component places its children, and the
+page's values are escaped for it exactly as they are when `@{children}` is
+written directly.
 
 Each root layout has an identity — the `pp-component` name the build derives
 from its path, or the one written by hand in its markup. Besides the boundary

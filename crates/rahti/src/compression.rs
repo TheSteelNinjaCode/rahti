@@ -43,7 +43,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::io::Write;
-use std::sync::{OnceLock, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use axum::body::{Body, Bytes, HttpBody, to_bytes};
 use axum::extract::Request;
@@ -127,7 +127,17 @@ pub fn layer() -> AroundLayer<Whole> {
 /// The encoder is a service around a route, so the response is handed to it
 /// as the answer of one: a request that accepts only `encoding` goes in, and
 /// what comes out is the response with its body wrapped.
+///
+/// The encoder asks the body for one more frame after its data has ended,
+/// to pass on any trailers, and a body built from a stream passes that on to
+/// the stream: a `stream::unfold` panics there. So the body's frames are
+/// handed over fused, answering `None` once they have ended.
 async fn streamed(response: Response, encoding: Encoding) -> Response {
+    let response = response.map(|body| {
+        Body::new(http_body_util::StreamBody::new(
+            futures_util::StreamExt::fuse(http_body_util::BodyStream::new(body)),
+        ))
+    });
     let [audio, video, woff, zip, gzip] = COMPRESSED_MEDIA.map(NotForContentType::const_new);
     let layer = CompressionLayer::new()
         .quality(CompressionLevel::Precise(i32::from(QUALITY)))
@@ -414,27 +424,12 @@ async fn compress(
         Payload::Unknown => return Box::pin(streamed(response, encoding)).await,
         Payload::Whole(len) => len,
     };
-    // A public file says which version of itself it is; a rendered page says
-    // nothing of the kind and is compressed each time.
-    let version = file
-        .as_ref()
-        .filter(|_| response.status() == StatusCode::OK && len <= KEPT_FILE)
-        .and_then(|_| version(response.headers()));
-    if version.is_none() && len > WHOLE_BODY {
+    let name = kept_name(&response, file.as_ref(), len, encoding);
+    if name.is_none() && len > WHOLE_BODY {
         return Box::pin(streamed(response, encoding)).await;
     }
 
     let (parts, body) = response.into_parts();
-    let name = file.as_ref().zip(version).map(|(uri, version)| {
-        let path = crate::assets::unversioned(uri.path()).unwrap_or(uri.path());
-        Kept {
-            // Decoded, so one file has one name however its URL was spelled.
-            path: percent_decode_str(path).decode_utf8_lossy().into_owned(),
-            version,
-            len,
-            encoding,
-        }
-    });
     if let Some(name) = &name
         && let Some(copy) = kept().get(name)
     {
@@ -515,6 +510,38 @@ fn body_of(response: &Response, get: bool) -> Payload {
     }
 }
 
+/// The name `response`'s compressed copy is kept under, when it has one.
+///
+/// A public file says which version of itself it is, and so does a page the
+/// page cache answered; a rendered page says nothing of the kind and is
+/// compressed each time. `file` is the URL of a `GET` outside development.
+fn kept_name(
+    response: &Response,
+    file: Option<&Uri>,
+    len: u64,
+    encoding: Encoding,
+) -> Option<Kept> {
+    let uri = file.filter(|_| response.status() == StatusCode::OK && len <= KEPT_FILE)?;
+    let (path, version) = match response.extensions().get::<KeptPage>() {
+        Some(page) => (page.page.to_string(), page.version.to_string()),
+        None => {
+            let version = version(response.headers())?;
+            let path = crate::assets::unversioned(uri.path()).unwrap_or(uri.path());
+            // Decoded, so one file has one name however its URL was spelled.
+            (
+                percent_decode_str(path).decode_utf8_lossy().into_owned(),
+                version,
+            )
+        }
+    };
+    Some(Kept {
+        path,
+        version,
+        len,
+        encoding,
+    })
+}
+
 /// What a response says about which version of a file it carries.
 fn version(headers: &HeaderMap) -> Option<String> {
     headers
@@ -545,7 +572,17 @@ fn encoded(mut parts: Parts, body: Bytes, encoding: Encoding) -> Response {
     Response::from_parts(parts, Body::from(body))
 }
 
-/// The name a public file's compressed copy is kept under.
+/// A page the page cache answered, or stored, under `version`: the cache
+/// key, which changes whenever the page is revalidated. Its compressed copy
+/// is kept as a public file's is, and an older version's is let go.
+#[derive(Clone, Debug)]
+pub(crate) struct KeptPage {
+    /// The page's host and URL, with the query.
+    pub(crate) page: Arc<str>,
+    pub(crate) version: Arc<str>,
+}
+
+/// The name a public file's or cached page's compressed copy is kept under.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct Kept {
     path: String,

@@ -498,11 +498,9 @@ fn should_observe(state: ObservabilityState, request: &mut Request) -> bool {
     }
     // Otherwise the file system is asked, once: the rate limiter needs the
     // same answer and reads it from the request.
-    let public = crate::rate_limit::public_file(&state.0.public_dir, path);
-    request
-        .extensions_mut()
-        .insert(crate::rate_limit::PublicFile(public));
-    !public
+    let public = crate::rate_limit::public_path(&state.0.public_dir, path);
+    request.extensions_mut().insert(public);
+    public != crate::rate_limit::PublicPath::File
 }
 
 fn choose_request_id(value: Option<&HeaderValue>, policy: &Observability) -> RequestId {

@@ -373,12 +373,12 @@ fn exempt(policy: &RateLimit, state: &RateLimitState, request: &Request) -> bool
     matches!(request.method(), &Method::GET | &Method::HEAD)
         && request
             .extensions()
-            .get::<PublicFile>()
+            .get::<PublicPath>()
             // Observability sits outside this layer and has usually asked
             // already; the answer costs a file-system lookup, so it is kept.
             .map_or_else(
                 || request_for_public_file(state.public_dir, request),
-                |known| known.0,
+                |known| *known == PublicPath::File,
             )
 }
 
@@ -393,19 +393,26 @@ fn path_matches(configured: &str, request: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
-/// Whether a request is for a real public file, as the first layer to ask
-/// found it. Carried on the request so the next layer does not ask the file
-/// system again.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct PublicFile(pub(crate) bool);
+/// What a request's path is beneath the public directory, as the first
+/// layer to ask found it. Carried on the request so the layers after it, and
+/// the public-file service, do not ask the file system again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PublicPath {
+    /// A file the public directory serves.
+    File,
+    /// Nothing there: the file server would answer 404.
+    Missing,
+    /// A directory, or a path the file system could not answer for.
+    Other,
+}
 
 /// Whether `request` is for a real public file.
 ///
 /// A request that matched a route is answered by that route, never by the
 /// public directory behind the router's fallback, so the file system is asked
 /// only about a path no route claimed and about the versioned-asset route,
-/// which serves that directory under a prefix. Asking costs a `canonicalize`,
-/// which on a busy server was the most expensive step of a whole request.
+/// which serves that directory under a prefix. Asking costs a file-system
+/// call, which on a busy server was the most expensive step of a whole request.
 pub(crate) fn request_for_public_file(root: &Path, request: &Request) -> bool {
     !routed(request) && public_file(root, request.uri().path())
 }
@@ -419,26 +426,36 @@ pub(crate) fn routed(request: &Request) -> bool {
 }
 
 pub(crate) fn public_file(root: &Path, uri_path: &str) -> bool {
+    public_path(root, uri_path) == PublicPath::File
+}
+
+pub(crate) fn public_path(root: &Path, uri_path: &str) -> PublicPath {
     // A versioned asset URL is the same file under a prefix, and the client
     // registry it can also name is served from memory.
     if crate::assets::is_client_registry(uri_path) {
-        return true;
+        return PublicPath::File;
     }
     let uri_path = crate::assets::unversioned(uri_path).unwrap_or(uri_path);
+    // A path the file server refuses to resolve is a 404 there too.
     let Ok(decoded) = percent_decode_str(uri_path).decode_utf8() else {
-        return false;
+        return PublicPath::Missing;
     };
     let relative = Path::new(decoded.trim_start_matches('/'));
     if relative
         .components()
         .any(|component| !matches!(component, Component::Normal(_)))
     {
-        return false;
+        return PublicPath::Missing;
     }
-    let Ok(candidate) = std::fs::canonicalize(root.join(relative)) else {
-        return false;
-    };
-    candidate.starts_with(root) && candidate.is_file()
+    // Every component is a plain name, so the path cannot leave `root`, and
+    // one `metadata` call answers what the file server will: on Windows a
+    // `canonicalize` opens the file and asks for its final path, several
+    // times the cost.
+    match std::fs::metadata(root.join(relative)) {
+        Ok(metadata) if metadata.is_file() => PublicPath::File,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => PublicPath::Missing,
+        _ => PublicPath::Other,
+    }
 }
 
 fn client_ip(request: &Request, trust_forwarded: bool) -> Option<IpAddr> {

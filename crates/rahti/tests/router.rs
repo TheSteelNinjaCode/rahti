@@ -277,7 +277,7 @@ fn a_macro_variable_substitutes_into_markup() {
         body.starts_with("<section title=\"Totals\" data-total=\"2\">Sum<b hidden="),
         "{body}"
     );
-    assert!(body.contains("pp-data=\"[7]\""), "{body}");
+    assert!(body.contains("pp-data='[7]'"), "{body}");
     assert!(body.ends_with("</section>"), "{body}");
 }
 

@@ -23,7 +23,9 @@
 //! value into markup of its own passes them on, and the block whose scope
 //! the markup lands in — one with a `<script>` — answers for them: a name
 //! its script does not declare is a `ReferenceError` on the page, and is
-//! reported as a development diagnostic. A release build keeps none of
+//! reported as a development diagnostic. Names still carried when the page
+//! becomes a response were placed by no block with a script at all, and are
+//! reported the same way. A release build keeps none of
 //! this: [`Carried`] and [`Seen`] hold nothing there and every function
 //! here is empty.
 
@@ -175,11 +177,24 @@ pub fn settle(seen: Seen, placer: &'static Placer) {
     #[cfg(debug_assertions)]
     for binding in seen.bindings {
         if !placer.names.contains(&binding.name) {
-            crate::dev::record_unscoped(binding, placer);
+            crate::dev::record_unscoped(binding, Some(placer));
         }
     }
     #[cfg(not(debug_assertions))]
     let _ = (seen, placer);
+}
+
+/// A page whose markup still carries bindings when it becomes a response:
+/// every block between them and the page's root is script-less, so none
+/// declares what they read. Each is reported.
+#[inline(always)]
+pub(crate) fn unplaced(carried: &Carried) {
+    #[cfg(debug_assertions)]
+    for binding in &carried.bindings {
+        crate::dev::record_unscoped(binding, None);
+    }
+    #[cfg(not(debug_assertions))]
+    let _ = carried;
 }
 
 /// A binding one block wrote and another block placed: it runs in the
@@ -235,16 +250,24 @@ pub(crate) fn handed() -> Vec<Handed> {
 /// What a report says: the name, the place that wrote it, the block that
 /// renders it, and the forms that give the name a scope.
 #[cfg(debug_assertions)]
-pub(crate) fn message(binding: &Binding, placer: &Placer) -> String {
+pub(crate) fn message(binding: &Binding, placer: Option<&Placer>) -> String {
     let Binding {
         name,
         file,
         line,
         children,
     } = binding;
-    let block = match placer.block {
-        Some(block) => format!("`{block}`, written at {}:{}", placer.file, placer.line),
-        None => format!("the block written at {}:{}", placer.file, placer.line),
+    let block = match placer {
+        Some(Placer {
+            block: Some(block),
+            file,
+            line,
+            ..
+        }) => format!("`{block}`, written at {file}:{line}"),
+        Some(Placer { file, line, .. }) => format!("the block written at {file}:{line}"),
+        None => "no block: every block that places it, up to the page's root, has no \
+                 `<script>`"
+            .to_string(),
     };
     let why = if *children {
         format!(
@@ -257,11 +280,20 @@ pub(crate) fn message(binding: &Binding, placer: &Placer) -> String {
              the component."
         )
     } else {
+        let placed = match placer {
+            Some(_) => format!(
+                "placed in a block whose `<script>` declares no `{name}`, so the binding \
+                 throws a ReferenceError on the page"
+            ),
+            None => format!(
+                "placed by no block with a `<script>`, so nothing declares `{name}` and \
+                 the binding reads `undefined` or throws on the page"
+            ),
+        };
         format!(
             "A template with no `<script>` reads the scope of whichever block places it. \
              This one was built on its own — bound to a `let`, or returned by a function — \
-             and placed in a block whose `<script>` declares no `{name}`, so the binding \
-             throws a ReferenceError on the page.\n  Write the markup where its scope is \
+             and {placed}.\n  Write the markup where its scope is \
              written. For a component, between its tags, `<Card><p>{{{name}}}</p></Card>`, \
              which reads the writer's state; or pass the value as a prop, \
              `<Card {name}={{{name}}} />`, and read `pp.props.{name}` in the component."

@@ -134,11 +134,12 @@ flate2 = "1"
 inventory = "0.3.24"
 # The DevTools-protocol connection behind the `browser-test` feature.
 tokio-tungstenite = { version = "0.30", optional = true }
+# A streamed response body handed to the encoder frame by frame, fused (see
+# `compression::streamed`); axum already builds it. The tests also drive a
+# finished `Router` with it: a request in, a response out, no socket between.
+http-body-util = "0.1"
 
 [dev-dependencies]
-# Driving a finished `Router` the way the generated one is built: a request
-# in, a response out, no socket in between.
-http-body-util = "0.1"
 # A real WebSocket client for the `ws` tests: an upgrade cannot be faked
 # through `tower::Service`, because the connection it hands over only exists
 # on a live socket. Only the tests dial one; `futures-util` is the Stream

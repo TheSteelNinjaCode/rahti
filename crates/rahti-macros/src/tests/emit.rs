@@ -88,23 +88,33 @@ fn markup(src: &str, file: &str) -> String {
     join(&ops_of(src, file))
 }
 
-/// A convention file under `app/` is named after its path.
+/// A convention file under `app/` is named after its path when its block
+/// has client code.
 #[test]
 fn a_page_is_stamped_with_its_name() {
-    let out = markup(r#"<main class="a">"x"</main>"#, "src/app/users/page.rs");
+    let out = markup(r#"<main class="a">{n}</main>"#, "src/app/users/page.rs");
     let expected =
         component::identifier("src/app/users/page.rs").expect("page.rs is a convention file");
-    assert_eq!(
-        out,
-        format!("<main pp-component=\"{expected}\" class=\"a\">x</main>")
+    assert!(
+        out.starts_with(&format!("<main pp-component=\"{expected}\" class=\"a\">")),
+        "{out}"
     );
+}
+
+/// A page's block with no client code is markup, as a component's is: the
+/// name is decided when it renders, and only a value it places that is
+/// client code writes it.
+#[test]
+fn a_page_with_no_client_code_is_not_named_as_written() {
+    let out = markup(r#"<main title=@{x}>"x"</main>"#, "src/app/users/page.rs");
+    assert!(!out.contains("pp-component"), "{out}");
 }
 
 /// The name goes on the root element and nowhere else — the client runtime
 /// tells blocks apart by it.
 #[test]
 fn only_the_root_element_is_stamped() {
-    let out = markup(r#"<main><article>"x"</article></main>"#, "src/app/page.rs");
+    let out = markup(r#"<main><article>{x}</article></main>"#, "src/app/page.rs");
     assert_eq!(out.matches("pp-component").count(), 1);
     assert!(out.starts_with("<main pp-component="), "{out}");
 }
@@ -567,26 +577,16 @@ fn component_children_become_the_children_field() {
     assert!(out.contains("<p>hi</p>"), "{out}");
 }
 
-/// In a convention file, a single-rooted child fragment is named by the file
-/// — the same `pp-component` a separate `html! { … }` child block carries, so
-/// the two spellings ship byte-identical markup and keep the same reactive
-/// scope.
+/// In a convention file, children with no client code are markup, as in a
+/// component's file: neither they nor the page that writes them are named
+/// as written.
 #[test]
 fn component_children_are_stamped_like_an_inline_block() {
     let out = markup(
         r#"<main><Card title="x"><p>"hi"</p></Card></main>"#,
         "src/app/users/page.rs",
     );
-    let expected =
-        component::identifier("src/app/users/page.rs").expect("page.rs is a convention file");
-    assert!(
-        out.contains(&format!("<p pp-component=\"{expected}\">")),
-        "{out}"
-    );
-    assert!(
-        out.starts_with(&format!("<main pp-component=\"{expected}\"")),
-        "{out}"
-    );
+    assert!(!out.contains("pp-component"), "{out}");
 }
 
 /// Outside the app directory there is no file name to stamp with — the same
@@ -649,7 +649,7 @@ fn a_components_scripted_and_fragment_children_take_its_name() {
 #[test]
 fn multi_rooted_children_are_not_stamped() {
     let out = markup(
-        r#"<main><Card><b>"a"</b><i>"b"</i></Card></main>"#,
+        r#"<main>{n}<Card><b>"a"</b><i>"b"</i></Card></main>"#,
         "src/app/page.rs",
     );
     assert_eq!(
@@ -659,19 +659,14 @@ fn multi_rooted_children_are_not_stamped() {
     );
 }
 
-/// Nested component tags stamp their fragments at every level.
+/// Nested component tags name no static children at any level.
 #[test]
 fn nested_component_children_are_stamped_too() {
     let out = markup(
         r#"<main><Card><div><Panel><p>"x"</p></Panel></div></Card></main>"#,
         "src/app/page.rs",
     );
-    let expected = component::identifier("src/app/page.rs").expect("a convention file");
-    assert_eq!(
-        out.matches(&format!("pp-component=\"{expected}\"")).count(),
-        3,
-        "{out}"
-    );
+    assert!(!out.contains("pp-component"), "{out}");
 }
 
 // ------------------------------------------------------------- composition
@@ -687,18 +682,19 @@ fn a_composition_root_dissolves_the_page_stamp() {
     assert!(out.contains("Card :: __rahti_call (Card , Card {"), "{out}");
 }
 
-/// …but the children the page writes into that root are still the page's
-/// own fragment, named by the file, exactly as under an element root.
+/// …but children with a script the page writes into that root are still a
+/// block of the page, named after the file and its line, exactly as under an
+/// element root.
 #[test]
 fn a_composition_root_still_stamps_its_children() {
     let out = markup(
-        r#"<Panel title="x"><p>"hi"</p></Panel>"#,
+        r###"<Panel title="x"><p>{n}<script>r##"const [n] = pp.state(1);"##</script></p></Panel>"###,
         "src/app/users/page.rs",
     );
     let expected =
         component::identifier("src/app/users/page.rs").expect("page.rs is a convention file");
     assert!(
-        out.contains(&format!("<p pp-component=\"{expected}\">")),
+        out.contains(&format!("<p pp-component=\"{expected}_c")),
         "{out}"
     );
 }
@@ -850,6 +846,29 @@ fn a_component_prop_binding_child_is_owned() {
         out.contains(&format!("<template pp-owner=\"{expected}\">")),
         "{out}"
     );
+}
+
+/// Children written inside a scripted child block read that block's state,
+/// so they are owned by its id, not by the page around it: a Dialog's form
+/// inside a Card's scripted children reads the names that script declares.
+#[test]
+fn children_inside_a_scripted_child_block_are_owned_by_it() {
+    let out = markup(
+        r###"<main><Card><div><Dialog><p>{summary}</p></Dialog><script>r##"const [summary, setSummary] = pp.state("");"##</script></div></Card></main>"###,
+        "src/app/page.rs",
+    );
+    let page = component::identifier("src/app/page.rs").expect("a convention file");
+    let opening = "<div pp-component=\"";
+    let start = out.find(opening).expect("the child block is named") + opening.len();
+    let block = &out[start..start + out[start..].find('"').expect("closing quote")];
+    assert_ne!(block, page, "{out}");
+    assert!(
+        out.contains(&format!(
+            "<template pp-owner=\"{block}\"><p>{{summary}}</p></template>"
+        )),
+        "{out}"
+    );
+    assert!(!out.contains(&format!("pp-owner=\"{page}\"")), "{out}");
 }
 
 /// Children with their own `<script>` are self-contained blocks — their
@@ -1170,6 +1189,53 @@ fn a_documents_children_raise_their_brace_references() {
     assert!(ops.iter().any(|op| matches!(op, Op::Children)));
 }
 
+/// A document's `@{children}` written between a component's tags — a
+/// provider around every page — gets the document's boundary all the same.
+/// Placed raw, a value's `&#123;` reached the runtime as a bare brace, and
+/// text a user wrote was compiled as a binding of the page.
+#[test]
+fn a_documents_children_inside_a_component_get_its_boundary() {
+    fn children_ops(ops: &[Op]) -> Vec<&Op> {
+        ops.iter()
+            .flat_map(|op| match op {
+                Op::Component(call) => call
+                    .children
+                    .as_ref()
+                    .map(|child| children_ops(&child.ops))
+                    .unwrap_or_default(),
+                op @ (Op::Children | Op::DeferredChildren | Op::DocumentChildren(_)) => {
+                    vec![op]
+                }
+                _ => Vec::new(),
+            })
+            .collect()
+    }
+    let expected =
+        component::identifier("src/app/layout.rs").expect("layout.rs is a convention file");
+    let ops = ops_of(
+        r#"<html><body><div id="content"><Toasts><Shelf>@{children}</Shelf></Toasts></div></body></html>"#,
+        "src/app/layout.rs",
+    );
+    match children_ops(&ops).as_slice() {
+        [Op::DocumentChildren(id)] => assert_eq!(id, &expected),
+        other => panic!("{} placements, not one document boundary", other.len()),
+    }
+
+    // Written directly as well: the direct one is the boundary, and the one
+    // in the component is raised like any other placement.
+    let ops = ops_of(
+        r#"<html><body>@{children}<Toasts>@{children}</Toasts></body></html>"#,
+        "src/app/layout.rs",
+    );
+    let placed = children_ops(&ops);
+    assert!(
+        matches!(placed[0], Op::DocumentChildren(_)),
+        "{}",
+        placed.len()
+    );
+    assert!(matches!(placed[1], Op::DeferredChildren));
+}
+
 /// A question about a server value is written around that value, where it
 /// is evaluated, and around no other.
 #[test]
@@ -1387,4 +1453,16 @@ fn static_markup_is_written_through_the_template_record_in_a_debug_build() {
         "{record}"
     );
     assert!(STATICS.take().is_empty());
+}
+
+/// A block that is one component tag is the component's markup, handed on
+/// as it was returned: no buffer of its own to copy it into, which doubled
+/// the cost of a row written as a tag.
+#[test]
+fn a_block_of_one_component_tag_is_its_value() {
+    let code = component_code("rows", "<Cell n=@{n} />");
+    assert!(code.contains("__rahti_call"), "{code}");
+    assert!(!code.contains("with_capacity"), "{code}");
+    let code = component_code("rows", "<li><Cell n=@{n} /></li>");
+    assert!(code.contains("with_capacity"), "{code}");
 }

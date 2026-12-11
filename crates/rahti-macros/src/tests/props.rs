@@ -294,3 +294,106 @@ fn props_used_whole_or_read_in_another_scope_are_left_alone() {
     assert_eq!(read("<Card>{pp.props.anything}</Card>"), None);
     assert_eq!(read("<><b>{pp.props.anything}</b></>"), None);
 }
+
+/// What a block with this markup is refused with, for a prop given a call.
+fn called(markup: &str) -> Option<String> {
+    check_calls(&parsed(markup).client_code)
+        .err()
+        .map(|error| error.msg)
+}
+
+/// A prop given a call that can never give a function — a state setter, or,
+/// for a callback, a function of the script that returns no value — is
+/// refused, and the message names the arrow form.
+#[test]
+fn a_prop_given_a_call_that_is_never_a_function_is_refused() {
+    let script = r###"<script>r##"
+        const [confirming, setConfirming] = pp.state(false);
+        function close() { setConfirming(false); }
+        const cancel = () => { setConfirming(false); return; };
+    "##</script>"###;
+
+    let setter = called(&format!(
+        "<section><Dialog open={{confirming}} on-close={{setConfirming(false)}} />{script}</section>"
+    ))
+    .expect("a setter call is refused");
+    assert!(setter.contains("rahti[RAHTI_PROP_CALLED]"), "{setter}");
+    assert!(
+        setter.contains("`setConfirming` is a state setter"),
+        "{setter}"
+    );
+    assert!(
+        setter.contains("`on-close={() => setConfirming(false)}`"),
+        "{setter}"
+    );
+
+    // A setter call is never a value, whatever the prop is called.
+    assert!(
+        called(&format!(
+            "<section><Dialog open={{setConfirming(true)}} />{script}</section>"
+        ))
+        .is_some()
+    );
+
+    for callee in ["close()", "(cancel())"] {
+        let message = called(&format!(
+            "<section><Dialog on-close={{{callee}}} />{script}</section>"
+        ))
+        .unwrap_or_else(|| panic!("{callee} is refused"));
+        assert!(message.contains("returns no value"), "{message}");
+    }
+}
+
+/// The forms a callback prop is written in, and calls that may return a
+/// function or a value, pass.
+#[test]
+fn a_prop_given_a_function_or_a_call_that_may_return_one_is_left_alone() {
+    let script = r###"<script>r##"
+        const [confirming, setConfirming] = pp.state(false);
+        function close() { setConfirming(false); }
+        function closer(id) { return () => setConfirming(false); }
+        const label = (n) => `#${n}`;
+        function format(n) { return String(n); }
+    "##</script>"###;
+    for prop in [
+        "on-close={() => setConfirming(false)}",
+        "on-close={setConfirming}",
+        "on-close={close}",
+        "on-close={closer(7)}",
+        "title={format(7)}",
+        "title={label(7)}",
+        // A function that returns nothing, given to a value prop, may be
+        // called for what it does; only a callback is certain.
+        "title={close()}",
+        "on-close={pp.props.close()}",
+        "on-close={unknown(1)}",
+    ] {
+        assert_eq!(
+            called(&format!("<section><Dialog {prop} />{script}</section>")),
+            None,
+            "{prop}"
+        );
+    }
+    // A native handler on the tag is wrapped as a handler, so a call is its body.
+    assert_eq!(
+        called(&format!(
+            "<section><Dialog onclick={{setConfirming(false)}} />{script}</section>"
+        )),
+        None
+    );
+    // Code in another block reads another script.
+    assert_eq!(
+        called(
+            r###"<section>
+                <Card>
+                    <div>
+                        <Dialog on-close={setOpen(false)} />
+                        <script>r##"function setOpen(v) { return () => v; }"##</script>
+                    </div>
+                </Card>
+                <script>r##"const [open, setOpen] = pp.state(false);"##</script>
+            </section>"###
+        ),
+        None
+    );
+}

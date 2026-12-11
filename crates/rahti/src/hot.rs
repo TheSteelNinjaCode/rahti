@@ -334,7 +334,11 @@ fn apply_to<'a>(
             code["child"].as_u64(),
             crate::dev::convention_block(file),
         );
-        origins.push((kind, key.to_string(), line, component));
+        let attribute: &'static str = match code["attribute"].as_str() {
+            Some(attribute) => attribute.to_string().leak(),
+            None => "",
+        };
+        origins.push((kind, key.to_string(), line, component, attribute));
     }
 
     let mut replaced = REPLACED
@@ -381,13 +385,14 @@ fn apply_to<'a>(
         let file_name: &'static str = file.to_string().leak();
         let now: Vec<&'static ClientOrigin> = origins
             .into_iter()
-            .map(|(kind, key, line, component)| {
+            .map(|(kind, key, line, component, attribute)| {
                 &*Box::leak(Box::new(ClientOrigin {
                     kind,
                     key: key.leak(),
                     file: file_name,
                     line,
                     component,
+                    attribute,
                 }))
             })
             .collect();

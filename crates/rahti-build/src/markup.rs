@@ -16,7 +16,9 @@
 //! Which code belongs to which script is decided by `html!`'s own parser
 //! (`rahti_js::template`), and by the rule `html!` checks names with: a
 //! binding has a certain scope only in a block with exactly one script of its
-//! own. A block with none renders in the scope of the block around it, and
+//! own. A template's blocks are its own and each set of children between
+//! component tags that carries a `<script>`; each is paired with its own
+//! script. A block with none renders in the scope of the block around it, and
 //! fragment-rooted children read the component they are passed to; neither
 //! is written here.
 
@@ -83,8 +85,20 @@ pub fn by_script(tokens: TokenStream) -> HashMap<(usize, usize), Vec<Item>> {
         let Ok(Ok(parsed)) = parsed else {
             continue;
         };
-        if let Some((script, items)) = block(&parsed.client_code) {
-            found.insert(script, items);
+        // Each block of the template is its own scope: the template's own,
+        // and children between component tags that carry a `<script>`.
+        let mut blocks: Vec<usize> = parsed.client_code.iter().map(|s| s.block).collect();
+        blocks.sort_unstable();
+        blocks.dedup();
+        for number in blocks {
+            let sources: Vec<&ClientSource> = parsed
+                .client_code
+                .iter()
+                .filter(|source| source.block == number)
+                .collect();
+            if let Some((script, items)) = block(&sources) {
+                found.insert(script, items);
+            }
         }
     }
     found
@@ -110,7 +124,7 @@ pub(crate) fn find_templates(tokens: TokenStream, out: &mut Vec<TokenStream>) {
 
 /// The lines for one block's markup, with where its script starts; `None`
 /// unless the block has exactly one script of its own.
-fn block(sources: &[ClientSource]) -> Option<((usize, usize), Vec<Item>)> {
+fn block(sources: &[&ClientSource]) -> Option<((usize, usize), Vec<Item>)> {
     let mut scripts = sources
         .iter()
         .filter(|source| source.kind == ClientKind::Script && !source.foreign);
@@ -121,7 +135,7 @@ fn block(sources: &[ClientSource]) -> Option<((usize, usize), Vec<Item>)> {
     let start = script.span.start();
 
     let mut items = Vec::new();
-    for source in sources {
+    for &source in sources {
         if source.foreign || source.kind == ClientKind::Script {
             continue;
         }
@@ -131,10 +145,11 @@ fn block(sources: &[ClientSource]) -> Option<((usize, usize), Vec<Item>)> {
         if code.contains("//") || code.trim().is_empty() {
             continue;
         }
+        let mut bound = declared.clone();
         let Some(loops) = source
             .loops
             .iter()
-            .map(|directive| loop_header(directive))
+            .map(|directive| loop_header(directive, &mut bound))
             .collect::<Option<Vec<String>>>()
         else {
             continue;
@@ -194,7 +209,13 @@ fn camel(attribute: &str) -> String {
 }
 
 /// `item in items` and `(item, index) in items`, as the loop a row runs in.
-fn loop_header(directive: &str) -> Option<String> {
+///
+/// `bound` holds the names the block reads from its own scope: its script's,
+/// and the variables of the loops written so far. A loop over a collection
+/// that starts from any other name is one an enclosing block wrote around
+/// children with a script of their own, and its collection is that block's
+/// to check: here its variables are only declared, as `any`.
+fn loop_header(directive: &str, bound: &mut Vec<String>) -> Option<String> {
     let (variables, collection) = directive.split_once(" in ")?;
     let variables = variables.trim();
     let names: Vec<&str> = match variables
@@ -211,6 +232,21 @@ fn loop_header(directive: &str) -> Option<String> {
         return None;
     }
     let collection = collection.trim().replace('\n', " ");
+    let first: String = collection
+        .chars()
+        .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '$')
+        .collect();
+    let own = first.is_empty() || first == "pp" || bound.contains(&first);
+    bound.extend(names.iter().map(|name| name.to_string()));
+    if !own {
+        let mut header = String::from("{ ");
+        for name in &names {
+            header.push_str(&format!(
+                "const {name} = /** @type {{any}} */ (undefined); "
+            ));
+        }
+        return Some(header);
+    }
     match names.as_slice() {
         [item] => Some(format!("for (const {item} of ({collection})) {{ ")),
         [item, index] => Some(format!(

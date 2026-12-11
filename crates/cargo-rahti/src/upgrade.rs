@@ -549,6 +549,13 @@ fn wire(root: &Path, config: &Config, plan: &Plan, dry_run: bool) -> Result<Wiri
                 wiring.dependencies.push(line);
             }
         }
+        // The suite's SQLite driver, for a project on a database server.
+        for (name, line) in t::test_database_dependencies(backend).into_iter().flatten() {
+            if let Some(amended) = wiring::with_test_feature(&manifest, name, &line) {
+                manifest = amended;
+                wiring.dependencies.push(line);
+            }
+        }
     }
 
     // The test suite's dev-dependencies, unconditional like the version pins:

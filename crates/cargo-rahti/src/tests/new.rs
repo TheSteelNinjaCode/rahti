@@ -602,6 +602,38 @@ fn the_manifest_names_the_backend_feature() {
     }
 }
 
+/// The tests run on a SQLite file whatever the backend, so a project on a
+/// database server gets SQLite's driver for test builds only, and a SQLite
+/// project needs nothing more.
+#[test]
+fn a_server_backend_tests_on_sqlite_without_shipping_it() {
+    for backend in [Backend::Postgres, Backend::MySql] {
+        let tree = Tree::new(&format!("test-driver-{backend:?}"));
+        scaffold_with(&tree, true, Some(backend));
+        let manifest = tree.read("Cargo.toml");
+        let (shipped, tests) = manifest
+            .split_once("[dev-dependencies]")
+            .expect("a dev-dependencies table");
+        let tests = tests
+            .split("[build-dependencies]")
+            .next()
+            .unwrap_or_default();
+        assert!(!shipped.contains("sqlx-sqlite"), "{backend:?}:\n{manifest}");
+        assert!(
+            tests.contains("sea-orm = { version = \"2\", default-features = false, features = [\"sqlx-sqlite\"] }"),
+            "{backend:?}:\n{manifest}"
+        );
+        assert!(
+            tests.contains("sea-orm-migration = {"),
+            "{backend:?}:\n{manifest}"
+        );
+    }
+    let tree = Tree::new("test-driver-sqlite");
+    scaffold_with(&tree, true, Some(Backend::Sqlite));
+    let manifest = tree.read("Cargo.toml");
+    assert_eq!(manifest.matches("sqlx-sqlite").count(), 2, "{manifest}");
+}
+
 /// The config records which backend, and deliberately not how to reach it.
 #[test]
 fn the_config_records_the_backend_and_not_the_credential() {
@@ -732,6 +764,7 @@ fn the_env_file_lists_every_optional_application_override() {
         "HOST",
         "PORT",
         "RAHTI_PUBLIC_DIR",
+        "RAHTI_MAX_JSON",
         "RAHTI_MAX_UPLOAD",
         "RAHTI_MAX_FILE",
         "RAHTI_SPILL_THRESHOLD",
@@ -776,7 +809,10 @@ fn a_database_changes_only_what_it_must() {
     let a = scaffold_with(&without, true, None);
     let b = scaffold_with(&with, true, Some(Backend::Sqlite));
 
-    assert!(with.read("README.md").contains("local SQLite database"));
+    assert!(
+        with.read("README.md")
+            .contains("`DATABASE_URL` in `.env` names the database")
+    );
 
     // The guide is one of them: a database project's `AGENTS.md` carries the
     // database rules and the `database.md` table row. The README describes
@@ -1148,6 +1184,16 @@ fn the_database_template_names_where_it_is_connected() {
     );
     assert!(db.contains("not called by `connect_if_configured`"), "{db}");
     assert!(!db.contains("`main`"), "{db}");
+    // SQLite opens in write-ahead logging, and only SQLite: the template
+    // serves every backend.
+    assert!(
+        db.contains("if connection.get_database_backend() == sea_orm::DbBackend::Sqlite"),
+        "{db}"
+    );
+    assert!(
+        db.contains(r#".execute_unprepared("PRAGMA journal_mode=WAL")"#),
+        "{db}"
+    );
 }
 
 #[test]
@@ -1366,4 +1412,23 @@ fn the_guide_page_is_formatted_and_cast_free() {
     assert_eq!(formatted, t::GUIDE_PAGE);
     assert!(!t::GUIDE_PAGE.contains("@type"), "{}", t::GUIDE_PAGE);
     assert!(!t::GUIDE_PAGE.contains("@param"), "{}", t::GUIDE_PAGE);
+}
+
+/// Switching backend changes three settings and no documentation, so an
+/// unedited README is current on every backend.
+#[test]
+fn the_readme_is_the_same_on_every_backend() {
+    let readmes: Vec<String> = [Backend::Sqlite, Backend::Postgres, Backend::MySql]
+        .into_iter()
+        .map(|backend| {
+            let tree = Tree::new(&format!("readme-{backend:?}"));
+            scaffold_with(&tree, true, Some(backend));
+            tree.read("README.md")
+        })
+        .collect();
+    assert!(
+        readmes.iter().all(|readme| readme == &readmes[0]),
+        "{readmes:#?}"
+    );
+    assert!(readmes[0].contains("DATABASE_URL"), "{}", readmes[0]);
 }

@@ -67,7 +67,10 @@ pub struct Read {
     pub steps: Vec<Step>,
 }
 
-/// Every read of a `pp.rpc` result in `source`, in source order.
+/// Every read of a `pp.rpc` result in `source`, in source order. A read of
+/// `cancelled` on the result itself is left out: it is the marker the
+/// runtime answers a cancelled call with, `{ cancelled: true }`, whatever
+/// the response's shape.
 pub fn rpc_reads(code: Code, source: &str) -> Vec<Read> {
     if !source.contains("rpc") {
         return Vec::new();
@@ -101,8 +104,15 @@ pub fn rpc_reads(code: Code, source: &str) -> Vec<Read> {
     let Collector {
         written, mut reads, ..
     } = collector;
-    reads.retain(|(symbol, _)| symbol.is_none_or(|symbol| !written.contains(&symbol)));
+    reads.retain(|(symbol, read)| {
+        symbol.is_none_or(|symbol| !written.contains(&symbol)) && !reads_cancelled(read)
+    });
     reads.into_iter().map(|(_, read)| read).collect()
+}
+
+/// `result.cancelled`: the cancelled call's marker, not the response's.
+fn reads_cancelled(read: &Read) -> bool {
+    matches!(read.steps.first(), Some(Step::Field { name, .. }) if name == "cancelled")
 }
 
 struct Collector<'s> {

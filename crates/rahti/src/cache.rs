@@ -5,7 +5,7 @@
 //! [`remove`], or [`clear`]. Values use JSON at the typed boundary; store
 //! adapters only move opaque bytes.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
@@ -97,13 +97,21 @@ pub trait CacheStore: Send + Sync + 'static {
 #[derive(Debug)]
 struct Entry {
     value: Vec<u8>,
-    expires_at: Option<Instant>,
+    /// When it expires, with the tick it was written at: its key in
+    /// [`MemoryState::expiry`].
+    expires_at: Option<(Instant, u64)>,
+    /// Its key in [`MemoryState::recency`].
     touched: u64,
 }
 
+/// The entries, with two orders over them, so that neither a read nor a
+/// write walks the whole store: one by last use, which names the entry to
+/// evict, and one by expiry, which names the entries that have expired.
 #[derive(Debug, Default)]
 struct MemoryState {
-    entries: HashMap<String, Entry>,
+    entries: HashMap<Arc<str>, Entry>,
+    recency: BTreeMap<u64, Arc<str>>,
+    expiry: BTreeMap<(Instant, u64), Arc<str>>,
     clock: u64,
 }
 
@@ -113,9 +121,33 @@ impl MemoryState {
         self.clock
     }
 
+    /// Drops the entries expired by `now`: none to look at but the first
+    /// while nothing has expired.
     fn prune_expired(&mut self, now: Instant) {
-        self.entries
-            .retain(|_, entry| entry.expires_at.is_none_or(|at| at > now));
+        while let Some((&(at, _), _)) = self.expiry.first_key_value()
+            && at <= now
+        {
+            if let Some((_, key)) = self.expiry.pop_first()
+                && let Some(entry) = self.entries.remove(&key)
+            {
+                self.recency.remove(&entry.touched);
+            }
+        }
+    }
+
+    fn unlink(&mut self, key: &str) -> Option<Entry> {
+        let entry = self.entries.remove(key)?;
+        self.recency.remove(&entry.touched);
+        if let Some(at) = entry.expires_at {
+            self.expiry.remove(&at);
+        }
+        Some(entry)
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.recency.clear();
+        self.expiry.clear();
     }
 }
 
@@ -182,9 +214,13 @@ impl CacheStore for MemoryStore {
             let mut state = self.state();
             state.prune_expired(Instant::now());
             let touched = state.tick();
+            let state = &mut *state;
             let Some(entry) = state.entries.get_mut(key) else {
                 return Ok(None);
             };
+            if let Some(name) = state.recency.remove(&entry.touched) {
+                state.recency.insert(touched, name);
+            }
             entry.touched = touched;
             Ok(Some(entry.value.clone()))
         })
@@ -205,7 +241,7 @@ impl CacheStore for MemoryStore {
             let expires_at = match expiration {
                 Expiration::Never => None,
                 Expiration::After(duration) if duration.is_zero() => {
-                    state.entries.remove(key);
+                    state.unlink(key);
                     return Ok(());
                 }
                 Expiration::After(duration) => {
@@ -215,19 +251,22 @@ impl CacheStore for MemoryStore {
                 }
             };
 
-            if !state.entries.contains_key(key)
+            if state.unlink(key).is_none()
                 && state.entries.len() == self.capacity
-                && let Some(oldest) = state
-                    .entries
-                    .iter()
-                    .min_by_key(|(_, entry)| entry.touched)
-                    .map(|(key, _)| key.clone())
+                && let Some((_, oldest)) = state.recency.first_key_value()
             {
-                state.entries.remove(&oldest);
+                let oldest = oldest.clone();
+                state.unlink(&oldest);
             }
             let touched = state.tick();
+            let name: Arc<str> = Arc::from(key);
+            let expires_at = expires_at.map(|at| (at, touched));
+            if let Some(at) = expires_at {
+                state.expiry.insert(at, name.clone());
+            }
+            state.recency.insert(touched, name.clone());
             state.entries.insert(
-                key.to_string(),
+                name,
                 Entry {
                     value,
                     expires_at,
@@ -243,13 +282,13 @@ impl CacheStore for MemoryStore {
             validate_key(key)?;
             let mut state = self.state();
             state.prune_expired(Instant::now());
-            Ok(state.entries.remove(key).is_some())
+            Ok(state.unlink(key).is_some())
         })
     }
 
     fn clear(&self) -> CacheFuture<'_, ()> {
         Box::pin(async move {
-            self.state().entries.clear();
+            self.state().clear();
             Ok(())
         })
     }

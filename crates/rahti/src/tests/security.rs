@@ -114,3 +114,31 @@ fn malformed_configuration_fails_during_installation() {
         ..baseline(true)
     });
 }
+
+#[test]
+fn cross_origin_isolation_is_off_by_default_and_written_when_configured() {
+    let mut headers = HeaderMap::new();
+    apply(&mut headers, &Installed::compile(baseline(true)), true);
+    for name in [
+        CROSS_ORIGIN_OPENER_POLICY,
+        CROSS_ORIGIN_EMBEDDER_POLICY,
+        CROSS_ORIGIN_RESOURCE_POLICY,
+    ] {
+        assert!(!headers.contains_key(name), "{name}");
+    }
+
+    let installed = Installed::compile(SecurityHeaders {
+        cross_origin_opener_policy: Some("same-origin".to_string()),
+        cross_origin_embedder_policy: Some("require-corp".to_string()),
+        cross_origin_resource_policy: Some("same-origin".to_string()),
+        ..baseline(false)
+    });
+    let mut headers = HeaderMap::new();
+    apply(&mut headers, &installed, false);
+    assert_eq!(value(&headers, CROSS_ORIGIN_OPENER_POLICY), "same-origin");
+    assert_eq!(
+        value(&headers, CROSS_ORIGIN_EMBEDDER_POLICY),
+        "require-corp"
+    );
+    assert_eq!(value(&headers, CROSS_ORIGIN_RESOURCE_POLICY), "same-origin");
+}

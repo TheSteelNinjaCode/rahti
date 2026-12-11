@@ -1793,7 +1793,7 @@ impl Parser {
     }
 
     /// A component script, compiled ahead of time and registered: the page
-    /// carries only `<script pp-script="key" pp-data="[…]"></script>`. The
+    /// carries only `<script pp-script="key" pp-data='[…]'></script>`. The
     /// browser skips an empty inline script before any CSP check, and the
     /// runtime runs the registered function with the `@{…}` values from
     /// `pp-data`, in order, as `__pp_server`.

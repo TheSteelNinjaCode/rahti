@@ -285,3 +285,81 @@ fn a_failed_copy_gives_its_claim_up() {
     copies.settle(file.clone(), None);
     assert!(copies.claim(&file));
 }
+
+/// A body of unknown length is compressed as it streams, and the encoder may
+/// ask the body for a frame after it has ended. A `stream::unfold` panics if
+/// it is polled again then ("Unfold must not be polled after it returned
+/// `Poll::Ready(None)`"), which took the worker down and cut the download.
+#[tokio::test]
+async fn a_streamed_body_that_ended_is_not_polled_again() {
+    use futures_util::StreamExt;
+    let app = Router::new()
+        .route(
+            "/export",
+            get(|| async {
+                let rows = futures_util::stream::unfold(0u32, |row| async move {
+                    (row < 500).then(|| {
+                        let line = format!("{row},compressible,csv,row\n");
+                        (Ok::<_, std::io::Error>(line), row + 1)
+                    })
+                });
+                let head = futures_util::stream::once(async {
+                    Ok::<_, std::io::Error>("id,a,b,c\n".to_string())
+                });
+                (
+                    [(header::CONTENT_TYPE, "text/csv")],
+                    Body::from_stream(head.chain(rows)),
+                )
+            }),
+        )
+        .layer(layer());
+    for accept in ["gzip", "br"] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/export")
+                    .header(header::ACCEPT_ENCODING, accept)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.headers()[header::CONTENT_ENCODING], accept);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await;
+        assert!(body.is_ok_and(|bytes| !bytes.is_empty()), "{accept}");
+    }
+}
+
+/// A page the page cache answered is kept under its URL and the cache key
+/// it was answered from, so a revalidated page replaces its older copy; a
+/// page rendered afresh, and anything in development, is not kept.
+#[test]
+fn a_cached_page_is_named_by_its_cache_key() {
+    let uri: Uri = "/status?x=1".parse().unwrap();
+    let page = |version: &str| {
+        let mut response = crate::Html::from_raw("<p>page</p>".to_string()).into_response();
+        response.extensions_mut().insert(KeptPage {
+            page: "example.test/status?x=1".into(),
+            version: version.into(),
+        });
+        response
+    };
+    let named = kept_name(&page("page:a"), Some(&uri), 11, Encoding::Brotli).unwrap();
+    assert_eq!(named.path, "example.test/status?x=1");
+    assert_eq!(named.version, "page:a");
+    let revalidated = kept_name(&page("page:b"), Some(&uri), 11, Encoding::Brotli).unwrap();
+    assert_eq!(revalidated.path, named.path);
+    assert_ne!(revalidated.version, named.version);
+
+    let copies = Copies::default();
+    assert!(copies.claim(&named));
+    copies.settle(named.clone(), Some(Bytes::from_static(b"a")));
+    assert!(copies.claim(&revalidated));
+    copies.settle(revalidated.clone(), Some(Bytes::from_static(b"b")));
+    assert!(copies.get(&named).is_none(), "the older version is dropped");
+
+    let rendered = crate::Html::from_raw("<p>page</p>".to_string()).into_response();
+    assert!(kept_name(&rendered, Some(&uri), 11, Encoding::Brotli).is_none());
+    assert!(kept_name(&page("page:a"), None, 11, Encoding::Brotli).is_none());
+}

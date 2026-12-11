@@ -37,6 +37,8 @@ struct Inner {
     /// What answers a path no route claims: public files, then the 404 page.
     /// A first segment that is not a locale is such a path.
     fallback: OnceLock<axum::Router>,
+    /// The router's route patterns, as axum writes them (`/{locale}/signin`).
+    routes: OnceLock<&'static [&'static str]>,
 }
 
 /// Immutable localization state cloned into generated router layers.
@@ -169,6 +171,7 @@ pub fn state(
         fallbacks: fallback_map,
         bundles,
         fallback: OnceLock::new(),
+        routes: OnceLock::new(),
     }));
     match installed().write() {
         Ok(mut current) => *current = Some(state.clone()),
@@ -262,6 +265,47 @@ impl I18nState {
     #[doc(hidden)]
     pub fn fall_through_to(&self, fallback: axum::Router) {
         let _ = self.0.fallback.set(fallback);
+    }
+
+    /// The route patterns the generated router serves, so a target given on
+    /// a request without a locale segment is localized exactly when only its
+    /// localized form is a route.
+    #[doc(hidden)]
+    pub fn serves(&self, routes: &'static [&'static str]) {
+        let _ = self.0.routes.set(routes);
+    }
+
+    /// Whether a route serves `path` (no query). A root `{locale}` or
+    /// `{lang}` segment takes only a supported locale.
+    fn routes_path(&self, path: &str) -> bool {
+        let Some(routes) = self.0.routes.get() else {
+            return false;
+        };
+        let given: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+        routes.iter().any(|route| {
+            let pattern: Vec<&str> = route.trim_start_matches('/').split('/').collect();
+            let mut at = 0;
+            for (index, segment) in pattern.iter().enumerate() {
+                if segment.starts_with("{*") {
+                    return given.len() > at && given[at..].iter().all(|part| !part.is_empty());
+                }
+                let Some(part) = given.get(at) else {
+                    return false;
+                };
+                let matched = match *segment {
+                    "{locale}" | "{lang}" if index == 0 => {
+                        self.0.supported.contains(&canonical(part))
+                    }
+                    _ if segment.starts_with('{') => !part.is_empty(),
+                    _ => segment == part,
+                };
+                if !matched {
+                    return false;
+                }
+                at += 1;
+            }
+            at == given.len()
+        })
     }
 }
 
@@ -363,12 +407,23 @@ pub fn policy_path(path: &str) -> &str {
 }
 
 /// Localize a configured application target when an i18n request is active.
+///
+/// A request whose URL names its locale gets every target localized. One
+/// that negotiated its locale gets a target localized only when no route
+/// serves it as written and one serves its localized form: `/signin` when
+/// the sign-in page is `[locale]/signin`.
 #[doc(hidden)]
 pub fn scoped_path(path: &str) -> String {
     CURRENT
         .try_with(|context| {
             if context.explicit {
-                localized_path(path)
+                return localized_path(path);
+            }
+            let route = path.split(['?', '#']).next().unwrap_or(path);
+            let localized = localized_path(path);
+            let localized_route = localized.split(['?', '#']).next().unwrap_or(&localized);
+            if !context.state.routes_path(route) && context.state.routes_path(localized_route) {
+                localized
             } else {
                 path.to_string()
             }

@@ -252,6 +252,52 @@ fn check_required(
 
 /// Refuses the first `{…}` prop, on a component tag of this block, that the
 /// component does not read and its root element would not use.
+/// A `{…}` prop on a component tag whose whole value is a call that can
+/// never give a function: a setter of the block's own `pp.state`, in any
+/// prop, or, in a callback prop (`on-…`), a function the block's script
+/// declares that returns no value. Anything else a call may return is left
+/// alone: `on-close={closer(id)}` may well return the callback.
+pub fn check_calls(sources: &[ClientSource]) -> Result<(), Error> {
+    for source in sources {
+        let (Some(component), Some(attribute), ClientKind::Expression, false) = (
+            &source.component,
+            &source.attribute,
+            source.kind,
+            source.foreign,
+        ) else {
+            continue;
+        };
+        let Some(callee) = rahti_js::called_name(&source.source) else {
+            continue;
+        };
+        let Some(script) = sources.iter().find(|other| {
+            other.kind == ClientKind::Script && !other.foreign && other.block == source.block
+        }) else {
+            continue;
+        };
+        let setter = rahti_js::state_uses(Code::Script, &script.source)
+            .states
+            .iter()
+            .any(|state| state.setter.as_deref() == Some(callee.as_str()));
+        let callback = attribute.to_ascii_lowercase().starts_with("on-");
+        let returns_nothing =
+            callback && rahti_js::functions_returning_nothing(&script.source).contains(&callee);
+        if setter || returns_nothing {
+            return Err(Error {
+                span: source.span,
+                msg: crate::authoring::prop_called(
+                    component,
+                    attribute,
+                    source.source.trim(),
+                    &callee,
+                    setter,
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
 pub fn check_passed(ops: &[Op], shapes: &Shapes) -> Result<(), Error> {
     for op in ops {
         let Op::Component(call) = op else { continue };

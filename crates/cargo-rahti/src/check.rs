@@ -252,8 +252,10 @@ impl Report {
 /// project that then fails `check` for a reason these would have named.
 pub(crate) fn static_report(root: &Path) -> Result<Report, String> {
     let mut report = Report::default();
-    let build = build_problems(root)?;
+    let mut build = build_problems(root)?;
     let built = !build.iter().any(|problem| problem.severity == "error");
+    build.extend(backend_problems(root));
+    build.extend(cache_problems(root));
     report.finish("fmt", String::new(), fmt_problems(root));
     // What a failed check carries in brackets is what did hold.
     let clean = if build.is_empty() {
@@ -344,6 +346,100 @@ pub(crate) fn orphan_tests(root: &Path) -> Vec<Problem> {
     problems
 }
 
+/// One problem per SeaORM crate in `[dependencies]` that does not enable the
+/// driver `db.backend` in `rahti.config.json` names. The two are set apart
+/// and nothing else compares them: a project switched in one and not the
+/// other builds cleanly and fails at its first connection.
+pub(crate) fn backend_problems(root: &Path) -> Vec<Problem> {
+    let config: Option<serde_json::Value> = std::fs::read_to_string(root.join("rahti.config.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok());
+    let Some(backend) = config
+        .as_ref()
+        .and_then(|config| config["db"]["backend"].as_str())
+        .map(str::to_string)
+    else {
+        return Vec::new();
+    };
+    let Ok(manifest) = std::fs::read_to_string(root.join("Cargo.toml")) else {
+        return Vec::new();
+    };
+    backend_mismatches(&backend, &manifest)
+}
+
+/// [`backend_problems`] on the texts themselves.
+pub(crate) fn backend_mismatches(backend: &str, manifest: &str) -> Vec<Problem> {
+    let feature = format!("sqlx-{backend}");
+    ["sea-orm", "sea-orm-migration"]
+        .into_iter()
+        .filter_map(|name| {
+            let declared = dependency_text(manifest, "dependencies", name)?;
+            if declared.contains(&format!("\"{feature}\"")) {
+                return None;
+            }
+            Some(Problem {
+                step: "build",
+                severity: "error",
+                file: "Cargo.toml".to_string(),
+                line: 0,
+                column: 0,
+                code: "db-backend".to_string(),
+                message: format!(
+                    "rahti.config.json says the database is {backend}, and `{name}` in \
+                     [dependencies] does not enable `{feature}`"
+                ),
+                next: format!(
+                    "give `{name}` the `{feature}` feature in place of the other driver, or set \
+                     `db.backend` to the one it enables; see \"Changing Backend\" in \
+                     docs/conventions/database.md"
+                ),
+            })
+        })
+        .collect()
+}
+
+/// The text that declares `name` in `[table]`: its line, through the closing
+/// brace of an inline table written over several lines, or the whole of its
+/// own `[table.name]`.
+fn dependency_text(manifest: &str, table: &str, name: &str) -> Option<String> {
+    let own = format!("[{table}.{name}]");
+    let mut current = String::new();
+    let mut lines = manifest.lines();
+    while let Some(line) = lines.next() {
+        let trimmed = line.trim();
+        if trimmed == own {
+            let body: Vec<&str> = lines
+                .by_ref()
+                .take_while(|line| !line.trim_start().starts_with('['))
+                .collect();
+            return Some(body.join("\n"));
+        }
+        if let Some(header) = trimmed
+            .strip_prefix('[')
+            .and_then(|rest| rest.strip_suffix(']'))
+        {
+            current = header.trim().to_string();
+            continue;
+        }
+        let Some(rest) = trimmed.strip_prefix(name) else {
+            continue;
+        };
+        if current != table || !rest.trim_start().starts_with('=') {
+            continue;
+        }
+        let mut text = trimmed.to_string();
+        let mut depth = text.matches('{').count() as i64 - text.matches('}').count() as i64;
+        while depth > 0 {
+            let Some(next) = lines.next() else { break };
+            depth += next.matches('{').count() as i64 - next.matches('}').count() as i64;
+            text.push('\n');
+            text.push_str(next);
+        }
+        return Some(text);
+    }
+    None
+}
+
 /// Whether a line of Rust declares the module `name`: `mod name;` or
 /// `mod name {`, under any visibility or attribute-free prefix.
 fn declares(line: &str, name: &str) -> bool {
@@ -373,8 +469,10 @@ pub fn run(args: &[&str]) -> Result<(), String> {
     // the module lists rustfmt resolves, so a project that has never been
     // built has nothing for `cargo fmt` to read until it has.
     progress("cargo check");
-    let build = build_problems(&root)?;
+    let mut build = build_problems(&root)?;
     let built = !build.iter().any(|problem| problem.severity == "error");
+    build.extend(backend_problems(&root));
+    build.extend(cache_problems(&root));
 
     progress("formatting");
     let fmt = fmt_problems(&root);
@@ -431,6 +529,30 @@ pub fn run(args: &[&str]) -> Result<(), String> {
     } else {
         std::process::exit(1)
     }
+}
+
+/// One problem per page whose `cache()` can never apply; see
+/// [`rahti_build::pages_never_cached`]. It fails the check: the function is
+/// code that does nothing, and the page renders on every request.
+pub(crate) fn cache_problems(root: &Path) -> Vec<Problem> {
+    rahti_build::pages_never_cached(root)
+        .into_iter()
+        .map(|(file, line)| Problem {
+            step: "build",
+            severity: "warning",
+            file,
+            line: line as u64,
+            column: u64::from(line > 0),
+            code: "cache-never-applies".to_string(),
+            message: "this page exports `cache()`, but localization is on and the page is not \
+                      under a root `[locale]` segment, so every request to it negotiates its \
+                      language and bypasses the page cache"
+                .to_string(),
+            next: "move the page under `app/[locale]/`, or delete `cache()`; see \
+                   \"Page Caching\" in docs/conventions/caching.md"
+                .to_string(),
+        })
+        .collect()
 }
 
 /// Said on stderr, so `--json` leaves one document on stdout.

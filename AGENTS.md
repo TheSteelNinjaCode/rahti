@@ -272,8 +272,9 @@ fix the documentation in the same change, and call out the mismatch.
     → a2a.md "Enable and configure", "What the handler receives"
 60. A hidden page gets no animation frames and reports nothing. Test a page
     that is shown; `cargo rahti status --visit` loads every route under
-    `note[no-frame]` or `note[untested]` where it is painted, and
-    `--visit /a /teams/7` loads the paths named.
+    `note[no-frame]` or `note[untested]` where it is painted,
+    `--visit /a /teams/7` loads the paths named, and `--sign-in <path> <rpc>
+    '<json>'` signs it in first with a seeded test account, never a real one.
     → diagnostics.md "A Hidden Page Runs No Animation Frames", "Visiting Pages"
 61. Read whether a native picker is open with `element.matches(":open")`,
     never a flag, and prove it with a browser test.

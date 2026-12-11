@@ -214,7 +214,8 @@ to reach is a locked-out application.
 In a localized application these paths stay application-relative: `/account`
 matches `/en/account` and `/es/account`. The guard removes the active locale
 before policy matching and adds it to configured sign-in and landing targets
-on redirects. The concrete `next=` URL retains its locale. See
+on redirects, on a URL without a locale too when the target is served only
+under `[locale]`. The concrete `next=` URL retains its locale. See
 `localization.md`.
 
 ### How a route is matched

@@ -759,3 +759,28 @@ fn a_failed_check_keeps_its_count() {
     let said = report.describe();
     assert!(said.contains("tests    1 problem (6 passed)"), "{said}");
 }
+
+/// `db.backend` and the SeaORM driver are set in two files; a project
+/// switched in one and not the other is refused, wherever the feature list
+/// is written.
+#[test]
+fn a_backend_the_manifest_does_not_enable_is_refused() {
+    let postgres = "[dependencies]\nsea-orm = { version = \"2\", features = [\"macros\", \"sqlx-postgres\"] }\n\
+                    sea-orm-migration = { version = \"2\", features = [\n    \"sqlx-postgres\",\n] }\n\n\
+                    [dev-dependencies]\nsea-orm = { version = \"2\", features = [\"sqlx-sqlite\"] }\n";
+    assert!(backend_mismatches("postgres", postgres).is_empty());
+
+    // The test-only SQLite driver does not make the application SQLite.
+    let wrong = backend_mismatches("sqlite", postgres);
+    assert_eq!(wrong.len(), 2, "{wrong:?}");
+    assert_eq!(wrong[0].code, "db-backend");
+    assert!(wrong[0].message.contains("`sea-orm`") && wrong[0].message.contains("sqlx-sqlite"));
+    assert!(wrong[1].message.contains("`sea-orm-migration`"));
+
+    let table = "[dependencies.sea-orm]\nversion = \"2\"\nfeatures = [\"sqlx-mysql\"]\n\n[build-dependencies]\nx = \"1\"\n";
+    assert!(backend_mismatches("mysql", table).is_empty());
+    assert_eq!(backend_mismatches("postgres", table).len(), 1);
+
+    // No SeaORM at all is not this check's business.
+    assert!(backend_mismatches("sqlite", "[dependencies]\naxum = \"0.8\"\n").is_empty());
+}

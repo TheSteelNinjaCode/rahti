@@ -96,8 +96,8 @@ The server runtime exports:
 - `authorization`: application-defined named abilities, typed session and
   resource policies, optional before hooks, and fail-closed 401/403 decisions;
 - `security`: application-wide browser security headers, a PulsePoint-compatible
-  CSP, production-only HSTS, and validated application overrides that preserve
-  response-owned values;
+  CSP, production-only HSTS, opt-in cross-origin isolation headers, and
+  validated application overrides that preserve response-owned values;
 - `rate_limit`: a bounded process-local sliding-window request budget keyed by
   validated client IP, with real-public-file exemptions, proxy opt-in, 429 RPC
   compatibility, and limit/reset response headers; and `Budget`, a `const`
@@ -225,7 +225,7 @@ The server runtime exports:
 - `html!` compiles every `{…}` binding, `on…` handler, `pp-for` collection
   and bare `<script>` body through `rahti-js` and registers the result under
   the source the runtime reads back off the page. A component script leaves
-  only `<script pp-script="…" pp-data="[…]">` in the markup, its `@{…}` values
+  only `<script pp-script="…" pp-data='[…]'>` in the markup, its `@{…}` values
   rendered as JSON. Client code that is not JavaScript, and a `{…}` expression
   hidden in quoted text, are compile errors.
 - Each `pp.rpc("name", …)` call in that client code is checked against the
@@ -258,6 +258,8 @@ The server runtime exports:
   registry entry, and the hidden `__RAHTI_RPC_<name>` signature constant
   (`rahti::rpc_check::Signature`) that `pp.rpc` calls are checked against. `#[rpc(auth)]` adds a session check to the shim, ahead of
   reading the payload; `auth` is the only argument the attribute takes.
+  The shim runs the function with its request's extensions readable through
+  `rahti::rpc_extension::<T>()`.
 - `#[job]` preserves the Rust function and adds a shim that reads its stored
   arguments, a link-time `JobEntry`, and a variant-less enum of the same name
   whose `enqueue`, `enqueue_at`, `enqueue_after`, `enqueue_unique`,
@@ -590,8 +592,9 @@ The current implementation covers:
   head, and as the response header — and the full browser load PulsePoint
   performs when a navigation crosses two of them;
 - pages readable without JavaScript: a page with no client code is served
-  live in a layout-invisible `<pp-fragment>` boundary rather than the
-  deferred `<template>` a reactive page takes, and a `<noscript>` style in
+  live in a layout-invisible `<pp-fragment pp-static>` boundary, which
+  PulsePoint keeps as served, rather than the deferred `<template>` a
+  reactive page takes; a brace shown as text leaves a page live, and a `<noscript>` style in
   every document lifts the body's hydration cloak when no script runs;
 - Axum extractors in page handlers, including path parameters and query
   strings — with extractor rejections landing outside the error boundary;
@@ -764,7 +767,9 @@ The current implementation covers:
   not painted (`no-frame`, with the cause `hidden`, `left` or `visible`);
 - pages loaded on request: `cargo rahti status --visit` opens the untested
   and unpainted routes, or the paths it is given, in a headless Chrome or
-  Edge driven over the DevTools protocol, then reports;
+  Edge driven over the DevTools protocol, then reports, failing when it
+  reached nothing it was sent to; `--sign-in` signs it in first through the
+  application's own sign-in rpc, on a local server only;
 - native-picker state in browser tests: `rahti::browser` reads `:open` and
   calls `showPicker()`, and `cargo rahti check` notes picker behaviour no
   test reads;

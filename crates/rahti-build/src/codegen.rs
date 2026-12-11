@@ -338,29 +338,51 @@ fn layer_tuple(layers: &[String], depth: usize) -> String {
 /// would force the rpc's answer to 404: `not_found` sets its own status.
 fn fallback_service(has_not_found: bool, components: bool, depth: usize) -> String {
     let indent = "    ".repeat(depth);
-    let mut out =
-        format!("{indent}tower_http::services::ServeDir::new(::rahti::public_dir(PUBLIC_DIR))\n");
+    let inner = "    ".repeat(depth + 1);
+    // What answers a path with nothing there. `public_files` sends a GET or
+    // HEAD it already knows is missing straight to it; the file server sends
+    // it the rest of what it cannot serve.
+    let missing = |at: &str| -> String {
+        if has_not_found && components {
+            format!(
+                "axum::routing::post_service(\n\
+                 {at}    axum::routing::post(rpc_components).layer(\n\
+                 {at}        ::rahti::request_pipeline::layer(::rahti::request_pipeline::state()),\n\
+                 {at}    ),\n\
+                 {at})\n\
+                 {at}.fallback(not_found)\n\
+                 {at}.layer(::rahti::auth_guard())"
+            )
+        } else if has_not_found {
+            "axum::routing::any(not_found).layer(::rahti::auth_guard())".to_string()
+        } else {
+            "axum::routing::any(|| async { axum::http::StatusCode::NOT_FOUND })".to_string()
+        }
+    };
+    let mut files =
+        format!("{inner}tower_http::services::ServeDir::new(::rahti::public_dir(PUBLIC_DIR))");
+    let deeper = "    ".repeat(depth + 3);
     if has_not_found && components {
-        out.push_str(&format!(
-            "{indent}    .call_fallback_on_method_not_allowed(true)\n\
-             {indent}    .fallback(\n\
-             {indent}        axum::routing::post_service(\n\
-             {indent}            axum::routing::post(rpc_components).layer(\n\
-             {indent}                ::rahti::request_pipeline::layer(::rahti::request_pipeline::state()),\n\
-             {indent}            ),\n\
-             {indent}        )\n\
-             {indent}        .fallback(not_found)\n\
-             {indent}        .layer(::rahti::auth_guard()),\n\
-             {indent}    )\n"
+        files.push_str(&format!(
+            "\n{inner}    .call_fallback_on_method_not_allowed(true)\n\
+             {inner}    .fallback(\n\
+             {inner}        {}\n\
+             {inner}    )",
+            missing(&deeper)
         ));
     } else if has_not_found {
-        out.push_str(&format!(
-            "{indent}    .not_found_service(\n\
-             {indent}        axum::routing::any(not_found).layer(::rahti::auth_guard()),\n\
-             {indent}    )\n"
+        files.push_str(&format!(
+            "\n{inner}    .not_found_service({})",
+            missing(&deeper)
         ));
     }
-    out
+    format!(
+        "{indent}::rahti::public_files(\n\
+         {files},\n\
+         {inner}{},\n\
+         {indent})\n",
+        missing(&inner)
+    )
 }
 
 /// The layers every dynamic-route group and the rpc router carry outside
@@ -810,7 +832,14 @@ pub fn routes_rs(
         // path goes: a public file, then the application's 404.
         out.push_str("    i18n.fall_through_to(axum::Router::new().fallback_service(\n");
         out.push_str(&fallback_service(not_found.is_some(), has_components, 2));
-        out.push_str("    ));\n\n");
+        out.push_str("    ));\n");
+        // The routes it serves, so a sign-in target given on a request
+        // without a locale segment is localized when only that form exists.
+        out.push_str("    i18n.serves(&[\n");
+        for (_, url) in ordered(entries) {
+            out.push_str(&format!("        {url:?},\n"));
+        }
+        out.push_str("    ]);\n\n");
     }
 
     for (i, group) in groups.iter().enumerate() {

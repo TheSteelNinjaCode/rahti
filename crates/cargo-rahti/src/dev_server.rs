@@ -951,12 +951,21 @@ pub fn run_status(args: &[&str]) -> Result<(), String> {
         let pages = if open.is_empty() {
             Vec::new()
         } else {
-            crate::visit::visit(&url, &open)?
+            crate::visit::visit(&url, &open, &options.sign_in)?
         };
         // What the pages reported is read back as any load's is.
         report = status_report(&root);
         let mut visit = visit_report(&pages, &needs_url);
+        // What signed in, never with what.
+        visit["signedIn"] = json!(
+            options
+                .sign_in
+                .iter()
+                .map(|step| json!({ "path": step.path, "rpc": step.rpc }))
+                .collect::<Vec<_>>()
+        );
         count_errors(&mut visit, &report);
+        judge_visit(&mut report, &visit, !options.paths.is_empty());
         report["visit"] = visit.clone();
         visited = Some(visit);
     }
@@ -988,14 +997,37 @@ pub(crate) struct StatusOptions {
     /// The paths `--visit` named; none means the pages the report says were
     /// not loaded or not painted.
     pub paths: Vec<String>,
+    /// `--sign-in <path> <rpc> <json>`, in the order written: run before
+    /// any page is opened.
+    pub sign_in: Vec<crate::visit::SignIn>,
 }
 
 pub(crate) fn status_options(args: &[&str]) -> Result<StatusOptions, String> {
     let mut options = StatusOptions::default();
-    for arg in args {
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
         match *arg {
             "--json" => options.json = true,
             "--visit" => options.visit = true,
+            "--sign-in" => {
+                let usage = "`--sign-in` takes three values: the sign-in page's path, its \
+                             rpc, and a JSON object of a test account's arguments, as \
+                             `--sign-in /signin sign_in '{\"login\":\"ada\"}'`";
+                let (Some(path), Some(rpc), Some(json)) = (args.next(), args.next(), args.next())
+                else {
+                    return Err(usage.into());
+                };
+                // The values are never echoed, not even when they do not parse.
+                let parsed: Option<Value> = serde_json::from_str(json).ok();
+                if !path.starts_with('/') || !parsed.is_some_and(|value| value.is_object()) {
+                    return Err(usage.into());
+                }
+                options.sign_in.push(crate::visit::SignIn {
+                    path: path.to_string(),
+                    rpc: rpc.to_string(),
+                    args: json.to_string(),
+                });
+            }
             path if options.visit && path.starts_with('/') => options.paths.push(path.to_string()),
             path if path.starts_with('/') => {
                 return Err(format!(
@@ -1004,6 +1036,9 @@ pub(crate) fn status_options(args: &[&str]) -> Result<StatusOptions, String> {
             }
             other => return Err(format!("unknown option `{other}`")),
         }
+    }
+    if !options.sign_in.is_empty() && !options.visit {
+        return Err("`--sign-in` signs the visit in: write it with `--visit`".into());
     }
     Ok(options)
 }
@@ -1029,6 +1064,57 @@ pub(crate) fn visit_report(
     json!({ "pages": pages, "needsUrl": needs_url })
 }
 
+/// Fail the report when the visit loaded nothing it was sent to: a path
+/// named on the command line that was redirected or failed to load, or, for
+/// the pages the report chose, every one of them. A page never loaded
+/// verifies nothing, so a visit that reached none says so in the verdict.
+/// A page that answered with an error status was reached; its status is
+/// reported with it.
+pub(crate) fn judge_visit(report: &mut Value, visit: &Value, named: bool) {
+    let pages = visit["pages"].as_array().cloned().unwrap_or_default();
+    let unreached: Vec<&Value> = pages
+        .iter()
+        .filter(|page| matches!(page["outcome"].as_str(), Some("redirected" | "failed")))
+        .collect();
+    if unreached.is_empty() {
+        return;
+    }
+    let paths: Vec<&str> = unreached
+        .iter()
+        .filter_map(|page| page["path"].as_str())
+        .collect();
+    let mut message = if named {
+        format!(
+            "{} path(s) named to visit were not loaded: {}",
+            paths.len(),
+            paths.join(", ")
+        )
+    } else if unreached.len() == pages.len() {
+        format!(
+            "the visit reached none of the {} page(s) it opened: {}",
+            pages.len(),
+            paths.join(", ")
+        )
+    } else {
+        return;
+    };
+    let signed_in = visit["signedIn"]
+        .as_array()
+        .is_some_and(|steps| !steps.is_empty());
+    if !signed_in && unreached.iter().any(|page| page["outcome"] == "redirected") {
+        message.push_str(
+            ". A page that sends a visitor to sign in is reached with \
+             `--sign-in <path> <rpc> '<json>'` and a seeded test account",
+        );
+    }
+    report["ok"] = json!(false);
+    let failure = json!({ "code": "visit", "message": message });
+    match report["failures"].as_array_mut() {
+        Some(failures) => failures.push(failure),
+        None => report["failures"] = json!([failure]),
+    }
+}
+
 /// Give each visited page the errors and warnings the report now holds for
 /// its route, so a page that painted and threw is not read as working.
 pub(crate) fn count_errors(visit: &mut Value, report: &Value) {
@@ -1049,6 +1135,13 @@ pub(crate) fn count_errors(visit: &mut Value, report: &Value) {
 pub(crate) fn describe_visit(visit: &Value) -> String {
     let mut out = String::new();
     let pages = visit["pages"].as_array().cloned().unwrap_or_default();
+    for step in visit["signedIn"].as_array().into_iter().flatten() {
+        out.push_str(&format!(
+            "Visit: signed in through `{}` on {}\n",
+            step["rpc"].as_str().unwrap_or_default(),
+            step["path"].as_str().unwrap_or_default()
+        ));
+    }
     if pages.is_empty() {
         out.push_str("Visit: every page route was loaded and painted; nothing to open\n");
     } else {

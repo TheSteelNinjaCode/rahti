@@ -26,6 +26,9 @@ const REFERRER_POLICY: &str = "referrer-policy";
 const X_CONTENT_TYPE_OPTIONS: &str = "x-content-type-options";
 const X_FRAME_OPTIONS: &str = "x-frame-options";
 const STRICT_TRANSPORT_SECURITY: &str = "strict-transport-security";
+const CROSS_ORIGIN_OPENER_POLICY: &str = "cross-origin-opener-policy";
+const CROSS_ORIGIN_EMBEDDER_POLICY: &str = "cross-origin-embedder-policy";
+const CROSS_ORIGIN_RESOURCE_POLICY: &str = "cross-origin-resource-policy";
 
 /// Application-wide browser security-header policy.
 ///
@@ -41,6 +44,17 @@ pub struct SecurityHeaders {
     /// Written only outside Rahti development mode. TLS normally terminates at
     /// a reverse proxy, but browsers still consume HSTS from this response.
     pub strict_transport_security: Option<String>,
+    /// `Cross-Origin-Opener-Policy`. With `same-origin` and an embedder
+    /// policy, a page is cross-origin isolated: `SharedArrayBuffer` and
+    /// high-resolution timers. Off by default.
+    pub cross_origin_opener_policy: Option<String>,
+    /// `Cross-Origin-Embedder-Policy`: `require-corp` or `credentialless`.
+    /// Written on every response, so a worker served from `public/` carries
+    /// it too. Off by default.
+    pub cross_origin_embedder_policy: Option<String>,
+    /// `Cross-Origin-Resource-Policy`: which origins may embed this
+    /// application's responses. Off by default.
+    pub cross_origin_resource_policy: Option<String>,
 }
 
 impl Default for SecurityHeaders {
@@ -82,6 +96,9 @@ fn baseline(production: bool) -> SecurityHeaders {
         // This host only: `includeSubDomains` would bind every subdomain of
         // the site, which the application cannot know are all HTTPS.
         strict_transport_security: Some("max-age=31536000".to_string()),
+        cross_origin_opener_policy: None,
+        cross_origin_embedder_policy: None,
+        cross_origin_resource_policy: None,
     }
 }
 
@@ -112,6 +129,21 @@ impl Installed {
             settings.x_content_type_options,
         );
         optional_header(&mut always, X_FRAME_OPTIONS, settings.x_frame_options);
+        optional_header(
+            &mut always,
+            CROSS_ORIGIN_OPENER_POLICY,
+            settings.cross_origin_opener_policy,
+        );
+        optional_header(
+            &mut always,
+            CROSS_ORIGIN_EMBEDDER_POLICY,
+            settings.cross_origin_embedder_policy,
+        );
+        optional_header(
+            &mut always,
+            CROSS_ORIGIN_RESOURCE_POLICY,
+            settings.cross_origin_resource_policy,
+        );
 
         let mut production = Vec::new();
         optional_header(

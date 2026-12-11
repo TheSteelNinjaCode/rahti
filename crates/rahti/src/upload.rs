@@ -69,6 +69,17 @@ pub const DEFAULT_MAX_FILE: usize = 0;
 /// to matter goes to disk.
 pub const DEFAULT_SPILL_THRESHOLD: usize = 256 * 1024;
 
+/// How large an RPC's JSON arguments may be, and each multipart part that is
+/// not a file, when nothing says otherwise.
+///
+/// Arguments are one object built in the browser. Generous for that, and
+/// small enough that a misdirected upload is refused rather than buffered:
+/// data the size of a file travels as one, an `RpcFile` parameter.
+pub const DEFAULT_MAX_JSON: usize = 1024 * 1024;
+
+/// Read instead of [`DEFAULT_MAX_JSON`], in bytes.
+pub const MAX_JSON_ENV: &str = "RAHTI_MAX_JSON";
+
 /// Read instead of [`DEFAULT_MAX_UPLOAD`], in bytes.
 pub const MAX_UPLOAD_ENV: &str = "RAHTI_MAX_UPLOAD";
 /// Read instead of [`DEFAULT_MAX_FILE`], in bytes.
@@ -91,6 +102,17 @@ pub const SPILL_DIR_ENV: &str = "RAHTI_SPILL_DIR";
 pub fn max_upload() -> usize {
     static VALUE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *VALUE.get_or_init(|| size_from_env(MAX_UPLOAD_ENV).unwrap_or(DEFAULT_MAX_UPLOAD))
+}
+
+/// The limit on an RPC's JSON arguments, and on a part that is not a file:
+/// never more than [`max_upload`], which bounds the whole body.
+pub fn max_json() -> usize {
+    static VALUE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *VALUE.get_or_init(|| {
+        size_from_env(MAX_JSON_ENV)
+            .unwrap_or(DEFAULT_MAX_JSON)
+            .min(max_upload())
+    })
 }
 
 /// The per-file limit, resolved: [`max_upload`] when it is unset or zero,

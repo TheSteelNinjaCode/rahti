@@ -306,7 +306,7 @@ fn the_native_command_list_is_spelled_like_the_bridge() {
 
 // ------------------------------------------------- where client code is from
 
-static WRITTEN: [crate::client::ClientOrigin; 10] = {
+static WRITTEN: [crate::client::ClientOrigin; 13] = {
     use crate::client::{ClientKind, ClientOrigin};
     [
         ClientOrigin {
@@ -315,6 +315,7 @@ static WRITTEN: [crate::client::ClientOrigin; 10] = {
             file: "src/app/teams/page.rs",
             line: 42,
             component: "page_teams",
+            attribute: "",
         },
         ClientOrigin {
             kind: ClientKind::Expression,
@@ -322,6 +323,7 @@ static WRITTEN: [crate::client::ClientOrigin; 10] = {
             file: "src/components/team_card.rs",
             line: 9,
             component: "team_card_1",
+            attribute: "",
         },
         ClientOrigin {
             kind: ClientKind::Expression,
@@ -329,6 +331,7 @@ static WRITTEN: [crate::client::ClientOrigin; 10] = {
             file: "src/app/page.rs",
             line: 7,
             component: "page_1",
+            attribute: "",
         },
         ClientOrigin {
             kind: ClientKind::Handler,
@@ -336,6 +339,7 @@ static WRITTEN: [crate::client::ClientOrigin; 10] = {
             file: "src/app/page.rs",
             line: 12,
             component: "page_1",
+            attribute: "",
         },
         ClientOrigin {
             kind: ClientKind::Script,
@@ -343,6 +347,7 @@ static WRITTEN: [crate::client::ClientOrigin; 10] = {
             file: "src/app/page.rs",
             line: 20,
             component: "page_1",
+            attribute: "",
         },
         // One source in two blocks of one file.
         ClientOrigin {
@@ -351,6 +356,7 @@ static WRITTEN: [crate::client::ClientOrigin; 10] = {
             file: "src/app/lab/page.rs",
             line: 144,
             component: "lab_counter_1",
+            attribute: "",
         },
         ClientOrigin {
             kind: ClientKind::Expression,
@@ -358,6 +364,7 @@ static WRITTEN: [crate::client::ClientOrigin; 10] = {
             file: "src/app/lab/page.rs",
             line: 43,
             component: "lab_frame_1",
+            attribute: "",
         },
         // A scripted child block of the page, written between the tags of
         // a component on line 7: `html!` gives it its own id, and its script
@@ -368,6 +375,7 @@ static WRITTEN: [crate::client::ClientOrigin; 10] = {
             file: "src/app/page.rs",
             line: 8,
             component: "page_1_c7",
+            attribute: "",
         },
         // One source written by a page and handed to a component, and the
         // same source in another block of that component's file.
@@ -377,6 +385,7 @@ static WRITTEN: [crate::client::ClientOrigin; 10] = {
             file: "src/app/lab/page.rs",
             line: 114,
             component: "lab_page_1",
+            attribute: "",
         },
         ClientOrigin {
             kind: ClientKind::Expression,
@@ -384,6 +393,32 @@ static WRITTEN: [crate::client::ClientOrigin; 10] = {
             file: "src/components/chip.rs",
             line: 123,
             component: "chip_other",
+            attribute: "",
+        },
+        // Rows' keys: one list in the frame, two in the counter.
+        ClientOrigin {
+            kind: ClientKind::Expression,
+            key: "field.id",
+            file: "src/app/lab/page.rs",
+            line: 49,
+            component: "lab_frame_1",
+            attribute: "key",
+        },
+        ClientOrigin {
+            kind: ClientKind::Expression,
+            key: "row.id",
+            file: "src/app/lab/page.rs",
+            line: 150,
+            component: "lab_counter_1",
+            attribute: "key",
+        },
+        ClientOrigin {
+            kind: ClientKind::Expression,
+            key: "cell.id",
+            file: "src/app/lab/page.rs",
+            line: 170,
+            component: "lab_counter_1",
+            attribute: "key",
         },
     ]
 };
@@ -517,6 +552,47 @@ fn a_report_with_no_code_names_where_its_block_starts() {
         &[],
     );
     assert_eq!(scriptless["blockAt"], "src/app/lab/page.rs:43");
+}
+
+/// A report about duplicate keys is about the `key={…}` the block's rows are
+/// written with: their place is `at`, and with more than one list in the
+/// block, every one of them, ambiguous.
+#[test]
+fn a_duplicate_key_report_names_the_blocks_keys() {
+    let one = located(
+        json!({
+            "level": "warn",
+            "message": "[PP-WARN] Duplicate key values detected: 3",
+            "component": "lab_frame_1_2",
+        }),
+        &[],
+    );
+    assert_eq!(one["at"], json!(["src/app/lab/page.rs:49"]));
+    assert_eq!(one.get("atAmbiguous"), None);
+    assert_eq!(one.get("blockAt"), None);
+    assert_eq!(one["file"], "src/app/lab/page.rs");
+
+    let two = located(
+        json!({
+            "level": "warn",
+            "message": "[PP-WARN] Duplicate key values detected: a, b",
+            "component": "lab_counter_1",
+        }),
+        &[],
+    );
+    assert_eq!(
+        two["at"],
+        json!(["src/app/lab/page.rs:150", "src/app/lab/page.rs:170"])
+    );
+    assert_eq!(two["atAmbiguous"], true);
+
+    // Another report naming only the block is not about keys.
+    let other = located(
+        json!({ "level": "warn", "message": "[PP-WARN] odd", "component": "lab_frame_1" }),
+        &[],
+    );
+    assert_eq!(other.get("at"), None);
+    assert_eq!(other["blockAt"], "src/app/lab/page.rs:43");
 }
 
 /// A scripted child block has an id of its own, and the runtime numbers

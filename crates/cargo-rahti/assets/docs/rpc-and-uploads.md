@@ -88,6 +88,26 @@ error[E0277]: `Row` cannot be returned from an `#[rpc]`
 A `#[job]` argument (`RAHTI_JOB_ARGUMENT`, both derives) and a `#[socket]`
 parameter (`RAHTI_SOCKET_ARGUMENT`) are refused the same way.
 
+### Request Context
+
+An rpc takes no request. What a layer put in the request's extensions — the
+tenant a `request_pipeline` middleware resolved, say — it reads with
+`rahti::rpc_extension::<T>()`, where a page takes `Extension<T>`:
+
+```rust
+#[rpc]
+pub async fn members() -> rahti::Result<Vec<Member>> {
+    let tenant = rahti::rpc_extension::<Arc<Tenant>>()
+        .ok_or_else(|| rahti::Error::new(StatusCode::NOT_FOUND, "no such team"))?;
+    tenant.members().await
+}
+```
+
+It reads a clone of the value: keep a large one behind an `Arc`. It is
+`None` for a type no layer inserted, outside an rpc, and inside a stream's
+body after the rpc returned it, so read what a stream needs before returning
+it.
+
 ## Compile-Time Call Checking
 
 `html!` checks every `pp.rpc` call in a template's client code — component
@@ -221,6 +241,11 @@ result.tags[0]?.trim();      // checked up to `tags`; a string's members are not
 result.contact_id;           // RAHTI_RPC_RESPONSE_FIELD: Saved has no field `contact_id`
 const { tags, total } = await pp.rpc("save", { name });   // `total` is refused
 ```
+
+`result.cancelled` on the result itself is never checked against the
+response: it is the marker a cancelled call answers with (see "Client
+Options"), so `if (result?.cancelled) return;` passes for every response
+shape, and the reads after it are checked as usual.
 
 The error names the rpc, the value read from, the field, and the fields that
 value has. It is the JSON Serde writes that is checked, so a
@@ -1042,10 +1067,12 @@ Defaults:
 - total request: 128 MiB;
 - per-file: unlimited except by total request (`0`);
 - spill threshold: 256 KiB;
-- spill directory: operating-system temporary directory.
+- spill directory: operating-system temporary directory;
+- a JSON payload, and each multipart part without a filename: 1 MiB.
 
 Overrides:
 
+- `RAHTI_MAX_JSON`
 - `RAHTI_MAX_UPLOAD`
 - `RAHTI_MAX_FILE`
 - `RAHTI_SPILL_THRESHOLD`
@@ -1053,7 +1080,11 @@ Overrides:
 
 Values are byte counts; a value that is not a number is logged as a warning
 and the default applies. The effective per-file limit never exceeds the total
-request limit. A JSON payload, and each multipart part without a filename, is
-limited to 1 MiB. A payload, part, file or request over its limit answers
-HTTP 413. Keep application-level content validation separate from
+request limit, and the JSON limit never exceeds it either. A payload, part,
+file or request over its limit answers HTTP 413; the 413 for a JSON payload
+names both ways past it. Data the size of a file — a large graph, a document
+— travels as one: an `RpcFile` parameter, passed a `Blob` from the browser
+(`new Blob([JSON.stringify(graph)], { type: "application/json" })`), and
+read with `serde_json::from_slice` on the server. Raise `RAHTI_MAX_JSON`
+only when the arguments really are one object that large. Keep application-level content validation separate from
 transport limits.

@@ -54,7 +54,7 @@ pub use duplicates::{Declared, declared_functions};
 pub use identifier::is_valid_js_identifier;
 pub use infer::{Caught, Param, Shape, event_calls, script_shape};
 pub use names::{free_names, is_global};
-pub use props::{PropReads, prop_reads, required_props};
+pub use props::{PropReads, called_name, functions_returning_nothing, prop_reads, required_props};
 pub use reads::{Read, Step, rpc_reads};
 pub use rpc::{Code, Key, Literal, Payload, RpcCall, RpcName, rpc_calls};
 pub use state::{NameUse, Origin, State, StateUses, Use, state_uses};

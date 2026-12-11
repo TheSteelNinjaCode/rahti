@@ -267,6 +267,13 @@ fn reading_a_field_the_response_does_not_have_is_refused() {
         "{nested}"
     );
 
+    // Past the cancelled marker, a field the response lacks is still refused.
+    let guarded = read_refused(&script(
+        "async function save() { const r = await pp.rpc(\"save\", { name }, true); if (r?.cancelled) return; setId(r.contact_id); }",
+    ))
+    .expect("a refusal");
+    assert!(guarded.contains("no field `contact_id`"), "{guarded}");
+
     let destructured = read_refused(&script(
         "async function save() { const { contact_id } = await pp.rpc(\"save\", { name }); }",
     ))
@@ -291,6 +298,10 @@ fn ordinary_reads_of_a_response_are_not_refused() {
         "pp.rpc(\"save\", { name }).then(pick).then((r) => use(r.anything));",
         // Another value with a field of that name.
         "const r = await pp.rpc(\"save\", { name }); use(other.contact_id, r.contactId);",
+        // The marker a cancelled call answers with, as the documents teach
+        // it, ahead of the response's own fields.
+        "const r = await pp.rpc(\"save\", { name }, true); if (r?.cancelled) return; use(r.contactId);",
+        "const r = await pp.rpc(\"save\", { name }, { signal }); if (r.cancelled) return; use(r.owner);",
     ] {
         let source = script(&format!("async function save() {{ {body} }}"));
         assert_eq!(read_refused(&source), None, "{body}");

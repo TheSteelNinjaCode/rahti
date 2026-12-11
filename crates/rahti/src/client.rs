@@ -71,6 +71,9 @@ pub struct ClientOrigin {
     /// The boundary id of the block that wrote it, as `pp-component` names
     /// it on the page; empty when the template is no block of its own.
     pub component: &'static str,
+    /// The attribute the code is the value of, as HTML writes it (`key`,
+    /// `onclick`); empty for text, a script and a `pp-for`.
+    pub attribute: &'static str,
 }
 
 inventory::collect!(ClientOrigin);
@@ -266,6 +269,23 @@ impl Origins {
             .map(|origin| format!("{}:{}", origin.file, origin.line))
     }
 
+    /// Where the block a page called `id` writes its rows' `key={…}`: the
+    /// places a report about duplicate keys is about.
+    pub(crate) fn keys_of_block(&self, id: &str) -> Vec<Place> {
+        let mut places: Vec<Place> = self
+            .of_block(id)
+            .filter(|origin| origin.attribute == "key")
+            .map(|origin| Place {
+                file: origin.file,
+                line: origin.line as usize,
+                component: origin.component,
+            })
+            .collect();
+        places.sort();
+        places.dedup();
+        places
+    }
+
     /// The code the block a page called `id` wrote. A block `html!` named
     /// with a number of its own, as a scripted child block is
     /// (`page_3b91f0ae_2`), reads like an instance of the block it is
@@ -422,6 +442,11 @@ pub(crate) async fn serve(headers: HeaderMap) -> Response {
 
 /// Write a component script's server values as its `pp-data` attribute: one
 /// JSON array, in the order the script reads them as `__pp_server`.
+///
+/// The attribute is single-quoted. JSON is mostly double quotes, and each
+/// written as `&quot;` made the attribute twice the size of its JSON; a
+/// single quote is rare in JSON. `<` and `>` stay references so that nothing
+/// reading the markup for its tags takes one inside the value for a tag's.
 pub fn write_script_data(values: &[&dyn RenderJs], out: &mut String) {
     let mut json = String::from("[");
     for (index, value) in values.iter().enumerate() {
@@ -432,17 +457,23 @@ pub fn write_script_data(values: &[&dyn RenderJs], out: &mut String) {
     }
     json.push(']');
 
-    out.push_str(" pp-data=\"");
-    for c in json.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '"' => out.push_str("&quot;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            c => out.push(c),
-        }
+    out.reserve(json.len() + 11);
+    out.push_str(" pp-data='");
+    let mut written = 0;
+    for (at, byte) in json.bytes().enumerate() {
+        let reference = match byte {
+            b'&' => "&amp;",
+            b'\'' => "&#39;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            _ => continue,
+        };
+        out.push_str(&json[written..at]);
+        out.push_str(reference);
+        written = at + 1;
     }
-    out.push('"');
+    out.push_str(&json[written..]);
+    out.push('\'');
 }
 
 fn fnv1a64(input: &str) -> u64 {

@@ -186,6 +186,7 @@ fn patched_code_is_named_by_the_block_it_is_written_in() {
         file: "src/app/lab/page.rs",
         line,
         component,
+        attribute: "",
     };
     let compiled = [
         origin("first", 3, "page_1"),

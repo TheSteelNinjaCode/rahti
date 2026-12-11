@@ -21,6 +21,9 @@ per-response value without the framework overwriting it.
 | `X-Content-Type-Options` | `nosniff` | Prevents browser MIME guessing |
 | `X-Frame-Options` | `SAMEORIGIN` | Clickjacking protection for browsers that do not read CSP `frame-ancestors` |
 | `Strict-Transport-Security` | one year, this host only | Enforces HTTPS outside development mode only |
+| `Cross-Origin-Opener-Policy` | off | With an embedder policy, makes the page cross-origin isolated |
+| `Cross-Origin-Embedder-Policy` | off | Admits only resources that allow this origin to embed them |
+| `Cross-Origin-Resource-Policy` | off | Says which origins may embed this application's responses |
 
 HSTS is intentionally absent when Rahti development mode is active. In a
 deployment it is sent even when TLS terminates at a reverse proxy: the browser
@@ -114,6 +117,31 @@ exact hosts. Keep the locked directives above. In development mode
 `connect-src` additionally admits `http://localhost:*` and
 `http://127.0.0.1:*`, and `img-src`, `media-src` and `frame-src` additionally
 admit `http:`, for local tooling; production omits them.
+
+## Cross-origin isolation
+
+`SharedArrayBuffer`, `Atomics.wait` on the main thread and full-resolution
+timers exist only in a cross-origin isolated page. Isolation is two headers
+on the document and on every worker script it starts; turn both on in the
+policy, and the security layer writes them on every response, files from
+`public/` included:
+
+```rust
+rahti::security::configure(SecurityHeaders {
+    cross_origin_opener_policy: Some("same-origin".to_string()),
+    cross_origin_embedder_policy: Some("require-corp".to_string()),
+    cross_origin_resource_policy: Some("same-origin".to_string()),
+    ..SecurityHeaders::default()
+});
+```
+
+`self.crossOriginIsolated` is `true` in the page once both arrive. Under
+`require-corp` the browser loads a cross-origin image, script or frame only
+when its response carries `Cross-Origin-Resource-Policy` or CORS headers that
+admit this origin; `credentialless` instead loads it without cookies. A
+`same-origin` opener policy also severs `window.opener` with a popup of
+another origin, which an OAuth or payment popup may rely on. Isolate the
+application only when it uses what isolation unlocks.
 
 ## Application configuration
 

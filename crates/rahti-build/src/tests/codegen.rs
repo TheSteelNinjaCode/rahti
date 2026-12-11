@@ -94,6 +94,19 @@ fn localization_catalogs_and_layers_are_generated_only_when_configured() {
         generated.contains("i18n.fall_through_to(axum::Router::new().fallback_service("),
         "{generated}"
     );
+    // The routes it serves, which decide whether a sign-in target given on
+    // a request without a locale segment is localized.
+    let serves = generated
+        .split("i18n.serves(&[")
+        .nth(1)
+        .and_then(|rest| rest.split("]);").next())
+        .expect("the served routes");
+    assert!(serves.contains("\"/\","), "{serves}");
+    let routed = generated.matches(".route(\"").count();
+    assert!(
+        serves.matches(',').count() > 0 && serves.matches(',').count() <= routed,
+        "{serves}"
+    );
 
     let plain = gen_routes(&app(), &[], &config());
     assert!(!plain.contains("::rahti::i18n"), "{plain}");
@@ -935,6 +948,14 @@ fn anything_unclaimed_falls_through_to_public() {
     let out = gen_routes(&app(), &[], &config());
     assert!(
         out.contains("ServeDir::new(::rahti::public_dir(PUBLIC_DIR))"),
+        "{out}"
+    );
+    // A path known to be missing skips the file server for the same 404.
+    assert!(out.contains("::rahti::public_files("), "{out}");
+    assert!(
+        out.contains(
+            "\n                axum::routing::any(not_found).layer(::rahti::auth_guard()),\n"
+        ),
         "{out}"
     );
 }

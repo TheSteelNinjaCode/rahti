@@ -105,6 +105,27 @@ fn the_function_is_left_alone() {
     assert!(out.contains("-> Greeting"), "{out}");
 }
 
+/// The function runs where `rahti::rpc_extension` reads the request's
+/// extensions: copied before the call reads the body, then scoped around
+/// the function and what it answers.
+#[test]
+fn the_function_runs_inside_its_requests_extensions() {
+    let out = expanded("pub async fn members() -> Vec<String> { todo!() }");
+    let copied = out
+        .find(":: rahti :: __rpc_extensions (& __req)")
+        .expect("the extensions are copied");
+    let read = out
+        .find("RpcCall :: from_request (__req)")
+        .expect("the call");
+    let scoped = out
+        .find(":: rahti :: __rpc_scope (__extensions")
+        .expect("the function is scoped");
+    let called = out
+        .find("members () . await")
+        .expect("the function is called");
+    assert!(copied < read && read < scoped && scoped < called, "{out}");
+}
+
 /// The name the dispatcher calls. Generated code is written from the same
 /// rule in `rahti-build`, so the two have to agree exactly.
 #[test]

@@ -280,7 +280,7 @@ USAGE:
     cargo rahti dev [--timeout <seconds>]
     cargo rahti restart [--build] [--timeout <seconds>]
     cargo rahti stop [--timeout <seconds>]
-    cargo rahti status [--json] [--visit [path...]]
+    cargo rahti status [--json] [--visit [path...] [--sign-in <path> <rpc> <json>]...]
     cargo rahti check [--json]
     cargo rahti docs [words...] [--in <document>] [--json]
     cargo rahti explain [code] [--json]
@@ -369,6 +369,11 @@ RESTART, STOP, STATUS:
                          every page route nothing loaded (a route with a
                          parameter needs a path) and every route whose last
                          load had no animation frame.
+    --sign-in <path> <rpc> <json>
+                         Status --visit: sign in first by calling <rpc> on
+                         the page at <path> with a seeded test account's
+                         JSON values. Local servers only; the values are
+                         never printed or stored.
 
 CHECK:
     One verdict on the source as it stands. Runs, in order: the formatting

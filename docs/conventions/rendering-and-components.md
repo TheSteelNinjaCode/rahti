@@ -330,7 +330,7 @@ html! {
 
 A bare `<script>` is the component's script. `html!` compiles it when the
 application is built, and the page carries only an empty element naming it,
-`<script pp-script="…" pp-data="[…]"></script>`; the browser runtime runs the
+`<script pp-script="…" pp-data='[…]'></script>`; the browser runtime runs the
 compiled function from the client registry. JavaScript that is not valid is a
 compile error on the template.
 
@@ -424,7 +424,10 @@ parsed once and shows `&#123;` as a brace directly.
 
 ## Components
 
-A component is an ordinary PascalCase Rust function:
+A component is an ordinary PascalCase Rust function, in a snake_case file
+under `src/components/`: `Card` in `card.rs`, `NodeCard` in `node_card.rs`.
+The file's name is its module's, so the build refuses `NodeCard.rs` and names
+the file to rename it to.
 
 ```rust
 use crate::rahti::{Html, component, html};
@@ -546,8 +549,11 @@ for either case, and a component gains its boundary the moment its template
 gains client code.
 
 A `page.rs`, `layout.rs`, `error.rs` or `not-found.rs` under `app/` is named
-the same way, from its path. A `loading.rs` is static markup shipped in every
-document and is not stamped. The one
+the same way, from its path, and by the same rule: a block in such a file
+with no client code — the page itself, or a row a helper in the file builds
+with `html!` — is plain markup, named only when markup it places carries
+client code. A `loading.rs` is static markup shipped in every document and
+is not stamped. The one
 block shaped differently is a document — a root layout, whose single parent
 element is `<html>`. Stamping that element would make the whole document a
 component, so `html!` writes the name on a boundary around its
@@ -742,7 +748,10 @@ The children keep the block that wrote them as their owner at every level:
 updated when the page's state changes. That holds when the receiving
 component renders `@{children}` inside its own `pp-for` (the children render
 once per row) and when the passing component sits in a page's `pp-for`, with
-the children reading the loop variable.
+the children reading the loop variable. Children written inside children that
+carry a `<script>` of their own were written by that block: in
+`<Card><div><Dialog>{summary}</Dialog><script>…</script></div></Card>`,
+`{summary}` reads the state the `<div>`'s script declares.
 
 ## Reactive Boundary Rule
 
@@ -765,8 +774,9 @@ serialization the children take is decided per child block:
   `html! { … }` child argument is — and its bindings resolve against state
   it declares itself, never the caller's. The script goes inside that root;
   see "One Script, Inside Its Block" below.
-- **Static children** are served inline. On a page with no client code at
-  all they are visible without JavaScript; see "Layouts" in `routing.md`.
+- **Static children** are served inline and are not named, in a page as in
+  a component. On a page with no client code at all they are visible
+  without JavaScript; see "Layouts" in `routing.md`.
 
 Two shapes read the scope of the component that places them instead:
 children rooted in `<>…</>` keep the fragment's own-block stamping even when
@@ -947,7 +957,7 @@ written decides which block that is.
 | Children that carry their own `<script>` | the children's own block | none |
 | Children rooted in `<>…</>`, and `Html` built in Rust | the component that places them with `@{children}`. A name that component does not declare is reported in development as the page is rendered (`RAHTI_UNSCOPED_BINDING`) | that component's |
 | A template with no `<script>`, written inside a server value of a block's own markup (`@{if … { html! { … } } …}`) | the block it is written in | that block's |
-| A template with no `<script>` built on its own: in a `let`, in a function, or as the markup of a page or layout | the block that renders it: the writer's, or the component it was handed to when that component has a `<script>`. A name that block does not declare is reported in development as the page is rendered (`RAHTI_UNSCOPED_BINDING`) | that block's |
+| A template with no `<script>` built on its own: in a `let`, in a function, or as the markup of a page or layout | the block that renders it: the writer's, or the component it was handed to when that component has a `<script>`. A name that block does not declare is reported in development as the page is rendered (`RAHTI_UNSCOPED_BINDING`), and so is every name it reads when no block with a `<script>` places it at all | that block's |
 
 An expression is evaluated by the block that wrote it, as in React: what a
 caller writes on a component's tag is evaluated in the caller's scope, and
@@ -1016,7 +1026,9 @@ How each part travels:
   the caller's state on every render.
 - **A change going back** is a callback prop, written in kebab-case and
   starting `on-`: `on-change={setFrom}` is `pp.props.onChange`, and the
-  component calls it from its own handler. `onchange={…}` on the tag is a
+  component calls it from its own handler. It is given a function — a name,
+  or `on-close={() => setOpen(false)}` — never a call: `setOpen(false)`
+  there runs as the tag renders (`RAHTI_PROP_CALLED`). `onchange={…}` on the tag is a
   prop too, the function `pp.props.onchange`: the root, where `bindings` is
   spread, calls it for whatever bubbles to it. Name a callback `on-change`
   when the component decides when to call it and with what, and write the

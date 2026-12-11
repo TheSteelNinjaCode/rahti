@@ -37,7 +37,9 @@ pub fn pipeline() -> RequestPipeline {
 ```
 
 Middleware may mutate request headers, the URI visible to the handler, and
-request extensions before continuing. Route matching has already happened, so
+request extensions before continuing. A page or `route.rs` takes an
+extension as `Extension<T>`; an `#[rpc]` reads it with
+`rahti::rpc_extension::<T>()` (rpc-and-uploads.md "Request Context"). Route matching has already happened, so
 changing the URI does not reroute the call. Middleware may inspect or mutate
 status, headers, extensions, and body on the returned response. The request and
 `Next` are owned and `Next::run` consumes itself, so the same continuation

@@ -378,6 +378,18 @@ rahti-build = {build}
         dev = DEV_DEPENDENCIES
             .iter()
             .map(|(_, line)| format!("{line}\n"))
+            .chain(db.and_then(test_database_dependencies).map(|lines| {
+                let mut out = String::from(
+                    "# The tests run on a SQLite file (src/tests/support.rs): its \
+                     driver, for test\n# builds only. The application keeps the one \
+                     driver above.\n",
+                );
+                for (_, line) in lines {
+                    out.push_str(&line);
+                    out.push('\n');
+                }
+                out
+            }))
             .collect::<String>(),
         browser = with_feature(&rahti_dep, "browser-test"),
         build = rahti.replace("crates/rahti\"", "crates/rahti-build\"")
@@ -456,6 +468,32 @@ pub fn sea_orm_dependencies(backend: Backend) -> [(&'static str, String); 2] {
             ),
         ),
     ]
+}
+
+/// The test build's SQLite driver, for a project whose database is a server.
+///
+/// `src/tests/support.rs` runs the suite against a SQLite file, so every
+/// project's tests need the `sqlx-sqlite` driver; a Postgres or MySQL
+/// project ships without it. As dev-dependencies these lines add the feature
+/// to the same two crates for test builds only: the application binary keeps
+/// its one driver. `None` for SQLite, whose main lines already carry it.
+pub fn test_database_dependencies(backend: Backend) -> Option<[(&'static str, String); 2]> {
+    if backend == Backend::Sqlite {
+        return None;
+    }
+    Some([
+        (
+            "sea-orm",
+            "sea-orm = { version = \"2\", default-features = false, features = [\"sqlx-sqlite\"] }"
+                .to_string(),
+        ),
+        (
+            "sea-orm-migration",
+            "sea-orm-migration = { version = \"2\", default-features = false, \
+             features = [\"sqlx-sqlite\"] }"
+                .to_string(),
+        ),
+    ])
 }
 
 /// The same dependency, with `features = ["ws"]` folded in.
@@ -573,7 +611,21 @@ pub fn database_url(backend: Backend) -> &'static str {
 /// the connection string is added above them rather than the file replaced.
 /// The trailing blank line is part of it — it is what separates the section
 /// from whatever it is prepended to.
+///
+/// A SQLite file needs no server, so its URL is live and the application
+/// starts with its database. A Postgres or MySQL URL names a server and an
+/// account the scaffold cannot know: it is written commented out, and the
+/// application starts without its database until it is set.
 pub fn database_env(backend: Backend) -> String {
+    let url = database_url(backend);
+    let value = match backend {
+        Backend::Sqlite => format!("DATABASE_URL=\"{url}\""),
+        Backend::Postgres | Backend::MySql => format!(
+            "# Point this at your database server and remove the leading `#`. Until then\n\
+             # the application starts without its database, and says so.\n\
+             # DATABASE_URL=\"{url}\""
+        ),
+    };
     format!(
         r#"# =============================================================================
 # DATABASE
@@ -582,10 +634,9 @@ pub fn database_env(backend: Backend) -> String {
 # project is on, and deliberately not how to reach it.
 # =============================================================================
 
-DATABASE_URL="{url}"
+{value}
 
-"#,
-        url = database_url(backend)
+"#
     )
 }
 
@@ -672,6 +723,7 @@ APP_TIMEZONE="UTC"
 # 256 KiB in memory before spilling to the operating-system temporary folder.
 # =============================================================================
 
+# RAHTI_MAX_JSON="1048576"
 # RAHTI_MAX_UPLOAD="134217728"
 # RAHTI_MAX_FILE="0"
 # RAHTI_SPILL_THRESHOLD="262144"
@@ -1124,6 +1176,12 @@ pub fn is_connected() -> bool {
     DB.get().is_some()
 }
 
+/// The example connection strings the scaffold writes for a database server.
+const SCAFFOLD_EXAMPLES: [&str; 2] = [
+    "postgres://user:password@localhost:5432/app",
+    "mysql://user:password@localhost:3306/app",
+];
+
 /// Connect once at startup when a database has been configured.
 ///
 /// An absent `DATABASE_URL` leaves the application online without persistence,
@@ -1140,8 +1198,21 @@ pub async fn connect_if_configured() -> Result<(), String> {
         .ok()
         .filter(|value| !value.trim().is_empty())
     else {
+        eprintln!(
+            "rahti: DATABASE_URL is not set, so the application runs without its database. \
+             Set it in .env: see docs/conventions/database.md."
+        );
         return Ok(());
     };
+
+    // The examples `cargo rahti new` writes for a database server: an account
+    // no server has, so connecting would fail with a password error.
+    if SCAFFOLD_EXAMPLES.contains(&url.trim()) {
+        return Err(format!(
+            "DATABASE_URL is still the scaffold's example, `{url}`.\n  \
+             Point it at your database server, or comment it out to run without one."
+        ));
+    }
 
     connect_to(&url).await.map_err(|e| {
         format!(
@@ -1200,6 +1271,19 @@ pub async fn connect_to(url: &str) -> Result<(), sea_orm::DbErr> {
     options.min_connections(1);
 
     let connection = Database::connect(options).await?;
+
+    // SQLite: write-ahead logging, so reads go on while a write commits. The
+    // default rollback journal makes every reader wait behind each commit,
+    // which costs an application that writes on every request several times
+    // its throughput. It is a property of the file, set once; each connection
+    // already waits up to five seconds for a lock rather than failing at once.
+    use sea_orm::ConnectionTrait;
+    if connection.get_database_backend() == sea_orm::DbBackend::Sqlite {
+        connection
+            .execute_unprepared("PRAGMA journal_mode=WAL")
+            .await?;
+    }
+
     let _ = DB.set(connection);
     Ok(())
 }
@@ -1273,17 +1357,16 @@ pub fn layout(children: Html) -> Html {{
 }
 
 /// The project name, local startup instructions, and development commands.
-pub fn readme_md(name: &str, db: Option<Backend>) -> String {
-    let database = match db {
-        None => "",
-        Some(Backend::Sqlite) => {
-            "The generated `.env` configures a local SQLite database. See the \
-             [database guide](docs/conventions/database.md) for setup and migrations.\n\n"
-        }
-        Some(_) => {
-            "Set `DATABASE_URL` in `.env` to your database connection string before starting. \
-             See the [database guide](docs/conventions/database.md) for setup and migrations.\n\n"
-        }
+///
+/// One text for every backend, so switching backend leaves an unedited README
+/// as it is.
+pub fn readme_md(name: &str, db: bool) -> String {
+    let database = if db {
+        "`DATABASE_URL` in `.env` names the database. Until it is set the application \
+         runs without one and says so at startup. See the \
+         [database guide](docs/conventions/database.md) for setup and migrations.\n\n"
+    } else {
+        ""
     };
 
     format!(
@@ -2084,7 +2167,8 @@ pub fn rules_md(name: &str, db: bool, ws: bool, a2a: bool) -> String {
          you tested it, so nothing scheduled on an animation frame ran.\n\
          `cargo rahti status --visit` loads every route under either note in a\n\
          headless browser that paints it, then reports; a route with a\n\
-         parameter needs a path, `--visit /teams/1`. Do that, or show the page\n\
+         parameter needs a path, `--visit /teams/1`, and a private page needs\n\
+         `--sign-in <path> <rpc> '<json>'` with a seeded test account. Do that, or show the page\n\
          and reload it, before you report a route as working. No console error and an empty `.rahti/dev.log` only mean that\n\
          nothing threw. See \"A Hidden Page Runs No Animation Frames\" in\n\
          `docs/conventions/diagnostics.md`.\n\n\

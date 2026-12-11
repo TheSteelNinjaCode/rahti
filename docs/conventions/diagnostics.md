@@ -186,7 +186,8 @@ In `--json` each entry of `browser.problems` has:
   which ran; `atOthers`: how many more places there are;
 - `blockAt`: for a problem with no `at`, the `file.rs:line` the block the
   runtime named starts writing client code on: its `<script>`, or without
-  one its first binding;
+  one its first binding. A report of duplicate keys has an `at` instead:
+  the `key={…}` the block's rows are written with;
 - `calledFrom`: the places of the binding or handler that called into the
   script line `at` names;
 - `frames`: the first stack frames that are the application's, without the
@@ -263,9 +264,12 @@ Server: running at http://127.0.0.1:3000 …
 
 Each page is loaded, given an animation frame, and left open for a moment so
 that what it does at once runs: its effects and its first calls to the
-server. The visit judges nothing. The pages record their loads, frames and
-errors in `.rahti/dev.log` as any browser's do, and the report printed after
-the visit is `status` read again, with the same verdict and exit code.
+server. The pages record their loads, frames and errors in `.rahti/dev.log`
+as any browser's do, and the report printed after the visit is `status` read
+again. The visit adds one failure of its own, `visit`, when it reached nothing
+it was sent to: a path named on the command line that redirected or failed to
+load, or, without paths, every page it opened. A page never loaded verifies
+nothing, so such a visit ends `Result: FAILED` and exits `1`.
 A page is `painted` whether or not it then reported an error; the line says
 how many it reported, and the report below lists them. A page that sent the
 browser elsewhere is `redirected`, with the path it landed on, and one that
@@ -274,11 +278,28 @@ answered with an error status, a 404 page or an error boundary, is
 rendered. `--json` carries the visit as `visit`: `pages`,
 each with its `path`, an `outcome` of `painted`, `no-frame`, `redirected`
 with `to`, `status` with `status`, or `failed` with a `reason`, and its route's `errors` and
-`warnings`; and `needsUrl`.
+`warnings`; `needsUrl`; and `signedIn`, each step's `path` and `rpc`.
 
-The visit has no session. A private page answers with a redirect to the
-sign-in page and is listed under `note[redirected]`; sign in in a browser of
-your own to load it. A visit proves that a page loads and paints with no
+The visit starts with no session, so a private page answers with a redirect
+to the sign-in page. `--sign-in <path> <rpc> '<json>'` signs it in first: it
+opens `<path>`, the page whose `#[rpc]` signs in, and calls that rpc with the
+JSON object's values, through the application's own sign-in. Repeat it for a
+sign-in of several steps; each runs in order before any page is opened.
+
+```text
+cargo rahti status --visit /admin /teams/7 --sign-in /signin sign_in '{"login":"ada"}'
+```
+
+The values are a seeded test account's, never a real person's password: a
+command line is kept in shell history and in an agent's transcript. They are
+sent only to a server on this machine, `127.0.0.1`, `localhost` or `[::1]`,
+and `--sign-in` is refused for any other; they are never printed, logged or
+written to the report, which records only the path and the rpc. The session
+lives in the visit's own browser profile and is removed with it. A sign-in
+that fails stops the visit before any page is opened, naming the rpc and the
+status it answered. A sign-in the rpc cannot finish, a second factor with a
+code sent elsewhere, is done in a browser of your own: sign in there and load
+the pages. A visit proves that a page loads and paints with no
 error; it clicks nothing, so behaviour behind an interaction is still a test
 or a browser of your own. `RAHTI_BROWSER` names the browser executable when
 none is found.
@@ -439,7 +460,9 @@ Fields:
   that block starts writing client code on: its `<script>`, or without one
   its first binding. Children between a component's tags that carry their
   own `<script>` are a block of their own, so a page's report starts at the
-  page's script and theirs at theirs;
+  page's script and theirs at theirs. `Duplicate key values detected` names
+  no code, and its `at` is each `key={…}` that block writes, with
+  `atAmbiguous` when it has more than one list;
 - `calledFrom`: the places of the binding or handler that called into the
   script line `at` names;
 - `file`: an application file (`src/app/page.rs`): the file of the `at`

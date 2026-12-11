@@ -912,6 +912,17 @@ fn locate(
         entry.insert("atOthers".into(), json!(places.len() - MAX_ORIGINS));
         places.truncate(MAX_ORIGINS);
     }
+    // A report about a list's keys names no code, and the block's
+    // `key={…}` bindings are what it is about.
+    if places.is_empty()
+        && text_of(entry, "message").contains(DUPLICATE_KEYS)
+        && let Some(id) = component.as_deref()
+    {
+        places = lines(origins.keys_of_block(id));
+        if places.len() > 1 {
+            entry.insert("atAmbiguous".into(), json!(true));
+        }
+    }
     if !places.is_empty() {
         entry.insert("at".into(), json!(places));
     } else if let Some(start) = component
@@ -926,6 +937,14 @@ fn locate(
     if !called_from.is_empty() {
         entry.insert("calledFrom".into(), json!(called_from));
     }
+}
+
+/// What the runtime's report about two rows with one key says.
+const DUPLICATE_KEYS: &str = "Duplicate key values detected";
+
+/// A text field of a record, or nothing.
+fn text_of<'a>(entry: &'a Map<String, Value>, field: &str) -> &'a str {
+    entry.get(field).and_then(Value::as_str).unwrap_or("")
 }
 
 /// Whether `place` is written in one of `files`.
@@ -1212,7 +1231,7 @@ const MAX_RENDER_ERRORS: usize = 1024;
 #[cfg(debug_assertions)]
 pub(crate) fn record_unscoped(
     binding: &crate::unscoped::Binding,
-    placer: &crate::unscoped::Placer,
+    placer: Option<&crate::unscoped::Placer>,
 ) {
     if !enabled() {
         return;

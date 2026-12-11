@@ -407,6 +407,25 @@ pub fn prop_not_read(component: &str, prop: &str, read: &[String]) -> String {
     )
 }
 
+/// `<Dialog on-close={setOpen(false)}>`: a prop whose whole value is a call
+/// that can never give a function. `setter` says why: the callee is a state
+/// setter, or a function of the script that returns no value.
+pub fn prop_called(component: &str, prop: &str, call: &str, callee: &str, setter: bool) -> String {
+    let why = if setter {
+        format!(
+            "`{callee}` is a state setter: the call changes state while the page renders, and gives nothing"
+        )
+    } else {
+        format!("`{callee}` returns no value, so the component is given `undefined`")
+    };
+    format!(
+        "rahti[RAHTI_PROP_CALLED]: `<{component}>` is passed `{prop}={{{call}}}`, which runs \
+         `{call}` once, as the tag renders, and passes what it returns.\n  {why}.\n  A `{{…}}` \
+         prop is a value; a callback is a function the component calls later. Pass one: \
+         `{prop}={{() => {call}}}`."
+    )
+}
+
 /// `<Picker value={chosen} />` when `Picker`'s `Props` also requires `update`.
 pub fn prop_missing(component: &str, missing: &[&str]) -> String {
     // `onlineNow` is written `online-now` on a tag.

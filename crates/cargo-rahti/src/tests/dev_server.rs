@@ -1262,3 +1262,142 @@ fn a_visit_says_what_each_page_did_and_what_needs_a_url() {
     let nothing = describe_visit(&visit_report(&[], &[]));
     assert!(nothing.contains("nothing to open"), "{nothing}");
 }
+
+/// A visit is not `ok` when it reached none of the pages it opened, or when
+/// a path named on the command line was sent elsewhere or failed to load: a
+/// page that was never loaded verifies nothing.
+#[test]
+fn a_visit_that_reaches_nothing_asked_for_fails() {
+    use crate::visit::Outcome;
+    let ok = || json!({ "ok": true, "failures": [] });
+    let signin = |path: &str| {
+        (
+            path.to_string(),
+            Outcome::Redirected(format!("/signin?next={path}")),
+        )
+    };
+
+    // The pages the report chose, every one redirected.
+    let mut report = ok();
+    judge_visit(
+        &mut report,
+        &visit_report(&[signin("/a"), signin("/b")], &[]),
+        false,
+    );
+    assert_eq!(report["ok"], false, "{report}");
+    let message = report["failures"][0]["message"]
+        .as_str()
+        .unwrap_or_default();
+    assert_eq!(report["failures"][0]["code"], "visit", "{report}");
+    assert!(message.contains("none of the 2 page(s)"), "{message}");
+
+    // Some reached: the rest are reported, not failed.
+    let mut report = ok();
+    judge_visit(
+        &mut report,
+        &visit_report(&[("/".to_string(), Outcome::Painted), signin("/a")], &[]),
+        false,
+    );
+    assert_eq!(report["ok"], true, "{report}");
+
+    // A named path that did not load fails, whatever else did.
+    let mut report = ok();
+    judge_visit(
+        &mut report,
+        &visit_report(
+            &[
+                ("/".to_string(), Outcome::Painted),
+                signin("/a"),
+                ("/b".to_string(), Outcome::Failed("net::ERR_ABORTED".into())),
+            ],
+            &[],
+        ),
+        true,
+    );
+    assert_eq!(report["ok"], false, "{report}");
+    let message = report["failures"][0]["message"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(message.contains("/a, /b"), "{message}");
+
+    // An error status is the page answering: it is reported, and not this.
+    let mut report = ok();
+    judge_visit(
+        &mut report,
+        &visit_report(&[("/x".to_string(), Outcome::Status(404))], &[]),
+        true,
+    );
+    assert_eq!(report["ok"], true, "{report}");
+}
+
+#[test]
+fn status_reads_sign_in_without_echoing_its_values() {
+    let options = status_options(&[
+        "--visit",
+        "/a",
+        "--sign-in",
+        "/signin",
+        "sign_in",
+        r#"{"login":"ada"}"#,
+    ])
+    .unwrap();
+    assert_eq!(options.paths, ["/a"]);
+    assert_eq!(options.sign_in.len(), 1);
+    assert_eq!(options.sign_in[0].rpc, "sign_in");
+
+    for args in [
+        &["--visit", "--sign-in", "/signin", "sign_in"][..],
+        &[
+            "--visit",
+            "--sign-in",
+            "/signin",
+            "sign_in",
+            "password-secret",
+        ],
+        &[
+            "--visit",
+            "--sign-in",
+            "/signin",
+            "sign_in",
+            r#"["password-secret"]"#,
+        ],
+        &[
+            "--visit",
+            "--sign-in",
+            "signin",
+            "sign_in",
+            r#"{"p":"password-secret"}"#,
+        ],
+    ] {
+        let refused = status_options(args).unwrap_err();
+        assert!(refused.contains("takes three values"), "{refused}");
+        assert!(!refused.contains("password-secret"), "{refused}");
+    }
+    let alone = status_options(&["--sign-in", "/signin", "sign_in", "{}"]).unwrap_err();
+    assert!(alone.contains("with `--visit`"), "{alone}");
+}
+
+#[test]
+fn a_visit_sent_to_sign_in_says_how_to_sign_in() {
+    use crate::visit::Outcome;
+    let redirected = visit_report(
+        &[("/a".to_string(), Outcome::Redirected("/signin".into()))],
+        &[],
+    );
+    let mut report = json!({ "ok": true, "failures": [] });
+    judge_visit(&mut report, &redirected, false);
+    let message = report["failures"][0]["message"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(message.contains("--sign-in <path> <rpc>"), "{message}");
+
+    let mut signed = redirected.clone();
+    signed["signedIn"] = json!([{ "path": "/signin", "rpc": "sign_in" }]);
+    let mut report = json!({ "ok": true, "failures": [] });
+    judge_visit(&mut report, &signed, false);
+    let message = report["failures"][0]["message"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(!message.contains("--sign-in"), "{message}");
+    assert!(describe_visit(&signed).contains("signed in through `sign_in` on /signin"));
+}

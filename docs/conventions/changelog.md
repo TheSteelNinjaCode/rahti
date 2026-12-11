@@ -21,6 +21,165 @@ project was last upgraded with and the tool's own, with the `file:line` of
 every place the project uses the construct; see "Scaffold CLI" in
 `configuration-and-tooling.md`.
 
+## 0.0.116
+
+### Breaking
+
+- A component file whose name is not snake_case is refused at the build.
+  `NodeCard.rs` compiled with a `non_snake_case` warning on the generated
+  `src/components/mod.rs`, a file the author cannot edit; the refusal names
+  the file to rename to, `node_card.rs`.
+
+### Added
+
+- `rahti::rpc_extension::<T>()` reads, inside an `#[rpc]`, a value a layer
+  put in the request's extensions, such as a tenant resolved by
+  `request_pipeline` middleware. An rpc takes no request, and had no way to
+  read one.
+- `RAHTI_MAX_JSON` sets the limit on an RPC's JSON arguments, and on a
+  multipart part that is not a file: 1 MiB by default, never above
+  `RAHTI_MAX_UPLOAD`. Its 413 names the way past it for data the size of a
+  file, an `RpcFile` parameter passed a `Blob`.
+- `cargo rahti check` fails with `cache-never-applies` on a page that
+  exports `cache()` outside a root `[locale]` segment while localization is
+  on: every request to it bypasses the page cache, and nothing said so.
+- `SecurityHeaders` writes `Cross-Origin-Opener-Policy`,
+  `Cross-Origin-Embedder-Policy` and `Cross-Origin-Resource-Policy`, each
+  off by default. Set, they are on every response, a worker served from
+  `public/` included, which application middleware never reaches; see
+  "Cross-origin isolation" in `security-middleware.md`.
+- `cargo rahti status --visit … --sign-in <path> <rpc> '<json>'` signs the
+  visit in through the application's own sign-in rpc, with a seeded test
+  account, before it opens a page. Local servers only; the values are never
+  printed, logged or stored.
+
+### Changed
+
+- A scripted component's first render puts its rendered nodes in place of
+  the served template instead of morphing the template into them, unless the
+  template holds state a fresh copy would lose (form controls, media, focus,
+  a selection, a mounted child). On a page of 2,000 components the mount is
+  about 9% shorter.
+- The scaffold's `src/db.rs` opens SQLite in write-ahead logging. The
+  rollback journal made every reader wait behind each commit, a fraction of
+  the throughput of an application that writes per request. An existing
+  application adds the same `PRAGMA journal_mode=WAL` to its own `db.rs`
+  (database.md "Reaching the Connection").
+- A GET for a path no route claims and the public directory does not hold
+  goes to the 404 without the file server: 11 µs in process, from 60–90.
+  The generated fallback is `::rahti::public_files(ServeDir…, missing)`. A
+  public file is found with one `metadata` call instead of a
+  `canonicalize`: 137 µs, from 190–290, on Windows.
+- A block that is one component tag, such as a row written
+  `html! { <Cell n=@{n} /> }`, is the component's markup as it returned it,
+  with no buffer of the block's own: 2,000 such rows cost 91 µs, the same as
+  calling `Cell(n)`, from 197.
+- A script's server values are written in a single-quoted `pp-data`, so
+  the JSON's double quotes are themselves and not `&quot;`: a page of 500
+  rows is 26,173 bytes, from 46,117, and renders in 69 µs, from 115.
+- A page the page cache answers is compressed once per encoding and kept,
+  as a public file is, instead of for every reader: a Brotli hit costs
+  16.1 µs of user time, from 45.6, and serves twice the requests.
+- `MemoryStore` keeps its entries ordered by last use and by expiry, so a
+  read or write no longer walks the store. A hit on a full store of 10,000
+  entries costs 1.2 µs, from 98.6; a write 2.1 µs, from 223.
+- A new Postgres or MySQL project's `.env` holds `DATABASE_URL` commented
+  out, and the application starts without its database and says so; the
+  scaffold's example, set unchanged, is refused at startup by name. A
+  project's README says the same on every backend.
+- `cargo rahti check` refuses a project whose SeaORM crates do not enable
+  the driver `db.backend` names (`[db-backend]`). `database.md` lists the
+  three settings a backend switch changes.
+
+### Fixed
+
+- A template with no `<script>`, built in Rust and placed only by
+  script-less blocks up to the page's root, is reported as
+  `RAHTI_UNSCOPED_BINDING` for each name it reads. Nothing answered for it,
+  and `{online ? … : …}` rendered its false branch with no report.
+- background-jobs.md says what a job's timeout stops: the handler's future,
+  not a thread it started, so a retry can run beside blocking work still
+  going. It shows the cancel flag such work checks.
+- A brace in a value written into an attribute stays text wherever the
+  attribute is. Three places evaluated it as a binding:
+  - an element a page's or component's block placed inside a page served
+    live (`pp-static`), whose attributes were read as props;
+  - a scripted component a root layout places outside `@{children}`, served
+    live with one layer of escaping, which the browser's parse removed, so
+    `{hovered}` read the component's own state;
+  - the root of a scripted component, where the value showed as `&#123;`.
+
+  A block with client code now writes its values one layer up, as a
+  document's deferred children are written, wherever it lands; PulsePoint
+  never reads a boundary inside `pp-static` as props, and resolves the
+  references on a boundary's root itself.
+- A block in a `page.rs`, `layout.rs`, `error.rs` or `not-found.rs` with no
+  client code — the page, or a row a helper in the file builds — is plain
+  markup, as a component's is: named only when markup it places carries
+  client code. Every such row was a `pp-component` the browser mounted
+  (2,002 instances cost 201–221 ms against 47 ms).
+- The type check of children with a script of their own, written in a row
+  of their writer's `pp-for`, declares the row's variable rather than
+  reading the writer's collection, which the children's script does not
+  declare.
+- `{...object}` on an element in a `pp-for` row spreads that row's object.
+  The spread was left on the row as an attribute named after a placeholder,
+  and the row got none of the object's attributes.
+- A root layout's `@{children}` written between a component's tags
+  (`<Toasts>@{children}</Toasts>`, a provider around every page) gets the
+  document's boundary. It was placed raw, so a brace in a value — text a user
+  wrote — reached the browser as a bare `{` and was evaluated as a binding of
+  the page.
+- A response body of unknown length is compressed without being asked for a
+  frame after it has ended. A body built from a `stream::unfold` panicked the
+  worker there, and the download failed, whenever the browser accepted
+  compression.
+- A page whose only braces are text — a value's, or one written `"&#123;"` —
+  is served live, readable without JavaScript and to a crawler. It was
+  deferred, so a `{` a user typed into a stored value blanked a public page
+  without JavaScript. The live boundary is marked `pp-static`, and
+  PulsePoint keeps a boundary so marked, and every boundary in it, as
+  served: it never compiles it.
+- A component placed in a root layout outside `@{children}` keeps working
+  after the page mounts. The layout's chrome and the boundary around its
+  children carry one id, and mounting the second destroyed the first and
+  everything in it: a palette's dialogs, portalled to the body, vanished.
+  PulsePoint now gives each later top-level boundary with a repeated id a
+  name of its own, as it already did for nested ones.
+- A handler inside portalled content runs in the component that portalled
+  it, also when the target is inside another component: a combobox's list
+  portalled into the dialog that holds it ran its handlers in the dialog.
+- Children written between a component's tags inside children that carry a
+  `<script>` of their own read that script's state. They were owned by the
+  page around them, so each name the script declared was undefined in the
+  browser.
+- `if (result?.cancelled) return;`, the documented guard for a cancellable
+  `pp.rpc`, is no longer refused with `RAHTI_RPC_RESPONSE_FIELD` when the
+  rpc answers a struct.
+- `cargo rahti status --visit` fails, with `visit`, when it reached nothing
+  it was sent to: a named path that redirected or failed to load, or every
+  page it chose. It said `Result: ok` with every private page redirected.
+- A new Postgres or MySQL project's tests pass: its manifest gives SeaORM
+  the SQLite driver in `[dev-dependencies]`, for the test database, and
+  `cargo rahti upgrade` adds it to an existing one. Every test failed with
+  `has no supporting driver`.
+- A template holding several blocks with a `<script>` each — two `<Card>`
+  bodies, say — has every block's bindings and handlers type-checked
+  against its own script. None of them was checked, and a handler's `event`
+  was reported as an implicit `any`.
+- A component prop given a call that can never give a function —
+  `on-close={setConfirming(false)}`, a state setter, or a callback calling a
+  function that returns no value — is refused with `RAHTI_PROP_CALLED`,
+  which names the arrow form. It compiled, ran once as the tag rendered,
+  and gave the component `undefined`.
+- A `Duplicate key values detected` report names the `key={…}` the block's
+  rows are written with as its `at`. It gave only `blockAt`, the block's
+  `<script>` line.
+- A visitor signed out on a localized application's route without a locale
+  segment, such as `/`, is sent to the localized sign-in page,
+  `/es/signin?next=/`, when the sign-in page is served only under
+  `[locale]`. They were sent to `/signin`, a 404.
+
 ## 0.0.115
 
 ### Added

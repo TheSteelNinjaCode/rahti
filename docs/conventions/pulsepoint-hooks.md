@@ -315,7 +315,9 @@ const [cart, dispatch] = pp.reducer((state, action) => {
 
 `pp.portal(ref, target?)` moves a ref'd element to `document.body`, or to
 `target`, for overlays that must escape a clipping ancestor. Portaled content
-keeps its logical component ancestry: context, props and events keep working.
+keeps its logical component ancestry: context, props and events keep working,
+and a handler inside it runs in the component that portalled it wherever the
+target is, inside another component's markup included.
 
 ```rust
 html! {
@@ -332,6 +334,16 @@ html! {
     </div>
 }
 ```
+
+A modal `<dialog>` opened with `showModal()` is already in the browser's top
+layer, above every clipping ancestor, so it needs no portal. Everything
+outside it is inert while it is open, `document.body` included: a list
+portalled to the body from inside the dialog is drawn under it and takes no
+clicks. Inside a modal dialog, leave such a list where it is written, or
+portal it into an element of the dialog's that the component holds a ref to.
+The target is read when the script runs, before this render's refs are set,
+so it is a ref's `current` from an earlier render or an element the page
+already has, never one found from the element being moved.
 
 ## Stable Ids
 

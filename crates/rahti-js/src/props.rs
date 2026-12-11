@@ -180,6 +180,114 @@ pub fn required_props(type_text: &str) -> Option<Vec<String>> {
     Some(required)
 }
 
+/// The function a `{…}` prop calls, when the whole prop is one call of a
+/// name: `setOpen(false)` and `(close())` are `setOpen` and `close`;
+/// `() => setOpen(false)`, `pp.props.close()` and `a(b) || c` are `None`.
+pub fn called_name(source: &str) -> Option<String> {
+    let wrapped = format!("({source}\n);");
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, &wrapped, SourceType::mjs()).parse();
+    if parsed.diagnostics.errors().next().is_some() {
+        return None;
+    }
+    let [oxc_ast::ast::Statement::ExpressionStatement(statement)] = parsed.program.body.as_slice()
+    else {
+        return None;
+    };
+    let mut expression = &statement.expression;
+    while let Expression::ParenthesizedExpression(inner) = expression {
+        expression = &inner.expression;
+    }
+    let Expression::CallExpression(call) = expression else {
+        return None;
+    };
+    match &call.callee {
+        Expression::Identifier(callee) => Some(callee.name.to_string()),
+        _ => None,
+    }
+}
+
+/// The functions a component script declares at its top level that never
+/// return a value: a `function` or a `const` bound to a function written
+/// with a body, none of whose `return`s, outside the functions nested in
+/// it, has a value. A call of one is never a function. A generator, and an
+/// arrow written as an expression (`() => make()`), are left out.
+pub fn functions_returning_nothing(script: &str) -> Vec<String> {
+    use oxc_ast::ast::{
+        ArrowFunctionBody, ArrowFunctionExpression, Function, FunctionBody, ReturnStatement,
+        Statement,
+    };
+    use oxc_syntax::scope::ScopeFlags;
+
+    struct Returns(bool);
+    impl<'a> Visit<'a> for Returns {
+        fn visit_return_statement(&mut self, statement: &ReturnStatement<'a>) {
+            self.0 |= statement.argument.is_some();
+        }
+        fn visit_function(&mut self, _: &Function<'a>, _: ScopeFlags) {}
+        fn visit_arrow_function_expression(&mut self, _: &ArrowFunctionExpression<'a>) {}
+    }
+    fn returns_nothing(body: &FunctionBody<'_>) -> bool {
+        let mut returns = Returns(false);
+        for statement in &body.statements {
+            returns.visit_statement(statement);
+        }
+        !returns.0
+    }
+
+    let wrapped = format!("function __pp_script(pp, __pp_server) {{\n{script}\n}}");
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, &wrapped, SourceType::mjs()).parse();
+    if parsed.diagnostics.errors().next().is_some() {
+        return Vec::new();
+    }
+    let [Statement::FunctionDeclaration(outer)] = parsed.program.body.as_slice() else {
+        return Vec::new();
+    };
+    let Some(body) = &outer.body else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for statement in &body.statements {
+        match statement {
+            Statement::FunctionDeclaration(function) => {
+                if let (Some(id), Some(body)) = (&function.id, &function.body)
+                    && !function.generator
+                    && returns_nothing(body)
+                {
+                    found.push(id.name.to_string());
+                }
+            }
+            Statement::VariableDeclaration(declaration) if declaration.kind.is_const() => {
+                for declarator in &declaration.declarations {
+                    let BindingPattern::BindingIdentifier(id) = &declarator.id else {
+                        continue;
+                    };
+                    let nothing = match &declarator.init {
+                        Some(Expression::ArrowFunctionExpression(arrow)) => matches!(
+                            &arrow.body,
+                            ArrowFunctionBody::FunctionBody(body) if returns_nothing(body)
+                        ),
+                        Some(Expression::FunctionExpression(function)) => {
+                            !function.generator
+                                && function
+                                    .body
+                                    .as_ref()
+                                    .is_some_and(|body| returns_nothing(body))
+                        }
+                        _ => false,
+                    };
+                    if nothing {
+                        found.push(id.name.to_string());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    found
+}
+
 #[cfg(test)]
 mod required_props_tests {
     use super::required_props;

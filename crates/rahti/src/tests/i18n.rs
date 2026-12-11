@@ -131,3 +131,54 @@ async fn the_policy_path_is_the_route_without_its_locale() {
     // Outside a localized request the path is the route.
     assert_eq!(policy_path("/es/account"), "/es/account");
 }
+
+/// On a request that negotiated its locale, a configured target is localized
+/// exactly when no route serves it as written and one serves its localized
+/// form. `/signin` beside a `/{locale}` home is not that route: the segment
+/// takes only a locale.
+#[tokio::test]
+async fn a_negotiated_target_is_localized_when_only_its_localized_form_is_a_route() {
+    static ROUTES: &[&str] = &[
+        "/",
+        "/{locale}",
+        "/{locale}/signin",
+        "/{locale}/files/{*rest}",
+        "/plain",
+        "/teams/{id}",
+    ];
+    let state = state("en", &["en", "es"], FALLBACKS, RESOURCES);
+    state.serves(ROUTES);
+    let app = Router::new()
+        .route(
+            "/plain",
+            get(|| async {
+                [
+                    "/signin",
+                    "/signin?next=%2Fplain",
+                    "/plain",
+                    "/",
+                    "/teams/3",
+                    "/files/a/b",
+                    "/nowhere",
+                    "/es/signin",
+                ]
+                .map(scoped_path)
+                .join(" ")
+            }),
+        )
+        .layer(axum::middleware::from_fn_with_state(state, middleware));
+    let response = app
+        .oneshot(
+            Request::get("/plain")
+                .header(header::ACCEPT_LANGUAGE, "es")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(
+        String::from_utf8(body.to_vec()).unwrap(),
+        "/es/signin /es/signin?next=%2Fplain /plain / /teams/3 /es/files/a/b /nowhere /es/signin"
+    );
+}

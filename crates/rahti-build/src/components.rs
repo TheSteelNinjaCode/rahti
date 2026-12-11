@@ -283,6 +283,16 @@ fn check_module_name(name: &str, path: &Path) -> String {
             normalize(path)
         );
     }
+    // Legal, but rustc's `non_snake_case` would land on the `mod` line of the
+    // generated `mod.rs`, a file the author cannot edit.
+    if name.chars().any(|c| c.is_ascii_uppercase()) {
+        panic!(
+            "rahti: `{}` is not snake_case, and a component file's name is its module's.\n  \
+             Rename it `{}.rs`; the component inside keeps its PascalCase name.",
+            normalize(path),
+            snake_case(name)
+        );
+    }
     if RESERVED.contains(&name) {
         panic!(
             "rahti: `{}` is named after a Rust keyword, so it cannot be a module.\n  \
@@ -291,6 +301,26 @@ fn check_module_name(name: &str, path: &Path) -> String {
         );
     }
     name.to_string()
+}
+
+/// `NodeCard` as `node_card`, and `HTTPStatus` as `http_status`.
+fn snake_case(name: &str) -> String {
+    let chars: Vec<char> = name.chars().collect();
+    let mut out = String::with_capacity(name.len() + 4);
+    for (index, &c) in chars.iter().enumerate() {
+        if c.is_ascii_uppercase() && index > 0 {
+            let before = chars[index - 1];
+            let next_is_lower = chars.get(index + 1).is_some_and(|n| n.is_ascii_lowercase());
+            let starts_word = before.is_ascii_lowercase()
+                || before.is_ascii_digit()
+                || (before.is_ascii_uppercase() && next_is_lower);
+            if starts_word && before != '_' {
+                out.push('_');
+            }
+        }
+        out.push(c.to_ascii_lowercase());
+    }
+    out
 }
 
 /// Crate-root-relative path with forward slashes, so generated code and the

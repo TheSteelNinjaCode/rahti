@@ -157,7 +157,10 @@ Localized cacheable pages use explicit locale-prefixed URLs, so the complete
 path separates `/en/products` from `/es/products`. In a localized application
 every request on a route without a root locale segment bypasses page caching,
 whether or not it sent `Accept-Language`; redirect it to the explicit locale
-URL first. See `localization.md`.
+URL first. See `localization.md`. `cargo rahti check` fails with
+`cache-never-applies` on a page outside `[locale]` that exports `cache()`
+while localization is on: move it under `app/[locale]/`, or delete
+`cache()`.
 
 `X-Rahti-Cache` reports `MISS` when Rahti rendered a page because no entry
 existed, `HIT`

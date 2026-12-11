@@ -359,7 +359,7 @@ one value can back a queue and still be read by the code that started it.
 | returns `rahti::Error` | retried |
 | returns `Err(JobError::discard(message))` | discarded at once |
 | panics | contained, then retried |
-| exceeds its timeout | dropped, then retried |
+| exceeds its timeout | dropped, then retried; its blocking work runs on (see "What a Timeout Stops") |
 | uses every attempt | failed |
 
 A stored payload that no longer reads as the function's parameters is discarded,
@@ -372,6 +372,43 @@ have happened. **Every retryable handler must be idempotent.** Use a database
 uniqueness key, a provider idempotency key, or a recorded completion marker
 based on the job's business identity. Error messages enter diagnostics, so keep
 them useful and free of credentials and payload values.
+
+### What a Timeout Stops
+
+Dropping the future stops the handler at its next `.await`, and with it every
+future it was awaiting. It does not stop a thread: work handed to
+`tokio::task::spawn_blocking` or `std::thread::spawn` runs to its end, and the
+retry starts beside it. Blocking work that can outlive its attempt checks a
+flag the attempt clears when it is dropped:
+
+```rust
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Cleared when the attempt's future is dropped: finished, failed or timed out.
+struct Running(Arc<AtomicBool>);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Relaxed);
+    }
+}
+
+#[job(attempts = 2, timeout_secs = 30)]
+pub async fn analyse(game: i64) -> rahti::Result<()> {
+    let running = Running(Arc::new(AtomicBool::new(true)));
+    let flag = running.0.clone();
+    let best = tokio::task::spawn_blocking(move || search(game, &flag))
+        .await
+        .map_err(|error| rahti::Error::new(StatusCode::INTERNAL_SERVER_ERROR, error))?;
+    save(game, best?).await
+}
+
+/// Stops early once `running` is false, every few thousand steps.
+fn search(game: i64, running: &AtomicBool) -> rahti::Result<Move> {
+    // ...
+}
+```
 
 `rahti::jobs::context()` returns an `Option`: inside a handler it is `Some`,
 with the job id, stable name, one-based attempt, and the request id that

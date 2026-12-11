@@ -83,8 +83,8 @@ pub use dev::{DEV_ENV, revalidate, routes as dev_routes};
 pub use env::load_env;
 pub use error::{Error, ErrorInfo, ErrorSource, Result, apply_error, panic_response};
 pub use html::{
-    Html, Json, PageBody, Render, RenderJs, guard_binding_dollar, mark, render_deferred_children,
-    render_document_children,
+    Html, Json, PageBody, Render, RenderJs, guard_binding_dollar, mark, raise_braces,
+    render_deferred_children, render_document_children,
 };
 pub use layout::{
     ROOT_LAYOUT_HEADER, apply_layout, apply_layout_metadata, apply_root_layout,
@@ -111,8 +111,9 @@ pub use rahti_macros::{component, html, job, rpc, shapes};
 pub use rate_limit::{layer as rate_limit, state as rate_limit_state};
 pub use registry::{RpcEntry, RpcHandler, check_rpc_names, dispatch as dispatch_registered};
 pub use rpc::{
-    RpcArgument, RpcBody, RpcCall, RpcResponse, RpcReturn, RpcSender, RpcStream, csrf, rpc_failed,
-    rpc_name, rpc_ok, rpc_panic_response, rpc_stream, rpc_unknown,
+    __rpc_extensions, __rpc_scope, RpcArgument, RpcBody, RpcCall, RpcResponse, RpcReturn,
+    RpcSender, RpcStream, csrf, rpc_extension, rpc_failed, rpc_name, rpc_ok, rpc_panic_response,
+    rpc_stream, rpc_unknown,
 };
 pub use security::layer as security_headers;
 pub use shutdown::{
@@ -122,7 +123,7 @@ pub use static_export::{
     StaticExportError, StaticExportRedirect, StaticExportReport, StaticExportSkip, StaticRoute,
     export_static, static_output,
 };
-pub use statics::{PUBLIC_DIR_ENV, public_dir};
+pub use statics::{PUBLIC_DIR_ENV, public_dir, public_files};
 pub use upload::{
     DEFAULT_MAX_FILE, DEFAULT_MAX_UPLOAD, DEFAULT_SPILL_THRESHOLD, MAX_FILE_ENV, MAX_UPLOAD_ENV,
     RpcFile, RpcFileReader, RpcUpload, SPILL_DIR_ENV, SPILL_THRESHOLD_ENV, max_file, max_upload,

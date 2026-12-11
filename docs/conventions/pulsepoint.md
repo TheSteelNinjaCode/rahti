@@ -347,7 +347,7 @@ changing CSS engines. This frontend behavior needs no Rust merger dependency.
 `pp-owner`, `pp-event-owner`, `pp-props-owner`, `pp-ref-owner`,
 `pp-ref-forward`, `pp-script`, `pp-data`, `pp-loop-scope`, `pp-on*`,
 `pp-inert-*`, `pp-literal-*`, `pp-prop-*`, `pp-spread`, `pp-let`, `pp-lazy`,
-`pp-app`, `pp-portal`, `pp-loading-url`, `<pp-context-provider>`,
+`pp-app`, `pp-portal`, `pp-loading-url`, `pp-static`, `<pp-context-provider>`,
 `<pp-fragment>`, every `data-pp-*` attribute, `pp-keep*`, and every name
 that starts `__pp_`. A `pp-*` name that is not in the template syntax table above is
 the runtime's. `html!` and the runtime write them — including the
@@ -1524,6 +1524,28 @@ between component tags read the props of the block that wrote them. Derive
 values from `pp.props` on every render; `pp.state(pp.props.x)` seeds
 independent state, as `useState(props.x)` does.
 
+#### A callback prop is a function
+
+A `{…}` prop is evaluated as the tag renders, and the component is given
+its value. A callback prop (`on-…`) has to be given a function: a name, or
+an arrow that calls one later. A call runs once, at render, and passes on
+what it returns:
+
+```rust
+<Dialog on-close={setConfirming} />                  // the setter itself
+<Dialog on-close={() => setConfirming(false)} />     // a function that calls it
+<Dialog on-close={setConfirming(false)} />
+// RAHTI_PROP_CALLED: `setConfirming` is a state setter: the call changes
+// state while the page renders, and gives nothing.
+```
+
+`html!` refuses the calls that can never give a function: a setter of the
+block's own `pp.state`, in any prop, and, in a callback prop, a function the
+block's script declares with a body that returns no value. A call that may
+return a function, `on-close={closer(id)}`, is left alone. A native handler
+on the tag, `onclick={setOpen(false)}`, is not a value: it is the body of
+the handler, as on an element.
+
 ## Runtime Utilities
 
 - `pp.mount()` mounts the document; `public/js/main.js` calls it.
@@ -1738,8 +1760,9 @@ Limits, so that a clean check is not read as more than it is:
   it is (see "Typed server values" below); any other is `any`, and its
   fields are checked by `html!` alone (see "Server Value Reads" in
   `rpc-and-uploads.md`);
-- markup is read only where its scope is certain: in a block with exactly
-  one `<script>` of its own. A template with no script, written inside a
+- markup is read only where its scope is certain: in each block with
+  exactly one `<script>` of its own, children between component tags that
+  carry one included, however many a template holds. A template with no script, written inside a
   server value of a block's markup, reads that block's scope, and `html!`
   alone checks it; one built on its own renders in the scope of the block
   that places it, and its names are followed there when the page is rendered

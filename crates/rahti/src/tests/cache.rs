@@ -108,3 +108,50 @@ async fn typed_facade_round_trips_json_through_the_configured_store() {
 fn memory_capacity_cannot_be_zero() {
     MemoryStore::with_capacity(0);
 }
+
+/// Reads and rewrites keep each entry's place in both orders: the least
+/// recently used is evicted, an entry rewritten without expiry outlives its
+/// first expiry, and a full store of entries still evicts one per write.
+#[tokio::test]
+async fn recency_and_expiry_follow_reads_and_rewrites() {
+    let store = MemoryStore::with_capacity(3);
+    for key in ["a", "b", "c"] {
+        store
+            .put(
+                key,
+                key.as_bytes().to_vec(),
+                Expiration::After(Duration::from_millis(30)),
+            )
+            .await
+            .unwrap();
+    }
+    store
+        .put("a", b"A".to_vec(), Expiration::Never)
+        .await
+        .unwrap();
+    store.get("b").await.unwrap();
+    store
+        .put("d", b"d".to_vec(), Expiration::Never)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.get("c").await.unwrap(),
+        None,
+        "c was least recently used"
+    );
+    assert_eq!(store.get("b").await.unwrap(), Some(b"b".to_vec()));
+
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert_eq!(store.get("b").await.unwrap(), None, "b expired");
+    assert_eq!(store.get("a").await.unwrap(), Some(b"A".to_vec()));
+    assert_eq!(store.len(), 2);
+
+    for at in 0..100 {
+        store
+            .put(&format!("k{at}"), vec![], Expiration::Never)
+            .await
+            .unwrap();
+    }
+    assert_eq!(store.len(), 3);
+    assert_eq!(store.get("k99").await.unwrap(), Some(vec![]));
+}

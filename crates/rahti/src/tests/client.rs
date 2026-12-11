@@ -41,10 +41,15 @@ fn the_module_registers_each_entry_once_in_a_stable_order() {
 #[test]
 fn script_data_is_one_escaped_json_array() {
     let mut out = String::new();
-    write_script_data(&[&"a\"</script>", &3_u8, &Option::<u8>::None], &mut out);
+    write_script_data(
+        &[&"a\"</script>", &"it's & <b>", &3_u8, &Option::<u8>::None],
+        &mut out,
+    );
+    // Single-quoted: a double quote is itself, and a single quote, an
+    // ampersand and the angle brackets are references.
     assert_eq!(
         out,
-        " pp-data=\"[&quot;a\\&quot;\\u003c/script&gt;&quot;,3,null]\""
+        " pp-data='[\"a\\\"\\u003c/script&gt;\",\"it&#39;s &amp; \\u003cb&gt;\",3,null]'"
     );
 }
 
@@ -60,6 +65,7 @@ fn a_patched_file_places_its_code_where_it_is_written_now() {
             file: "src/app/lab/page.rs",
             line: 9,
             component: "page_lab",
+            attribute: "",
         },
         ClientOrigin {
             kind: ClientKind::Expression,
@@ -67,6 +73,7 @@ fn a_patched_file_places_its_code_where_it_is_written_now() {
             file: "src/components/room.rs",
             line: 213,
             component: "room_1",
+            attribute: "",
         },
     ];
     static MOVED: ClientOrigin = ClientOrigin {
@@ -75,6 +82,7 @@ fn a_patched_file_places_its_code_where_it_is_written_now() {
         file: "src/app/lab/page.rs",
         line: 12,
         component: "page_lab",
+        attribute: "",
     };
     let patched = [("src/app/lab/page.rs".to_string(), vec![&MOVED])];
     let origins = patched_origins(COMPILED.iter(), &patched);

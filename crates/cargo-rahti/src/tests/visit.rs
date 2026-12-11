@@ -87,6 +87,7 @@ fn a_visit_opens_each_page_in_a_real_browser() {
             "/away".to_string(),
             "/missing".to_string(),
         ],
+        &[],
     )
     .unwrap();
     assert_eq!(
@@ -100,9 +101,125 @@ fn a_visit_opens_each_page_in_a_real_browser() {
     );
 
     // Port 9 (discard) is not listened on here, so the browser is refused.
-    let refused = visit("http://127.0.0.1:9", &["/".to_string()]).unwrap();
+    let refused = visit("http://127.0.0.1:9", &["/".to_string()], &[]).unwrap();
     match &refused[0].1 {
         Outcome::Failed(why) => assert!(why.contains("ERR_"), "{why}"),
         other => panic!("expected a failure, got {other:?}"),
     }
+}
+
+#[test]
+fn sign_in_values_go_only_to_this_machine() {
+    for local in [
+        "http://127.0.0.1:3121",
+        "http://localhost:3000/",
+        "http://[::1]:8080",
+        "http://app.localhost:3000",
+    ] {
+        assert!(is_local(local), "{local}");
+    }
+    for remote in [
+        "https://example.com",
+        "http://10.0.0.5:3000",
+        "http://127.0.0.1.example.com",
+        "localhost:3000",
+    ] {
+        assert!(!is_local(remote), "{remote}");
+    }
+    let step = SignIn {
+        path: "/signin".into(),
+        rpc: "sign_in".into(),
+        args: r#"{"login":"ada-secret"}"#.into(),
+    };
+    let refused = visit("https://example.com", &["/".to_string()], &[step]).unwrap_err();
+    assert!(refused.contains("not one"), "{refused}");
+    assert!(!refused.contains("ada-secret"), "{refused}");
+}
+
+/// `--sign-in` calls the page's rpc in the browser that then visits, so a
+/// private page is reached; wrong values stop the visit with the rpc's name
+/// and status, never the values. Needs a browser, like the test above.
+#[test]
+fn a_visit_signs_in_through_the_pages_rpc() {
+    if find_browser().is_none() {
+        let required = std::env::var("RAHTI_BROWSER_REQUIRED")
+            .is_ok_and(|value| !value.is_empty() && value != "0");
+        assert!(
+            !required,
+            "no browser found, and RAHTI_BROWSER_REQUIRED is set"
+        );
+        eprintln!("visit test skipped: no Chrome, Chromium or Edge found");
+        return;
+    }
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut request = [0u8; 8192];
+            let read = stream.read(&mut request).unwrap_or(0);
+            let request = String::from_utf8_lossy(&request[..read]).to_string();
+            let reply = |stream: &mut std::net::TcpStream, head: &str, body: &str| {
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {head}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            };
+            if request.starts_with("POST /rpc ") {
+                if request.contains(r#""login":"ada""#) {
+                    reply(
+                        &mut stream,
+                        "200 OK\r\nSet-Cookie: s=1; Path=/\r\nContent-Type: application/json",
+                        "{}",
+                    );
+                } else {
+                    reply(&mut stream, "422 Unprocessable Entity", "{}");
+                }
+            } else if request.starts_with("GET /signin ") {
+                // The page's `pp.rpc`, as far as this test needs it.
+                reply(
+                    &mut stream,
+                    "200 OK\r\nContent-Type: text/html",
+                    "<!doctype html><title>s</title><script>window.pp = { rpc: (name, args) => \
+                     fetch('/rpc', { method: 'POST', body: JSON.stringify({ name, ...args }) }) \
+                     .then((r) => { if (!r.ok) throw { status: r.status }; return r.json(); }) };\
+                     </script>",
+                );
+            } else if request.contains("Cookie: s=1") {
+                reply(
+                    &mut stream,
+                    "200 OK\r\nContent-Type: text/html",
+                    "<!doctype html><title>p</title><p>private</p>",
+                );
+            } else {
+                reply(&mut stream, "302 Found\r\nLocation: /signin", "");
+            }
+        }
+    });
+
+    let step = |login: &str| SignIn {
+        path: "/signin".into(),
+        rpc: "sign_in".into(),
+        args: format!(r#"{{"login":"{login}"}}"#),
+    };
+    let private = ["/private".to_string()];
+    assert_eq!(
+        visit(&base, &private, &[]).unwrap(),
+        [(
+            "/private".to_string(),
+            Outcome::Redirected("/signin".into())
+        )]
+    );
+    assert_eq!(
+        visit(&base, &private, &[step("ada")]).unwrap(),
+        [("/private".to_string(), Outcome::Painted)]
+    );
+    let refused = visit(&base, &private, &[step("not-ada-secret")]).unwrap_err();
+    assert!(
+        refused.contains("`sign_in` on /signin answered HTTP 422"),
+        "{refused}"
+    );
+    assert!(!refused.contains("not-ada-secret"), "{refused}");
 }

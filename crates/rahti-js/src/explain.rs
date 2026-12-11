@@ -522,7 +522,9 @@ total!({sum(1, 2)})",
                   `<script>`, between its tags or as a prop, it reads that component's \
                   scope, not the block that wrote it. Children rooted in `<>…</>` between a \
                   component's tags read that component's scope too, and are reported the \
-                  same way. `html!` compiles such a template; in \
+                  same way, and so is a template that no block with a `<script>` places at \
+                  all, every block from it to the page's root being script-less. `html!` \
+                  compiles such a template; in \
                   development Rahti follows it and reports the name while the page is \
                   rendered, in `.rahti/dev.log` for the route, with the `file.rs:line` of \
                   the binding and the block that rendered it. Write the markup between the \
@@ -569,6 +571,18 @@ total!({sum(1, 2)})",
         right: "#[component]\npub fn Badge(bindings: Bindings) -> Html {\n    html! {\n        <span @{..bindings}>\n            <b>{pp.props.label}</b>\n        </span>\n    }\n}",
         document: PP,
         section: "Prop names are checked",
+    },
+    Entry {
+        code: "RAHTI_PROP_CALLED",
+        meaning: "A `{…}` prop on a component tag is a call that can never give a function: \
+                  a setter of the block's `pp.state`, or, in a callback prop (`on-…`), a \
+                  function of the script that returns no value. A prop is evaluated as the \
+                  tag renders, so the call runs then, once. Pass the function, or an arrow \
+                  that calls it later.",
+        wrong: "<Dialog on-close={setOpen(false)} />",
+        right: "<Dialog on-close={() => setOpen(false)} />",
+        document: PP,
+        section: "A callback prop is a function",
     },
     Entry {
         code: "RAHTI_PROP_MISSING",
@@ -664,7 +678,9 @@ total!({sum(1, 2)})",
         code: "RAHTI_RPC_RESPONSE_FIELD",
         meaning: "A field is read off an awaited `pp.rpc` result that the rpc's response \
                   does not have. The shape is the JSON Serde writes, not the Rust \
-                  spelling: read the rpc's `response` in `.rahti/manifest.json`.",
+                  spelling: read the rpc's `response` in `.rahti/manifest.json`. \
+                  `result.cancelled`, the marker of a cancelled call, is never \
+                  refused.",
         wrong: "const saved = await pp.rpc(\"save_contact\", { name });\nsetId(saved.contact_id);   // the response has `id`",
         right: "const saved = await pp.rpc(\"save_contact\", { name });\nsetId(saved.id);",
         document: RPC,

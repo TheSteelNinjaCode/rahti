@@ -219,6 +219,7 @@ generated values only when the project enables that feature.
 | `HOST` | `server.host` | Runtime listener-address override. Unset, a configured wildcard binds the loopback in development mode. |
 | `PORT` | `server.port` | Runtime listener-port override. |
 | `RAHTI_PUBLIC_DIR` | `app.public` | Runtime public-assets directory override. |
+| `RAHTI_MAX_JSON` | `1048576` | Maximum RPC JSON payload, and multipart part that is not a file, in bytes. |
 | `RAHTI_MAX_UPLOAD` | `134217728` | Maximum total RPC upload request in bytes. |
 | `RAHTI_MAX_FILE` | `0` | Per-file upload limit in bytes; zero means the total request limit. |
 | `RAHTI_SPILL_THRESHOLD` | `262144` | Bytes retained in memory before an upload spills to disk. |
@@ -337,8 +338,11 @@ and a reverse proxy in front of the application may leave compression off.
   that already sets `Content-Encoding` or `Content-Range`.
 - A handler that must send its bytes untouched sets `Content-Encoding:
   identity` on its response.
-- The page cache sits inside this layer and stores a document uncompressed;
-  it is compressed again for each reader.
+- The page cache sits inside this layer and stores a document uncompressed.
+  Its compressed copy is kept like a public file's, under the page's URL and
+  the version the cache answered, so a page served from the cache is
+  compressed once per encoding, not for each reader; revalidating the page
+  replaces the copy.
 - Do not commit `.br` or `.gz` copies beside files in the public directory:
   the copy a file is served from is made by the running application.
 
@@ -1262,7 +1266,7 @@ cargo rahti upgrade [-n|--dry-run] [-f|--force [path...]] [--db [backend]] [--ws
 cargo rahti fmt [--check] [path...]
 cargo rahti restart [--build] [--timeout <seconds>]
 cargo rahti stop [--timeout <seconds>]
-cargo rahti status [--json] [--visit [path...]]
+cargo rahti status [--json] [--visit [path...] [--sign-in <path> <rpc> <json>]...]
 cargo rahti clean [-n|--dry-run] [--older-than <days>] [--all]
 cargo rahti check [--json]
 cargo rahti docs [words...] [--in <document>] [--json]

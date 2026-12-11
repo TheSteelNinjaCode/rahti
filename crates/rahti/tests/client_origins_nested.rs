@@ -71,3 +71,44 @@ fn scripted_children_are_a_block_with_an_id_of_their_own() {
             && origin.component == child.component
     }));
 }
+
+#[component]
+fn KeyedRows() -> Html {
+    html! {
+        <ul>
+            <template pp-for="keyed_row in keyed_rows">
+                <li key={keyed_row.id} title={keyed_row.label}>{keyed_row.label}</li>
+            </template>
+            <script>r##"
+                const keyed_rows = [{ id: 1, label: "a" }];
+            "##</script>
+        </ul>
+    }
+}
+
+/// Each origin records the attribute its code is the value of, so a report
+/// about a list's keys can name the `key={…}` its rows are written with.
+#[test]
+fn an_origin_records_the_attribute_it_is_written_in() {
+    let _ = KeyedRows();
+    if !cfg!(debug_assertions) {
+        return;
+    }
+    let key = recorded(ClientKind::Expression, "keyed_row.id");
+    assert_eq!(key.attribute, "key");
+    let labels: Vec<&str> = rahti::inventory::iter::<ClientOrigin>()
+        .filter(|origin| {
+            origin.file.ends_with("tests/client_origins_nested.rs")
+                && origin.key == "keyed_row.label"
+        })
+        .map(|origin| origin.attribute)
+        .collect();
+    assert!(
+        labels.contains(&"title") && labels.contains(&""),
+        "{labels:?}"
+    );
+    let script = rahti::inventory::iter::<ClientOrigin>()
+        .find(|origin| origin.kind == ClientKind::Script && origin.component == key.component)
+        .expect("the block's script");
+    assert_eq!(script.attribute, "");
+}

@@ -95,8 +95,9 @@ use quote::{quote, quote_spanned};
 /// declared in a `<script>`, a value it computes — stays `{…}` and is still
 /// there in the HTML for the runtime to bind.
 ///
-/// In a convention file under `app/`, the single parent element is stamped
-/// with `pp-component="…"` naming the file it came from. A block whose single
+/// In a convention file under `app/`, the single parent element of a block
+/// with client code is stamped with `pp-component="…"` naming the file it
+/// came from; a block with none is named only when markup it places has some. A block whose single
 /// parent is `<html>` — a root layout — is named differently: the attribute
 /// would make the document itself a component, so a `<template>` carrying it
 /// is injected around `@{children}` instead. Writing a `pp-component` anywhere in
@@ -163,10 +164,23 @@ pub fn html(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
             }) {
                 return error.to_compile_error().into();
             }
+            // A prop given a call that can never give it a function.
+            if let Err(error) = props::check_calls(&sources) {
+                return error.to_compile_error().into();
+            }
             state_types::report(&sources);
+            // A block with client code is compiled by the runtime from the
+            // DOM, wherever it lands; see `rahti::raise_braces`. A document is
+            // not: its children are raised where they are placed.
+            let raise = parsed.has_client_code && !parsed.renders_document;
             let (ops, late) = stamp(parsed, &file);
             STATICS.take();
             let block = emit(ops, late.as_ref(), finish);
+            let block = if raise {
+                quote! { ::rahti::raise_braces(#block) }
+            } else {
+                block
+            };
             let record = template_record(late.as_ref());
             quote! {{ #record #registrations #block }}.into()
         }
@@ -490,12 +504,11 @@ fn stamp(mut parsed: Parsed, file: &str) -> (Vec<Op>, Option<LateName>) {
     // A document's children always land in a deferred `<template pp-component>`
     // — the one injected below or one the layout wrote itself — so they
     // are raised one encoding layer however the block is named.
+    // That holds wherever `@{children}` is written: directly, or between a
+    // component's tags (`<Toasts>@{children}</Toasts>`), where the component
+    // places them.
     if parsed.renders_document {
-        for op in &mut parsed.ops {
-            if matches!(op, Op::Children) {
-                *op = Op::DeferredChildren;
-            }
-        }
+        defer_children(&mut parsed.ops);
     }
 
     if parsed.declares_component {
@@ -503,7 +516,6 @@ fn stamp(mut parsed: Parsed, file: &str) -> (Vec<Op>, Option<LateName>) {
     }
     // A name handed down by `#[component]` wins: it knows which function the
     // block was written in, which is more than the file path can say.
-    let component = parsed.forced_component.is_some();
     let Some(id) = parsed
         .forced_component
         .take()
@@ -522,7 +534,9 @@ fn stamp(mut parsed: Parsed, file: &str) -> (Vec<Op>, Option<LateName>) {
     if !names_fragment(slot, parsed.has_client_code) || root_is_template(&parsed.ops, slot) {
         return (parsed.ops, None);
     }
-    if component && let Some(late) = late_name(&parsed, slot, &id) {
+    // A page's block is markup like a component's: named only when it, or a
+    // value it places, is client code.
+    if let Some(late) = late_name(&parsed, slot, &id) {
         return (parsed.ops, Some(late));
     }
     write_name(&mut parsed.ops, slot, &id, parsed.root_owns_events);
@@ -596,12 +610,55 @@ fn write_name(
 ///
 /// A document with no `@{children}` renders no children, so there is nothing to own
 /// and nothing is injected.
+///
+/// `@{children}` written between a component's tags is wrapped the same way:
+/// the boundary then lands wherever that component places its children.
 fn wrap_children(mut ops: Vec<Op>, children_at: Option<usize>, id: &str) -> Vec<Op> {
-    let Some(at) = children_at else {
-        return ops;
-    };
-    ops[at] = Op::DocumentChildren(id.to_string());
+    match children_at {
+        Some(at) => ops[at] = Op::DocumentChildren(id.to_string()),
+        None => {
+            name_first_deferred(&mut ops, id);
+        }
+    }
     ops
+}
+
+/// Raise every `@{children}` of a document one encoding layer, those written
+/// between component tags included. See [`stamp`].
+fn defer_children(ops: &mut [Op]) {
+    for op in ops {
+        match op {
+            Op::Children => *op = Op::DeferredChildren,
+            Op::Component(call) => {
+                if let Some(child) = &mut call.children {
+                    defer_children(&mut child.ops);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Put the document's boundary on the first `@{children}` written between
+/// component tags, when none is written directly. Whether one was found.
+fn name_first_deferred(ops: &mut [Op], id: &str) -> bool {
+    for op in ops {
+        match op {
+            Op::DeferredChildren => {
+                *op = Op::DocumentChildren(id.to_string());
+                return true;
+            }
+            Op::Component(call) => {
+                if let Some(child) = &mut call.children
+                    && name_first_deferred(&mut child.ops, id)
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Name the child blocks of every component tag, recursively — and hand the
@@ -643,12 +700,21 @@ fn stamp_component_children(
         let Some(child) = &mut call.children else {
             continue;
         };
-        stamp_component_children(&mut child.ops, file_id, owner_id, block_lines);
+        let is_fragment = matches!(child.component_slot, Some((_, _, SlotKind::Fragment)));
+        let own_id = (!child.declares_component)
+            .then(|| child_block_name(child, file_id, owner_id, is_fragment, block_lines))
+            .flatten();
+        // Children written inside a scripted child block read that block's
+        // state, so the block's own name is their owner.
+        let inner_owner = match &own_id {
+            Some(id) if child.has_script => Some(id.as_str()),
+            _ => owner_id,
+        };
+        stamp_component_children(&mut child.ops, file_id, inner_owner, block_lines);
         if child.declares_component {
             continue;
         }
 
-        let is_fragment = matches!(child.component_slot, Some((_, _, SlotKind::Fragment)));
         if child.has_bindings
             && !child.has_script
             && !is_fragment
@@ -663,30 +729,44 @@ fn stamp_component_children(
             continue;
         }
 
-        // A convention file names every child block after itself. A
-        // `#[component]` has no file name, so a child that is a block of its
-        // own there — it carries a `<script>`, or its fragment markers are
-        // what the runtime raises into a boundary — takes the function's
-        // name; static children need none and stay as written.
-        let id = match file_id {
-            Some(id) => Some(id),
-            None if child.has_script || is_fragment => owner_id,
-            None => None,
-        };
-        let (Some(id), Some(slot)) = (id, child.component_slot) else {
+        let (Some(id), Some(slot)) = (own_id, child.component_slot) else {
             continue;
-        };
-        if !names_fragment(slot, child.has_client_code) {
-            continue;
-        }
-        // Children with a `<script>` of their own are a block of their own,
-        // and take an id of their own: see `child_block_id`.
-        let id = match block_lines.get(child.block.wrapping_sub(1)) {
-            Some(&line) => rahti_js::template::child_block_id(id, line),
-            None => id.to_string(),
         };
         write_name(&mut child.ops, slot, &id, child.root_owns_events);
     }
+}
+
+/// The name a child block between component tags is written with, or `None`
+/// when it is written unnamed.
+///
+/// A convention file names every child block after itself. A `#[component]`
+/// has no file name, so a child that is a block of its own there — it
+/// carries a `<script>`, or its fragment markers are what the runtime raises
+/// into a boundary — takes the function's name; static children need none
+/// and stay as written. Children with a `<script>` of their own take an id
+/// of their own: see `child_block_id`.
+fn child_block_name(
+    child: &rahti_js::template::ChildBlock,
+    file_id: Option<&str>,
+    owner_id: Option<&str>,
+    is_fragment: bool,
+    block_lines: &[usize],
+) -> Option<String> {
+    // Children with no client code are markup, not a block, in a convention
+    // file as in a component's.
+    let id = match file_id {
+        Some(id) if child.has_client_code || child.has_script => id,
+        None if child.has_script || is_fragment => owner_id?,
+        _ => return None,
+    };
+    let slot = child.component_slot?;
+    if !names_fragment(slot, child.has_client_code) {
+        return None;
+    }
+    Some(match block_lines.get(child.block.wrapping_sub(1)) {
+        Some(&line) => rahti_js::template::child_block_id(id, line),
+        None => id.to_string(),
+    })
 }
 
 /// What becomes of the bindings a template's values carry from script-less
@@ -814,8 +894,12 @@ fn emit(ops: Vec<Op>, late: Option<&LateName>, finish: Finish) -> TokenStream {
                 let mut __rahti_block = #block.into_string();
                 if __rahti_markup {
                     __rahti_block.insert_str(#offset, #attribute);
+                    // Named, the block is compiled by the runtime from the
+                    // DOM; see `rahti::raise_braces`.
+                    ::rahti::raise_braces(::rahti::Html::from_raw(__rahti_block))
+                } else {
+                    ::rahti::Html::from_raw(__rahti_block)
                 }
-                ::rahti::Html::from_raw(__rahti_block)
             }}
         }
     };
@@ -871,6 +955,11 @@ fn emit_block(
     let mut pending = String::new();
     let mut statics = 0usize;
     let mut values = 0usize;
+    // A block that is one component tag and nothing else is that
+    // component's markup: it is handed on as the component returned it,
+    // with no buffer of the block's own to copy it into.
+    let sole = matches!(ops.as_slice(), [Op::Component(_)]);
+    let mut sole_value = None;
 
     for op in ops {
         if let Op::Static(s) = &op {
@@ -1123,6 +1212,9 @@ fn emit_block(
                     });
                 }
                 if let Some(child) = call.children {
+                    // Children with client code are compiled by the runtime
+                    // from the DOM, in whichever block places them.
+                    let raise_child = child.has_client_code;
                     let block = if child.owned && placements.own_scope {
                         // Shipped to this template's block, whose scope
                         // what the children place is rendered in.
@@ -1176,6 +1268,11 @@ fn emit_block(
                             }
                         }
                     };
+                    let block = if raise_child {
+                        quote! { ::rahti::raise_braces(#block) }
+                    } else {
+                        block
+                    };
                     fields.extend(quote! { children: #block, });
                 }
                 // A tag that names every prop leaves the update with nothing
@@ -1184,6 +1281,21 @@ fn emit_block(
                 // the statement carries the allowance.
                 let at = proc_macro2::Span::call_site().located_at(name.span());
                 *placed += 1;
+                if sole {
+                    sole_value = Some(quote_spanned! {at=>{
+                        #[allow(clippy::needless_update)]
+                        let __rahti_value = #name::__rahti_call(
+                            #name,
+                            #name {
+                                #fields
+                                ..::core::default::Default::default()
+                            },
+                        );
+                        ::rahti::unscoped::see(&__rahti_value, &mut #seen);
+                        __rahti_value
+                    }});
+                    continue;
+                }
                 body.extend(quote_spanned! {at=>
                     #[allow(clippy::needless_update)]
                     ::rahti::Render::render_into(
@@ -1204,6 +1316,9 @@ fn emit_block(
         }
     }
     statics += flush(&mut pending, &mut body);
+    if let Some(value) = sole_value {
+        return value;
+    }
 
     // Every byte of static markup is known here, and each value written
     // between them is given the room a number or a short string takes: a
@@ -1505,6 +1620,7 @@ fn origin(
     let key = &source.key;
     let line = u32::try_from(line).unwrap_or(0);
     let component = block.unwrap_or("");
+    let attribute = source.attribute.as_deref().unwrap_or("");
     quote! {
         #[cfg(debug_assertions)]
         ::rahti::inventory::submit! {
@@ -1514,6 +1630,7 @@ fn origin(
                 file: #file,
                 line: #line,
                 component: #component,
+                attribute: #attribute,
             }
         }
     }

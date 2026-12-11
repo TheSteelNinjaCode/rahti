@@ -365,6 +365,13 @@ fn a_patch_places_the_client_code_where_the_edit_moved_it() {
     assert_eq!(count["kind"], "expression");
     assert_eq!(count["was"], 9);
     assert_eq!(count["line"], 10);
+    // Text is the value of no attribute; a handler names its own.
+    assert_eq!(count.get("attribute"), None);
+    let handler = origins
+        .iter()
+        .find(|origin| origin["key"] == "setCount(count + 1)")
+        .expect("the handler is listed");
+    assert_eq!(handler["attribute"], "onclick");
     let added = plan(
         "src/app/page.rs",
         PAGE,

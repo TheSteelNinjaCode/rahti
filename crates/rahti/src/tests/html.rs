@@ -461,7 +461,8 @@ fn document_children(markup: &str) -> String {
 
 /// Children with no client code are served live, inside the layout-invisible
 /// element the runtime would have made of the template, so the page shows
-/// without JavaScript. A `<style>` body's braces are CSS.
+/// without JavaScript. The element is marked `pp-static`, so the runtime keeps
+/// it as served. A `<style>` body's braces are CSS.
 #[test]
 fn static_document_children_are_served_live() {
     for markup in [
@@ -470,20 +471,47 @@ fn static_document_children_are_served_live() {
         "<ul><!--pp:list_x--><li>a</li><!--/pp--></ul>",
         "",
     ] {
-        assert_eq!(
-            document_children(markup),
-            format!(
-                "<pp-fragment style=\"display:contents\" pp-component=\"layout_x\">{markup}</pp-fragment>"
-            ),
-            "{markup}"
-        );
+        assert_eq!(document_children(markup), live(markup), "{markup}");
+    }
+}
+
+fn live(markup: &str) -> String {
+    format!(
+        "<pp-fragment style=\"display:contents\" pp-component=\"layout_x\" pp-static>{markup}</pp-fragment>"
+    )
+}
+
+/// A brace reference is text, not client code: a value's brace, or one an
+/// author wrote. Served live, each is one layer for the browser to decode —
+/// an authored one, which `html!` sends doubled, comes down a layer — and the
+/// page shows a brace. Inside `<style>` and `<script>` nothing is decoded, so
+/// nothing changes.
+#[test]
+fn brace_references_are_served_live_as_text() {
+    for (markup, served) in [
+        ("<p>&#123;data&#125;</p>", "<p>&#123;data&#125;</p>"),
+        (
+            "<p title=\"&#123;x&#125;\">&amp;#123;authored&amp;#125;</p>",
+            "<p title=\"&#123;x&#125;\">&#123;authored&#125;</p>",
+        ),
+        ("<p>&LBrace;</p>", "<p>&LBrace;</p>"),
+        ("<p>&amp;#x7B; &AMP;lbrace;</p>", "<p>&#x7B; &lbrace;</p>"),
+        (
+            "<p>a &amp; b &amp;amp; c</p>",
+            "<p>a &amp; b &amp;amp; c</p>",
+        ),
+        (
+            "<style>p::after{content:\"&amp;#123;\"}</style><p>&amp;#125;</p>",
+            "<style>p::after{content:\"&amp;#123;\"}</style><p>&#125;</p>",
+        ),
+    ] {
+        assert_eq!(document_children(markup), live(served), "{markup}");
     }
 }
 
 /// Anything the runtime evaluates or mounts keeps the deferred template, and
 /// is raised one layer inside it as before: a binding, a script, a loop or
-/// owned children, and a brace reference in either layer — the runtime reads
-/// live markup back as a bare brace.
+/// owned children.
 #[test]
 fn document_children_with_client_code_stay_deferred() {
     for markup in [
@@ -492,10 +520,7 @@ fn document_children_with_client_code_stay_deferred() {
         "<main><script pp-script=\"s1\"></script></main>",
         "<ul><template pp-for=\"r in rows\"><li>x</li></template></ul>",
         "<div><TEMPLATE pp-owner=\"page_x\">x</TEMPLATE></div>",
-        "<p>&#123;data&#125;</p>",
-        "<p>&amp;#123;authored&amp;#125;</p>",
-        "<p>&LBrace;</p>",
-        "<p>&amp;#x7B;</p>",
+        "<p>{count} &#123;data&#125;</p>",
     ] {
         let mut deferred_form = String::from("<template pp-component=\"layout_x\">");
         deferred_form.push_str(&deferred(markup));

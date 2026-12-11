@@ -50,8 +50,13 @@ to add: `pub mod db;`, `pub mod migrations;` and `pub mod models;`, and
 `db::connect_if_configured().await` in `initialize_application` before the
 router is built.
 
-For a backend other than SQLite the connection string it writes is an
-example, and pointing it at your server is the one step left. If the manifest
+For a backend other than SQLite the connection string is an example for an
+account no server has, so it is written commented out: the application starts
+without its database, says so, and pointing `DATABASE_URL` at your server is
+the one step left. Left in place uncommented, the example is refused at
+startup by name rather than tried. The same project also gains `sqlx-sqlite`
+in `[dev-dependencies]` for both crates, because its tests run on a SQLite
+file (see Testing); the application binary keeps its one driver. If the manifest
 is in a shape the addition cannot read — a `[dependencies.rahti]` table, say —
 it says so and prints the line for you to add.
 
@@ -60,6 +65,29 @@ misspelling is refused by the build rather than defaulted, for the same reason
 `css.engine` is — falling back to SQLite would wire a database nobody is
 talking to, and falling back to none would leave `crate::models` undeclared
 with nothing to explain it.
+
+### Changing Backend
+
+The backend is written in three places, and a switch changes all three:
+
+1. `db.backend` in `rahti.config.json`.
+2. The `sqlx-…` feature of both `sea-orm` and `sea-orm-migration` in
+   `[dependencies]`: `sqlx-sqlite`, `sqlx-postgres` or `sqlx-mysql`. A
+   project leaving SQLite also adds the test driver to `[dev-dependencies]`,
+   which `cargo rahti upgrade` writes:
+
+   ```toml
+   sea-orm = { version = "2", default-features = false, features = ["sqlx-sqlite"] }
+   sea-orm-migration = { version = "2", default-features = false, features = ["sqlx-sqlite"] }
+   ```
+
+3. `DATABASE_URL` in `.env`. A SQLite path is relative to the directory the
+   server runs in: `sqlite://./app.db?mode=rwc`.
+
+`cargo rahti check` refuses a project whose `[dependencies]` do not enable the
+driver `db.backend` names (`[db-backend]`). Raw SQL written for one engine's
+`DbBackend` is not translated: search for `DbBackend::` and change it with the
+rest.
 
 There is no connection string in `rahti.config.json`. That file is committed
 and a connection string is a credential. The URL is read from `DATABASE_URL`.
@@ -172,6 +200,15 @@ meant to be shared.
 
 `src/db.rs` is yours. Pool size, statement timeouts, a read replica — they go
 there.
+
+On SQLite, `connect_to` turns on write-ahead logging (`PRAGMA
+journal_mode=WAL`) once it has connected. In the default rollback-journal
+mode every reader waits behind each commit, and an application that writes on
+every request runs several times slower for it; with WAL, reads go on while
+a write commits. The mode belongs to the database file, which then keeps
+`-wal` and `-shm` files beside it: copy all three, or back up with
+`VACUUM INTO`. Each connection waits up to five seconds for a lock before a
+write fails with `database is locked`.
 
 ## Adding a Table
 
@@ -422,7 +459,10 @@ files are there"; this answers "what did the build actually wire up".
 | --- | --- |
 | `db.backend is "…", which is not a backend` | Misspelled in `rahti.config.json`. Not defaulted, deliberately. |
 | `the database has not been connected` | `db()` was reached while `DATABASE_URL` is absent, or before `initialize_application` called `db::connect_if_configured()`. Guard the page or RPC with `db::is_connected()`. |
-| `DATABASE_URL` is absent | This is allowed. The app starts without persistence until its owner configures a connection string and restarts it. |
+| `DATABASE_URL is not set, so the application runs without its database` | Allowed, and said at startup. The app runs without persistence until its owner sets a connection string and restarts it. |
+| `DATABASE_URL is still the scaffold's example` | The commented-out example was uncommented unchanged. Point it at your server. |
+| `[db-backend] rahti.config.json says the database is …` | `db.backend` and the manifest's driver disagree. See Changing Backend. |
+| `has no supporting driver` in a test | The tests' SQLite driver is missing from `[dev-dependencies]`. Run `cargo rahti upgrade`, which adds it. |
 | `no such table` after a migration was written | The migration ran but the table is not there: almost always an in-memory SQLite that outlived its runtime. See Testing. |
 | `unresolved import sea_orm` | The config has a `db` object and `Cargo.toml` does not have the dependency. Run `cargo rahti upgrade`, which adds it. |
 | `… is a directory, and src/models is flat` | An entity in a subdirectory. Move it up. |

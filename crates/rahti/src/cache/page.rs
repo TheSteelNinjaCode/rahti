@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::{CacheError, CacheResult, CacheStore, Expiration, store};
+use crate::compression::KeptPage;
 use crate::html::PageBody;
 
 /// Response header describing what the server-side page cache did.
@@ -120,9 +121,19 @@ async fn serve(
         }
     };
 
+    // What the compression layer keeps this page's compressed copy under:
+    // the key names this version of it.
+    let kept = |mut response: Response, key: &str| {
+        response.extensions_mut().insert(KeptPage {
+            page: format!("{host}{uri}").into(),
+            version: key.into(),
+        });
+        response
+    };
+
     match read_page(cache.as_ref(), &key).await {
         Ok(Some(page)) => match page.into_response(method == Method::HEAD) {
-            Ok(response) => return response,
+            Ok(response) => return kept(response, &key),
             Err(error) => {
                 cache_warning("decode page", &error);
                 let _ = cache.remove(&key).await;
@@ -141,7 +152,16 @@ async fn serve(
     if method == Method::HEAD {
         return marked(response, "MISS");
     }
-    cache_response(cache.as_ref(), key, policy.expiration, response).await
+    let stored = key.clone();
+    let response = cache_response(cache.as_ref(), key, policy.expiration, response).await;
+    if response
+        .headers()
+        .get(CACHE_HEADER)
+        .is_some_and(|value| value == "MISS")
+    {
+        return kept(response, &stored);
+    }
+    response
 }
 
 fn request_is_cacheable(request: &Request) -> bool {

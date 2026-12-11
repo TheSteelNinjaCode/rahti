@@ -53,6 +53,32 @@ pub(crate) enum Outcome {
     Failed(String),
 }
 
+/// One step of signing in before a visit: open `path`, the page whose
+/// `#[rpc]` signs in, and call `rpc` there with `args`, a JSON object. The
+/// values are a seeded test account's; they go to the local server and are
+/// never printed, logged or written to the report.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SignIn {
+    pub path: String,
+    pub rpc: String,
+    pub args: String,
+}
+
+/// Whether `base` is the development server on this machine: the only place
+/// a visit sends sign-in values.
+pub(crate) fn is_local(base: &str) -> bool {
+    let Some((_, rest)) = base.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split('/').next().unwrap_or_default();
+    let host = match authority.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or_default(),
+        None => authority.split(':').next().unwrap_or_default(),
+    };
+    let host = host.to_ascii_lowercase();
+    host == "127.0.0.1" || host == "::1" || host == "localhost" || host.ends_with(".localhost")
+}
+
 /// The pages `status --visit` opens from a status report: every page route
 /// nothing loaded whose URL has no parameter, then every route whose last
 /// load had no animation frame. The second list holds paths a browser has
@@ -129,17 +155,32 @@ fn find_browser() -> Option<PathBuf> {
     candidates.into_iter().find(|candidate| candidate.is_file())
 }
 
-/// Open each of `paths` under `base` in turn, in one headless browser, and
-/// say what each did. An `Err` is a browser that could not be started or
-/// reached; a page that fails to load is an [`Outcome::Failed`] and the
-/// visit goes on.
-pub(crate) fn visit(base: &str, paths: &[String]) -> Result<Vec<(String, Outcome)>, String> {
+/// Sign in through `sign_in`, then open each of `paths` under `base` in
+/// turn, in one headless browser, and say what each did. An `Err` is a
+/// browser that could not be started or reached, or a sign-in that failed,
+/// before any page is opened; a page that fails to load is an
+/// [`Outcome::Failed`] and the visit goes on. The session lives in the
+/// browser's own profile and goes with it.
+pub(crate) fn visit(
+    base: &str,
+    paths: &[String],
+    sign_in: &[SignIn],
+) -> Result<Vec<(String, Outcome)>, String> {
+    if !sign_in.is_empty() && !is_local(base) {
+        return Err(format!(
+            "`--sign-in` sends a test account's values only to a server on this machine, \
+             and {base} is not one"
+        ));
+    }
     let executable = find_browser().ok_or(format!(
         "no Chrome, Chromium or Edge found to visit pages with. Install one, or set \
          {BROWSER_ENV} to a browser executable."
     ))?;
     let mut browser = Browser::launch(&executable)?;
     let base = base.trim_end_matches('/');
+    for step in sign_in {
+        browser.sign_in(base, step)?;
+    }
     let mut visited = Vec::new();
     for path in paths {
         let outcome = browser.open(&format!("{base}{path}"));
@@ -309,6 +350,35 @@ impl Browser {
             SETTLE + Duration::from_secs(5),
         );
         outcome
+    }
+
+    /// Open the sign-in page and call its rpc. Only the rpc's name, the path
+    /// and an HTTP status ever leave this function: never the values.
+    fn sign_in(&mut self, base: &str, step: &SignIn) -> Result<(), String> {
+        let SignIn { path, rpc, args } = step;
+        self.load(&format!("{base}{path}"))
+            .map_err(|why| format!("signing in: {path} did not load: {why}"))?;
+        let name = serde_json::to_string(rpc).unwrap_or_default();
+        // -1: the call threw without an HTTP status, as when the page has no
+        // `pp` or no such rpc.
+        let expression = format!(
+            "(async () => {{ try {{ await pp.rpc({name}, {args}); return 0; }} \
+               catch (failure) {{ return typeof failure?.status === 'number' ? failure.status : -1; }} }})()"
+        );
+        let answered = self
+            .evaluate(&expression, LOAD_TIMEOUT)
+            .map_err(|_| format!("signing in: `{rpc}` on {path} did not answer"))?;
+        match answered.as_i64() {
+            Some(0) => Ok(()),
+            Some(status) if status > 0 => Err(format!(
+                "signing in failed: `{rpc}` on {path} answered HTTP {status}, so no page was \
+                 visited. Check the test account's values against the seed."
+            )),
+            _ => Err(format!(
+                "signing in failed: `{rpc}` on {path} could not be called, so no page was \
+                 visited. Is `{rpc}` an `#[rpc]` of that page?"
+            )),
+        }
     }
 
     fn open_blank(&mut self) -> Result<(), String> {
