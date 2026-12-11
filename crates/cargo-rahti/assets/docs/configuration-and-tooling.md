@@ -1077,7 +1077,9 @@ cargo rahti status
 
 Status says whether that server is running the current source. See
 `diagnostics.md`. `cargo rahti stop` stops it gracefully and takes the same
-`--timeout <seconds>`.
+`--timeout <seconds>`. When `cargo rahti dev` is watching the project, `stop`
+ends that watch too, and waits for it to exit, so the server is not rebuilt
+and started again on the next save.
 
 A dev server writes `.rahti/dev-server.json` with its address, boot id, and a
 token generated for that process. The `/__rahti/dev/status`,

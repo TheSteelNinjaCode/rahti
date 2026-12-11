@@ -231,6 +231,26 @@ fn watcher(root: &Path) -> Option<u64> {
     (pid != u64::from(std::process::id()) && !process_gone(pid)).then_some(pid)
 }
 
+/// Ask the `cargo rahti dev` watching this project to end, and answer its
+/// process. The request is a mark on the record it keeps, which it reads on
+/// every poll: an edit made after `cargo rahti stop` would otherwise be built
+/// and start the server again.
+fn ask_watcher_to_stop(root: &Path) -> Option<u64> {
+    let path = root.join(WATCHER);
+    let record: Value = serde_json::from_str(&fs::read_to_string(&path).ok()?).ok()?;
+    let pid = record["pid"].as_u64()?;
+    fs::write(&path, json!({ "pid": pid, "stop": true }).to_string()).ok()?;
+    Some(pid)
+}
+
+/// Whether `cargo rahti stop` asked the watch of process `pid` to end.
+fn stop_asked(root: &Path, pid: u64) -> bool {
+    fs::read_to_string(root.join(WATCHER))
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .is_some_and(|record| record["pid"].as_u64() == Some(pid) && record["stop"] == true)
+}
+
 /// Wait for the `cargo rahti dev` at `pid` to apply the edits it is watching
 /// for, and answer the server that then runs the current source.
 ///
@@ -658,10 +678,22 @@ pub fn run_dev(args: &[&str]) -> Result<(), String> {
     watched.absorb_generated(&mut seen);
     say(
         "Watching the source. An edit to a template's markup is applied at once; any other \
-         edit is built and replaces the server. Ctrl+C stops it.",
+         edit is built and replaces the server. Ctrl+C or `cargo rahti stop` stops it.",
     );
+    let own = u64::from(std::process::id());
     loop {
         std::thread::sleep(WATCH_POLL);
+        if stop_asked(&root, own) {
+            // `cargo rahti stop` stopped the server it found. One this command
+            // started since, from a build that was running then, is stopped
+            // here, so nothing is left serving the project.
+            if let Some(info) = running_server(&root) {
+                stop_server(&root, &info, timeout)?;
+            }
+            let _ = fs::remove_file(root.join(WATCHER));
+            say("`cargo rahti stop` asked this watch to end. Stopped watching.");
+            return Ok(());
+        }
         let mut now = watched.snapshot();
         if now == seen {
             continue;
@@ -912,13 +944,32 @@ fn patch_templates(
 pub fn run_stop(args: &[&str]) -> Result<(), String> {
     let timeout = timeout_from(args)?;
     let root = project_root()?;
+    // A `cargo rahti dev` left watching would build the next edit and start
+    // the server again, so it is asked to end before the server is stopped.
+    let watching = watcher(&root).and_then(|_| ask_watcher_to_stop(&root));
     match running_server(&root) {
-        Some(info) => stop_server(&root, &info, timeout),
-        None => {
-            say("No development server is running.");
-            Ok(())
-        }
+        Some(info) => stop_server(&root, &info, timeout)?,
+        None if watching.is_none() => say("No development server is running."),
+        None => {}
     }
+    let Some(pid) = watching else {
+        return Ok(());
+    };
+    let deadline = Instant::now() + timeout;
+    while !process_gone(pid) {
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "`cargo rahti dev` (pid {pid}) was asked to stop and is still running after \
+                 {}s: it ends once the build it is running finishes. Read its terminal.",
+                timeout.as_secs()
+            ));
+        }
+        std::thread::sleep(PROCESS_POLL);
+    }
+    say(&format!(
+        "Stopped `cargo rahti dev` (pid {pid}), which was watching this project."
+    ));
+    Ok(())
 }
 
 /// Exits `0` exactly when nothing failed, so a script can branch on it

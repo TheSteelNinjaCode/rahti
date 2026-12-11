@@ -21,6 +21,23 @@ project was last upgraded with and the tool's own, with the `file:line` of
 every place the project uses the construct; see "Scaffold CLI" in
 `configuration-and-tooling.md`.
 
+## 0.0.117
+
+### Fixed
+
+- `cargo rahti stop` ends a `cargo rahti dev` watching the project, not only
+  the server it started. The watch went on and rebuilt and restarted the
+  server on the next save, so a stopped project came back; `stop` now asks
+  the watch to end through `.rahti/dev-watch.json`, waits for it to exit,
+  and says so. See "Development build profile" in
+  `configuration-and-tooling.md`.
+- A caller's `value={…}` on a component whose root is a `<select>`, with
+  its options written between the component's tags, selects the option it
+  names. The binding was written only as an attribute, which selects
+  nothing, so on first load the select showed its last looped option while
+  the state named another. The bundled PulsePoint runtime now applies it as
+  the select's value, again once the options exist and after they change.
+
 ## 0.0.116
 
 ### Breaking

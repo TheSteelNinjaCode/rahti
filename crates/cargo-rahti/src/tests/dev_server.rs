@@ -1401,3 +1401,29 @@ fn a_visit_sent_to_sign_in_says_how_to_sign_in() {
     assert!(!message.contains("--sign-in"), "{message}");
     assert!(describe_visit(&signed).contains("signed in through `sign_in` on /signin"));
 }
+
+/// Field report: `cargo rahti stop` stopped the server and left the
+/// `cargo rahti dev` that started it watching, so the next save built the
+/// project and started the server again. `stop` asks the watcher to end
+/// through the record it keeps, and the watcher reads that on every poll.
+#[test]
+fn stop_asks_the_watching_dev_command_to_end() {
+    let root = std::env::temp_dir().join(format!("rahti-stop-watcher-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.join(".rahti")).unwrap();
+
+    // Nothing is watching: nothing to ask, and nothing was asked.
+    assert_eq!(ask_watcher_to_stop(&root), None);
+    assert!(!stop_asked(&root, 4242));
+
+    fs::write(root.join(WATCHER), json!({ "pid": 4242 }).to_string()).unwrap();
+    assert!(!stop_asked(&root, 4242));
+
+    assert_eq!(ask_watcher_to_stop(&root), Some(4242));
+    assert!(stop_asked(&root, 4242));
+    // The request names the process it was made to: another watch, started
+    // since, is not the one asked.
+    assert!(!stop_asked(&root, 7));
+
+    let _ = fs::remove_dir_all(&root);
+}
