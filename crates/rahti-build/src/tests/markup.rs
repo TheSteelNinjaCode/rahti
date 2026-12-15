@@ -151,17 +151,15 @@ fn markup_with_no_script_is_found_where_its_template_starts() {
 }
 
 #[test]
-fn a_template_bound_in_a_let_is_its_own_block() {
-    let source = r###"fn page(rows: Vec<Row>) -> Html {
-    let articles = Html::concat(rows.iter().map(|row| html! {
-        <article>
-            <p>{inner}</p>
-            <script>r##"const inner = 1;"##</script>
-        </article>
-    }));
-    html! {
+fn a_template_inside_anothers_server_value_is_its_own_block() {
+    let source = r###"fn page(rows: Vec<Row>) -> Html { html! {
         <section>
-            {pp.props.articles}
+            @{rows.iter().map(|row| html! {
+                <article>
+                    <p>{inner}</p>
+                    <script>r##"const inner = 1;"##</script>
+                </article>
+            })}
             <p>{outer}</p>
             <script>r##"const outer = 1;"##</script>
         </section>

@@ -35,7 +35,7 @@ fn layout(children: Html) -> Html {
         <html lang="en">
             <body class="app">
                 <header>"Top"</header>
-                {pp.props.children}
+                @{children}
             </body>
         </html>
     }
@@ -46,7 +46,7 @@ fn layout(children: Html) -> Html {
 fn section_layout(children: Html) -> Html {
     html! {
         <main class="section">
-            {pp.props.children}
+            @{children}
         </main>
     }
     .__route("src/app/(shop)/layout.rs")
@@ -54,12 +54,10 @@ fn section_layout(children: Html) -> Html {
 
 /// The nearest boundary, as `error.rs` writes it.
 fn boundary(error: ErrorInfo) -> Html {
-    let reason = error.reason();
-    let message = error.message();
     html! {
         <section class="error">
-            <h1>{pp.props.reason}</h1>
-            <p>{pp.props.message}</p>
+            <h1>@{error.reason()}</h1>
+            <p>@{error.message()}</p>
         </section>
     }
     .__route("src/app/error.rs")
@@ -86,7 +84,7 @@ fn Counter(label: &str, start: i32) -> Html {
 fn Button(on_click: rahti::client::Callback, children: Html) -> Html {
     html! {
         <button class="btn" onclick={pp.props.onClick?.(event)}>
-            {pp.props.children}
+            @{children}
         </button>
     }
 }
@@ -109,12 +107,11 @@ async fn users() -> Html {
     html! {
         <section class="users">
             <h1>"Users"</h1>
-            <p title={pp.props.name}>{pp.props.name}</p>
-            <p class="props" title={pp.props.name}>{pp.props.name}</p>
+            <p title=@{name}>@{name}</p>
             <p>"Seen "{count}" times"</p>
-            <p class="note" data-note={pp.props.note}>{pp.props.note}</p>
+            <p class="note" data-note=@{note}>@{note}</p>
             <select><Sizes /></select>
-            <Counter label={pp.props.name} start={3} />
+            <Counter label=@{name} start={3} />
             <Counter label="Second" start={7} />
             <Button on_click={() => save()}>"Save"</Button>
         </section>
@@ -281,13 +278,6 @@ async fn interpolated_values_are_escaped() {
         page.contains("<p title=\"Ada &amp; &lt;Lovelace&gt;\">Ada &amp; &lt;Lovelace&gt;</p>"),
         "{page}"
     );
-    // `{pp.props.name}` is written exactly as `{pp.props.name}` is.
-    assert!(
-        page.contains(
-            "<p class=\"props\" title=\"Ada &amp; &lt;Lovelace&gt;\">Ada &amp; &lt;Lovelace&gt;</p>"
-        ),
-        "{page}"
-    );
     assert!(!page.contains("<Lovelace>"), "{page}");
 }
 
@@ -364,7 +354,7 @@ async fn a_client_component_is_its_tag_and_one_definition() {
 
 /// A callback on a component's tag is the caller's code, written on the tag
 /// for the runtime to hand the component; what the tag holds is placed
-/// where the component writes `{pp.props.children}`.
+/// where the component writes `@{children}`.
 #[tokio::test]
 async fn a_tags_client_prop_and_children_are_the_callers() {
     let (_, body, _) = get_url("/users").await;
@@ -430,7 +420,7 @@ fn a_macro_variable_substitutes_into_markup() {
     macro_rules! panel {
         ($tag:ident, $label:literal, $text:literal, $value:expr, $i:literal) => {
             html! {
-                <$tag title=$label data-total={pp.props.$value}>
+                <$tag title=$label data-total=@{$value}>
                     $text
                     <b hidden={count > $i}>"more"</b>
                 </$tag>
@@ -454,7 +444,7 @@ fn a_dollar_sign_never_touches_the_binding_after_it() {
         "<p>{\"$\"}{price}</p>"
     );
     assert_eq!(
-        html! { <p>{pp.props.value}{price}</p> }.as_str(),
+        html! { <p>@{value}{price}</p> }.as_str(),
         "<p>{\"$\"}{price}</p>"
     );
     assert_eq!(
@@ -590,7 +580,7 @@ fn mounting_layout(children: Html) -> Html {
     html! {
         <html lang="en">
             <head><script type="module" src="/main.js"></script></head>
-            <body>{pp.props.children}</body>
+            <body>@{children}</body>
         </html>
     }
     .__route("src/app/layout.rs")

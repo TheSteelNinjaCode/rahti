@@ -465,69 +465,6 @@ pub fn __share<T: Clone>(value: &T) -> T {
     value.clone()
 }
 
-/// A Rust value a route's JavaScript reads, cut down to the paths it reads.
-///
-/// `{project.owner.name}` and `project.title` in a script send
-/// `{"owner":{"name":…},"title":…}` and nothing else of `project`, so a field
-/// the page never reads never reaches the browser. A path is the keys read
-/// in order; `*` is each element of an array, and an empty path is the
-/// whole value at that point. A key the value does not have (`length` on an
-/// array, a method's name on a string) keeps what the browser needs to read
-/// it: an array's length, a string or number whole.
-///
-/// `html!` writes the call; an application never does.
-pub fn project<T: serde::Serialize + ?Sized>(value: &T, paths: &[&[&str]]) -> serde_json::Value {
-    let value = serde_json::to_value(value).expect(
-        "Rahti: a Rust value a template's JavaScript reads did not serialise. Its \
-         `Serialize` impl returned an error, or a map in it has a key that is not a string.",
-    );
-    prune(value, paths)
-}
-
-/// `value` with only what `paths` read in it.
-fn prune(value: serde_json::Value, paths: &[&[&str]]) -> serde_json::Value {
-    use serde_json::Value;
-    if paths.iter().any(|path| path.is_empty()) {
-        return value;
-    }
-    match value {
-        Value::Object(mut map) => {
-            let mut kept = serde_json::Map::new();
-            for path in paths {
-                let key = path[0];
-                if kept.contains_key(key) {
-                    continue;
-                }
-                let Some(child) = map.remove(key) else {
-                    continue;
-                };
-                let tails: Vec<&[&str]> = paths
-                    .iter()
-                    .filter(|other| other[0] == key)
-                    .map(|other| &other[1..])
-                    .collect();
-                kept.insert(key.to_string(), prune(child, &tails));
-            }
-            Value::Object(kept)
-        }
-        Value::Array(items) => {
-            // `rows.length` reads how many, `row.title` in a loop reads each.
-            let each: Vec<&[&str]> = paths
-                .iter()
-                .filter(|path| path[0] == "*")
-                .map(|path| &path[1..])
-                .collect();
-            if each.is_empty() {
-                return Value::Array(vec![Value::Null; items.len()]);
-            }
-            Value::Array(items.into_iter().map(|item| prune(item, &each)).collect())
-        }
-        // A loop that reads nothing of its rows sends how many there are.
-        _ if paths.iter().all(|path| path[0].is_empty()) => Value::Null,
-        scalar => scalar,
-    }
-}
-
 /// Write a component script's server values as its `pp-data` attribute: one
 /// JSON array, in the order the script reads them as `__pp_server`.
 ///

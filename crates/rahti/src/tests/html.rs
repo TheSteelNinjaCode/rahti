@@ -3,14 +3,14 @@
 use super::*;
 use axum::response::IntoResponse;
 
-/// What `{pp.props.value}` writes in element position.
+/// What `@{value}` writes in element position.
 fn text(value: &impl Render) -> String {
     let mut out = String::new();
     value.render_into(&mut out);
     out
 }
 
-/// What `{pp.props.value}` writes inside a quoted attribute.
+/// What `@{value}` writes inside a quoted attribute.
 fn attr(value: &impl Render) -> String {
     let mut out = String::new();
     value.render_attr_into(&mut out);
@@ -93,7 +93,7 @@ fn empty_is_the_children_a_caller_has_none_of() {
 }
 
 // ----------------------------------------------------------- script source
-// `pp.props` in a route file's JavaScript reads JS source, so its tests check that source
+// `@{…}` inside a `<script>` writes JS source, so its tests check that source
 // rather than escaped HTML. See `RenderJs` in `html.rs`.
 
 fn js(value: &impl RenderJs) -> String {
@@ -143,7 +143,7 @@ fn an_option_interpolates_as_null_or_its_value() {
     assert_eq!(js(&None::<u32>), "null");
 }
 
-/// A reference is its target, so a borrowed value is written as its value is.
+/// A reference is its target, so `@{&value}` is the borrowed-prop form.
 #[test]
 fn a_reference_renders_js_as_its_target() {
     let owned = String::from("Ada");
@@ -232,7 +232,7 @@ fn concat_leaves_its_pieces_alone() {
     assert_eq!(Html::concat(parts).as_str(), "a &amp; b<b>c</b>");
 }
 
-/// This is what makes `{pp.props.children}` and nested components compose: an `Html`
+/// This is what makes `@{children}` and nested components compose: an `Html`
 /// has been escaped already, so escaping it again would show its own tags.
 #[test]
 fn html_passes_through_unescaped() {
@@ -249,7 +249,7 @@ fn strings_render_either_way_round() {
     assert_eq!(attr(&String::from("\"")), "&quot;");
 }
 
-/// A borrowed value renders as the value it borrows.
+/// `@{&value}` is what interpolating a borrowed prop looks like.
 #[test]
 fn a_reference_renders_as_its_target() {
     let owned = String::from("<b>");

@@ -310,7 +310,7 @@ fn a_tailwind_project_pins_the_compiler_it_downloads() {
 /// `pp-component`: the client runtime would treat the whole document as a
 /// component and re-render it, taking `<head>` and `<body>` with it — a blank
 /// page from a freshly scaffolded project. `html!` handles that itself by
-/// naming the `<template>` it injects around `{pp.props.children}`, so the scaffolded file
+/// naming the `<template>` it injects around `@{children}`, so the scaffolded file
 /// writes neither.
 #[test]
 fn the_layout_leaves_the_component_marker_to_the_macro() {
@@ -329,8 +329,8 @@ fn the_layout_leaves_the_component_marker_to_the_macro() {
         "the marker is injected, not written:\n{layout}"
     );
     assert!(
-        markup.contains("{pp.props.children}"),
-        "`{{pp.props.children}}` is where it goes:\n{layout}"
+        markup.contains("@{children}"),
+        "`@{{children}}` is where it goes:\n{layout}"
     );
 }
 

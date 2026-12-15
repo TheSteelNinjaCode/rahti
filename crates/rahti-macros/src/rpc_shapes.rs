@@ -41,7 +41,7 @@ pub struct Shapes {
     /// build's `P\t*\trpc\tfile` lines, which every file's shapes keep.
     owners: Vec<(String, String)>,
     /// Each server value whose struct the file declares private, as the
-    /// line its script starts on, which server value of the script, and the struct.
+    /// line its script starts on, which `@{…}` of the script, and the struct.
     private: Vec<(usize, usize, String)>,
 }
 
@@ -150,7 +150,7 @@ impl Shapes {
         Some(shapes)
     }
 
-    /// The private struct the `index`th server value of the script starting
+    /// The private struct the `index`th `@{…}` value of the script starting
     /// on `line` is, when the build found one: its reads go unchecked.
     pub fn private_struct(&self, line: usize, index: usize) -> Option<&str> {
         self.private

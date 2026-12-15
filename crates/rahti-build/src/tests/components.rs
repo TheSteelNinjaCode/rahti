@@ -438,17 +438,17 @@ fn a_files_components_are_read_with_their_kind() {
 
 #[component]
 pub fn DialogContent(children: Html) -> Html {
-    html! { <div>{pp.props.children}<script>r##"const [open, setOpen] = pp.state(false);"##</script></div> }
+    html! { <div>@{children}<script>r##"const [open, setOpen] = pp.state(false);"##</script></div> }
 }
 
 #[component]
 pub fn DialogTitle() -> Html {
-    html! { <h2>{pp.props.text ?? ""}</h2> }
+    html! { <h2>{pp.props.text}</h2> }
 }
 
 #[component]
 pub fn Sizes(children: Html) -> Html {
-    html! { <ul class="sizes">{pp.props.children}</ul> }
+    html! { <ul class="sizes">@{children}</ul> }
 }
 
 pub fn helper() -> Html {

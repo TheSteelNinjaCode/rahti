@@ -2,13 +2,13 @@
 //!
 //! A component script is JavaScript inside a Rust string literal, which no
 //! checker opens. This writes each one out as the function the browser
-//! runtime runs it as — `(pp) => …` — with the script's text exactly as
-//! written inside it, so a checker reads the same code the page runs:
+//! runtime runs it as — `(pp, server) => …` — with the script's text exactly
+//! as written inside it, so a checker reads the same code the page runs:
 //!
 //! ```text
 //! // @ts-check
-//! /** @param {PulsePoint.ComponentRuntime<{ rows: Row[] }, …>} pp */ export function __script(pp) {
-//!     const [rows, setRows] = pp.state(pp.props.rows);
+//! /** @param {PulsePoint.ComponentRuntime<…>} pp @param {any[]} __s */ export function __script(pp, __s) {
+//!     const [rows, setRows] = pp.state((__s[0]));
 //!     …
 //! }
 //! ```
@@ -16,9 +16,9 @@
 //! `pp` is typed with the contracts of the file the script is written in
 //! (see `client_types`), so `pp.rpc("name", …)` is checked against that
 //! file's `#[rpc]`s and the result carries its response type wherever the
-//! script takes it. A route file's `pp.props` holds the Rust values its
-//! JavaScript reads, each typed where the Rust around the template says
-//! plainly what it is (see `server_values`) and `any` where it does not.
+//! script takes it. Each `@{…}` server value becomes `(__s[i])`, typed where
+//! the Rust around the template says plainly what it is (see
+//! `server_values`) and `any` where it does not.
 //!
 //! The block's markup follows the script inside the same function, one line
 //! for each `{binding}`, handler and `pp-for` collection (see `markup`), so
@@ -29,7 +29,8 @@
 //! that component is given, anywhere in the project, is checked against it.
 //!
 //! The text keeps its lines: line *n* of a script is line *n* of the file
-//! written for it. Only columns move, and [`Script::source_position`]
+//! written for it, and a `@{…}` that spans lines leaves the same number of
+//! line breaks behind. Only columns move, and [`Script::source_position`]
 //! moves them back, so an error is reported on the `.rs` line and column the
 //! author wrote.
 
@@ -44,14 +45,13 @@ use std::str::FromStr;
 /// Where the files are written, one per script.
 pub const DIR: &str = ".rahti/check";
 
-/// A Rust value the check could not type: where a route file's script first
-/// reads it in the Rust file — line and column, both from 1 — and why it is
-/// open.
+/// A server value the check could not type: where its `@{…}` is written in
+/// the Rust file — line and column, both from 1 — and why it is open.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenValue {
     pub line: usize,
     pub column: usize,
-    /// How the script reads it, `pp.props.rows`.
+    /// What is written between `@{` and `}`.
     pub expression: String,
     pub why: crate::server_values::Open,
 }
@@ -65,9 +65,8 @@ pub struct Script {
     pub generated: String,
     /// What that file holds.
     pub text: String,
-    /// How many of the Rust values it reads as `pp.props` have a type, and
-    /// the ones that are `any` because the source does not say plainly what
-    /// they are.
+    /// How many of its `@{…}` server values have a type, and the ones that
+    /// are `any` because the source does not say plainly what they are.
     pub typed_values: usize,
     pub open_values: Vec<OpenValue>,
     /// How many bindings and handlers of the block's markup were written
@@ -307,11 +306,6 @@ pub fn collect(root: &Path) -> Vec<Script> {
         };
         let mut found = Vec::new();
         literals(tokens.clone(), &mut found);
-        let rust = if rahti_js::template::is_route_file(&file) {
-            crate::markup::rust_reads_by_script(tokens.clone())
-        } else {
-            HashMap::new()
-        };
         let markup = crate::markup::by_script(tokens);
         let contexts = crate::server_values::contexts(source.trim_start_matches('\u{feff}'));
         // A client component with no script is an empty one: its module
@@ -343,15 +337,14 @@ pub fn collect(root: &Path) -> Vec<Script> {
                 );
             }
         }
-        read.push((path, file, found, markup, rust, contexts));
+        read.push((path, file, found, markup, contexts));
     }
 
     let mut sources = Sources::default();
     let mut scripts = Vec::new();
-    for (path, file, found, markup, rust, contexts) in read {
+    for (path, file, found, markup, contexts) in read {
         let mut values = Values {
             markup: &markup,
-            rust: &rust,
             contexts: &contexts,
             declared: &declared,
             scope: Scope::new(&mut sources, &path.to_string_lossy()),
@@ -456,11 +449,42 @@ struct Values<'a, 'b> {
     /// the file it is declared in and its name.
     declared: &'a HashMap<(String, String), String>,
     markup: &'a HashMap<(usize, usize), Vec<crate::markup::Item>>,
-    /// The Rust values a route template's JavaScript reads by name, by its
-    /// script.
-    rust: &'a HashMap<(usize, usize), Vec<String>>,
     contexts: &'a HashMap<(usize, usize), Context>,
     scope: Scope<'b>,
+}
+
+/// The text of each `@{…}` of a script body, in order.
+pub(crate) fn server_values(body: &str) -> Vec<String> {
+    let characters: Vec<char> = body.chars().collect();
+    let mut found = Vec::new();
+    let mut at = 0;
+    while at < characters.len() {
+        if characters[at..].starts_with(&['@', '@', '{']) {
+            at += 3;
+        } else if characters[at..].starts_with(&['@', '{']) {
+            let end = closing(&characters, at);
+            found.push(characters[at + 2..end.saturating_sub(1)].iter().collect());
+            at = end;
+        } else {
+            at += 1;
+        }
+    }
+    found
+}
+
+/// The index after the `}` that closes the `@{` at `at`.
+fn closing(characters: &[char], at: usize) -> usize {
+    let mut depth = 1;
+    let mut end = at + 2;
+    while end < characters.len() && depth > 0 {
+        match characters[end] {
+            '{' => depth += 1,
+            '}' => depth -= 1,
+            _ => {}
+        }
+        end += 1;
+    }
+    end
 }
 
 /// The file for one script, or `None` for a body that is not a raw string
@@ -482,8 +506,7 @@ fn project(
     // plainly what the value is.
     let context = values.contexts.get(&(literal.line, literal.column));
     // A client component's `pp.props` are its parameters, and no others.
-    let parameters =
-        context.and_then(|context| context.props_type(&mut values.scope, literal.line));
+    let parameters = context.and_then(|context| context.props_type(&mut values.scope));
     // They are the module's `Props`, so a tag of the component is checked
     // against them: an arrow handed to a `Callback<T>` takes its parameters'
     // types from `T`.
@@ -499,68 +522,46 @@ fn project(
                 .any(|head| head.split('<').next() == Some("Props"))
         })
         .cloned();
-    // A route file's `pp.props` is the Rust values its JavaScript reads,
-    // each typed as the function around the template binds it.
-    let mut typed_values = 0;
-    let mut open_values = Vec::new();
-    // A component's own script, in a route file or not, reads its
-    // parameters instead.
-    let route_props = values
-        .rust
-        .get(&(literal.line, literal.column))
-        .filter(|_| parameters.is_none())
-        .map(|names| {
-            let mut fields = Vec::new();
-            for name in names.iter().filter(|name| !name.is_empty()) {
-                let rust = rahti_js::template::rust_name(name);
-                let ty = match crate::server_values::slot_type(
-                    &rust,
-                    literal.line,
-                    context,
-                    &mut values.scope,
-                ) {
-                    Ok(ty) => {
-                        typed_values += 1;
-                        ty
-                    }
-                    Err(why) => {
-                        let expression = format!("pp.props.{name}");
-                        let (line, column) = read_at(body, &expression)
-                            .map(|(row, column)| {
-                                let column = if row == 0 {
-                                    literal.column + opening + column
-                                } else {
-                                    column
-                                };
-                                (literal.line + row, column + 1)
-                            })
-                            .unwrap_or((literal.line, literal.column + 1));
-                        open_values.push(OpenValue {
-                            line,
-                            column,
-                            expression,
-                            why,
-                        });
-                        "any".to_string()
-                    }
-                };
-                fields.push(format!("{name}: {ty}"));
-            }
-            format!("{{ {} }}", fields.join(", "))
-        });
     let runtime = match contracts {
         // Before the first build there are no contracts to name.
         None => "PulsePoint.ComponentRuntime".to_string(),
         Some(_) => format!(
             "PulsePoint.ComponentRuntime<{}, Rahti.RpcsOf<{}>, Rahti.Sockets>",
-            match (&exported, &parameters, &route_props) {
-                (Some(_), _, _) => "Props".to_string(),
-                (None, Some(parameters), _) => parameters.clone(),
-                (None, None, Some(props)) => props.clone(),
-                (None, None, None) => "Record<string, any>".to_string(),
+            match (&exported, &parameters) {
+                (Some(_), _) => "Props".to_string(),
+                (None, Some(parameters)) => parameters.clone(),
+                (None, None) => "Record<string, any>".to_string(),
             },
             serde_json::Value::String(file.to_string())
         ),
+    };
+    let expressions = server_values(body);
+    let (types, reasons): (Vec<Option<String>>, Vec<Option<crate::server_values::Open>>) =
+        expressions
+            .iter()
+            .map(|expression| {
+                match crate::server_values::slot_type(
+                    expression,
+                    literal.line,
+                    context,
+                    &mut values.scope,
+                ) {
+                    Ok(ty) => (Some(ty), None),
+                    Err(why) => (None, Some(why)),
+                }
+            })
+            .unzip();
+    let typed_values = types.iter().flatten().count();
+    // Where each `@{` is written, in the order the values are.
+    let mut written_at = Vec::with_capacity(expressions.len());
+    let server = if typed_values == 0 {
+        "any[]".to_string()
+    } else {
+        let types: Vec<&str> = types
+            .iter()
+            .map(|ty| ty.as_deref().unwrap_or("any"))
+            .collect();
+        format!("[{}]", types.join(", "))
     };
     // The named types those refer to, and the props' types, one line each
     // above the function.
@@ -583,7 +584,9 @@ fn project(
         out.push_str(&format!("/** @typedef {{{parameters}}} Props */\n"));
         lines_above += 1;
     }
-    let header = format!("/** @param {{{runtime}}} pp */ export function __script(pp) {{");
+    let header = format!(
+        "/** @param {{{runtime}}} pp @param {{{server}}} __s */ export function __script(pp, __s) {{"
+    );
     out.push_str(&header);
 
     // The source column of the body's first character, and the column the
@@ -594,6 +597,7 @@ fn project(
         written_column,
         source_column as isize - written_column as isize,
     )]];
+    let mut slot = 0;
     let characters: Vec<char> = body.chars().collect();
     // The types the template already states, written where the script left
     // them out. See `inferred`.
@@ -623,12 +627,49 @@ fn project(
             continue;
         }
         let c = characters[at];
+        let escaped = characters[at..].starts_with(&['@', '@', '{']);
         if c == '\n' {
             out.push('\n');
             at += 1;
             source_column = 0;
             written_column = 0;
             shifts.push(vec![(0, 0)]);
+        } else if escaped {
+            // `@@{` is a literal `@{`.
+            out.push_str("@{");
+            at += 3;
+            source_column += 3;
+            written_column += 2;
+            shifts.last_mut()?.push((
+                written_column,
+                source_column as isize - written_column as isize,
+            ));
+        } else if characters[at..].starts_with(&['@', '{']) {
+            let end = closing(&characters, at);
+            written_at.push((literal.line + shifts.len() - 1, source_column + 1));
+            let value = format!("(__s[{slot}])");
+            slot += 1;
+            out.push_str(&value);
+            written_column += value.chars().count();
+            let inner = &characters[at..end];
+            let breaks = inner.iter().filter(|c| **c == '\n').count();
+            if breaks == 0 {
+                source_column += inner.len();
+            } else {
+                // Keep the script's lines where they are.
+                for _ in 0..breaks {
+                    out.push('\n');
+                    shifts.push(vec![(0, 0)]);
+                }
+                let last_break = inner.iter().rposition(|c| *c == '\n').unwrap_or(0);
+                source_column = inner.len() - last_break - 1;
+                written_column = 0;
+            }
+            shifts.last_mut()?.push((
+                written_column,
+                source_column as isize - written_column as isize,
+            ));
+            at = end;
         } else {
             out.push(c);
             at += 1;
@@ -643,15 +684,7 @@ fn project(
     if contracts.is_some()
         && let Some(items) = values.markup.get(&(literal.line, literal.column))
     {
-        let context = values.contexts.get(&(literal.line, literal.column));
         for item in items {
-            // A value read alone is Rust's, and rustc checks it, unless the
-            // browser holds it.
-            if let Some(name) = &item.alone
-                && !context.is_some_and(|context| context.browser_param(name))
-            {
-                continue;
-            }
             // A prop handed to a component that declares what it takes is
             // written once, handed to a function of that prop's type, so an
             // arrow there takes its parameters' types from the component:
@@ -698,6 +731,19 @@ fn project(
         }
     }
     out.push_str("\n}\n");
+    let open_values = reasons
+        .into_iter()
+        .zip(expressions)
+        .zip(written_at)
+        .filter_map(|((why, expression), (line, column))| {
+            Some(OpenValue {
+                line,
+                column,
+                expression: expression.trim().to_string(),
+                why: why?,
+            })
+        })
+        .collect();
     Some(Script {
         file: file.to_string(),
         generated,
@@ -713,19 +759,6 @@ fn project(
         column: literal.column,
         shifts,
     })
-}
-
-/// Where `text` is first written in `body`: its line from 0 and its column
-/// from 0, in characters.
-fn read_at(body: &str, text: &str) -> Option<(usize, usize)> {
-    let at = body.find(text)?;
-    let before = &body[..at];
-    let row = before.matches('\n').count();
-    let column = before
-        .rsplit('\n')
-        .next()
-        .map_or(0, |line| line.chars().count());
-    Some((row, column))
 }
 
 /// The names a handler knows its event by.
@@ -745,7 +778,31 @@ const EVENT_NAMES: [&str; 3] = ["event", "e", "$event"];
 ///
 /// What the author typed is left as written.
 fn inferred(body: &[char], markup: &[crate::markup::Item]) -> Vec<(usize, usize, String)> {
-    let script: String = body.iter().collect();
+    // The script as JavaScript of the same length: each server value an
+    // expression that takes up exactly the characters `@{…}` did.
+    let mut script = String::with_capacity(body.len());
+    let mut at = 0;
+    while at < body.len() {
+        if body[at..].starts_with(&['@', '@', '{']) {
+            script.push_str("__{");
+            at += 3;
+        } else if body[at..].starts_with(&['@', '{']) {
+            let end = closing(body, at);
+            for (index, c) in body[at..end].iter().enumerate() {
+                script.push(match (index, *c) {
+                    (0, _) => '(',
+                    (1, _) => '0',
+                    (index, _) if index + 1 == end - at => ')',
+                    (_, '\n') => '\n',
+                    _ => ' ',
+                });
+            }
+            at = end;
+        } else {
+            script.push(body[at]);
+            at += 1;
+        }
+    }
     let shape = rahti_js::script_shape(&script);
     let characters = |bytes: usize| script[..bytes].chars().count();
 

@@ -56,7 +56,7 @@ pub async fn static_paths() -> Vec<String> {
 }
 
 pub async fn page(Path(slug): Path<String>) -> Html {
-    html! { <h1>{pp.props.slug}</h1> }
+    html! { <h1>@{slug}</h1> }
 }
 ```
 
@@ -187,7 +187,7 @@ pub async fn static_paths() -> Vec<String> {
 }
 
 pub async fn page(Path(n): Path<u32>) -> Html {
-    html! { <h1>"News, page " {pp.props.n}</h1> }
+    html! { <h1>"News, page " @{n}</h1> }
 }
 ```
 

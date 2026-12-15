@@ -340,10 +340,10 @@ are `scripts.status`, `scripts.serverValues.open` and so on; none of them is
 at the top level of the report. An error found in a
 template carries `checked`, the file under `.rahti/check/` the compiler read;
 `templateScripts` counts the scripts that were written, and `serverValues`
-counts the `pp.props` values they read as `typed` or `open`: an open one is `any` to the
+counts their `@{…}` values as `typed` or `open`: an open one is `any` to the
 check, so nothing made from it was checked (see "Typed server values" in
 `pulsepoint.md`). `serverValues.openValues` lists each open value: `file`,
-`line` and `column` of its `pp.props` read, the `expression`, the `name` it reads and
+`line` and `column` of its `@{…}`, the `expression`, the `name` it reads and
 the `boundLine` that name is bound on (each `null` when there is none), and
 the `reason` it is open, which says what to write. A result with open values
 prints both counts under `Scripts:` and one line per open value:
@@ -351,7 +351,7 @@ prints both counts under `Scripts:` and one line per open value:
 ```text
 Scripts: type-check clean
   31 template script(s); server values: 7 typed, 1 open (unchecked):
-    src/app/news/page.rs:40:30 pp.props.rows is open: `rows` is bound on line 12 from a method call, which states no type: write `let rows: Type = …;`
+    src/app/news/page.rs:40:30 @{rows} is open: `rows` is bound on line 12 from a method call, which states no type: write `let rows: Type = …;`
 ```
 
 `cargo rahti check` reports each as `note[server-value-open]`; a note never
@@ -511,7 +511,7 @@ answer. A frame inside a script
 gives the line that threw as `at`, and the binding or handler that called
 the script as `calledFrom`. A script's place is its
 `<script>` line plus the frame's line inside the script, which is exact for
-a script whose `pp.props` reads each sit on one line.
+a script whose `@{…}` values each sit on one line.
 
 A record has no `at` when nothing identifies its code: a `console.error` the
 application wrote itself, a failure inside a library, or a runtime message

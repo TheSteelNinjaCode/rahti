@@ -171,7 +171,7 @@ pub fn used<'a, T: Render + ?Sized>(value: &'a T, uses: &mut Uses) -> &'a T {
     message = "`{Self}` cannot be a client component's prop",
     label = "this prop is sent to the browser",
     note = "a prop's type derives `serde::Serialize`: `&str`, a number, a `bool`, a slice or `Vec`, an `Option`, or a struct of them; a function the writer hands over is a `::rahti::client::Callback<T>`, `T` being what it is called with",
-    note = "markup is not a prop: take it as `children: Html` and place it with `{{pp.props.children}}`",
+    note = "markup is not a prop: take it as `children: Html` and place it with `@{{children}}`",
     note = "a set of attributes, `Attrs`, is a server component's: a client component's writer spreads a JavaScript object on its tag, `{{...rest}}`, each key a prop it declares",
     note = "run: cargo rahti explain RAHTI_CLIENT_PROP_TYPE"
 )]
@@ -316,7 +316,7 @@ pub fn optional_prop<T: ToProp>(value: &Option<T>) -> Option<PropValue> {
 #[diagnostic::on_unimplemented(
     message = "`{Self}` takes a value the server knows, and this tag hands it a `{{…}}` binding",
     label = "a `{{…}}` value is worked out in the browser, in the writer's scope",
-    note = "a value the server knows is written `name=\"…\"` or `name={{pp.props.…}}`",
+    note = "a value the server knows is written `name=\"…\"` or `name=@{{…}}`",
     note = "a value of the writer's client state is declared `name: ::rahti::client::Prop<T>`, and a function the component calls `name: ::rahti::client::Callback<T>`; `Option<…>` around either lets a tag leave it out"
 )]
 pub trait FromBinding {
@@ -358,7 +358,7 @@ impl<T: FromBinding> FromBinding for Option<T> {
 #[diagnostic::on_unimplemented(
     message = "`{Self}` cannot take the literal `{L}` this tag hands it",
     label = "a braced literal fills a `bool`, a number or a `Prop` of one",
-    note = "a string is written `name=\"…\"`; a value of another type is a `let` above the template, handed as `name={{pp.props.name}}`",
+    note = "a string is written `name=\"…\"`; a Rust value is written `name=@{{…}}`",
     note = "a float takes a float literal: `{{1.0}}`, not `{{1}}`"
 )]
 pub trait TagLiteral<L> {

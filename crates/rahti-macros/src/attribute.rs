@@ -12,8 +12,8 @@
 //! pub fn UserCard(name: &str, children: Html) -> Html {
 //!     html! {
 //!         <article class="user-card">
-//!             <h2>{pp.props.name}</h2>
-//!             {pp.props.children}
+//!             <h2>@{name}</h2>
+//!             @{children}
 //!         </article>
 //!     }
 //! }
@@ -77,45 +77,30 @@ pub fn expand(attr: TokenStream, item: TokenStream, file: &str) -> Result<TokenS
 
     let key = component::definition_key(file, &name);
     let mut returned = Vec::new();
-    let mut statements = TokenStream::new();
-    let stamped = stamp_body(
-        body.stream(),
-        &key,
-        &name,
-        body.span(),
-        &mut returned,
-        &mut statements,
-    )?;
+    let stamped = stamp_body(body.stream(), &key, &name, body.span(), &mut returned)?;
+
+    // A template with a `<script>`, or one that reads `pp.props`, is a client
+    // component's: sent once as written and rendered in the browser.
+    let client = returned.iter().any(|(_, markup)| {
+        rahti_js::template::parse(markup.stream())
+            .is_ok_and(|parsed| parsed.has_script || parsed.reads_props)
+    });
+    if client {
+        return client_component(&toks[..body_index], &name, &key, &returned);
+    }
 
     let fn_idx = toks[..body_index]
         .iter()
         .position(|tt| matches!(tt, TokenTree::Ident(id) if id == "fn"))
         .expect("checked by `function_name`");
-    let typed = typed_parameters(&toks[..body_index], fn_idx, &name)?;
-    // A template with a `<script>`, or one whose JavaScript reads `pp.props`,
-    // is a client component's: sent once as written and rendered in the
-    // browser. So is one that takes a `Prop` or a `Callback` and reads it,
-    // which only the browser fills.
-    let fills_in_browser = typed
-        .iter()
-        .find(|(_, ty)| rahti_js::binding_param(&ty.to_string()).is_some());
-    let reads_props = returned
-        .iter()
-        .any(|(_, markup)| rahti_js::template::mentions_props(markup.stream()));
-    let client = (fills_in_browser.is_some() && reads_props)
-        || returned.iter().any(|(_, markup)| {
-            rahti_js::template::parse(markup.stream())
-                .is_ok_and(|parsed| parsed.has_script || parsed.reads_props)
-        });
-    if client {
-        return client_component(&toks[..body_index], &name, &key, &returned, &statements);
-    }
-
-    // A `Prop` or a `Callback` nothing reads: a server component runs nothing
-    // in the browser to fill it. The component is still expanded, so its tags
-    // resolve and this is the one error reported.
+    // A `Prop` or a `Callback` is filled in the browser, and a server
+    // component runs nothing there to read it. The component is still
+    // expanded, so its tags resolve and this is the one error reported.
     let mut refused = TokenStream::new();
-    if let Some((param, ty)) = fills_in_browser {
+    if let Some((param, ty)) = typed_parameters(&toks[..body_index], fn_idx, &name)?
+        .into_iter()
+        .find(|(_, ty)| rahti_js::binding_param(&ty.to_string()).is_some())
+    {
         let err = Error {
             span: param.span(),
             msg: crate::authoring::binding_on_server_component(
@@ -125,28 +110,6 @@ pub fn expand(attr: TokenStream, item: TokenStream, file: &str) -> Result<TokenS
             ),
         };
         refused = to_compile_error_item(&err, rahti_js::explain::default::COMPONENT);
-    }
-
-    // Its `pp.props` holds what the function binds: a name it reads that the
-    // function never writes is refused as the component's, not as a Rust
-    // value nothing binds.
-    let names: Vec<String> = typed.iter().map(|(param, _)| param.to_string()).collect();
-    let lets = rahti_js::template::names_outside_markup(body.stream());
-    let own = |list: &[String]| -> TokenStream {
-        list.iter()
-            .map(|own| TokenTree::Ident(ident_of(own, body.span())))
-            .collect()
-    };
-    let (params, own_lets) = (own(&names), own(&lets));
-    for (_, markup) in returned.iter().filter(|_| refused.is_empty()) {
-        let mut headed = quote! { @component #key [#params] [#own_lets] };
-        headed.extend(markup.stream());
-        if let Err(err) = rahti_js::template::parse(headed)
-            && err.msg.starts_with("rahti[RAHTI_PROP_UNDECLARED]")
-        {
-            refused = to_compile_error_item(&err, rahti_js::explain::default::COMPONENT);
-            break;
-        }
     }
 
     let mut rebuilt = Group::new(Delimiter::Brace, stamped);
@@ -179,9 +142,9 @@ pub fn expand(attr: TokenStream, item: TokenStream, file: &str) -> Result<TokenS
 ///
 /// The template is the definition, sent once, so it is expanded beside the
 /// function rather than in it, with the parameters' names in its header:
-/// `{pp.props.userName}` in it reads the prop `userName`. Every parameter but
+/// `@{user_name}` in it reads the prop `userName`. Every parameter but
 /// `children` is a prop, and the function renders `<x-card user-name="…">`
-/// from them, with each other `{pp.props.…}` of the markup worked out here and
+/// from them, with each other `@{…}` of the markup worked out here and
 /// handed as a prop of its own. The companion is the server component's, so
 /// `<Card user_name="…">` is called, and checked, the same way.
 fn client_component(
@@ -189,7 +152,6 @@ fn client_component(
     name: &str,
     key: &str,
     returned: &[(TokenStream, Group)],
-    statements: &TokenStream,
 ) -> Result<TokenStream, Error> {
     let fn_idx = signature
         .iter()
@@ -218,13 +180,7 @@ fn client_component(
         .map(|(param, _)| param.to_string())
         .filter(|param| param != "children")
         .collect();
-    // The parameters only the browser holds: a field of one is read there.
-    let browser: Vec<String> = params
-        .iter()
-        .filter(|(_, ty)| rahti_js::binding_param(&ty.to_string()).is_some())
-        .map(|(param, _)| param.to_string())
-        .collect();
-    // Of those, the functions: a handler calls one, and nothing shows one.
+    // The callbacks: a handler calls one, and nothing shows one.
     let callbacks: Vec<String> = params
         .iter()
         .filter(|(_, ty)| {
@@ -232,46 +188,20 @@ fn client_component(
         })
         .map(|(param, _)| param.to_string())
         .collect();
-    // The body's own `let`s, worked out per tag above the tag it renders:
-    // one the markup or the script reads is a prop of its own name.
-    let lets: Vec<String> = body_lets(statements)
-        .into_iter()
-        .filter(|name| !names.contains(name) && name != "children")
-        .collect();
 
     // What the markup asks of the function. Markup that does not parse is
     // reported by its own `html!`.
     let mut values = rahti_js::template::ClientValues::default();
     let mut refused = TokenStream::new();
-    // Read with the header its definition is written with, so what its
-    // JavaScript reads of the function is known.
-    let headed = {
-        let own = |list: &[String]| -> TokenStream {
-            list.iter()
-                .map(|own| TokenTree::Ident(ident_of(own, name_span)))
-                .collect()
-        };
-        let (params, own_lets, browser) = (own(&names), own(&lets), own(&browser));
-        let mut headed = quote! { @component #key [#params] [#own_lets] [#browser] @client };
-        headed.extend(markup.stream());
-        headed
-    };
-    let parsed = rahti_js::template::parse(headed);
-    // A `{pp.props.name}` no parameter or `let` holds is the component's
-    // mistake, and refused as its own.
-    if let Err(err) = &parsed
-        && err.msg.starts_with("rahti[RAHTI_PROP_UNDECLARED]")
-    {
-        refused = to_compile_error_item(err, rahti_js::explain::default::COMPONENT);
-    }
-    if let Ok(mut parsed) = parsed {
+    if let Ok(mut parsed) = rahti_js::template::parse(markup.stream()) {
         // Reported beside the whole expansion, so the template is still
         // the client component's and this is the one error.
-        let readable: Vec<String> = names.iter().chain(&lets).cloned().collect();
-        if let Err(err) = check_reads(&parsed.client_code, name, &readable) {
+        if let Err(err) = check_reads(&parsed.client_code, name, &names) {
             refused = to_compile_error_item(&err, rahti_js::explain::default::COMPONENT);
         }
-        if let Some(err) = rahti_js::template::callback_as_value(&parsed.ops, &callbacks) {
+        if let Some(err) =
+            rahti_js::template::callback_as_value(&parsed.ops, &parsed.client_code, &callbacks)
+        {
             refused = to_compile_error_item(&err, rahti_js::explain::default::COMPONENT);
         }
         // Its props are typed by its signature, never by its script.
@@ -292,36 +222,7 @@ fn client_component(
             ));
         }
         let mut code = Vec::new();
-        values =
-            rahti_js::template::into_client(&mut parsed.ops, &names, &lets, &browser, &mut code);
-        // A `let` the script reads as `pp.props.name` and the markup does
-        // not is handed all the same.
-        for source in &parsed.client_code {
-            let kind = match source.kind {
-                rahti_js::template::ClientKind::Expression => rahti_js::Code::Expression,
-                rahti_js::template::ClientKind::Handler => rahti_js::Code::Handler,
-                rahti_js::template::ClientKind::Script => rahti_js::Code::Script,
-            };
-            for (prop, _) in rahti_js::prop_reads(kind, &source.source).names {
-                let Some(own) = lets.iter().find(|own| {
-                    rahti_js::template::prop_name(&rahti_js::template::parameter_attribute(own))
-                        == prop
-                }) else {
-                    continue;
-                };
-                let Some(attribute) = rahti_js::template::derived_attribute(own, &lets) else {
-                    continue;
-                };
-                if !values
-                    .computed
-                    .iter()
-                    .any(|(written, _)| *written == attribute)
-                {
-                    let ident = ident_of(own, name_span);
-                    values.computed.push((attribute, quote! { #ident }));
-                }
-            }
-        }
+        values = rahti_js::template::into_client(&mut parsed.ops, &names, &mut code);
     }
 
     let mut checks = TokenStream::new();
@@ -351,7 +252,8 @@ fn client_component(
             );
         }
     }
-    for (attribute, expr) in &values.computed {
+    for (index, expr) in values.computed.iter().enumerate() {
+        let attribute = rahti_js::template::computed_attribute(index);
         let at = expr
             .clone()
             .into_iter()
@@ -415,20 +317,6 @@ fn client_component(
         })
         .collect();
     header.extend([TokenTree::Group(Group::new(Delimiter::Bracket, list))]);
-    let own: TokenStream = lets
-        .iter()
-        .map(|own| TokenTree::Ident(ident_of(own, name_span)))
-        .collect();
-    header.extend([TokenTree::Group(Group::new(Delimiter::Bracket, own))]);
-    let only_browser: TokenStream = browser
-        .iter()
-        .map(|param| TokenTree::Ident(ident_of(param, name_span)))
-        .collect();
-    header.extend([TokenTree::Group(Group::new(
-        Delimiter::Bracket,
-        only_browser,
-    ))]);
-    header.extend(quote! { @client });
     header.extend(markup.stream());
     let mut definition = Group::new(Delimiter::Brace, header);
     definition.set_span(markup.span());
@@ -450,7 +338,6 @@ fn client_component(
         #refused
         #[allow(non_snake_case)]
         #signature {
-            #statements
             #placed
             ::rahti::client::render_tag(
                 #tag,
@@ -627,15 +514,15 @@ fn companion(signature: &[TokenTree], name: &str) -> Result<TokenStream, Error> 
                 && !matches!(ty.clone().into_iter().next(), Some(TokenTree::Ident(word)) if word == "impl")
         })
         .map(|(_, ty)| {
-        let at = ty
-            .clone()
-            .into_iter()
-            .next()
-            .map_or(name_span, |first| first.span());
-        quote_spanned! {at=>
-            ::rahti::client::a_tag_may_leave_out_this_prop_so_its_type_has_a_default::<#ty>();
-        }
-    });
+            let at = ty
+                .clone()
+                .into_iter()
+                .next()
+                .map_or(name_span, |first| first.span());
+            quote_spanned! {at=>
+                ::rahti::client::a_tag_may_leave_out_this_prop_so_its_type_has_a_default::<#ty>();
+            }
+        });
 
     Ok(quote! {
         #[doc(hidden)]
@@ -827,7 +714,6 @@ fn stamp_body(
     name: &str,
     span: Span,
     returned: &mut Vec<(TokenStream, Group)>,
-    statements: &mut TokenStream,
 ) -> Result<TokenStream, Error> {
     let toks: Vec<TokenTree> = body.into_iter().collect();
     let tail = toks
@@ -843,7 +729,6 @@ fn stamp_body(
     );
     if !returned.is_empty() {
         let mut out: TokenStream = toks[..tail].iter().cloned().collect();
-        *statements = out.clone();
         out.extend(stamped);
         return Ok(out);
     }
@@ -865,45 +750,6 @@ fn stamp_body(
              attribute, which then has nothing to read."
         ),
     })
-}
-
-/// The identifier a parameter or `let` is written as, `r#type` raw.
-fn ident_of(name: &str, span: Span) -> proc_macro2::Ident {
-    match name.strip_prefix("r#") {
-        Some(raw) => proc_macro2::Ident::new_raw(raw, span),
-        None => proc_macro2::Ident::new(name, span),
-    }
-}
-
-/// The names a function body's own statements bind with a plain `let`:
-/// `let initials = …;`, `let mut count: i32 = …;`. A pattern, and a `let`
-/// inside a block, bind nothing a tag hands on.
-fn body_lets(statements: &TokenStream) -> Vec<String> {
-    let toks: Vec<TokenTree> = statements.clone().into_iter().collect();
-    let mut found = Vec::new();
-    let mut starts = true;
-    for (at, tt) in toks.iter().enumerate() {
-        if starts && matches!(tt, TokenTree::Ident(id) if id == "let") {
-            let mut next = at + 1;
-            if matches!(toks.get(next), Some(TokenTree::Ident(id)) if id == "mut") {
-                next += 1;
-            }
-            if let Some(TokenTree::Ident(own)) = toks.get(next)
-                && matches!(toks.get(next + 1), Some(TokenTree::Punct(p)) if matches!(p.as_char(), ':' | '=' | ';'))
-            {
-                let own = own.to_string();
-                if !found.contains(&own) {
-                    found.push(own);
-                }
-            }
-        }
-        starts = match tt {
-            TokenTree::Punct(p) => p.as_char() == ';',
-            TokenTree::Group(g) => g.delimiter() == Delimiter::Brace,
-            _ => false,
-        };
-    }
-    found
 }
 
 /// Which `html!` invocations are the function's own markup.

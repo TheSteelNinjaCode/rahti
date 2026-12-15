@@ -462,15 +462,14 @@ around a phone screen:
 pub const ROOT_LAYOUT: bool = true;
 
 pub fn layout(children: Html) -> Html {
-    let styles = rahti::asset("/css/android.css");
     html! {
         <!DOCTYPE html>
         <html lang="en">
             <head>
                 // the same stylesheet and runtime entry as src/app/layout.rs
-                <link href={pp.props.styles} rel="stylesheet" />
+                <link href=@{rahti::asset("/css/android.css")} rel="stylesheet" />
             </head>
-            <body>{pp.props.children}</body>
+            <body>@{children}</body>
         </html>
     }
 }

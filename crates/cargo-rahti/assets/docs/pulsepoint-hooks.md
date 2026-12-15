@@ -4,8 +4,8 @@ The `pp.*` API inside a `<script>`. It follows React's hooks one to one; the
 markup around it never does — see `pulsepoint.md` for the template contract.
 Examples are `html! { … }` templates, whose `<script>r##"…"##</script>` body
 is plain JavaScript (see "Templates" in `rendering-and-components.md`). A
-page's script reads the Rust values its function binds as `pp.props.name`;
-a client component's script reads its props the same way.
+page's script may read server values as `@{…}`; a client component's script
+reads its props as `pp.props.name`.
 
 ## The Whole List
 
@@ -140,7 +140,7 @@ would leave the viewport:
 pub fn Tip(text: &str) -> Html {
     html! {
         <div class="tip" pp-ref={tip} data-side={side}>
-            {pp.props.text}
+            @{text}
             <script>r##"
                 const tip = pp.ref(/** @type {HTMLElement | null} */ (null));
                 const [side, setSide] = pp.state("below");
@@ -203,7 +203,7 @@ children.
 pub fn Transcript(children: Html) -> Html {
     html! {
         <div data-slot="viewport" pp-ref={viewRef}>
-            {pp.props.children}
+            @{children}
             <script>r##"
                 const viewRef = pp.ref(/** @type {HTMLElement & { opened?: boolean } | null} */ (null));
                 pp.effect(() => {
@@ -300,7 +300,7 @@ html! {
     <section>
         <button disabled={liking} onclick={like()}>"Like ("{likes}")"</button>
         <script>r##"
-            const [likes, setLikes] = pp.state(pp.props.likes);
+            const [likes, setLikes] = pp.state(@{likes});
             const [liking, setLiking] = pp.state(false);
 
             async function like() {
@@ -308,7 +308,7 @@ html! {
                 setLikes(before + 1);          // the guess, shown at once
                 setLiking(true);
                 try {
-                    const result = await pp.rpc("like_post", { post: pp.props.postId });
+                    const result = await pp.rpc("like_post", { post: @{post_id} });
                     setLikes(result.likes);    // the server's count
                 } catch (failure) {
                     setLikes(before);          // refused: take the guess back
@@ -406,8 +406,8 @@ use crate::rahti::{Html, component, html};
 pub fn Modal(title: &str, open: Prop<bool>, on_close: Callback, children: Html) -> Html {
     html! {
         <dialog pp-ref={dialog} onclose={pp.props.onClose()}>
-            <h2>{pp.props.title}</h2>
-            {pp.props.children}
+            <h2>@{title}</h2>
+            @{children}
             <button type="button" onclick={dialog.current?.close()}>"Close"</button>
             <script>r##"
                 const dialog = pp.ref(/** @type {HTMLDialogElement | null} */ (null));
@@ -488,7 +488,7 @@ use crate::rahti::serde_json::Value;
 pub fn SearchBox(label: &str, handle: Option<Prop<Value>>) -> Html {
     html! {
         <label class="search">
-            {pp.props.label}
+            @{label}
             <input type="search" pp-ref={input} />
             <script>r##"
                 const input = pp.ref(/** @type {HTMLInputElement | null} */ (null));

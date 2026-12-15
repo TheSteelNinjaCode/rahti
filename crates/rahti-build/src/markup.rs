@@ -37,10 +37,6 @@ pub struct Item {
     pub prop: Option<Prop>,
     /// Set for a handler on a native element: what it is bound on.
     pub handler: Option<Handler>,
-    /// Set for a `{pp.props.card.title}` written alone: the parameter it
-    /// reads, `card`. It is the browser's to read, and checked, only when
-    /// that parameter is a `Prop` or a `Callback`; else it is Rust's.
-    pub alone: Option<String>,
 }
 
 /// An `on…` handler: `<form onsubmit={add(event)}>`.
@@ -103,63 +99,15 @@ pub fn by_script(tokens: TokenStream) -> HashMap<(usize, usize), Vec<Item>> {
         // A template is one scope: its script's, read by all its markup,
         // children between component tags included.
         let sources: Vec<&ClientSource> = parsed.client_code.iter().collect();
-        if let Some((script, mut items)) = block(&sources, starts) {
-            // A name alone is one the component declares, which `html!`
-            // holds it to; a field after it is what can be misspelled.
-            let fields = rahti_js::template::alone_reads(&parsed.ops)
-                .into_iter()
-                .filter(|read| read.read.split('.').count() > 3);
-            for read in fields {
-                let at = read.span.start();
-                items.push(Item {
-                    line: at.line,
-                    column: at.column,
-                    code: format!("void ({});", read.read),
-                    prop: None,
-                    handler: None,
-                    alone: Some(read.name),
-                });
-            }
+        if let Some((script, items)) = block(&sources, starts) {
             found.insert(script, items);
         }
     }
     found
 }
 
-/// The Rust values each route template's JavaScript reads, by where the
-/// string literal of its script starts. `html!` declares each at the top of
-/// that script, by its own name, so the checker is told the same.
-pub fn rust_reads_by_script(tokens: TokenStream) -> HashMap<(usize, usize), Vec<String>> {
-    let mut templates = Vec::new();
-    find_templates(tokens, &mut templates);
-    let mut found = HashMap::new();
-    for template in templates {
-        let parsed = std::panic::catch_unwind(|| rahti_js::template::parse(template));
-        let Ok(Ok(parsed)) = parsed else {
-            continue;
-        };
-        let Some(script) = parsed
-            .client_code
-            .iter()
-            .find(|source| source.kind == ClientKind::Script)
-        else {
-            continue;
-        };
-        let names: Vec<String> =
-            rahti_js::template::rust_reads(&parsed.client_code, &parsed.loops, true)
-                .into_iter()
-                .map(|read| read.name)
-                .collect();
-        if !names.is_empty() {
-            let start = script.span.start();
-            found.insert((start.line, start.column), names);
-        }
-    }
-    found
-}
-
 /// The tokens inside every `html! { … }`, at any depth: a template written
-/// in another's `{pp.props.…}` is a block of its own.
+/// in another's `@{…}` is a block of its own.
 pub(crate) fn find_templates(tokens: TokenStream, out: &mut Vec<TokenStream>) {
     let trees: Vec<TokenTree> = tokens.into_iter().collect();
     for (at, tree) in trees.iter().enumerate() {
@@ -267,7 +215,6 @@ fn block(
             code: format!("{open}{body}{close}"),
             prop,
             handler,
-            alone: None,
         });
     }
     Some((at, items))

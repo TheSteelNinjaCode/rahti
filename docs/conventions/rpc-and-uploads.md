@@ -32,7 +32,7 @@ use serde::Serialize;
 pub fn LikeButton(label: &str) -> Html {
     html! {
         <div>
-            <h3>{pp.props.label}</h3>
+            <h3>@{label}</h3>
             <button onclick={cheer()}>{caption}</button>
             <script>r##"
                 const [likes, setLikes] = pp.state(0);
@@ -452,7 +452,7 @@ pub async fn page() -> Html {
                 <li key={domain.id}>{domain.name}</li>
             </template>
             <script>r##"
-                const [domains, setDomains] = pp.state(pp.props.domains);
+                const [domains, setDomains] = pp.state(@{domains});
                 async function reload() {
                     setDomains(await pp.rpc("list_domains", {}));
                 }
@@ -480,7 +480,7 @@ A state that is given nothing but the server value it starts from — or
 constant is: every field read off it, against the struct it is made of.
 
 ```javascript
-const [filter, setFilter] = pp.state(pp.props.filter);
+const [filter, setFilter] = pp.state(@{filter});
 // …
 setFilter(null);            // contradicts nothing: `filter` is still checked
 ```
@@ -554,7 +554,7 @@ pub async fn page() -> Html {
                 </template>
             </ul>
             <script>r##"
-                const projects = pp.props.projects;
+                const projects = @{projects};
             "##</script>
         </section>
     }
@@ -564,7 +564,7 @@ pub async fn page() -> Html {
 No rpc gives `projects` a shape, and nothing has to be written for it to have
 one. The build reads the application's structs, the compiler knows the type
 of `projects`, and each field read off a top-level
-`const name = pp.props.value` — in the script, in a binding or handler, and in the
+`const name = @{…}` — in the script, in a binding or handler, and in the
 rows of a `pp-for` over it — is checked against the struct the value is made
 of. `{project.nmae}` above is `RAHTI_SERVER_VALUE_FIELD`, reported by the
 compiler on the field. Loops are followed as in "Loop rows":
@@ -608,7 +608,7 @@ are not checked. These are also left alone:
 - a field name the block assigns anywhere, and what an array, a string or
   any object answers to (`length`, `map`, `toString`);
 - a server value that is not a top-level `const`: one used inside an
-  expression (`pp.props.count + 1`), or declared with `let`.
+  expression (`@{count} + 1`), or declared with `let`.
 
 Each field of a read is checked on its own, so the error names the step that
 failed: for `project.owner.emial` it is `` `project.owner` has no field

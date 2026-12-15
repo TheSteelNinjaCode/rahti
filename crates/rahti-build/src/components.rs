@@ -184,17 +184,14 @@ impl Component {
     }
 }
 
-/// Whether a `#[component]` function is a client component, as
-/// `#[component]` decides: its markup holds a `<script>` or JavaScript that
-/// reads `pp.props`, or it takes a `Prop` or a `Callback` its markup reads.
+/// Whether a `#[component]` function is a client component: its markup
+/// holds a `<script>` or reads `pp.props`, as `#[component]` decides.
 pub fn is_client(function: &syn::ItemFn) -> bool {
-    use quote::ToTokens;
     use syn::visit::Visit;
 
     #[derive(Default)]
     struct Markup {
         client: bool,
-        mentions_props: bool,
     }
     impl<'ast> Visit<'ast> for Markup {
         fn visit_macro(&mut self, invocation: &'ast syn::Macro) {
@@ -203,25 +200,18 @@ pub fn is_client(function: &syn::ItemFn) -> bool {
                 .segments
                 .last()
                 .is_some_and(|segment| segment.ident == "html");
-            if !named_html {
-                return;
-            }
-            if rahti_js::template::parse(invocation.tokens.clone())
-                .is_ok_and(|parsed| parsed.has_script || parsed.reads_props)
+            if named_html
+                && rahti_js::template::parse(invocation.tokens.clone())
+                    .is_ok_and(|parsed| parsed.has_script || parsed.reads_props)
             {
                 self.client = true;
             }
-            self.mentions_props |= rahti_js::template::mentions_props(invocation.tokens.clone());
         }
     }
 
     let mut markup = Markup::default();
     markup.visit_block(&function.block);
-    let fills_in_browser = function.sig.inputs.iter().any(|input| {
-        matches!(input, syn::FnArg::Typed(typed)
-            if rahti_js::binding_param(&typed.ty.to_token_stream().to_string()).is_some())
-    });
-    markup.client || (fills_in_browser && markup.mentions_props)
+    markup.client
 }
 
 /// Whether a function carries `#[component]`.

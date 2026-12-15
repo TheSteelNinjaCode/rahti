@@ -157,8 +157,9 @@ pub fn find(root: &Path) -> (usize, Vec<Duplicate>) {
             scripts += 1;
             // What the literal writes before the body: `r##"`.
             let opening = literal.text.find('"').map_or(0, |quote| quote + 1);
-            for function in rahti_js::declared_functions(&body) {
-                let before = &body[..function.offset];
+            let script = without_server_values(&body);
+            for function in rahti_js::declared_functions(&script) {
+                let before = &script[..function.offset];
                 let row = before.matches('\n').count();
                 let column = before.rsplit('\n').next().unwrap_or("").chars().count();
                 let entry = seen.entry(function.shape).or_insert((
@@ -386,6 +387,42 @@ fn repeated_blocks(markup: &[(String, Vec<Element>)]) -> Vec<Duplicate> {
             handlers: Some(*handlers),
         })
         .collect()
+}
+
+/// The body with each `@{…}` server value replaced by a name of the same
+/// length, so the text is JavaScript and every position in it stays where it
+/// was. `@@{` is a literal `@{` and is left alone.
+fn without_server_values(body: &str) -> String {
+    let characters: Vec<char> = body.chars().collect();
+    let mut out = String::with_capacity(body.len());
+    let mut at = 0;
+    while at < characters.len() {
+        if characters[at..].starts_with(&['@', '@', '{']) {
+            out.push_str("@@{");
+            at += 3;
+        } else if characters[at..].starts_with(&['@', '{']) {
+            let mut depth = 1;
+            let mut end = at + 2;
+            while end < characters.len() && depth > 0 {
+                match characters[end] {
+                    '{' => depth += 1,
+                    '}' => depth -= 1,
+                    _ => {}
+                }
+                end += 1;
+            }
+            // A newline inside the value stays one, so lines still count.
+            for character in &characters[at..end] {
+                out.push(if *character == '\n' { '\n' } else { '_' });
+            }
+            // A name cannot run across lines; the first one is enough.
+            at = end;
+        } else {
+            out.push(characters[at]);
+            at += 1;
+        }
+    }
+    out
 }
 
 #[cfg(test)]

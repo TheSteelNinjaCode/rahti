@@ -3,7 +3,7 @@
 //! A script takes server values that are not state:
 //!
 //! ```js
-//! const projects = {pp.props.projects};
+//! const projects = @{projects};
 //! ```
 //!
 //! and the template reads fields off them, in bindings and in `pp-for` rows.

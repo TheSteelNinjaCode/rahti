@@ -62,8 +62,6 @@ pub fn metadata() -> Metadata {
 }
 
 pub fn layout(children: Html) -> Html {
-    let styles = rahti::asset("/css/styles.css");
-    let main_js = rahti::asset("/js/main.js");
     html! {
         <!DOCTYPE html>
         <html lang="en">
@@ -71,10 +69,10 @@ pub fn layout(children: Html) -> Html {
                 <meta charset="UTF-8" />
                 <meta name="viewport"
                       content="width=device-width, initial-scale=1.0" />
-                <link href={pp.props.styles} rel="stylesheet" />
-                <script type="module" src={pp.props.mainJs}></script>
+                <link href=@{rahti::asset("/css/styles.css")} rel="stylesheet" />
+                <script type="module" src=@{rahti::asset("/js/main.js")}></script>
             </head>
-            <body>{pp.props.children}</body>
+            <body>@{children}</body>
         </html>
     }
 }
@@ -121,7 +119,7 @@ pub async fn page(Path(slug): Path<String>) -> Page<Html> {
     let post_title = load_title(&slug).await;
 
     Page::new(
-        html! { <article><h1>{pp.props.postTitle}</h1></article> },
+        html! { <article><h1>@{&post_title}</h1></article> },
         Metadata::new()
             .title(&post_title)
             .description(format!("Read {post_title}")),

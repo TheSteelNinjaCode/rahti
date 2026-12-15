@@ -46,7 +46,7 @@ pub enum Origin {
     /// `[]`, `{}`, `null`, `undefined`, `""`: a value that carries no shape
     /// and contradicts none.
     Empty,
-    /// A server value: the script's server value at this position, counted from
+    /// A server value: the script's `@{…}` at this position, counted from
     /// zero, when it stands alone.
     Server(Option<usize>),
     /// Anything else, as written.
@@ -101,8 +101,8 @@ pub struct StateUses {
     /// A script's top-level `const`s and functions whose values come from
     /// other values without changing shape. See [`crate::Derived`].
     pub derived: Vec<crate::Binding>,
-    /// A script's top-level `const name = pp.props.value`: the name, and which
-    /// of the script's server values it is, counted from zero. Its uses are among
+    /// A script's top-level `const name = @{…}`: the name, and which of the
+    /// script's server values it is, counted from zero. Its uses are among
     /// [`StateUses::uses`], as a state's are.
     pub server: Vec<(String, usize)>,
 }
@@ -117,7 +117,6 @@ pub fn state_uses(code: Code, source: &str) -> StateUses {
         Code::Handler => ("function __pp_handler() {\n", "\n}"),
     };
     let wrapped = format!("{prefix}{source}{suffix}");
-    let props = route_props(source);
     let allocator = Allocator::default();
     let parsed = Parser::new(&allocator, &wrapped, SourceType::mjs()).parse();
     if parsed.diagnostics.errors().next().is_some() {
@@ -129,7 +128,6 @@ pub fn state_uses(code: Code, source: &str) -> StateUses {
     // States first: a function declared above a state may use it.
     let mut declared = Declared {
         text: &wrapped,
-        props: &props,
         states: Vec::new(),
         tracked: HashMap::new(),
     };
@@ -141,7 +139,7 @@ pub fn state_uses(code: Code, source: &str) -> StateUses {
         mut tracked,
         ..
     } = declared;
-    // The script's server values that are not state: `const rows = pp.props.rows`.
+    // The script's server values that are not state: `const rows = @{…}`.
     let mut server = Vec::new();
     if let (Code::Script, [oxc_ast::ast::Statement::FunctionDeclaration(script)]) =
         (code, parsed.program.body.as_slice())
@@ -157,10 +155,7 @@ pub fn state_uses(code: Code, source: &str) -> StateUses {
             for declarator in &declaration.declarations {
                 if let BindingPattern::BindingIdentifier(binding) = &declarator.id
                     && let Some(symbol) = binding.symbol_id.get()
-                    && let Some(Some(index)) = declarator
-                        .init
-                        .as_ref()
-                        .and_then(|init| server_value(init, &props))
+                    && let Some(Some(index)) = declarator.init.as_ref().and_then(server_value)
                 {
                     tracked.insert(symbol, binding.name.to_string());
                     server.push((binding.name.to_string(), index));
@@ -275,8 +270,6 @@ fn is_pp_state(callee: &Expression<'_>) -> bool {
 /// Finds the `pp.state` declarations of a script.
 struct Declared<'s> {
     text: &'s str,
-    /// Which server value each `pp.props` name of a route file's script is.
-    props: &'s HashMap<String, usize>,
     states: Vec<(Vec<Traced>, State)>,
     /// State and setter symbols, and their names.
     tracked: HashMap<SymbolId, String>,
@@ -302,7 +295,7 @@ impl<'a> Visit<'a> for Declared<'_> {
             let initial = match call.arguments.first() {
                 None => vec![(None, Origin::Empty)],
                 Some(argument) => match argument.as_expression() {
-                    Some(expression) => initial_origins(self.text, self.props, expression),
+                    Some(expression) => initial_origins(self.text, expression),
                     None => vec![(None, Origin::Unknown("a spread".into()))],
                 },
             };
@@ -323,38 +316,10 @@ impl<'a> Visit<'a> for Declared<'_> {
     }
 }
 
-/// Which server value each name of a route file's `pp.props` is, from the
-/// declaration `html!` writes at the top of its script:
-/// `const __pp_props = { rows: __pp_server[0], };`.
-fn route_props(source: &str) -> HashMap<String, usize> {
-    let head = format!("const {} = {{ ", crate::template::ROUTE_PROPS);
-    let Some(rest) = source.trim_start().strip_prefix(&head) else {
-        return HashMap::new();
-    };
-    let body = rest.split("};").next().unwrap_or_default();
-    body.split(", ")
-        .filter_map(|entry| {
-            let (name, value) = entry.split_once(": __pp_server[")?;
-            let index = value.trim_end_matches(", ").strip_suffix(']')?;
-            Some((name.trim().to_string(), index.parse().ok()?))
-        })
-        .collect()
-}
-
-/// The `i` of `__pp_server[i]`, which stands for a script's `i`-th server
-/// value, or of `__pp_props.name`, which reads one by name. `Some(None)` for
-/// a server value read some other way.
-fn server_value(
-    expression: &Expression<'_>,
-    props: &HashMap<String, usize>,
-) -> Option<Option<usize>> {
-    let expression = expression.without_parentheses();
-    if let Expression::StaticMemberExpression(member) = expression
-        && matches!(&member.object, Expression::Identifier(id) if id.name == crate::template::ROUTE_PROPS)
-    {
-        return Some(props.get(member.property.name.as_str()).copied());
-    }
-    let Expression::ComputedMemberExpression(member) = expression else {
+/// The `i` of `__pp_server[i]`, which stands for a script's `i`-th `@{…}`.
+/// `Some(None)` for a server value read some other way.
+fn server_value(expression: &Expression<'_>) -> Option<Option<usize>> {
+    let Expression::ComputedMemberExpression(member) = expression.without_parentheses() else {
         return None;
     };
     if !matches!(&member.object, Expression::Identifier(id) if id.name == "__pp_server") {
@@ -368,22 +333,18 @@ fn server_value(
     })
 }
 
-fn initial_origins(
-    text: &str,
-    props: &HashMap<String, usize>,
-    expression: &Expression<'_>,
-) -> Vec<Traced> {
+fn initial_origins(text: &str, expression: &Expression<'_>) -> Vec<Traced> {
     let expression = expression.without_parentheses();
     if is_empty(expression) {
         return vec![(None, Origin::Empty)];
     }
-    if let Some(index) = server_value(expression, props) {
+    if let Some(index) = server_value(expression) {
         return vec![(None, Origin::Server(index))];
     }
     if let Expression::LogicalExpression(logical) = expression
         && is_empty(&logical.right)
     {
-        return initial_origins(text, props, &logical.left);
+        return initial_origins(text, &logical.left);
     }
     vec![(None, Origin::Unknown(excerpt(text, expression.span())))]
 }

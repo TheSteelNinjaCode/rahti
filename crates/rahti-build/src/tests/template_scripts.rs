@@ -36,18 +36,16 @@ const PAGE: &str = r###"use rahti::prelude::*;
 
 pub async fn page() -> Html {
     let rows = load().await;
-    let title = load_title();
-    let config = Config {
-        limit: 10,
-        open: true,
-    };
     html! {
         <section>
             <p>{rows.length}</p>
-            <script>r##"const [rows, setRows] = pp.state(pp.props.rows);
-                const label = pp.props.title + rows.lenght;
-                const config = pp.props.config; const after = config.limti;
-                const literal = "@{not a slot}" + rows.nmae;
+            <script>r##"const [rows, setRows] = pp.state(@{rows});
+                const label = @{title} + rows.lenght;
+                const config = @{&Config {
+                    limit: 10,
+                    open: true,
+                }}; const after = config.limti;
+                const literal = "@@{not a slot}" + rows.nmae;
                 async function reload() {
                     setRows(await pp.rpc("list", {}));
                 }
@@ -70,15 +68,20 @@ fn a_script_is_written_as_the_function_the_runtime_runs() {
         fs::read_to_string(root.join(&script.generated)).unwrap(),
         script.text
     );
-    // A Rust value is read from `pp.props`, as the script writes it.
     assert!(script.text.starts_with(
-        "// @ts-check\n/** @param {PulsePoint.ComponentRuntime} pp */ \
-         export function __script(pp) {const [rows, setRows] = pp.state(pp.props.rows);\n"
+        "// @ts-check\n/** @param {PulsePoint.ComponentRuntime} pp @param {any[]} __s */ \
+         export function __script(pp, __s) {const [rows, setRows] = pp.state((__s[0]));\n"
     ));
     assert!(
         script
             .text
-            .contains("const label = pp.props.title + rows.lenght;\n")
+            .contains("const label = (__s[1]) + rows.lenght;\n")
+    );
+    // A server value over several lines leaves its line breaks behind.
+    assert!(
+        script
+            .text
+            .contains("const config = (__s[2])\n\n\n; const after = config.limti;\n")
     );
     assert!(
         script
@@ -99,15 +102,10 @@ fn the_runtime_is_typed_with_the_files_contracts_once_they_exist() {
     )
     .unwrap();
     let script = &collect(&root)[0];
-    // A route file's `pp.props` is the Rust values its JavaScript reads.
-    assert!(
-        script.text.contains(
-            "{PulsePoint.ComponentRuntime<{ rows: any, title: any, config: any }, \
-             Rahti.RpcsOf<\"src/app/page.rs\">, Rahti.Sockets>} pp"
-        ),
-        "{}",
-        script.text
-    );
+    assert!(script.text.contains(
+        "{PulsePoint.ComponentRuntime<Record<string, any>, Rahti.RpcsOf<\"src/app/page.rs\">, \
+         Rahti.Sockets>} pp"
+    ));
 }
 
 /// A client component's `pp.props` are its parameters: each typed, under
@@ -134,7 +132,7 @@ pub fn Counter(
 ) -> Html {
     html! {
         <div>
-            {pp.props.children}
+            @{children}
             <script>r##"
                 const [count, setCount] = pp.state(pp.props.startCount);
             "##</script>
@@ -178,8 +176,7 @@ pub fn Counter(
         .find(|script| script.file == "src/app/page.rs")
         .unwrap();
     assert!(
-        page.text
-            .contains("ComponentRuntime<{ rows: any, title: any, config: any }, "),
+        page.text.contains("ComponentRuntime<Record<string, any>, "),
         "{}",
         page.text
     );
@@ -195,8 +192,9 @@ fn a_position_in_the_written_file_is_the_position_the_author_wrote() {
         "setRows] = pp.state(",
         // After a server value on the same line.
         "rows.lenght",
+        // After a server value that spans lines.
         "config.limti",
-        // After a literal `@{`.
+        // After an escaped `@@{`.
         "rows.nmae",
         // On a line no server value touches.
         "pp.rpc(\"list\"",
@@ -239,7 +237,7 @@ pub fn a() -> Html {
 }
 pub fn b() -> Html {
     let inner = html! { <p><script>r###"const nested = "##";"###</script></p> };
-    html! { <div>{pp.props.inner}<script>r##"
+    html! { <div>@{inner}<script>r##"
         // @ts-nocheck
         const skipped = 1;
     "##</script></div> }
@@ -282,31 +280,19 @@ fn a_script_that_is_gone_takes_its_file_with_it() {
     assert!(!written.exists());
 }
 
-const TYPED_PAGE: &str = "#[derive(Serialize)]\npub struct Row { pub id: i32, pub label: Option<String> }\n\npub fn page(rows: Vec<Row>, title: String) -> Html {\n    html! {\n        <section>\n            <script>r##\"\n                const rows = pp.props.rows;\n                const title = pp.props.title + rows[0].lable;\n                const size = pp.props.rows.length;\n            \"##</script>\n        </section>\n    }\n}\n";
+const TYPED_PAGE: &str = "#[derive(Serialize)]\npub struct Row { pub id: i32, pub label: Option<String> }\n\npub fn page(rows: Vec<Row>, title: String) -> Html {\n    html! {\n        <section>\n            <script>r##\"\n                const rows = @{rows};\n                const title = @{title} + rows[0].lable;\n                const size = @{rows.len()};\n            \"##</script>\n        </section>\n    }\n}\n";
 
 #[test]
 fn a_server_value_the_function_types_is_typed_in_the_written_file() {
     let root = project("typed-values");
     fs::write(root.join("src/lib.rs"), "pub mod app { pub mod page; }\n").unwrap();
     fs::write(root.join("src/app/page.rs"), TYPED_PAGE).unwrap();
-    fs::create_dir_all(root.join(".rahti")).unwrap();
-    fs::write(
-        root.join(crate::script_check::CONTRACTS_PATH),
-        "declare namespace Rahti {}\n",
-    )
-    .unwrap();
     let script = &collect(&root)[0];
-    assert_eq!((script.typed_values, script.open_values.len()), (2, 0));
+    assert_eq!((script.typed_values, script.open_values.len()), (2, 1));
     assert!(script.text.starts_with(
         "// @ts-check\n/** @typedef {{ id: number; label: string | null }} Row */\n/** @param {"
     ));
-    assert!(
-        script
-            .text
-            .contains("@param {PulsePoint.ComponentRuntime<{ rows: Row[], title: string }, "),
-        "{}",
-        script.text
-    );
+    assert!(script.text.contains("@param {[Row[], string, any]} __s */"));
 
     // The lines above the function do not move what is below it.
     let (line, column) = find(&script.text, "rows[0].lable");
@@ -317,10 +303,10 @@ fn a_server_value_the_function_types_is_typed_in_the_written_file() {
     );
 }
 
-const OPEN_PAGE: &str = "pub fn page(session: Session) -> Html {\n    let rows = session.projects();\n    let limit = session.limit();\n    let page_size: u32 = 20;\n    html! {\n        <section>\n            <script>r##\"const limit = pp.props.limit;\n                const literal = \"@{not a value}\";\n                const size = pp.props.pageSize; const rows = pp.props.rows;\n                const again = pp.props.rows;\n            \"##</script>\n        </section>\n    }\n}\n";
+const OPEN_PAGE: &str = "pub fn page(session: Session) -> Html {\n    let rows = session.projects();\n    let limit: u32 = 20;\n    html! {\n        <section>\n            <script>r##\"const limit = @{limit};\n                const literal = \"@@{not a value}\";\n                const rows = @{\n                    rows\n                }; const size = @{ rows.len() };\n            \"##</script>\n        </section>\n    }\n}\n";
 
-/// An open value is placed where the script first reads it: on the script's
-/// first line, after the function's own header, and after a literal `@{`.
+/// An open value is placed where its `@{` is written: on the script's first
+/// line, after a value that spans lines, and after a literal `@@{`.
 #[test]
 fn an_open_server_value_is_placed_where_it_is_written() {
     let root = project("open-values");
@@ -328,46 +314,24 @@ fn an_open_server_value_is_placed_where_it_is_written() {
     fs::write(root.join("src/app/page.rs"), OPEN_PAGE).unwrap();
     let script = &collect(&root)[0];
     assert_eq!(script.typed_values, 1);
-    let mut open = script.open_values.clone();
-    open.sort_by_key(|value| (value.line, value.column));
+    let open = &script.open_values;
     assert_eq!(open.len(), 2, "{open:?}");
-    for value in &open {
+    for value in open {
         assert!(
-            at(OPEN_PAGE, value.line as u64, value.column as u64).starts_with(&value.expression),
+            at(OPEN_PAGE, value.line as u64, value.column as u64).starts_with("@{"),
             "{value:?}"
         );
     }
-    assert_eq!(
-        (open[0].line, open[0].expression.as_str()),
-        (7, "pp.props.limit")
-    );
-    assert_eq!(open[0].why.bound_line, Some(3));
+    assert_eq!((open[0].line, open[0].expression.as_str()), (8, "rows"));
+    assert_eq!(open[0].why.name.as_deref(), Some("rows"));
+    assert_eq!(open[0].why.bound_line, Some(2));
+    assert!(open[0].why.reason.contains("on line 2 from a method call"));
     assert_eq!(
         (open[1].line, open[1].expression.as_str()),
-        (9, "pp.props.rows")
+        (10, "rows.len()")
     );
-    assert_eq!(open[1].why.name.as_deref(), Some("rows"));
-    assert_eq!(open[1].why.bound_line, Some(2));
-    assert!(open[1].why.reason.contains("on line 2 from a method call"));
-}
-
-const COMPONENT_IN_PAGE: &str = "pub fn page() -> Html {\n    html! {\n        <main><Row cells={[]} /></main>\n    }\n}\n\n#[component]\nfn Row(cells: Prop<Vec<Cell>>) -> Html {\n    html! {\n        <tr>\n            <script>r##\"const cells = pp.props.cells ?? [];\"##</script>\n        </tr>\n    }\n}\n";
-
-/// A component written in a route file reads its own parameters as
-/// `pp.props`, which are typed as its props: none of them is a route value
-/// left open.
-#[test]
-fn a_component_in_a_route_file_reads_its_props_not_the_routes() {
-    let root = project("component-in-page");
-    fs::write(root.join("src/lib.rs"), "pub mod app { pub mod page; }\n").unwrap();
-    fs::write(root.join("src/app/page.rs"), COMPONENT_IN_PAGE).unwrap();
-    let scripts = collect(&root);
-    let row = scripts
-        .iter()
-        .find(|script| script.text.contains("pp.props.cells"))
-        .expect("the component's script is written");
-    assert!(row.open_values.is_empty(), "{:?}", row.open_values);
-    assert!(row.declares_props, "{}", row.text);
+    assert!(at(OPEN_PAGE, 10, open[1].column as u64).starts_with("@{ rows.len() }"));
+    assert_eq!(open[1].why.name, None);
 }
 
 const MARKUP_PAGE: &str = "pub fn page() -> Html {\n    html! {\n        <section>\n            <p hidden={rows.lenght > 0}>\"Empty\"</p>\n            <template pp-for=\"row in rows\">\n                <button onclick={pick(row.idd)}>{row.name}</button>\n            </template>\n            <script>r##\"\n                const [rows, setRows] = pp.state([]);\n                function pick(id) {}\n            \"##</script>\n        </section>\n    }\n}\n";
@@ -577,7 +541,7 @@ fn a_component_types_its_props_from_its_signature_and_its_callers() {
     );
     assert!(!picker.text.contains("[name: string]"), "{}", picker.text);
     // A type the script declares stays where it is written.
-    assert!(picker.text.contains("export function __script(pp) {\n                /**\n                 * @typedef {object} Option"));
+    assert!(picker.text.contains("export function __script(pp, __s) {\n                /**\n                 * @typedef {object} Option"));
     let (line, column) = find(&picker.text, "const shown");
     let source = fs::read_to_string(root.join("src/components/picker.rs")).unwrap();
     let (source_line, source_column) = picker.source_position(line, column);
@@ -699,7 +663,7 @@ fn an_unchanged_script_is_not_written_again_and_a_removed_one_is_deleted() {
     assert!(!globals.exists());
 }
 
-const INFERRED_PAGE: &str = "pub fn page() -> Html {\n    html! {\n        <section>\n            <form onsubmit={add(event)}>\n                <input name=\"title\" oninput={track(e)} />\n                <select onchange={track(event)}></select>\n            </form>\n            <button onclick={typed(event)}>\"Go\"</button>\n            <script>r##\"\n                const [n, setN] = pp.state(pp.props.count);\n                async function add(event) {\n                    try {\n                        await pp.rpc(\"add\", {});\n                    } catch (failure) { setN(failure.status); }\n                }\n                const track = (event) => setN(event.currentTarget.value.length);\n                /** @param {MouseEvent} event */\n                function typed(event) {}\n            \"##</script>\n        </section>\n    }\n}\n";
+const INFERRED_PAGE: &str = "pub fn page() -> Html {\n    html! {\n        <section>\n            <form onsubmit={add(event)}>\n                <input name=\"title\" oninput={track(e)} />\n                <select onchange={track(event)}></select>\n            </form>\n            <button onclick={typed(event)}>\"Go\"</button>\n            <script>r##\"\n                const [n, setN] = pp.state(@{count});\n                async function add(event) {\n                    try {\n                        await pp.rpc(\"add\", {});\n                    } catch (failure) { setN(failure.status); }\n                }\n                const track = (event) => setN(event.currentTarget.value.length);\n                /** @param {MouseEvent} event */\n                function typed(event) {}\n            \"##</script>\n        </section>\n    }\n}\n";
 
 /// A function a handler hands its event to takes that event's type, and the
 /// `catch` around a `pp.rpc` call the error it rejects with, without the
@@ -845,53 +809,4 @@ fn a_component_with_no_script_is_typed_and_checked_by_its_props() {
         "{}",
         page.text
     );
-}
-
-/// A field of a `Prop` written alone in a component's markup is the
-/// browser's to read, so it is checked with the script's types; one of a
-/// value the server knows is Rust's, which rustc checks.
-#[test]
-fn a_props_field_written_alone_is_checked_when_the_browser_holds_it() {
-    let root = project("alone-field");
-    fs::create_dir_all(root.join("src/components")).unwrap();
-    fs::create_dir_all(root.join(".rahti")).unwrap();
-    fs::write(
-        root.join(crate::script_check::CONTRACTS_PATH),
-        "declare namespace Rahti {}\n",
-    )
-    .unwrap();
-    fs::write(
-        root.join("src/lib.rs"),
-        "pub mod components { pub mod card; }\n",
-    )
-    .unwrap();
-    let source = "#[component]\npub fn Card(card: Prop<Item>, info: Item) -> Html {\n    html! {\n        <p title={pp.props.card.titel}>{pp.props.card.title}\" \"{pp.props.info.title}\" \"{pp.props.card}</p>\n    }\n}\n";
-    fs::write(root.join("src/components/card.rs"), source).unwrap();
-
-    let scripts = collect(&root);
-    let card = scripts
-        .iter()
-        .find(|s| s.file == "src/components/card.rs")
-        .unwrap();
-    assert!(
-        card.text.contains("\nvoid (pp.props.card.titel);"),
-        "{}",
-        card.text
-    );
-    assert!(
-        card.text.contains("\nvoid (pp.props.card.title);"),
-        "{}",
-        card.text
-    );
-    assert!(!card.text.contains("pp.props.info.title"), "{}", card.text);
-    assert!(
-        !card.text.contains("void (pp.props.card);"),
-        "{}",
-        card.text
-    );
-
-    // An error in it is at the value's name, where it is written.
-    let (line, column) = find(&card.text, "pp.props.card.titel");
-    let (source_line, source_column) = card.source_position(line, column);
-    assert!(at(source, source_line, source_column).starts_with("card.titel}"));
 }

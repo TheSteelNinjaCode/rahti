@@ -51,8 +51,8 @@ pub fn attribute_mistake(tag: &str, name: &str) -> Option<String> {
         "dangerouslysetinnerhtml" => {
             return Some(format!(
                 "rahti[RAHTI_INNER_HTML]: `dangerouslySetInnerHTML` does not exist.\n  Render trusted markup on the \
-                 server: `let body = Html::from_raw(…);` above the template, placed with \
-                 `{{pp.props.body}}`; a `{{…}}` binding is always escaped. {NOT_JSX}"
+                 server with `@{{Html::from_raw(…)}}`; a `{{…}}` binding is always escaped. \
+                 {NOT_JSX}"
             ));
         }
         _ => {}
@@ -81,10 +81,7 @@ pub fn attribute_mistake(tag: &str, name: &str) -> Option<String> {
         "pp-class" => return directive("Bind `class={…}`."),
         "pp-text" => return directive("Write the `{…}` binding as the element's text."),
         "pp-html" => {
-            return directive(
-                "Render trusted markup on the server: `let body = Html::from_raw(…);` above the \
-                 template, placed with `{pp.props.body}`.",
-            );
+            return directive("Render trusted markup on the server with `@{Html::from_raw(…)}`.");
         }
         "pp-on" => return directive("Write the native `on…` attribute, such as `onclick={…}`."),
         "pp-key" => return directive("Write a plain `key={…}` on the repeated element."),
@@ -166,7 +163,7 @@ pub const JSX_NAMES: [&str; 5] = [
 
 /// A name written on a component's tag that the tag cannot take. `bound`
 /// says its value is a `{…}`: only client code can be a handler, and
-/// `online={pp.props.online}` is an ordinary prop.
+/// `online=@{online}` is an ordinary prop.
 ///
 /// Everything on the tag is a prop, so a native handler there is no handler:
 /// a component tells its writer through a callback.
@@ -233,9 +230,9 @@ fn capitalize(word: &str) -> String {
 }
 
 /// `<slot>` written in a template.
-pub const SLOT: &str = "rahti[RAHTI_SLOT]: a component places its children with `{pp.props.children}`, and `<slot>` is \
+pub const SLOT: &str = "rahti[RAHTI_SLOT]: a component places its children with `@{children}`, and `<slot>` is \
      what `html!` writes for it.\n  Give the component a `children: Html` parameter and write \
-     `{pp.props.children}` where they go: `<section class=\"card\">{pp.props.children}</section>`. See \
+     `@{children}` where they go: `<section class=\"card\">@{children}</section>`. See \
      \"Children\" in docs/conventions/rendering-and-components.md.";
 
 /// A client component written as its `x-` tag.
@@ -272,43 +269,18 @@ pub const FRAGMENT_ROUTE_ROOT: &str = "rahti[RAHTI_ONE_ROOT]: a route file's tem
 pub const CLIENT_FRAGMENT_ROOT: &str = "rahti[RAHTI_ONE_ROOT]: a client component is one element: its tag renders it, and its script \
      goes inside it.\n  Wrap the siblings in one element.";
 
-/// `{pp.props.rows.length}` alone, which the server reads as the Rust field
-/// `rows.length`. `written` is the path, `pp.props.rows.length`.
-pub fn props_length(written: &str) -> String {
-    let value = written
-        .strip_prefix("pp.props.")
-        .and_then(|path| path.strip_suffix(".length"))
-        .unwrap_or("rows");
-    let rust: Vec<String> = value
-        .split('.')
-        .enumerate()
-        .map(|(at, part)| match at {
-            0 => crate::template::rust_name(part),
-            _ => part.to_string(),
-        })
-        .collect();
-    let rust = rust.join(".");
-    format!(
-        "rahti[RAHTI_PROPS_LENGTH]: `{{{written}}}` alone is a Rust value, `{rust}.length`, \
-         and a Rust value has no `length`.\n  Count it in Rust above the template, `let count = \
-         {rust}.len();`, and write `{{pp.props.count}}`. A struct's own field named `length` is \
-         read the same way, `let length = {rust}.length;`.\n  run: cargo rahti explain \
-         RAHTI_PROPS_LENGTH"
-    )
-}
-
-/// A value a client component's tag cannot hand it: a data `<script>`'s
-/// Rust value, or a spread of server attributes.
+/// A server value in a client component's script, or a spread of server
+/// attributes in its markup.
 pub fn server_value_in_client(what: crate::template::ServerUse) -> String {
     use crate::template::ServerUse;
     let (written, instead) = match what {
         ServerUse::Script => (
-            "a data `<script>` holding a Rust value, `{pp.props.data}`,",
-            "Take the value as a parameter and read it in the component's script, \
-             `pp.props.data`; or write the data block in the route file.",
+            "a server value in its script, `@{…}`,",
+            "Read the parameter in the script as `pp.props.label`; in markup, `@{label}` \
+             reads it too.",
         ),
         ServerUse::Spread => (
-            "a spread of server attributes, `{...pp.props.attrs}`,",
+            "`@{..attrs}`",
             "Spread what its tag is given, `<div {...pp.props.rest}>`, and have the writer pass \
              it as one prop.",
         ),
@@ -397,6 +369,23 @@ pub const BOUND_SELECTED: &str = "rahti[RAHTI_BOUND_SELECTED]: `selected={…}` 
      the select's value.\n  Bind the value on the `<select>`: `<select value={choice}>`, \
      an array of values for `<select multiple>`.";
 
+const SERVER_VALUE_FIX: &str = "Hand the value to the script as data — `const name = \
+     @{name};` inside `<script>`, or `pp.state(@{name})` — and write the \
+     name in the binding: `onclick={pick(name)}`.";
+
+/// `onclick=@{handler}` — a server value as a native handler. The runtime
+/// runs an `on…` attribute as JavaScript, and HTML escaping is not
+/// JavaScript escaping: the browser decodes `&#39;` back to `'` before the
+/// handler runs, so a value that reaches one can close its string and execute.
+pub fn server_value_as_handler(name: &str) -> String {
+    format!(
+        "rahti[RAHTI_SERVER_HANDLER]: `{name}=@{{…}}` makes a server value a JavaScript handler.\n  The browser \
+         decodes the HTML escaping before the handler runs, so the value can end its string \
+         and execute. Write the handler as a client binding, `{name}={{…}}`. \
+         {SERVER_VALUE_FIX}"
+    )
+}
+
 /// `<Input r#type="number">` — a prop written with Rust's raw spelling. A tag
 /// writes a name as HTML does; `r#` is for the parameter's declaration.
 pub fn raw_prop_name(component: &str, name: &str) -> String {
@@ -427,18 +416,17 @@ pub fn unbraced_literal(component: &str, name: &str, written: &str) -> String {
     )
 }
 
-/// `title="Hi {pp.props.name}"`: a value inside a quoted value, where it is text.
+/// `title="Hi @{name}"` — `@{…}` inside a quoted value, where it is text.
 pub fn server_value_in_text(name: &str) -> String {
     format!(
-        "rahti[RAHTI_SERVER_VALUE_IN_TEXT]: a value written inside the quoted value of `{name}` is \
-         text, never interpolated.\n  A Rust value is the whole value, unquoted: `{name}={{pp.props.label}}`. Build \
-         text that mixes with literal words in Rust above the template, `let label = \
-         format!(…);`."
+        "rahti[RAHTI_SERVER_VALUE_IN_TEXT]: `@{{…}}` inside the quoted value of `{name}` is text, never interpolated.\n  A \
+         server value is the whole value, unquoted: `{name}=@{{expr}}` — build the text in \
+         Rust (`@{{format!(…)}}`) when it mixes with literal text."
     )
 }
 
-/// The refusals a client `{…}` binding gets: markup inside it, or a style
-/// object. `attr` is the attribute it is the value of, or
+/// The refusals a client `{…}` binding gets: markup inside it, a style
+/// object, or a server value. `attr` is the attribute it is the value of, or
 /// `None` for a binding in text. `source` is the binding with its braces.
 pub fn binding_mistake(attr: Option<&str>, source: &str) -> Option<String> {
     let inner = source
@@ -462,6 +450,12 @@ pub fn binding_mistake(attr: Option<&str>, source: &str) -> Option<String> {
                     .to_string(),
             );
         }
+    }
+    if code.contains("@{") || code.contains("@ {") {
+        return Some(format!(
+            "rahti[RAHTI_SERVER_VALUE_IN_BINDING]: `@{{…}}` inside a client `{{…}}` binding is not interpolated: the binding is \
+             browser JavaScript, copied through as written.\n  {SERVER_VALUE_FIX}"
+        ));
     }
     None
 }
@@ -675,8 +669,8 @@ pub fn binding_on_server_component(component: &str, param: &str, ty: &str) -> St
          which the browser fills, and `{component}` is a server component: its markup has no \
          `<script>` and reads no `pp.props`, so nothing reads `{param}`.\n  Read it as \
          `{{pp.props.{prop}}}` in the markup or the script, which makes `{component}` a client \
-         component; or declare a value the server knows, `{param}: &str`, read the same \
-         way.\n  run: cargo rahti explain RAHTI_BINDING_ON_SERVER_COMPONENT"
+         component; or declare a value the server knows, `{param}: &str`, read as \
+         `@{{{param}}}`.\n  run: cargo rahti explain RAHTI_BINDING_ON_SERVER_COMPONENT"
     )
 }
 
@@ -694,6 +688,12 @@ pub fn callback_as_value(read: &str, attribute: Option<&str>) -> String {
          that value.\n  run: cargo rahti explain RAHTI_CALLBACK_AS_VALUE"
     )
 }
+
+/// A data `<script>` whose body is a binding that is not one Rust value.
+pub const DATA_SCRIPT_VALUE: &str = "rahti[RAHTI_DATA_SCRIPT]: a data `<script>` is written as \
+     text, `r##\"…\"##`, or as one Rust value, `@{data}`, which is written as JSON.\n  Write \
+     `<script type=\"application/ld+json\">@{data}</script>`.\n  run: cargo rahti explain \
+     RAHTI_DATA_SCRIPT";
 
 /// `pp.rpc("move_card", …)` in a file that declares no `move_card`, when
 /// `files` do. A template calls the `#[rpc]`s of its own file: a page's rpc
@@ -842,63 +842,3 @@ pub fn not_compiled(
          `&#123;`."
     )
 }
-
-/// Rust inside a `{…}`, which holds JavaScript: `what` is what it does,
-/// "names a Rust path with `::`".
-pub fn rust_in_binding(what: &str) -> String {
-    format!(
-        "rahti[RAHTI_RUST_IN_BINDING]: this `{{…}}` {what}, which is Rust. `{{…}}` holds \
-         JavaScript, and reads a Rust value as `pp.props.name`: the browser is sent its \
-         data, never its code.\n  Work the value out in a `let` above the template and read \
-         it: `let greeting = t(\"hello\");` then `{{pp.props.greeting}}`."
-    )
-}
-
-/// A `pp.props` name a route file's JavaScript reads that the file binds
-/// nowhere in Rust: `place` is `binding`, `handler` or `script`, `rust` the
-/// name it reads, `known` the names the file binds.
-pub fn unresolved_name(
-    place: &str,
-    name: &str,
-    rust: &str,
-    known: &[String],
-    line: &str,
-) -> String {
-    let meant = closest(rust, known)
-        .map(|known| {
-            format!(
-                " Did you mean `pp.props.{}`?",
-                crate::template::prop_name(&crate::template::parameter_attribute(known))
-            )
-        })
-        .unwrap_or_default();
-    format!(
-        "rahti[RAHTI_UNKNOWN_NAME]: this {place} reads `pp.props.{name}`{line}, the Rust value \
-         `{rust}`, which this file binds nowhere.{meant}\n  A route file's `pp.props` is the \
-         Rust around its template: a parameter or a `let` of the function, read by its name \
-         in camelCase, `user_name` as `pp.props.userName`.\n  Bind it above the template: \
-         `let {rust} = …;`."
-    )
-}
-
-/// A template whose JavaScript reads a Rust value, with no `<script>` and a
-/// root that is not an element to give it one.
-pub const RUST_READ_SCRIPT_PLACE: &str = "rahti[RAHTI_RUST_READ_PLACE]: this template's JavaScript \
-     reads `pp.props`, which is sent to the browser through the template's `<script>`, and \
-     the template has none and no root element to write one in.\n  \
-     Write `<script>r##\"\"##</script>` as the last child of the template's root element, \
-     or read the value on its own, `{pp.props.name}`, which the server writes.";
-
-/// A route file's JavaScript reading the whole `pp.props`.
-pub const ROUTE_PROPS_WHOLE: &str = "rahti[RAHTI_ROUTE_PROPS_WHOLE]: a route file reads each \
-     Rust value by its name, `pp.props.rows`, and this code reads the whole `pp.props`, \
-     which names none of them.\n  A route file's `pp.props` holds exactly the values its \
-     code names, each sent once: write `pp.props.rows` where it is used, or \
-     `const rows = pp.props.rows;` in the script.";
-
-/// A data `<script>` whose body is a binding that is not one Rust value.
-pub const DATA_SCRIPT_VALUE: &str = "rahti[RAHTI_DATA_SCRIPT]: a data `<script>` is written as \
-     text, `r##\"…\"##`, or as one Rust value, `{pp.props.data}`, which is written as JSON. \
-     Bind the value above the template, `let data = …;`, and write \
-     `<script type=\"application/ld+json\">{pp.props.data}</script>`.\n  run: cargo rahti explain \
-     RAHTI_DATA_SCRIPT";

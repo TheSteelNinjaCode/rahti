@@ -4,14 +4,12 @@ use super::*;
 fn formatted_fixture_renders_the_same_html() {
     // These two macro bodies are also the formatter's input and exact expected
     // output below, so the real macro verifies the source transformation.
-    let off = false;
-    let extra = rahti::Attrs::new().set("class", "b");
-    let before = rahti::html! { <main><p>"Hello "{count}"!"</p><input disabled={pp.props.off} aria-hidden={pp.props.off} /><div class="a" {...pp.props.extra} class="c"></div></main> };
+    let before = rahti::html! { <main><p>"Hello "{count}"!"</p><input disabled=@{false} aria-hidden=@{false} /><div class="a" @{..rahti::Attrs::new().set("class", "b")} class="c"></div></main> };
     let after = rahti::html! {
         <main>
             <p>"Hello "{count}"!"</p>
-            <input disabled={pp.props.off} aria-hidden={pp.props.off} />
-            <div class="a" {...pp.props.extra} class="c"></div>
+            <input disabled=@{false} aria-hidden=@{false} />
+            <div class="a" @{..rahti::Attrs::new().set("class", "b")} class="c"></div>
         </main>
     };
     assert_eq!(before.as_str(), after.as_str());
@@ -86,17 +84,17 @@ fn nesting_and_mixed_children_are_readable_and_stable() {
 
 #[test]
 fn expressions_strings_raw_bodies_and_attribute_order_survive() {
-    let source = r####"fn page() { html! { <main><button class="a" {...pp.props.attrs} class="b" onclick={save({nested: "<tag>", value: 2})} hidden={stats.shield > 0 || stats.mode !== "playing"}>{value({ 1 })}</button><script>r###"
+    let source = r####"fn page() { html! { <main><button class="a" @{..attrs} class="b" onclick={save({nested: "<tag>", value: 2})} hidden={stats.shield > 0 || stats.mode !== "playing"}>@{value({ 1 })}</button><script>r###"
     const x = `line one
         line two`;
-    const data = pp.props.data; // comment
-    const literal = '@{x}';
+    const data = @{data}; // comment
+    const literal = '@@{x}';
 "###</script><style>r##".x { color: "#fff"; }"##</style></main> }; }"####;
     let out = formatted(source);
     for preserved in [
         r#"onclick={save({nested: "<tag>", value: 2})}"#,
         r#"hidden={stats.shield > 0 || stats.mode !== "playing"}"#,
-        "{value({ 1 })}",
+        "@{value({ 1 })}",
     ] {
         assert!(out.contains(preserved), "{out}");
     }
@@ -110,19 +108,19 @@ fn expressions_strings_raw_bodies_and_attribute_order_survive() {
             .unwrap();
         assert!(out.contains(body));
     }
-    assert!(out.find("class=\"a\"").unwrap() < out.find("{...pp.props.attrs}").unwrap());
-    assert!(out.find("{...pp.props.attrs}").unwrap() < out.find("class=\"b\"").unwrap());
+    assert!(out.find("class=\"a\"").unwrap() < out.find("@{..attrs}").unwrap());
+    assert!(out.find("@{..attrs}").unwrap() < out.find("class=\"b\"").unwrap());
     assert_eq!(formatted(&out), out);
 }
 
 #[test]
 fn comments_fragments_components_doctypes_and_namespaces_survive() {
-    let source = r##"fn f() { html! { <><Card title={pp.props.name}>{pp.props.children}</Card>// sibling
+    let source = r##"fn f() { html! { <><Card title=@{name}>@{children}</Card>// sibling
 <svg xml:space="preserve"><use xlink:href="#icon" /></svg>/* end */</> }; html! { <!DOCTYPE html><html><body>"Hi"</body></html> }; }"##;
     let out = formatted(source);
     assert!(out.contains("// sibling\n"));
     assert!(out.contains("/* end */"));
-    assert!(out.contains("<Card title={pp.props.name}>"));
+    assert!(out.contains("<Card title=@{name}>"));
     assert!(out.contains("<!DOCTYPE html>"));
     assert!(out.contains("xlink:href=\"#icon\""));
     assert_eq!(formatted(&out), out);
@@ -142,7 +140,7 @@ fn bare_text_and_opening_tag_comments_are_left_intact() {
 
 #[test]
 fn macro_rules_templates_are_left_intact() {
-    let source = "macro_rules! plain { ($el:ident, $label:literal) => { fn f() -> Html { html! { <$el class=\"x\" title=$label>{pp.props.children}</$el> } } }; }";
+    let source = "macro_rules! plain { ($el:ident, $label:literal) => { fn f() -> Html { html! { <$el class=\"x\" title=$label>@{children}</$el> } } }; }";
     assert_eq!(formatted(source), source);
     let text = "macro_rules! t { ($text:literal) => { html! { <p>$text</p> } }; }";
     assert_eq!(formatted(text), text);
@@ -316,9 +314,9 @@ fn one_run_reaches_the_layout_a_second_run_keeps() {
     let page = root.join("page.rs");
     let source = "\
 fn list(items: &[String]) -> Html {
-    let rows = Html::concat(items.iter().map(|item| html! { <li>{pp.props.item}</li> }));
+    let rows = Html::concat(items.iter().map(|item| html! { <li>@{item}</li> }));
     let state = if items.is_empty() { html! { <p>\"None\"</p> } } else { html! { <p>\"Some\"</p> } };
-    html! { <ul>{pp.props.rows}{pp.props.state}</ul> }
+    html! { <ul>@{rows}@{state}</ul> }
 }
 ";
     fs::write(&page, source).unwrap();
@@ -333,7 +331,7 @@ fn list(items: &[String]) -> Html {
     // took several lines, and the markup followed it in.
     assert!(
         once.contains(
-            ".map(|item| {\n        html! {\n            <li>{pp.props.item}</li>\n        }\n    })"
+            ".map(|item| {\n        html! {\n            <li>@{item}</li>\n        }\n    })"
         ),
         "{once}"
     );

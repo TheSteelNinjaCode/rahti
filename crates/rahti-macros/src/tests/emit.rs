@@ -36,24 +36,7 @@ fn refused(src: &str, file: &str) -> String {
 /// The code a client component's template expands to, as `#[component]`
 /// hands it over.
 fn definition_code(src: &str) -> String {
-    // Headed as `#[component]` heads a client component's definition: each
-    // `pp.props.name` the markup reads is a parameter of that name.
-    let mut params: Vec<String> = Vec::new();
-    for (at, _) in src.match_indices("pp.props.") {
-        let name: String = src[at + "pp.props.".len()..]
-            .chars()
-            .take_while(char::is_ascii_alphanumeric)
-            .collect();
-        let name = rahti_js::template::rust_name(&name);
-        if !params.contains(&name) {
-            params.push(name);
-        }
-    }
-    let params = params.join(" ");
-    code(
-        &format!("@component \"{COMPONENT}#Card\" [{params}] [] @client {src}"),
-        COMPONENT,
-    )
+    code(&format!("@component \"{COMPONENT}#Card\" {src}"), COMPONENT)
 }
 
 /// The static markup a template writes, as its record holds the pieces:
@@ -77,7 +60,7 @@ fn static_markup_folds_into_one_write() {
 
 #[test]
 fn interpolation_splits_the_static_runs_and_carries_what_the_value_uses() {
-    let out = code(r#"<p>"Hi "{pp.props.name}"!"</p>"#, HELPER);
+    let out = code(r#"<p>"Hi "@{name}"!"</p>"#, HELPER);
     assert_eq!(out.matches("hot :: fixed").count(), 2, "{out}");
     assert!(out.contains(":: rahti :: client :: used"), "{out}");
     assert!(
@@ -88,17 +71,17 @@ fn interpolation_splits_the_static_runs_and_carries_what_the_value_uses() {
 
 #[test]
 fn an_attribute_expression_writes_the_whole_attribute() {
-    let out = code(r#"<a href={pp.props.url}>"x"</a>"#, HELPER);
+    let out = code(r#"<a href=@{url}>"x"</a>"#, HELPER);
     assert!(out.contains(":: rahti :: attribute (\" href\""), "{out}");
     assert!(out.contains("false , & mut __rahti"), "{out}");
-    let out = code(r#"<input disabled={pp.props.off} />"#, HELPER);
+    let out = code(r#"<input disabled=@{off} />"#, HELPER);
     assert!(out.contains("true , & mut __rahti"), "{out}");
 }
 
 #[test]
 fn a_spread_builds_the_open_tag_and_a_handler_keeps_its_inert_name() {
     let out = code(
-        r#"<button class="b" onclick={save()} {...pp.props.attrs}>"Save"</button>"#,
+        r#"<button class="b" onclick={save()} @{..attrs}>"Save"</button>"#,
         PAGE,
     );
     assert!(out.contains("AttrList :: new ()"), "{out}");
@@ -112,7 +95,7 @@ fn a_spread_builds_the_open_tag_and_a_handler_keeps_its_inert_name() {
 
 #[test]
 fn children_render_the_children_binding_and_carry_its_uses() {
-    let out = code(r#"<main>{pp.props.children}</main>"#, "src/app/layout.rs");
+    let out = code(r#"<main>@{children}</main>"#, "src/app/layout.rs");
     assert!(
         out.contains(":: rahti :: client :: used (& children , & mut __rahti_uses)"),
         "{out}"
@@ -121,10 +104,7 @@ fn children_render_the_children_binding_and_carry_its_uses() {
 
 #[test]
 fn a_component_tag_calls_through_its_companion() {
-    let out = code(
-        r#"<div><Card title="Hi" count={pp.props.n} /></div>"#,
-        HELPER,
-    );
+    let out = code(r#"<div><Card title="Hi" count=@{n} /></div>"#, HELPER);
     assert!(out.contains("Card :: __rahti_call (Card , Card {"), "{out}");
     assert!(out.contains("title : \"Hi\""), "{out}");
     assert!(out.contains("count : (n)"), "{out}");
@@ -145,10 +125,10 @@ fn component_children_become_the_children_field() {
 /// on as it was returned: no buffer of its own to copy it into.
 #[test]
 fn a_template_of_one_component_tag_is_its_value() {
-    let out = code("<Cell n={pp.props.n} />", HELPER);
+    let out = code("<Cell n=@{n} />", HELPER);
     assert!(out.contains("__rahti_call"), "{out}");
     assert!(!out.contains("with_capacity"), "{out}");
-    let out = code("<li><Cell n={pp.props.n} /></li>", HELPER);
+    let out = code("<li><Cell n=@{n} /></li>", HELPER);
     assert!(out.contains("with_capacity"), "{out}");
 }
 
@@ -184,7 +164,7 @@ fn a_component_tag_is_a_call_with_its_client_code() {
 #[test]
 fn a_component_tag_is_checked_to_pass_what_its_component_requires() {
     let out = code(
-        r#"<main><Card count={pp.props.n} type="a" value={word} key={id}><p>"x"</p></Card></main>"#,
+        r#"<main><Card count=@{n} type="a" value={word} key={id}><p>"x"</p></Card></main>"#,
         PAGE,
     );
     assert!(
@@ -202,9 +182,9 @@ fn a_component_tag_is_checked_to_pass_what_its_component_requires() {
 /// A Rust prop is a field of the call, checked against its parameter.
 #[test]
 fn a_rust_prop_is_a_field_of_the_call() {
-    let out = code(r#"<main><Card count={pp.props.total} /></main>"#, PAGE);
+    let out = code(r#"<main><Card count=@{n + 1} /></main>"#, PAGE);
     assert!(
-        out.contains("Card :: __rahti_call (Card , Card { count : (total) ,"),
+        out.contains("Card :: __rahti_call (Card , Card { count : (n + 1) ,"),
         "{out}"
     );
     assert!(!out.contains("takes_client_code"), "{out}");
@@ -212,10 +192,7 @@ fn a_rust_prop_is_a_field_of_the_call() {
 
 #[test]
 fn a_prop_is_its_field_and_a_keyword_is_raw() {
-    let out = code(
-        r#"<main><Card user_name={pp.props.n} type={pp.props.t} /></main>"#,
-        PAGE,
-    );
+    let out = code(r#"<main><Card user_name=@{n} type=@{t} /></main>"#, PAGE);
     assert!(out.contains("user_name : (n)"), "{out}");
     assert!(out.contains("r#type : (t)"), "{out}");
 }
@@ -224,7 +201,7 @@ fn a_prop_is_its_field_and_a_keyword_is_raw() {
 /// handed over as `children`.
 #[test]
 fn a_component_tags_children_are_written_in_this_template() {
-    let src = r#"<main><Card><p>{pp.props.title}</p></Card></main>"#;
+    let src = r#"<main><Card><p>@{title}</p></Card></main>"#;
     let out = code(src, PAGE);
     assert!(
         out.contains(":: rahti :: client :: used (& (title)"),
@@ -295,19 +272,29 @@ fn a_client_definition_imports_a_tag_once() {
     );
 }
 
-/// A client definition reads its parameters and its body's `let`s as props.
+/// A server value in a client definition's markup is a prop of its tag; one
+/// in its script is refused.
 #[test]
-fn a_client_definitions_values_are_its_props() {
+fn a_client_definitions_server_value_is_a_prop() {
     let out = code(
         &format!(
-            "@component \"{COMPONENT}#Card\" [a label] [size] @client <div>{{pp.props.a}}{{pp.props.label}}{{pp.props.size}}</div>"
+            "@component \"{COMPONENT}#Card\" [label] <div>{{pp.props.a}}@{{label}}@{{label.len()}}</div>"
         ),
         COMPONENT,
     );
     assert!(
-        out.contains("template : \"<div>{pp.props.a}{pp.props.label}{pp.props.size}</div>\""),
+        out.contains(
+            "template : \"<div>{pp.props.a}{pp.props.label}{pp.props.rahtiValue0}</div>\""
+        ),
         "{out}"
     );
+    let msg = refused(
+        &format!(
+            "@component \"{COMPONENT}#Card\" <div><script>r##\"const a = @{{label}};\"##</script></div>"
+        ),
+        COMPONENT,
+    );
+    assert!(msg.contains("RAHTI_SERVER_VALUE_IN_CLIENT"), "{msg}");
 }
 
 #[test]
@@ -330,7 +317,7 @@ fn a_script_reading_only_props_is_registered_as_one() {
 #[test]
 fn a_route_script_is_named_after_its_file() {
     let out = code(
-        r###"<main><script>r##"const [n, setN] = pp.state(pp.props.start);"##</script></main>"###,
+        r###"<main><script>r##"const [n, setN] = pp.state(@{start});"##</script></main>"###,
         PAGE,
     );
     let id = component::identifier(PAGE).unwrap();
@@ -404,11 +391,10 @@ fn a_script_awaiting_inside_a_function_is_registered() {
 #[test]
 fn a_question_about_a_server_value_wraps_that_value() {
     let mut parsed = parse::parse(tokens(
-        "<div><script>r##\"const [a, setA] = pp.state(pp.props.first); const [b, setB] = pp.state(pp.props.second);\"##</script></div>",
+        "<div><script>r##\"const [a, setA] = pp.state(@{first}); const [b, setB] = pp.state(@{second});\"##</script></div>",
     ))
     .ok()
     .unwrap();
-    rahti_js::template::into_route(&mut parsed).ok().unwrap();
     let script = parsed.client_code[0].key.clone();
     let question = state_types::SeedProbe {
         script,
@@ -424,7 +410,6 @@ fn a_question_about_a_server_value_wraps_that_value() {
             _ => None,
         })
         .unwrap();
-    // A value read whole is sent as it is, so its question is asked of it.
     assert_eq!(values[0].to_string(), "first");
     assert_eq!(
         values[1].to_string(),
@@ -468,7 +453,7 @@ fn an_origin_names_the_file_and_line_and_is_left_out_of_a_release_build() {
 /// release build writes the literal.
 #[test]
 fn static_markup_is_written_through_the_template_record_in_a_debug_build() {
-    let out = code(r#"<main><p>"hello "{pp.props.name}"."</p></main>"#, HELPER);
+    let out = code(r#"<main><p>"hello "@{name}"."</p></main>"#, HELPER);
     assert_eq!(out.matches(":: rahti :: hot :: fixed").count(), 2, "{out}");
     assert_eq!(
         out.matches("# [cfg (not (debug_assertions))] __rahti . push_str")
@@ -486,69 +471,4 @@ fn static_markup_is_written_through_the_template_record_in_a_debug_build() {
     );
     assert!(!out.contains("late :"), "{out}");
     assert!(STATICS.take().is_empty());
-}
-
-/// In a route file a lone `{pp.props.userName}` is the Rust value
-/// `user_name`, written on the server.
-#[test]
-fn a_lone_props_path_in_a_route_file_is_its_rust_value() {
-    let out = code(
-        r#"<main><p title={pp.props.userName}>{pp.props.userName}</p></main>"#,
-        "src/app/page.rs",
-    );
-    assert!(
-        out.contains("render_into (:: rahti :: client :: used (& (user_name)"),
-        "{out}"
-    );
-    assert!(!out.contains("pp.props"), "{out}");
-}
-
-/// A route file's JavaScript reads `pp.props.name`: each Rust value it
-/// names is sent once in the script's data, cut down to the fields read.
-#[test]
-fn a_route_files_javascript_reads_its_rust_values_as_props() {
-    let out = code(
-        r###"<main><b>{pp.props.count + 1}</b><script>r##"const [n, setN] = pp.state(pp.props.team.size);"##</script></main>"###,
-        "src/app/page.rs",
-    );
-    // The binding is looked up as written, and reads the script's props.
-    assert!(out.contains("key : \"pp.props.count + 1\""), "{out}");
-    assert!(out.contains("return (\\n__pp_props.count + 1\\n)"), "{out}");
-    assert!(
-        out.contains("const __pp_props = { count: __pp_server[0], team: __pp_server[1], }; const [n, setN] = pp.state(__pp_props.team.size);"),
-        "{out}"
-    );
-    // A value read whole is sent as it is; one read in part, cut down.
-    assert!(!out.contains("project (& count"), "{out}");
-    assert!(out.contains("& (count) as & dyn"), "{out}");
-    assert!(
-        out.contains(":: rahti :: client :: project (& team , & [& [\"size\"]])"),
-        "{out}"
-    );
-}
-
-/// A route file whose markup reads a Rust value in JavaScript and has no
-/// `<script>` is given one to carry it.
-#[test]
-fn a_route_file_without_a_script_is_given_one_for_its_props() {
-    let out = code(
-        r#"<main><b>{pp.props.count + 1}</b></main>"#,
-        "src/app/page.rs",
-    );
-    assert!(
-        out.contains("const __pp_props = { count: __pp_server[0], };"),
-        "{out}"
-    );
-    assert!(out.contains("<script pp-script="), "{out}");
-}
-
-/// A route file's `pp.props` holds only the values its code names, so the
-/// whole of it is refused.
-#[test]
-fn a_route_file_reading_the_whole_props_is_refused() {
-    let msg = refused(
-        r#"<main><b>{JSON.stringify(pp.props)}</b></main>"#,
-        "src/app/page.rs",
-    );
-    assert!(msg.contains("RAHTI_ROUTE_PROPS_WHOLE"), "{msg}");
 }

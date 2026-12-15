@@ -697,18 +697,17 @@ fn top_level_group_layouts_are_roots_of_their_own() {
 }
 
 /// A root layout that renders its children some other way than
-/// `{pp.props.children}` gives the route no place to mount, so the page shows
+/// `@{children}` gives the route no place to mount, so the page shows
 /// nothing below the layout. Only the build knows the layout is a root, so
 /// only the build can refuse it.
 #[test]
-#[should_panic(expected = "root layout with no `{pp.props.children}`")]
+#[should_panic(expected = "root layout with no `@{children}`")]
 fn a_root_layout_without_children_is_refused() {
     let tree = Tree::new("root-nochildren");
     tree.page("page.rs").file(
         "layout.rs",
         "pub fn layout(children: Html) -> Html {\n\
-         \x20   let page = Html::concat([children]);\n\
-         \x20   html! {r##\"<html><body>{pp.props.page}</body></html>\"##}\n\
+         \x20   html! {r##\"<html><body>@{Html::concat([children])}</body></html>\"##}\n\
          }\n",
     );
     scan(tree.path());
@@ -720,25 +719,24 @@ fn a_root_layout_placing_its_children_is_kept() {
     tree.page("page.rs").file(
         "layout.rs",
         "pub fn layout(children: Html) -> Html {\n\
-         \x20   html! {r##\"<html><body>{pp.props.children}</body></html>\"##}\n\
+         \x20   html! {r##\"<html><body>@{children}</body></html>\"##}\n\
          }\n",
     );
 
     assert!(walk_tree(&tree).entry("layout.rs").root);
 }
 
-/// A `{pp.props.children}` named in a comment is prose, not markup — it
-/// satisfies nothing.
+/// A `@{children}` named in a comment is prose, not markup — it satisfies
+/// nothing.
 #[test]
-#[should_panic(expected = "root layout with no `{pp.props.children}`")]
+#[should_panic(expected = "root layout with no `@{children}`")]
 fn children_in_a_comment_do_not_count() {
     let tree = Tree::new("root-comment-children");
     tree.page("page.rs").file(
         "layout.rs",
-        "// The page renders at `{pp.props.children}` below.\n\
+        "// The page renders at `@{children}` below.\n\
          pub fn layout(children: Html) -> Html {\n\
-         \x20   let page = Html::concat([children]);\n\
-         \x20   html! {r##\"<html><body>{pp.props.page}</body></html>\"##}\n\
+         \x20   html! {r##\"<html><body>@{Html::concat([children])}</body></html>\"##}\n\
          }\n",
     );
     scan(tree.path());

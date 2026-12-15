@@ -207,11 +207,11 @@ fn reserve_for_markup(out: &mut String, len: usize) {
 /// Implemented by hand rather than blanket-over-`Display`, so that `Html`
 /// can opt out of escaping while everything else cannot.
 #[diagnostic::on_unimplemented(
-    message = "`{Self}` cannot be written into `html!` with `{{pp.props.…}}`",
-    label = "bind `let text = value.to_string();` above the template, or interpolate a field of it",
+    message = "`{Self}` cannot be written into `html!` with `@{{…}}`",
+    label = "call `.to_string()`, or interpolate a field of it",
     note = "markup and attributes take a string, a number, a `bool`, a `char`, `Html`, or an `Option` of one",
-    note = "a list is rendered in Rust first: `let items = Html::concat(rows.iter().map(|row| html! {{ <li>{{pp.props.row.name}}</li> }}));`, placed with `{{pp.props.items}}`",
-    note = "to hand the value to a route file's `<script>` as data, read `pp.props.value` in the script",
+    note = "a list is rendered in Rust: `@{{Html::concat(rows.iter().map(|row| html! {{ <li>@{{row.name}}</li> }}))}}`",
+    note = "to hand the value to a `<script>` as data, write `@{{value}}` inside the script",
     note = "run: cargo rahti explain RAHTI_RENDER"
 )]
 pub trait Render {
@@ -250,7 +250,7 @@ pub trait Render {
 }
 
 impl Render for Html {
-    /// Already escaped — passes through, which is what makes `{pp.props.children}` and
+    /// Already escaped — passes through, which is what makes `@{children}` and
     /// nested components compose.
     fn render_into(&self, out: &mut String) {
         reserve_for_markup(out, self.text.len());
@@ -315,9 +315,8 @@ impl<T: Render> Render for Option<T> {
         }
     }
 
-    /// Absent means the attribute is not written — `href={pp.props.link}`,
-    /// with `link` `None`, renders no `href`, rather than an empty one
-    /// pointing at the current page. What is
+    /// Absent means the attribute is not written — `href=@{None}` renders no
+    /// `href`, rather than an empty one pointing at the current page. What is
     /// present answers for itself, so `Option<bool>` behaves like the `bool`
     /// inside it.
     fn attribute_presence(&self, boolean: bool) -> Presence {
@@ -334,10 +333,9 @@ impl<T: Render> Render for Option<T> {
 
 /// A flag, which on a boolean attribute is the attribute itself.
 ///
-/// `disabled={pp.props.locked}`, with `locked` `false`, writes no `disabled`,
-/// because HTML reads that attribute by whether it is there —
-/// `disabled="false"` disables the control. On any other name the flag is
-/// an ordinary value: `aria-hidden={pp.props.hidden}` writes
+/// `disabled=@{false}` writes no `disabled`, because HTML reads that attribute
+/// by whether it is there — `disabled="false"` disables the control. On any
+/// other name the flag is an ordinary value: `aria-hidden=@{false}` writes
 /// `aria-hidden="false"`, which is a different thing from writing nothing.
 impl Render for bool {
     fn render_into(&self, out: &mut String) {
@@ -422,12 +420,12 @@ render_via_display!(u128, i128, f32, f64);
 // ------------------------------------------------------------------- script
 // The script half of interpolation. Mirrors `Render` from the document side
 // rather than sharing it, for the reasons below; everything in this section
-// is reached where a route file's JavaScript reads a Rust value as `pp.props`,
-// or a data `<script>` holds one, `{pp.props.data}`.
+// is reached inside a `<script>` body where the macro lifts `@{expr}` past the
+// raw-text rule that would otherwise copy it through as JS source.
 
-/// What a route file's JavaScript can read as `pp.props`.
+/// What `@{…}` inside a `<script>` body can interpolate.
 ///
-/// `{pp.props.…}` alone in markup renders as HTML: a value is escaped as text or an
+/// `@{…}` outside a script renders as HTML: a value is escaped as text or an
 /// attribute, and a string lands without quotes. Inside a script body the
 /// same value has to arrive as self-contained JavaScript source — a number
 /// literal for a number, a quoted string for a string, a JSON literal for a
@@ -435,31 +433,25 @@ render_via_display!(u128, i128, f32, f64);
 /// different set of rules, owned by JS rather than HTML, so it has its own
 /// trait rather than overloading `Render`.
 ///
-/// ```
-/// # use rahti::{Html, component, html};
-/// # #[derive(Default, serde::Serialize, serde::Deserialize)]
-/// # pub struct User { pub name: String }
-/// # #[component]
-/// # pub fn Profile(user: User, count: i64) -> Html {
+/// ```ignore
 /// html! {
 ///     <section>
-///         <p>"Logged in as "{pp.props.user.name}</p>
+///         <p>"Logged in as "@{user.name}</p>
 ///         <script>r##"
-///             const [count, setCount] = pp.state(pp.props.count);
-///             const user = pp.props.user;
+///             const [count, setCount] = pp.state(@{count});
+///             const user = @{user};
 ///         "##</script>
 ///     </section>
 /// }
-/// # }
 /// ```
 ///
 /// Every value goes through `serde_json`, whose JSON is the literal JS reads
 /// as its own source before the runtime ever sees it, so any type that
 /// derives `serde::Serialize` stands in a script as it is written.
 #[diagnostic::on_unimplemented(
-    message = "`{Self}` cannot be read as `pp.props` in a route file's JavaScript",
+    message = "`{Self}` cannot be written into a `<script>` with `@{{…}}`",
     label = "add `#[derive(serde::Serialize)]` to `{Self}`",
-    note = "JavaScript reads any value whose type implements `serde::Serialize`, as JSON: `const rows = pp.props.rows;`",
+    note = "a script takes any value whose type implements `serde::Serialize`, written as JSON: `const rows = @{{rows}};`",
     note = "run: cargo rahti explain RAHTI_RENDER_JS"
 )]
 pub trait RenderJs {

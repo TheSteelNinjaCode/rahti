@@ -7,7 +7,7 @@ pub async fn page(name: String) -> Html {
     html! {
         <section class="mx-auto px-6">
             <h1 class="text-3xl">"Counter"</h1>
-            <p>"Hello "{pp.props.name}"."</p>
+            <p>"Hello "@{name}"."</p>
             <p>"Count: "<span>{count}</span></p>
             <button onclick={setCount(count + 1)}>"Increment"</button>
             <script>r##"
@@ -116,7 +116,7 @@ fn a_new_binding_and_a_changed_script_come_compiled() {
 fn an_edit_to_rust_needs_a_build() {
     for (from, to) in [
         ("name: String", "name: &str"),
-        ("{pp.props.name}", "{pp.props.name.toUpperCase()}"),
+        ("@{name}", "@{name.to_uppercase()}"),
         ("pub async fn page", "fn helper() {}\npub async fn page"),
     ] {
         let edited = PAGE.replace(from, to);
@@ -127,7 +127,7 @@ fn an_edit_to_rust_needs_a_build() {
 
 #[test]
 fn a_value_added_to_the_markup_needs_a_build() {
-    let edited = PAGE.replace("\"Counter\"", "\"Counter \"{pp.props.name}");
+    let edited = PAGE.replace("\"Counter\"", "\"Counter \"@{name}");
     assert!(plan("src/app/page.rs", PAGE, &edited).is_err());
 }
 
@@ -139,20 +139,19 @@ fn client_code_that_is_not_javascript_needs_a_build() {
 
 const NESTED: &str = r###"
 pub fn page(admin: bool) -> Html {
-    let badge = if admin { html! { <b>"Admin"</b> } } else { Html::empty() };
     html! {
         <main>
             <Card title="Team">
                 <p>"Inside the card"</p>
             </Card>
-            {pp.props.badge}
+            @{if admin { html! { <b>"Admin"</b> } } else { Html::empty() }}
         </main>
     }
 }
 "###;
 
 /// Children between component tags are markup of the template that writes
-/// them, and a template bound in a `let` is patched as itself.
+/// them, and a template inside a value is patched as itself.
 #[test]
 fn children_and_a_template_inside_a_value_are_patched() {
     let edited = NESTED
@@ -162,7 +161,7 @@ fn children_and_a_template_inside_a_value_are_patched() {
     let templates = patch["templates"].as_array().unwrap();
     assert_eq!(templates.len(), 2, "{patch}");
     assert_eq!(templates[0]["line"], 3);
-    assert_eq!(templates[1]["line"], 4);
+    assert_eq!(templates[1]["line"], 8);
 }
 
 #[test]
@@ -255,49 +254,6 @@ fn a_name_nothing_supplies_is_refused_where_it_is_read() {
     assert!(said.contains("  --> src/app/page.rs:9:"), "{said}");
 }
 
-/// A route file's JavaScript reading a `pp.props` value the file never
-/// binds is refused, with the Rust name it would read.
-#[test]
-fn a_props_value_the_file_never_binds_is_refused() {
-    let source = r###"pub fn page() -> Html {
-    let user_name = "Ada";
-    html! {
-        <main>
-            <p>{pp.props.userNme.toUpperCase()}</p>
-            <script>r##"const a = 1;"##</script>
-        </main>
-    }
-}
-"###;
-    let found = refused(source);
-    assert_eq!(found.len(), 1, "{found:?}");
-    assert!(
-        found[0]
-            .message
-            .contains("Did you mean `pp.props.userName`?"),
-        "{}",
-        found[0].message
-    );
-    // The name read is bound, so nothing is refused.
-    assert_eq!(refused(&source.replace("userNme", "userName")), []);
-}
-
-/// A component in a route file is read as `#[component]` reads it: its
-/// `pp.props` holds its parameters, not the file's values.
-#[test]
-fn a_component_in_a_route_file_reads_its_own_props() {
-    let source = r###"#[component]
-fn Badge(label: &str) -> Html {
-    html! { <b>{pp.props.label}</b> }
-}
-
-pub fn page() -> Html {
-    html! { <main><Badge label="x" /><script>r##"const a = 1;"##</script></main> }
-}
-"###;
-    assert_eq!(refused(source), []);
-}
-
 /// A name a script reads is placed by its file, line and column, as
 /// `html!` places it.
 #[test]
@@ -340,18 +296,17 @@ fn markup_the_grammar_refuses_is_refused() {
     );
 }
 
-/// A template bound in a `let` holds no script, so the names its code reads
-/// are not checked against the page's; one written with macro variables is
-/// not a template yet.
+/// A template inside a value reads its block's scope, and is checked with
+/// it; one written with macro variables is not a template yet.
 #[test]
-fn a_template_in_a_let_and_a_macro_body_are_left_alone() {
-    let nested = PAGE
-        .replace(
-            "    html! {\n        <section",
-            "    let badge = html! { <b>{cuont}</b> };\n    html! {\n        <section",
-        )
-        .replace("<p>\"Hello \"{pp.props.name}\".\"</p>", "{pp.props.badge}");
-    assert_eq!(refused(&nested), []);
+fn a_nested_template_reads_its_block_and_a_macro_body_is_left_alone() {
+    let nested = PAGE.replace(
+        "<p>\"Hello \"@{name}\".\"</p>",
+        "@{if name.is_empty() { html! { <b>{count}</b> } } else { html! { <b>{cuont}</b> } }}",
+    );
+    let found = refused(&nested);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].message.contains("`cuont`"));
 
     let rules = "macro_rules! row { ($label:literal) => { html! { <li>$label{anything}</li> } }; }";
     assert_eq!(refused(rules), []);
@@ -450,8 +405,8 @@ fn markup_added_where_the_template_wrote_none_is_named_for_what_it_is() {
 /// A refusal names the line the edit changed, not the line `html!` opens on.
 #[test]
 fn a_refused_edit_names_the_line_it_changed() {
-    let page = "fn page(name: String, title: String) -> Html {\n    html! {\n        <section>\n            <h1>\"Title\"</h1>\n            <p>{pp.props.name}</p>\n        </section>\n    }\n}\n";
-    let edited = page.replace("{pp.props.name}", "{pp.props.title}");
+    let page = "fn page(name: String) -> Html {\n    html! {\n        <section>\n            <h1>\"Title\"</h1>\n            <p>@{name}</p>\n        </section>\n    }\n}\n";
+    let edited = page.replace("@{name}", "@{name.len()}");
     let error = plan("src/app/page.rs", page, &edited).unwrap_err();
     assert!(error.starts_with("line 5:"), "{error}");
 

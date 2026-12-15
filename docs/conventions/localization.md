@@ -136,8 +136,8 @@ that calls them before `routes::router()`.
 Lookup checks the active locale, its configured fallback chain, and finally
 the default locale. A missing message returns its key. A message that fails
 to format, such as one missing an argument, is treated as missing. Translation results are
-ordinary strings: `let title = t("key");` read as `{pp.props.title}` is
-escaped by `html!` like every other runtime value. A catalog is never trusted raw HTML.
+ordinary strings: `@{t("key")}` is escaped by `html!` like every other
+runtime value. A catalog is never trusted raw HTML.
 
 The active request locale is task-local, not process-global. Concurrent
 requests cannot change one another's language. Framework rendering outside a
@@ -151,14 +151,12 @@ Set the document language and direction in the root layout:
 ```rust
 pub fn layout(children: Html) -> Html {
     let locale = rahti::i18n::locale();
-    let lang = locale.as_str();
-    let dir = locale.direction();
 
     html! {
         <!DOCTYPE html>
-        <html lang={pp.props.lang} dir={pp.props.dir}>
+        <html lang=@{locale.as_str()} dir=@{locale.direction()}>
             <head></head>
-            <body>{pp.props.children}</body>
+            <body>@{children}</body>
         </html>
     }
 }
@@ -192,11 +190,11 @@ an unprefixed route serves is left as written. Keep `next=` pointing at
 the concrete localized URL.
 
 A page RPC posts to the page's current URL, so it inherits the same locale and
-may translate its response. Server components, and the values a route file
-or a client component works out on the server, use the same request
-context. Client code in the browser receives no translation catalog; hand it
-the translated strings it needs from Rust, bound in a `let` and read as
-`pp.props.name`, or as props.
+may translate its response. Server components, and the `@{…}` values a
+route file or a client component works out on the server, use the same
+request context. Client code in the browser receives no translation catalog;
+hand it the translated strings it needs from Rust, as `@{…}` values or as
+props.
 
 Locale-prefixed URLs naturally partition page-cache keys because the complete
 URI is part of the key. Every request on a route without a root locale

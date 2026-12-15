@@ -129,8 +129,7 @@ fn rust_choices_keep_candidates_distinct_from_direct_calls() {
         r#"fn page(){
         let render = match mode { 0=>Panel, _=>crate::cards::Card };
         let value=Some(render());
-        let panel = Panel();
-        html!{<div>{pp.props.panel}</div>}
+        html!{<div>@{Panel()}</div>}
     }"#,
     )
     .unwrap();

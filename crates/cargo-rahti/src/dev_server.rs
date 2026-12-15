@@ -1657,7 +1657,7 @@ pub(crate) fn describe_scripts(scripts: &Value) -> String {
 /// How much of the scripts' input the check could follow, and each server
 /// value it could not: an open one is `any`, and nothing made from it was
 /// checked. One line per value, `file:line:column` first as an editor links
-/// it, then the `{pp.props.…}` and why it is open, which names the `let` to type.
+/// it, then the `@{…}` and why it is open, which names the `let` to type.
 fn describe_open_values(scripts: &Value) -> String {
     let values = &scripts["serverValues"];
     let open = values["open"].as_u64().unwrap_or(0);
@@ -1670,7 +1670,7 @@ fn describe_open_values(scripts: &Value) -> String {
     );
     for value in values["openValues"].as_array().into_iter().flatten() {
         out.push_str(&format!(
-            "    {}:{}:{} {} is open: {}\n",
+            "    {}:{}:{} @{{{}}} is open: {}\n",
             text(value, "file"),
             value["line"],
             value["column"],

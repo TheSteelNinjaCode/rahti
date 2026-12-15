@@ -555,12 +555,8 @@ const NATIVE_TREES: [NativeTree; 2] = [
 const DEFAULT_HEAD: &str = r#"<meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <link rel="icon" href="/favicon.ico" type="image/x-icon" />
-<link href={pp.props.styles} rel="stylesheet" />
-<script type="module" src={pp.props.mainJs}></script>"#;
-
-/// The `let`s [`DEFAULT_HEAD`] reads.
-const DEFAULT_HEAD_LETS: &str = r#"let styles = rahti::asset("/css/styles.css");
-let main_js = rahti::asset("/js/main.js");"#;
+<link href=@{rahti::asset("/css/styles.css")} rel="stylesheet" />
+<script type="module" src=@{rahti::asset("/js/main.js")}></script>"#;
 
 /// The Android tree's look and feel, written once to `public/css/android.css`.
 const ANDROID_CSS: &str = r#"/* The Android package's native look and feel, for every page under /android.
@@ -667,7 +663,6 @@ __BRIEF__
 pub const ROOT_LAYOUT: bool = true;
 
 pub fn layout(children: Html) -> Html {
-__LETS__
     html! {
         <!DOCTYPE html>
         <html lang="en">
@@ -675,7 +670,7 @@ __LETS__
 __HEAD__
             </head>
             <body>
-                {pp.props.children}
+                @{children}
             </body>
         </html>
     }
@@ -724,16 +719,11 @@ fn native_routes(root: &Path) -> Result<(), String> {
         .trim_end_matches('/');
 
     // The stylesheet and the runtime entry are the project's, so they are
-    // taken from the layout that already loads them, with the `let`s its
-    // head reads.
-    let (head, lets) = fs::read_to_string(root.join(app).join("layout.rs"))
+    // taken from the layout that already loads them.
+    let head = fs::read_to_string(root.join(app).join("layout.rs"))
         .ok()
-        .and_then(|layout| {
-            let head = document_head(&layout)?;
-            let lets = head_lets(&layout, &head)?;
-            Some((head, lets))
-        })
-        .unwrap_or_else(|| (DEFAULT_HEAD.to_string(), DEFAULT_HEAD_LETS.to_string()));
+        .and_then(|layout| document_head(&layout))
+        .unwrap_or_else(|| DEFAULT_HEAD.to_string());
     let head = head
         .lines()
         .map(|line| {
@@ -770,16 +760,10 @@ fn native_routes(root: &Path) -> Result<(), String> {
         // stand over the website's.
         let stylesheet = format!("/css/{}.css", tree.folder);
         let head = format!(
-            "{head}\n                <link href={{pp.props.platformStyles}} rel=\"stylesheet\" />"
+            "{head}\n                <link href=@{{rahti::asset(\"{stylesheet}\")}} rel=\"stylesheet\" />"
         );
-        let lets = format!("{lets}\nlet platform_styles = rahti::asset(\"{stylesheet}\");")
-            .lines()
-            .map(|line| format!("    {line}"))
-            .collect::<Vec<_>>()
-            .join("\n");
         let fill = |template: &str| {
             template
-                .replace("__LETS__", &lets)
                 .replace("__HEAD__", &head)
                 .replace("__BRIEF__", tree.brief)
                 .replace("__PACKAGE__", tree.package)
@@ -841,48 +825,6 @@ fn document_head(layout: &str) -> Option<String> {
             .collect::<Vec<_>>()
             .join("\n"),
     )
-}
-
-/// The `let`s of `layout` that bind each `pp.props` value `head` reads, one
-/// statement a line, in the order written; `None` when one is not found
-/// that way.
-fn head_lets(layout: &str, head: &str) -> Option<String> {
-    let mut wanted = Vec::new();
-    for (at, _) in head.match_indices("pp.props.") {
-        let name: String = head[at + "pp.props.".len()..]
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-            .collect();
-        // `mainJs` is the Rust `main_js`.
-        let rust: String = name
-            .chars()
-            .flat_map(|c| {
-                let lower = c.to_ascii_lowercase();
-                (c.is_ascii_uppercase())
-                    .then_some('_')
-                    .into_iter()
-                    .chain(std::iter::once(lower))
-            })
-            .collect();
-        if !wanted.contains(&rust) {
-            wanted.push(rust);
-        }
-    }
-    let mut lets = Vec::new();
-    for line in layout.lines() {
-        let line = line.trim();
-        let Some(rest) = line.strip_prefix("let ") else {
-            continue;
-        };
-        let name: String = rest
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-            .collect();
-        if wanted.contains(&name) && line.ends_with(';') {
-            lets.push(line.to_string());
-        }
-    }
-    (lets.len() == wanted.len()).then(|| lets.join("\n"))
 }
 
 // ---------------------------------------------------------------- page
@@ -1049,26 +991,11 @@ pub(crate) fn page_source(names: &PageNames, rpc: Option<&str>, tailwind: bool) 
     let file = format!("{}/page.rs", names.directory);
     let pattern = &names.pattern;
     let (extract, signature, shown) = match &names.parameter {
-        Some(name) => {
-            // `user_id` is read as `pp.props.userId`.
-            let mut browser = String::new();
-            let mut upper = false;
-            for c in name.chars() {
-                match c {
-                    '_' => upper = true,
-                    c if upper => {
-                        browser.push(c.to_ascii_uppercase());
-                        upper = false;
-                    }
-                    c => browser.push(c),
-                }
-            }
-            (
-                "use axum::extract::Path;\n\n",
-                format!("Path({name}): Path<String>"),
-                format!("\n            <p class=\"{lede}\">{{pp.props.{browser}}}</p>"),
-            )
-        }
+        Some(name) => (
+            "use axum::extract::Path;\n\n",
+            format!("Path({name}): Path<String>"),
+            format!("\n            <p class=\"{lede}\">@{{&{name}}}</p>"),
+        ),
         None => ("", String::new(), String::new()),
     };
 
@@ -1277,14 +1204,14 @@ pub(crate) fn component_source(name: &str, field: bool, tailwind: bool) -> Strin
             r###"use crate::rahti::{{Html, component, html}};
 
 /// `<{name} title="…">…</{name}>`: a title above whatever is written between
-/// the tags. A value from the server is a parameter here and `title={{pp.props.value}}`
+/// the tags. A value from the server is a parameter here and `title=@{{value}}`
 /// on the tag.
 #[component]
 pub fn {name}(title: &str, children: Html) -> Html {{
     html! {{
         <section class="{section}">
-            <h2 class="{heading}">{{pp.props.title}}</h2>
-            {{pp.props.children}}
+            <h2 class="{heading}">@{{title}}</h2>
+            @{{children}}
         </section>
     }}
 }}
@@ -1309,7 +1236,7 @@ use crate::rahti::{{Html, component, html}};
 ///
 /// `<{name} label="Email" name="email" value={{email}} error={{errors.email?.[0]}}
 /// on_change={{setEmail}} />`. `label` and `name` are values the server knows,
-/// read in its markup as `{{pp.props.label}}`; `value` and `error` are the caller's
+/// read in its markup as `@{{label}}`; `value` and `error` are the caller's
 /// `{{…}}` values, `Prop<String>`, which a tag may leave out; and `on_change`
 /// the callback it calls with the input's text, `Callback<String>`.
 #[component]
@@ -1322,10 +1249,10 @@ pub fn {name}(
 ) -> Html {{
     html! {{
         <label class="{label}">
-            {{pp.props.label}}
+            @{{label}}
             <input
                 class="{input}"
-                name={{pp.props.name}}
+                name=@{{name}}
                 value={{pp.props.value ?? ""}}
                 aria-invalid={{pp.props.error ? "true" : "false"}}
                 oninput={{pp.props.onChange(event.currentTarget.value)}}

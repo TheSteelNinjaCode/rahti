@@ -31,7 +31,7 @@ fn a_function_pasted_into_a_second_script_is_found_at_both_places() {
     page(
         &root,
         "users",
-        "                const [at, setAt] = pp.state(pp.props.start);\n                // the same thing\n                function slice(rows, at) { return rows.slice((at - 1) * 10, at * 10); }",
+        "                const [at, setAt] = pp.state(@{start});\n                // the same thing\n                function slice(rows, at) { return rows.slice((at - 1) * 10, at * 10); }",
     );
     let (scripts, found) = find(&root);
     assert_eq!(scripts, 2);

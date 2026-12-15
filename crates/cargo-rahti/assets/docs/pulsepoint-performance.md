@@ -120,8 +120,7 @@ state splits:
 
 ```javascript
 // public/js/office/store.js — loaded in the root layout's <head> before /js/main.js:
-// let store = rahti::asset("/js/office/store.js");
-// <script type="module" src={pp.props.store}></script>
+// <script type="module" src=@{rahti::asset("/js/office/store.js")}></script>
 let state = { workers: [], hint: '' };
 const listeners = new Set();
 globalThis.officeStore = {
@@ -193,7 +192,7 @@ use crate::rahti::{Html, component, html};
 pub fn PriceRow(name: &str, price: f64, on_pick: Callback<String>) -> Html {
     html! {
         <li class="price-row">
-            <span>{pp.props.name}</span>
+            <span>@{name}</span>
             <span>{pp.props.price.toFixed(2)}</span>
             <button type="button" onclick={pp.props.onPick(pp.props.name)}>"Pick"</button>
         </li>
@@ -291,7 +290,7 @@ html! {
         </div>
         <script>r##"
             const ROW = 32;
-            const rows = pp.props.rows;
+            const rows = @{rows};
             const [top, setTop] = pp.state(0);
             const visible = pp.memo(() => {
                 const first = Math.max(0, Math.floor(top / ROW) - 10);

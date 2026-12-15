@@ -83,30 +83,27 @@ fix the documentation in the same change, and call out the mismatch.
    root: an element, one component tag, or `<>…</>` (server components
    only).
    → rendering-and-components.md "Templates", "Fragments"; pulsepoint.md "Template Literals"
-5. A Rust value is `pp.props.name`: `{pp.props.name}` alone in markup is
-   written on the server; any other `{…}` is JavaScript. An expression is
-   a `let` above the template.
+5. A server value is `@{rust}` and a client expression is `{javascript}`;
+   never interchange them.
    → pulsepoint.md "Server Values and Client Code"
 6. Runtime values are escaped, braces included; `Html::from_raw` is for
    trusted markup and never carries request data. Client code is written in
    `html!` only.
    → rendering-and-components.md "Escaping and Trusted Markup"
-7. A `{pp.props.…}` attribute value decides whether its attribute is
-   written at all. `{...pp.props.attrs}` spreads server attributes;
-   `{...object}` spreads a
+7. An `@{…}` attribute value decides whether its attribute is written at
+   all. `@{..attrs}` spreads server attributes; `{...object}` spreads a
    JavaScript object, once per element or client component tag. The
    boolean-attribute list is in `rahti-js`' `template.rs`.
    → rendering-and-components.md "Whether an Attribute Is Written", "Spreading Attributes"
 8. A component is a `#[component]` PascalCase function returning `Html`,
    its tag written by its name, props as Rust names them
-   (`user_name={pp.props.name}`). A `<script>`, a JavaScript `pp.props`
-   read, or a `Prop` or `Callback` read makes it client, else server,
-   taking no `{…}`. Its parameters are its props: a
-   serializable value, `Prop<T>` for `{…}`, or `Callback<T>`, which a tag
-   must pass unless in an `Option`.
+   (`user_name=@{name}`). With no `<script>` or `pp.props` read it is a
+   server component, taking no `{…}`; otherwise a client one. Its
+   parameters are its props: a serializable value, `Prop<T>` for `{…}`, or
+   `Callback<T>`, which a tag must pass unless in an `Option`.
    → rendering-and-components.md "Components", "Server and Client Components"; pulsepoint.md "Typed props"
 9. Children are an explicit `children: Html` argument placed with
-   `{pp.props.children}`, in either kind of component; an authored `<slot>` is
+   `@{children}`, in either kind of component; an authored `<slot>` is
    refused. Children read the scope of the file that writes them.
    → rendering-and-components.md "Children"
 10. A route file or client component has one `<script>`, inside its root;
@@ -136,7 +133,7 @@ fix the documentation in the same change, and call out the mismatch.
     → architecture.md "The Browser Runtime Asset"
 16. A layout that owns a document declares `pub const ROOT_LAYOUT: bool =
     true;` (`src/app/layout.rs` is a root without it) and places the page
-    with `{pp.props.children}`. Its `<head>` is served as written; Rahti writes the
+    with `@{children}`. Its `<head>` is served as written; Rahti writes the
     body as the route's description.
     → routing.md "Root Layouts"
 17. A `loading.rs` takes no arguments and is static markup: no binding,

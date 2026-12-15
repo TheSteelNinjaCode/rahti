@@ -39,13 +39,13 @@ router.
   navigation instead (see "Crossing Root Layouts").
 - A layout the next route shares stays mounted: its state, effects, refs
   and DOM — a typed input, a scrolled pane — are kept, its effects do not
-  run again, and only what it holds at `{pp.props.children}` is replaced. A layout
+  run again, and only what it holds at `@{children}` is replaced. A layout
   is shared when the next route has it at the same place, rendered to the
   same markup, with the same components below it. The page always
   remounts, query or parameters alike: its effect cleanups run and it
   mounts fresh. A layout whose markup differs between the two pages — a
   server value that changes per request, an "active link" class written
-  from Rust — remounts, and so does every layout below it. A layout
+  with `@{…}` — remounts, and so does every layout below it. A layout
   stays when a nested layout appears or goes away under it (`/` to
   `/dashboard` with its own layout, and back). A
   value that must outlive any navigation lives in the URL, on the server,
@@ -153,7 +153,7 @@ pub fn layout(children: Html) -> Html {
     html! {
         <div class="docs">
             <nav id="docs-sidebar" class="overflow-y-auto">"…"</nav>
-            <main>{pp.props.children}</main>
+            <main>@{children}</main>
         </div>
     }
 }

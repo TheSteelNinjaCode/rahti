@@ -41,7 +41,7 @@ fn a_trait_error_takes_its_code_from_the_note() {
     let line = message(json!({
         "level": "error",
         "code": { "code": "E0277" },
-        "message": "`Row` cannot be read as `pp.props` in a route file's JavaScript",
+        "message": "`Row` cannot be written into a `<script>` with `@{…}`",
         "spans": [{ "file_name": "src/app/page.rs", "line_start": 4, "column_start": 5, "is_primary": true }],
         "children": [
             { "level": "note", "message": "run: cargo rahti explain RAHTI_RENDER_JS" },
@@ -222,7 +222,7 @@ fn a_script_error_is_a_problem_at_its_template() {
     assert!(script_problems(&json!({ "status": "passed", "errors": [] })).is_empty());
 }
 
-/// A Rust value the check could not type is a note where the script reads it that
+/// A server value the check could not type is a note at its `@{…}` that
 /// names the binding to type, and fails nothing.
 #[test]
 fn an_open_server_value_is_a_note_at_its_place() {
@@ -234,7 +234,7 @@ fn an_open_server_value_is_a_note_at_its_place() {
             "open": 1,
             "openValues": [{
                 "file": "src/app/page.rs", "line": 40, "column": 30,
-                "expression": "pp.props.rows", "name": "rows", "boundLine": 12,
+                "expression": "rows", "name": "rows", "boundLine": 12,
                 "reason": "`rows` is bound on line 12 from a method call, which states no \
                            type: write `let rows: Type = …;`",
             }],
@@ -245,7 +245,7 @@ fn an_open_server_value_is_a_note_at_its_place() {
     assert_eq!(problems[0].severity, "note");
     assert_eq!(problems[0].code, "server-value-open");
     assert_eq!(problems[0].place(), "src/app/page.rs:40:30");
-    assert!(problems[0].message.contains("`pp.props.rows`"));
+    assert!(problems[0].message.contains("`@{rows}`"));
     assert!(
         problems[0]
             .message

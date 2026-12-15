@@ -192,8 +192,8 @@ use crate::rahti::client::Prop;
 pub fn Field(name: &str, label: &str, error: Option<Prop<String>>) -> Html {
     html! {
         <label class="field">
-            {pp.props.label}
-            <input name={pp.props.name} aria-invalid={pp.props.error ? "true" : "false"} />
+            @{label}
+            <input name=@{name} aria-invalid={pp.props.error ? "true" : "false"} />
             <small hidden={!pp.props.error}>{pp.props.error}</small>
         </label>
     }

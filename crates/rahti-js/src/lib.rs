@@ -19,7 +19,7 @@
 //!   `this`; an expression's function value is then called with the event;
 //! - a component script is `function (pp, __pp_server)`, returning `pp` and
 //!   the script's top-level bindings, where `__pp_server[i]` is the value of
-//!   the script's `i`-th server value.
+//!   the script's `i`-th `@{…}`.
 //!
 //! [`rpc_calls`] reads the `pp.rpc` calls a piece of code makes, which `html!`
 //! checks against the `#[rpc]` each one names.
@@ -84,7 +84,7 @@ pub fn place_in_literal(
     }
 }
 pub use infer::{Caught, Param, Shape, event_calls, script_shape};
-pub use names::{NameRead, PropsRead, free_names, is_global, name_reads, props_reads};
+pub use names::{free_names, is_global};
 pub use props::{
     BindingParam, PropReads, binding_param, called_name, functions_returning_nothing,
     observes_only_props, prop_reads, props_typedef_at, typescript_props,

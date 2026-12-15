@@ -45,12 +45,12 @@ fn an_open_server_value_is_printed_with_its_place_and_reason() {
         "open": 1,
         "openValues": [{
             "file": "src/app/page.rs", "line": 40, "column": 30,
-            "expression": "pp.props.rows", "name": "rows", "boundLine": 12,
+            "expression": "rows", "name": "rows", "boundLine": 12,
             "reason": "`rows` is bound on line 12 from a method call, which states no type: \
                        write `let rows: Type = …;`",
         }],
     });
-    let line = "    src/app/page.rs:40:30 pp.props.rows is open: `rows` is bound on line 12 \
+    let line = "    src/app/page.rs:40:30 @{rows} is open: `rows` is bound on line 12 \
                 from a method call, which states no type: write `let rows: Type = …;`\n";
 
     let out = describe_scripts(&json!({

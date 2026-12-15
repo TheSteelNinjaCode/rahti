@@ -68,7 +68,7 @@ The server runtime exports:
   binding, handler and component script compiled ahead of time — served as
   `/_rahti/client.js` and written by static export;
 - `Attrs`, `Attributes`, `AttrList`, `Presence`, and `attribute`: whether an
-  attribute is written at all, and what a `{...pp.props.spread}` puts on a tag;
+  attribute is written at all, and what a `@{..spread}` puts on a tag;
 - `client` also holds what a client component is: its `Definition` (key,
   template, imports), the `Uses` a template carries to its route,
   `Callback<T>`, `ToProp` and the traits (`ClientComponent`,
@@ -203,29 +203,25 @@ The server runtime exports:
 ### `rahti-macros`
 
 - `html!` reads a template written as tokens — markup, quoted text, `{…}`
-  bindings and `{pp.props.…}` Rust values — with each `<script>`/`<style>` body one raw
+  bindings and `@{…}` values — with each `<script>`/`<style>` body one raw
   string, so JavaScript and CSS never meet the Rust lexer. The grammar is
   `rahti-js`' `template.rs`, which refuses authoring mistakes
   (`authoring.rs`) on the token that caused them. It separates
-  Rust values from client expressions (`template::props_path`: a lone
-  `pp.props.` path is the Rust value) and escapes interpolated data. A route
-  file's JavaScript that reads `pp.props.name` is sent that value through its
-  script's `pp-data` (`into_route`). It classifies
+  Rust and client expressions and escapes interpolated data. It classifies
   each template (`template::kind`): a route file's, written per request; a
   client component's, written once as its definition by `into_client`, which
-  keeps `{pp.props.param}` as the browser's read of the tag, sends a body
-  `let` read that way as a prop worked out per tag, and turns
-  `{pp.props.children}` into `<slot>` and a nested component into its
+  turns `@{param}` into `{pp.props.param}`, another `@{…}` into a prop worked
+  out per tag, `@{children}` into `<slot>` and a nested component into its
   `x-` tag; or server markup, inlined into its writer's. An uppercase-named
   tag is a component call: props map to the function's parameters by name,
   `on_…={…}` fills a `Callback`, other `{…}` values are written on a client
   component's tag, and the tag's children become its `children` argument. A
   `<>…</>` fragment roots a server component's siblings, written as they are.
-- In an open tag it also decides attribute *presence*: a Rust value writes
+- In an open tag it also decides attribute *presence*: an `@{…}` value writes
   its own name, so `None` writes no attribute, and a `bool` on one of the
   names HTML reads by presence writes `name=""` or nothing. The list of those
   names is in `template.rs`, consulted at compile time — the same `false` means
-  opposite things on `disabled` and on `aria-hidden`. `{...pp.props.attrs}` spreads an
+  opposite things on `disabled` and on `aria-hidden`. `@{..expr}` spreads an
   attribute set onto the element, and a tag carrying one builds its whole open
   tag through `rahti::AttrList` so that a later attribute replaces an earlier
   one instead of being written beside it. `{...object}` in the same place is
@@ -239,8 +235,8 @@ The server runtime exports:
 - `html!` compiles every `{…}` binding, `on…` handler, `pp-for` collection
   and bare `<script>` body through `rahti-js` and registers the result under
   the source the runtime reads back off the page. A component script leaves
-  only `<script pp-script="…" pp-data='[…]'>` in the markup, the `pp.props`
-  values its file reads rendered as JSON. Client code that is not JavaScript, and a `{…}` expression
+  only `<script pp-script="…" pp-data='[…]'>` in the markup, its `@{…}`
+  values rendered as JSON. Client code that is not JavaScript, and a `{…}` expression
   hidden in quoted text, are compile errors.
 - Each `pp.rpc("name", …)` call in that client code is checked against the
   `#[rpc]` it names: `html!` emits constants that reference the rpc's hidden
@@ -615,7 +611,7 @@ The current implementation covers:
 - Axum extractors in page handlers, including path parameters and query
   strings — with extractor rejections landing outside the error boundary;
 - server HTML interpolation, browser expression passthrough, safe script
-  seeding, trusted `Html`, optional fragments, concatenated fragments, `{pp.props.children}`;
+  seeding, trusted `Html`, optional fragments, concatenated fragments, `@{children}`;
 - server values that can never become client code: braces escaped one
   layer in every value and spread, a value client code reads sent as JSON
   data beside the script and never into its source, a non-string prop
@@ -808,7 +804,7 @@ The current implementation covers:
   block's bindings, handlers and `pp-for` rows, is written to `.rahti/check/`
   and checked by the same compiler against the file's `#[rpc]`s and the
   application's `#[socket]`s, with errors reported at the Rust file, line and
-  column; the `pp.props` values a route file reads are typed from the function that binds them,
+  column; `@{…}` server values are typed from the function that binds them,
   a client component's parameters type `pp.props`, closed, and the props on
   its tags, a component with no `<script>` included,
   and the report counts typed and open values;
@@ -820,7 +816,7 @@ The current implementation covers:
   rows and sections and inside `<svg>`, and unnamed grouping where no
   wrapper can live (`<select>`) — and single-component composition roots;
 - attribute presence from the value — `Option::None` and a `false` on an
-  HTML boolean attribute write nothing — and `{...pp.props.attrs}` attribute spreads;
+  HTML boolean attribute write nothing — and `@{..expr}` attribute spreads;
 - the client spread `{...object}` of a JavaScript object into an element's
   attributes, and `style={cssText}` for a dynamic style;
 - `cargo rahti fmt` for Rust and authored `html!` markup, and

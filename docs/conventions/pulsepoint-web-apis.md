@@ -1,7 +1,7 @@
 # Native Web APIs
 
 A component's `<script>` is plain browser JavaScript. `html!` wraps it,
-unchanged, in a function in `/_rahti/client.js`
+unchanged apart from its `@{…}` values, in a function in `/_rahti/client.js`
 that runs in the page's own global scope. It is not a sandbox: `window`,
 `document`, and `navigator` are the objects every other script on the page
 sees, and DevTools show the script inside that function. Every web
@@ -30,7 +30,7 @@ The parts divide the work:
 
 | Job | Use |
 | --- | --- |
-| Data from the server | `#[rpc]` + `pp.rpc`, `RpcStream`, `#[socket]` + `pp.socket`, or `pp.props.value` for the first render |
+| Data from the server | `#[rpc]` + `pp.rpc`, `RpcStream`, `#[socket]` + `pp.socket`, or `@{value}` for the first render |
 | Values the markup shows | `pp.state` — a change re-renders the owning component and updates only the DOM nodes that differ |
 | Handles to browser objects | `pp.ref` — devices, buffers, contexts, workers, audio graphs, streams; a ref change never re-renders |
 | Acquire, feed, release | `pp.effect` — create on mount, push new state in when it changes, dispose in the cleanup |
@@ -63,7 +63,7 @@ pub async fn page() -> Html {
             <script>r##"
                 const canvas = pp.ref(null);
                 const gpu = pp.ref(null);                // device, pipeline, buffers: never state
-                const [series, setSeries] = pp.state(pp.props.initial);
+                const [series, setSeries] = pp.state(@{initial});
                 const [ready, setReady] = pp.state(false);
                 const gpuSupported = !!navigator.gpu;
 
@@ -147,8 +147,7 @@ admits only its own worker scripts, published once from a module the root
 layout loads before `/js/main.js`:
 
 ```javascript
-// public/js/workers.js — loaded with <script type="module" src={pp.props.workers}></script>,
-// where `let workers = rahti::asset("/js/workers.js");`
+// public/js/workers.js — <script type="module" src=@{rahti::asset("/js/workers.js")}></script>
 const policy = globalThis.trustedTypes?.createPolicy("workers", {
     createScriptURL(url) {
         const parsed = new URL(url, location.origin);

@@ -182,7 +182,7 @@ the parameter as `Option<Path<String>>`, which is `None` on the base URL:
 ```rust
 pub async fn page(slug: Option<Path<String>>) -> Html {
     let slug = slug.map(|Path(slug)| slug).unwrap_or_default();
-    html! { <p>{pp.props.slug}</p> }
+    html! { <p>@{slug}</p> }
 }
 ```
 
@@ -212,8 +212,7 @@ pub async fn page(
     RawQuery(raw): RawQuery,
 ) -> Html {
     // `params` is the typed view, `pairs` every pair, `raw` the unparsed text.
-    let id = format!("{:?}", params.id);
-    html! { <p>{pp.props.id}</p> }
+    html! { <p>@{format!("{:?}", params.id)}</p> }
 }
 ```
 
@@ -258,7 +257,7 @@ pub async fn page(Query(params): Query<Params>) -> Result {
         Error::new(StatusCode::BAD_REQUEST, format!("`{}` is not an id", params.id))
     })?;
 
-    Ok(html! { <p>{pp.props.id}</p> })
+    Ok(html! { <p>@{id}</p> })
 }
 ```
 
@@ -268,7 +267,7 @@ The same applies to a `route.rs` endpoint, which takes `Query` the same way.
 
 Layouts inherit by directory ancestry, including route groups. The descendant
 page renders first, then its result climbs from the deepest layout to the root.
-`{pp.props.children}` places the `children: Html`.
+`@{children}` places the `children: Html`.
 
 Only responses marked as Rahti page bodies are wrapped. JSON, redirects,
 static assets, API routes, and RPC responses remain untouched. A response is
@@ -285,11 +284,11 @@ request state inside them through `rahti::auth::session()` or
 A page body larger than 8 MiB is not wrapped: the response is a 500 that
 says the body is too large for its layout.
 
-Every layout places its page with `{pp.props.children}`, once. A layout is not
+Every layout places its page with `@{children}`, once. A layout is not
 given its page as markup: Rust renders it with the place its page goes, and
 the template below it — the next layout or the page — travels beside it as
 the next file of the route. The runtime mounts the route in the browser,
-each file's template where the one above it wrote `{pp.props.children}`:
+each file's template where the one above it wrote `@{children}`:
 
 ```rust
 // src/app/dashboard/layout.rs
@@ -297,34 +296,34 @@ pub fn layout(children: Html) -> Html {
     html! {
         <div class="dashboard">
             <header>"Dashboard"</header>
-            <main>{pp.props.children}</main>
+            <main>@{children}</main>
         </div>
     }
 }
 ```
 
 Each route file — every layout, the page, an `error.rs` page — runs per
-request on the server, so it reads anything Rust can, and the Rust values
-its template reads are worked out for that request. In the browser a layout the next
+request on the server, so it reads anything Rust can, and its `@{…}`
+values are worked out for that request. In the browser a layout the next
 page shares, rendered to the same markup, stays mounted with its state,
 and the page remounts (see `pulsepoint-navigation.md`). A layout that marks
 the current link reads `location` in its script rather than writing it
-from Rust, so its markup is the same on every page.
+with `@{…}`, so its markup is the same on every page.
 
 The root layout owns the complete HTML document: `<!DOCTYPE html>`,
 `<html>`, its `<head>` with the stylesheet and the runtime entry, and
-`<body>`. Place the page with `{pp.props.children}`:
+`<body>`. Place the page with `@{children}`:
 
 ```rust
 <body>
-    {pp.props.children}
+    @{children}
 </body>
 ```
 
-The build refuses a root layout whose `html!` has no `{pp.props.children}` —
+The build refuses a root layout whose `html!` has no `@{children}` —
 `app/layout.rs`, a layout declaring `ROOT_LAYOUT`, and the outermost layout
 above any page when there is no `app/layout.rs` — because a page rendered
-any other way, through a helper or a `let` that wraps `children`, has no
+any other way, through a helper or `@{Html::concat([children])}`, has no
 place to mount and shows nothing below the layout.
 
 ## Root Layouts
@@ -381,7 +380,7 @@ supported:
        html! {
            <!DOCTYPE html>
            <html lang="en">
-               <body>{pp.props.children}</body>
+               <body>@{children}</body>
            </html>
        }
    }
@@ -394,11 +393,11 @@ supported:
 The marker must be written on a line of its own, exactly as above; the build
 text-scans for it. A layout that declares it must render a complete document.
 
-`{pp.props.children}` may be written between a component's tags, for a provider
+`@{children}` may be written between a component's tags, for a provider
 that wraps every page:
 
 ```rust,ignore
-<body><Toasts>{pp.props.children}</Toasts></body>
+<body><Toasts>@{children}</Toasts></body>
 ```
 
 The page is then mounted wherever that component places its children.
@@ -441,7 +440,7 @@ not pass through page error boundaries; they remain JSON errors for
 An error page is a route file like the page it replaces: the route the
 description lists is the layouts above the boundary, then `error.rs`. In
 development a 5xx error page is the exception. It is served as a plain
-body — each layout's template with the next placed at its `{pp.props.children}`,
+body — each layout's template with the next placed at its `@{children}`,
 and no description — so it stays on screen even when the runtime is what
 failed. Its client code does not run.
 

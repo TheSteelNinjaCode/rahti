@@ -17,10 +17,10 @@
 //! attr      := name ('=' (string | binding | block))?
 //! text      := string-literal | word+  // `"quoted"` is the convention
 //! binding   := '{' tokens '}'          // client-side; its source, verbatim
-//! block     := '{' 'pp' '.' 'props' ('.' ident)+ '}'  // alone: a Rust value
-//! raw       := raw-string-literal      // a `<script>` / `<style>` body, or
-//!              // a data `<script>`'s one `{pp.props.data}`, see [`Parser::raw_text`]
-//! directive := ('@component' string ('[' ident* ']' '[' ident* ']' '@client'?)?)?
+//! block     := '@' '{' expr '}'        // server-side; a Rust expression
+//! raw       := raw-string-literal      // a `<script>` / `<style>` body;
+//!              // `@{expr}` is lifted in `<script>`, see [`Parser::raw_text`]
+//! directive := '@inline'? ('@component' string)?
 //!              // written by `html!` and `#[component]`, not by hand
 //! ```
 //!
@@ -36,7 +36,7 @@
 //! of the file it is written in. The macro does not look inside one: it
 //! copies the source through and escapes it as text, so what reaches the
 //! browser is the expression the author wrote. Rust interpolation is
-//! `{pp.props.…}`, see [`Op::Text`].
+//! `@{…}`, see [`Op::Text`].
 //!
 //! Text is written as a quoted string, `<h1>"Rahti"</h1>`, which arrives
 //! verbatim from one token, apostrophes and all. Words written bare, the way
@@ -45,6 +45,7 @@
 //! from the positions the spans report; see [`Parser::text`].
 
 use proc_macro2::{Delimiter, Span, TokenStream, TokenTree};
+use std::str::FromStr;
 
 #[cfg(test)]
 #[path = "tests/template.rs"]
@@ -85,7 +86,7 @@ pub struct ClientSource {
     /// What the runtime looks the code up by: the source exactly as it reads
     /// it back off the template, or a script's `pp-script` key.
     pub key: String,
-    /// The JavaScript to compile. A script's server values stand as
+    /// The JavaScript to compile. A script's `@{…}` values stand as
     /// `__pp_server[i]`.
     pub source: String,
     pub span: Span,
@@ -148,36 +149,21 @@ pub fn is_loading_file(file: &str) -> bool {
     file.rsplit(['/', '\\']).next() == Some("loading.rs")
 }
 
-/// Whether markup reads `pp.props` anywhere: in a binding, a lone value or
-/// a `<script>`'s text.
-pub fn mentions_props(stream: TokenStream) -> bool {
-    let toks: Vec<TokenTree> = stream.into_iter().collect();
-    toks.iter().enumerate().any(|(i, tt)| match tt {
-        TokenTree::Group(group) => mentions_props(group.stream()),
-        TokenTree::Literal(lit) => lit.to_string().contains("pp.props"),
-        TokenTree::Ident(ident) => {
-            ident == "pp"
-                && matches!(toks.get(i + 1), Some(TokenTree::Punct(p)) if p.as_char() == '.')
-                && matches!(toks.get(i + 2), Some(TokenTree::Ident(next)) if next == "props")
-        }
-        TokenTree::Punct(_) => false,
-    })
-}
-
 /// What the template `parsed`, written in `file`, is.
 ///
-/// A `#[component]`'s own template is a client component when
-/// `#[component]` heads it `@client`, or it has a `<script>` or JavaScript
-/// that reads `pp.props`; server markup otherwise. Any other template is a
-/// route file's when it is written in one.
+/// A `#[component]`'s own template is a client component when it has a
+/// `<script>` or reads `pp.props`, and server markup otherwise. Any other
+/// template is a route file's when it is written in one.
 pub fn kind(file: &str, parsed: &Parsed) -> Kind {
     if parsed.forced_component.is_some() {
-        if parsed.forced_client || parsed.has_script || parsed.reads_props {
+        if parsed.has_script || parsed.reads_props {
             Kind::Client
         } else {
             Kind::Server
         }
-    } else if is_route_file(file) || (is_unknown_file(file) && parsed.has_script) {
+    } else if !parsed.inline
+        && (is_route_file(file) || (is_unknown_file(file) && parsed.has_script))
+    {
         // Where the file is not known, a template with a `<script>` is taken
         // as a route file's: refusing it would be a refusal the compiler,
         // which knows the file, may not make.
@@ -371,7 +357,7 @@ pub enum Root {
     /// `<>…</>` as the template's root: several siblings, written where the
     /// template is placed with nothing around them.
     Fragment(Span),
-    /// Text, `{expr}` or `{pp.props.name}` sitting outside any element.
+    /// Text, `{expr}` or `@{expr}` sitting outside any element.
     Loose(Span, &'static str),
 }
 
@@ -384,11 +370,11 @@ pub enum Op {
     /// server is concerned, and only means something once the runtime reads
     /// the template.
     Static(String),
-    /// `{pp.props.name}` in element position, escaped as text.
+    /// `@{expr}` in element position, escaped as text.
     Text(TokenStream),
-    /// `name={pp.props.value}`: the whole attribute, because the value
-    /// decides whether there is one. A `None` writes nothing at all, and a
-    /// name already pushed cannot be taken back.
+    /// `name=@{expr}`: the whole attribute, because the value decides
+    /// whether there is one. `href=@{None}` writes nothing at all, and a name
+    /// already pushed cannot be taken back.
     Attr {
         /// The name with its leading space, ` href`, so the spacing goes or
         /// stays with the attribute.
@@ -397,18 +383,18 @@ pub enum Op {
         /// The name is one HTML reads by presence. See [`BOOLEAN_ATTRS`].
         boolean: bool,
     },
-    /// The attributes of an element carrying a `{...pp.props.spread}`, built at
+    /// The attributes of an element carrying a `@{..spread}`, built at
     /// runtime so that a later one replaces an earlier one instead of being
     /// written beside it. See [`TagAttr`].
     OpenTag(Vec<TagAttr>),
-    /// `{pp.props.data}` as a data `<script>` body, rendered as JavaScript
+    /// `@{expr}` inside a data `<script>` body, rendered as JavaScript
     /// source through `RenderJs`.
     ScriptText(TokenStream),
-    /// A component script's server values, written as its `pp-data`
+    /// A component script's `@{…}` values, written as its `pp-data`
     /// attribute: one JSON array, in the order the script reads them as
     /// `__pp_server`.
     ScriptData(Vec<TokenStream>),
-    /// `{pp.props.children}`: the `children: Html` argument, placed where it renders.
+    /// `@{children}`: the `children: Html` argument, placed where it renders.
     Children,
     /// Written before a text binding whose left neighbour may end in a dollar
     /// sign. The runtime reads `${` as text, not a binding, so
@@ -426,7 +412,7 @@ pub enum Op {
 /// One attribute of an element whose open tag is built at runtime.
 ///
 /// An element without a spread never produces these: its attributes fold into
-/// the static markup, and only an `{pp.props.…}` value survives to runtime. A spread
+/// the static markup, and only an `@{…}` value survives to runtime. A spread
 /// is what forces the whole tag to be assembled, because what a spread
 /// carries is not known until it is evaluated, and writing an attribute twice
 /// and letting the browser take the first would make a spread lose to
@@ -438,13 +424,13 @@ pub enum TagAttr {
     /// is unescaped here and escaped when the list is built, and `None` is
     /// the bare form: `<input required>`.
     Literal { name: String, value: Option<String> },
-    /// `width={pp.props.size}`: the value decides whether the attribute is written.
+    /// `width=@{size}`: the value decides whether the attribute is written.
     Value {
         name: String,
         expr: TokenStream,
         boolean: bool,
     },
-    /// `{...pp.props.extra}`: everything the expression carries, folded in at the
+    /// `@{..extra}`: everything the expression carries, folded in at the
     /// point it was written.
     Spread(TokenStream),
 }
@@ -462,7 +448,7 @@ pub struct ComponentCall {
     /// resolve is reported where it was written.
     pub name: proc_macro2::Ident,
     /// Props in written order. Each value is a Rust expression: the literal
-    /// as the author wrote it, or the contents of `{pp.props.…}` parenthesised.
+    /// as the author wrote it, or the contents of `@{…}` parenthesised.
     pub props: Vec<(proc_macro2::Ident, TokenStream)>,
     /// What the tag hands the browser, in written order: a `{…}` prop, a
     /// callback (`on_pick={…}`, written `on-pick`), `key` and `pp-ref`.
@@ -479,7 +465,7 @@ pub struct ComponentCall {
     pub children: Option<Vec<Op>>,
 }
 
-/// A client component's tag: `<x-card title="…" count={pp.props.n}>…</x-card>`.
+/// A client component's tag: `<x-card title="…" count=@{n}>…</x-card>`.
 #[derive(Debug)]
 pub struct ClientTag {
     /// The tag as written: `x-card`.
@@ -510,7 +496,7 @@ pub enum ClientProp {
         source: String,
         span: Span,
     },
-    /// `rows={pp.props.rows}`: a server value, serialized for the prop.
+    /// `rows=@{rows}`: a server value, serialized for the prop.
     Server {
         name: String,
         expr: TokenStream,
@@ -559,15 +545,15 @@ impl Error {
 #[derive(Debug, Clone, Copy)]
 pub struct ServerValue {
     pub span: Span,
-    /// How it was written, for the message: "`{pp.props.label}`".
+    /// How it was written, for the message: "`@{label}`".
     pub what: ServerUse,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServerUse {
-    /// `{...pp.props.attrs}`.
+    /// `@{..attrs}`.
     Spread,
-    /// `{pp.props.data}` as a data `<script>` body.
+    /// `@{expr}` inside a `<script>`.
     Script,
 }
 
@@ -576,18 +562,12 @@ pub struct Parsed {
     pub ops: Vec<Op>,
     /// The name a `#[component]` fn handed down: this is its own template.
     pub forced_component: Option<String>,
-    /// That function is a client component, as `#[component]` decided from
-    /// its signature and markup: its definition is written `@client`.
-    pub forced_client: bool,
     /// The parameters of that function, as `#[component]` lists them.
     pub params: Vec<String>,
-    /// The top-level `let`s of that function's body, as `#[component]`
-    /// lists them after the parameters: what a derived prop is named after.
-    pub body_lets: Vec<String>,
-    /// The parameters only the browser holds, `Prop<T>` and `Callback<T>`,
-    /// as `#[component]` lists them after the `let`s: a field of one is read
-    /// in the browser.
-    pub browser_params: Vec<String>,
+    /// The template was written inline in another template's markup, which
+    /// says so with a leading `@inline`: it renders in that template's
+    /// scope, and that template reads its code. See [`place_inline`].
+    pub inline: bool,
     /// What the template's top level holds, in order.
     pub roots: Vec<Root>,
     /// The single parent element is `<html>`, so this template is a
@@ -597,6 +577,11 @@ pub struct Parsed {
     pub children_at: Option<usize>,
     /// Every piece of client code in the template, children included.
     pub client_code: Vec<ClientSource>,
+    /// The bindings and handlers of the templates written inline in this
+    /// one's own markup, `@{if admin { html! { … } } else { … }}`. They
+    /// render in this template and read its scope, so they are checked with
+    /// its code; each is compiled and registered by its own `html!`.
+    pub nested_code: Vec<ClientSource>,
     /// The `pp-for` directive of every `<template>` in the template,
     /// children included.
     pub loops: Vec<String>,
@@ -613,7 +598,7 @@ pub struct Parsed {
     /// Every client component tag, and where.
     pub client_tags: Vec<(String, Span)>,
     /// When the root is an element: the attribute names written on it, and
-    /// the expression of each `{...pp.props.spread}` it takes.
+    /// the expression of each `@{..spread}` it takes.
     pub root_element: Option<(Vec<String>, Vec<String>)>,
 }
 
@@ -625,7 +610,7 @@ const DOCUMENT_ROOT: &str = "html";
 /// A `$label:literal` reaches a macro inside a group without delimiters, so
 /// `title=$label` would be an attribute whose value is a group. A group that
 /// holds one token is that token; one that holds an expression is left for
-/// `{pp.props.…}`, where its grouping is its precedence.
+/// `@{…}`, where its grouping is its precedence.
 fn substituted_token(tt: TokenTree) -> TokenTree {
     if let TokenTree::Group(group) = &tt
         && group.delimiter() == Delimiter::None
@@ -636,39 +621,6 @@ fn substituted_token(tt: TokenTree) -> TokenTree {
         }
     }
     tt
-}
-
-/// Every name written in `tokens` outside the `html! { … }` calls in them:
-/// what a server component's markup can read as `pp.props`, its patterns'
-/// bindings included.
-pub fn names_outside_markup(tokens: TokenStream) -> Vec<String> {
-    fn walk(tokens: TokenStream, out: &mut Vec<String>) {
-        let toks: Vec<TokenTree> = tokens.into_iter().collect();
-        let mut at = 0;
-        while at < toks.len() {
-            let is_html = matches!(&toks[at], TokenTree::Ident(id) if id == "html")
-                && matches!(toks.get(at + 1), Some(TokenTree::Punct(p)) if p.as_char() == '!')
-                && matches!(toks.get(at + 2), Some(TokenTree::Group(_)));
-            if is_html {
-                at += 3;
-                continue;
-            }
-            match &toks[at] {
-                TokenTree::Ident(ident) => {
-                    let name = ident.to_string();
-                    if !out.contains(&name) {
-                        out.push(name);
-                    }
-                }
-                TokenTree::Group(group) => walk(group.stream(), out),
-                _ => {}
-            }
-            at += 1;
-        }
-    }
-    let mut out = Vec::new();
-    walk(tokens, &mut out);
-    out
 }
 
 /// Parse a template. What its kind refuses is [`check`]'s to say.
@@ -683,6 +635,7 @@ pub fn parse(input: TokenStream) -> Result<Parsed, Error> {
         children_at: None,
         scripts: Vec::new(),
         client_code: Vec::new(),
+        nested_code: Vec::new(),
         loops: Vec::new(),
         all_loops: Vec::new(),
         in_children: 0,
@@ -695,33 +648,14 @@ pub fn parse(input: TokenStream) -> Result<Parsed, Error> {
         slots: Vec::new(),
         client_tags: Vec::new(),
         root_element: None,
-        own: None,
-        client: false,
-        undeclared: std::cell::RefCell::new(None),
-        length: std::cell::RefCell::new(None),
     };
+    let inline = parser.inline_directive();
     let forced_component = parser.named_directive("component");
-    let (params, body_lets, browser_params) = if forced_component.is_some() {
-        (
-            parser.parameter_list(),
-            parser.parameter_list(),
-            parser.parameter_list(),
-        )
+    let params = if forced_component.is_some() {
+        parser.parameter_list()
     } else {
-        (None, None, None)
+        Vec::new()
     };
-    let browser_params = browser_params.unwrap_or_default();
-    // The lists are written for the component's definition: there `pp.props`
-    // holds exactly its parameters and `let`s.
-    let listed = params.is_some();
-    let (params, body_lets) = (params.unwrap_or_default(), body_lets.unwrap_or_default());
-    // A client component's definition says so: its kind is its signature's
-    // as much as its markup's, and the markup is read by it.
-    let forced_client = listed && parser.named_flag("client");
-    parser.client = forced_client;
-    if listed {
-        parser.own = Some(params.iter().chain(&body_lets).cloned().collect());
-    }
     parser.refuse_string_template()?;
     let mut ops = Vec::new();
     parser.nodes(&mut ops)?;
@@ -733,42 +667,11 @@ pub fn parse(input: TokenStream) -> Result<Parsed, Error> {
         });
     }
 
-    if let (Some(component), Some((name, span))) =
-        (&forced_component, parser.undeclared.borrow().clone())
-    {
-        let component = component.rsplit('#').next().unwrap_or(component);
-        let browser = prop_name(&parameter_attribute(&name));
-        return Err(Error {
-            span,
-            msg: crate::authoring::prop_undeclared(component, &browser, &params, ""),
-        });
-    }
-    if let Some((written, span)) = parser.length.borrow().clone() {
-        return Err(Error {
-            span,
-            msg: crate::authoring::props_length(&written),
-        });
-    }
     check_single_root(&parser.roots, call_site)?;
     check_one_script(&parser.scripts)?;
-    for code in &parser.client_code {
-        if let Some(tokens) = &code.tokens
-            && let Some((span, what)) = rust_syntax(tokens)
-        {
-            return Err(Error {
-                span,
-                msg: crate::authoring::rust_in_binding(what),
-            });
-        }
-    }
     let renders_document = parser.roots.iter().any(
         |root| matches!(root, Root::Element(name, _) if name.eq_ignore_ascii_case(DOCUMENT_ROOT)),
     );
-    let has_script = !parser.scripts.is_empty()
-        || parser
-            .client_code
-            .iter()
-            .any(|code| code.kind == ClientKind::Script);
     let reads_props = parser
         .client_code
         .iter()
@@ -776,17 +679,16 @@ pub fn parse(input: TokenStream) -> Result<Parsed, Error> {
     Ok(Parsed {
         ops,
         forced_component,
-        forced_client,
         params,
-        body_lets,
-        browser_params,
+        inline,
         roots: parser.roots,
         renders_document,
         children_at: parser.children_at,
         has_client_code: !parser.client_code.is_empty(),
         client_code: parser.client_code,
+        nested_code: parser.nested_code,
         loops: parser.all_loops,
-        has_script,
+        has_script: !parser.scripts.is_empty(),
         reads_props,
         server_values: parser.server_values,
         slots: parser.slots,
@@ -865,17 +767,10 @@ fn check_client(parsed: &Parsed) -> Result<(), Error> {
 /// its tag: see [`into_client`].
 #[derive(Debug, Default)]
 pub struct ClientValues {
-    /// Each Rust value the markup reads that is not a parameter, in written
-    /// order, with the attribute its tag hands it as: a `let` of the
-    /// function's body by its own name (`initials`, read as
-    /// `pp.props.initials`), any other value as [`computed_attribute`]`(i)`.
-    /// Each is worked out where the tag is rendered.
-    pub computed: Vec<(String, TokenStream)>,
-    /// The top-level `let`s of the component function's body, by name: what
-    /// a derived prop is named after.
-    pub lets: Vec<String>,
-    /// The parameters only the browser holds, `Prop<T>` and `Callback<T>`.
-    pub browser: Vec<String>,
+    /// Each `@{…}` that is not a parameter, in written order. The `i`th is
+    /// the prop [`computed_attribute`]`(i)`, worked out where the tag is
+    /// rendered.
+    pub computed: Vec<TokenStream>,
     /// Each component the markup places, with the Rust props its tag
     /// passes, for the function to check against that component's
     /// parameters.
@@ -935,11 +830,11 @@ pub fn parameter_attribute(param: &str) -> String {
 /// The markup is sent once, so a value that differs per instance is a prop
 /// of that instance's tag:
 ///
-/// - `{pp.props.userName}`, a parameter, is `{pp.props.userName}`: every parameter
+/// - `@{user_name}`, a parameter, is `{pp.props.userName}`: every parameter
 ///   but `children` is sent as a prop;
-/// - any other `{pp.props.…}` is `{pp.props.rahtiValue0}`, its value worked out by
+/// - any other `@{…}` is `{pp.props.rahtiValue0}`, its value worked out by
 ///   the function where it renders the tag ([`ClientValues::computed`]);
-/// - `{pp.props.children}` is `<slot>`, where the tag's children go;
+/// - `@{children}` is `<slot>`, where the tag's children go;
 /// - `<Card …>` is its `<x-card …>` tag, its Rust props written as the
 ///   attributes or bindings they are, and noted for the function to check
 ///   ([`ClientValues::nested`]).
@@ -948,15 +843,9 @@ pub fn parameter_attribute(param: &str) -> String {
 pub fn into_client(
     ops: &mut Vec<Op>,
     params: &[String],
-    lets: &[String],
-    browser: &[String],
     code: &mut Vec<ClientSource>,
 ) -> ClientValues {
-    let mut values = ClientValues {
-        lets: lets.to_vec(),
-        browser: browser.to_vec(),
-        ..ClientValues::default()
-    };
+    let mut values = ClientValues::default();
     convert(ops, params, code, &mut values);
     values
 }
@@ -1126,138 +1015,97 @@ fn tag_literal_source(expr: &TokenStream) -> Option<String> {
     Some(text.strip_prefix('{')?.strip_suffix('}')?.to_string())
 }
 
-/// The code a server value reads in the browser: a parameter's prop, a
-/// `let` of the body's under its own name, or the next computed value's.
+/// The code a server value reads in the browser: a parameter's prop, or the
+/// next computed value's.
 fn value_binding(expr: &TokenStream, params: &[String], values: &mut ClientValues) -> String {
-    let toks: Vec<TokenTree> = expr.clone().into_iter().collect();
-    if let [TokenTree::Ident(ident)] = toks.as_slice() {
+    let mut toks = expr.clone().into_iter();
+    if let (Some(TokenTree::Ident(ident)), None) = (toks.next(), toks.next()) {
         let name = ident.to_string();
         if params.contains(&name) {
             return format!("pp.props.{}", prop_name(&parameter_attribute(&name)));
         }
-        if let Some(attribute) = derived_attribute(&name, &values.lets) {
-            if !values
-                .computed
-                .iter()
-                .any(|(written, _)| *written == attribute)
-            {
-                values.computed.push((attribute.clone(), expr.clone()));
+    }
+    let index = values.computed.len();
+    values.computed.push(expr.clone());
+    format!("pp.props.{}", prop_name(&computed_attribute(index)))
+}
+
+/// A `Callback` parameter written alone in text, or as the value of an
+/// attribute no event names: a function, which renders as nothing a reader
+/// means. Its tag's handler calls it, `onclick={pp.props.onPick(id)}`.
+pub fn callback_as_value(
+    ops: &[Op],
+    sources: &[ClientSource],
+    callbacks: &[String],
+) -> Option<Error> {
+    if callbacks.is_empty() {
+        return None;
+    }
+    for source in sources {
+        if source.kind != ClientKind::Expression || source.component.is_some() {
+            continue;
+        }
+        let event = source
+            .attribute
+            .as_deref()
+            .is_some_and(|name| name.trim().starts_with("on"));
+        if event {
+            continue;
+        }
+        let trimmed = source.source.trim();
+        for cb in callbacks {
+            let read = format!("pp.props.{}", prop_name(&parameter_attribute(cb)));
+            if trimmed == read {
+                return Some(Error {
+                    span: source.span,
+                    msg: crate::authoring::callback_as_value(&read, source.attribute.as_deref()),
+                });
             }
-            return format!("pp.props.{}", prop_name(&attribute));
         }
     }
-    // `card.title` where `card` is a `Prop<Card>`: the browser holds the
-    // value, so the browser reads its field. A field of a value the server
-    // knows is worked out where the tag renders, as any other value is.
-    if let Some((name, read)) = browser_read(&toks)
-        && values.browser.contains(&name)
-    {
-        return read;
-    }
-    let index = values
-        .computed
-        .iter()
-        .filter(|(attribute, _)| attribute.starts_with("rahti-value"))
-        .count();
-    let attribute = computed_attribute(index);
-    values.computed.push((attribute.clone(), expr.clone()));
-    format!("pp.props.{}", prop_name(&attribute))
-}
-
-/// `card.title`, a name and the fields after it, as the browser reads it:
-/// `card` and `pp.props.card.title`. `None` for anything else.
-fn browser_read(toks: &[TokenTree]) -> Option<(String, String)> {
-    let Some(TokenTree::Ident(ident)) = toks.first() else {
-        return None;
-    };
-    let path = toks[1..].chunks(2).all(
-        |pair| matches!(pair, [TokenTree::Punct(dot), TokenTree::Ident(_)] if dot.as_char() == '.'),
-    );
-    if !path {
-        return None;
-    }
-    let fields: String = toks[1..]
-        .chunks(2)
-        .map(|pair| format!(".{}", pair[1]))
-        .collect();
-    let name = ident.to_string();
-    let read = format!(
-        "pp.props.{}{fields}",
-        prop_name(&parameter_attribute(&name))
-    );
-    Some((name, read))
-}
-
-/// A `{pp.props.…}` written alone in a client component's own markup, in
-/// text or as an attribute's value, that reads a parameter: what it names
-/// and where.
-pub struct AloneRead {
-    /// The parameter, as Rust names it: `card`.
-    pub name: String,
-    /// What the browser reads: `pp.props.card.title`.
-    pub read: String,
-    /// The attribute it is the value of, ` title`; `None` in text.
-    pub attribute: Option<String>,
-    pub span: Span,
-}
-
-/// Every `{pp.props.name}` and `{pp.props.name.field}` written alone in
-/// `ops`, outside the children of a component tag, which read their
-/// writer's scope.
-pub fn alone_reads(ops: &[Op]) -> Vec<AloneRead> {
-    let mut found = Vec::new();
-    let mut read = |expr: &TokenStream, attribute: Option<&str>| {
+    let check = |expr: &TokenStream, attribute: Option<&str>| -> Option<Error> {
+        let event = attribute.is_some_and(|name| name.trim().starts_with("on"));
+        if event {
+            return None;
+        }
         let toks: Vec<TokenTree> = expr.clone().into_iter().collect();
-        if let Some((name, written)) = browser_read(&toks) {
-            found.push(AloneRead {
-                name,
-                read: written,
-                attribute: attribute.map(str::to_string),
-                span: toks[0].span(),
-            });
+        if let [TokenTree::Ident(ident)] = toks.as_slice() {
+            let name = ident.to_string();
+            if callbacks.contains(&name) {
+                let read = format!("pp.props.{}", prop_name(&parameter_attribute(&name)));
+                return Some(Error {
+                    span: ident.span(),
+                    msg: crate::authoring::callback_as_value(&read, attribute),
+                });
+            }
         }
+        None
     };
     for op in ops {
         match op {
-            Op::Text(expr) => read(expr, None),
-            Op::Attr { name, expr, .. } => read(expr, Some(name)),
+            Op::Text(expr) => {
+                if let Some(err) = check(expr, None) {
+                    return Some(err);
+                }
+            }
+            Op::Attr { name, expr, .. } => {
+                if let Some(err) = check(expr, Some(name)) {
+                    return Some(err);
+                }
+            }
             Op::OpenTag(attrs) => {
                 for attr in attrs {
-                    if let TagAttr::Value { name, expr, .. } = attr {
-                        read(expr, Some(name));
+                    if let TagAttr::Value { name, expr, .. } = attr
+                        && let Some(err) = check(expr, Some(name))
+                    {
+                        return Some(err);
                     }
                 }
             }
             _ => {}
         }
     }
-    found
-}
-
-/// A `Callback` parameter written alone in text, or as the value of an
-/// attribute no event names: a function, which renders as nothing a reader
-/// means. Its tag's handler calls it, `onclick={pp.props.onPick(id)}`.
-pub fn callback_as_value(ops: &[Op], callbacks: &[String]) -> Option<Error> {
-    alone_reads(ops).into_iter().find_map(|read| {
-        let event = read
-            .attribute
-            .as_deref()
-            .is_some_and(|name| name.trim().starts_with("on"));
-        (callbacks.contains(&read.name) && !event).then(|| Error {
-            span: read.span,
-            msg: crate::authoring::callback_as_value(&read.read, read.attribute.as_deref()),
-        })
-    })
-}
-
-/// The attribute a body's `let` is handed as, `user_label` as `user-label`:
-/// `None` for a name that is no `let`, or one a tag reads as its own.
-pub fn derived_attribute(name: &str, lets: &[String]) -> Option<String> {
-    let attribute = parameter_attribute(name);
-    (lets.iter().any(|own| own == name)
-        && !TAG_ATTRIBUTES.contains(&attribute.as_str())
-        && !attribute.starts_with("rahti-"))
-    .then_some(attribute)
+    None
 }
 
 /// A component's tag takes its props by value, as a call takes its
@@ -1406,6 +1254,74 @@ fn check_loading(parsed: &Parsed) -> Result<(), Error> {
     Ok(())
 }
 
+/// What `html!` writes in front of a template written inline in another
+/// template's markup.
+const INLINE_DIRECTIVE: &str = "inline";
+
+/// Tell each `html! { … }` written in a server value that it renders where
+/// the value stands, and collect the code it reads this template's scope
+/// with.
+///
+/// A template with no `<script>` renders in the scope of whichever file
+/// places it. `html!` sees one template at a time, so a template built on its
+/// own cannot know that file; one written inside `@{…}` in a template's own
+/// markup is placed by that template:
+///
+/// ```ignore
+/// <ul>@{if admin { html! { <li><button onclick={remove()}>"Remove"</button></li> } } else { Html::empty() }}</ul>
+/// ```
+///
+/// Each such template is handed on with `@inline` in front, and its bindings
+/// and handlers come back in `code`, with the `pp-for`s the value is written
+/// in, to be checked against this template's script.
+fn place_inline(
+    stream: TokenStream,
+    loops: &[String],
+    code: &mut Vec<ClientSource>,
+) -> TokenStream {
+    let toks: Vec<TokenTree> = stream.into_iter().collect();
+    let mut out = TokenStream::new();
+    let mut at = 0;
+    while at < toks.len() {
+        let is_template = matches!(&toks[at], TokenTree::Ident(ident) if ident == "html")
+            && matches!(toks.get(at + 1), Some(TokenTree::Punct(p)) if p.as_char() == '!');
+        if is_template && let Some(TokenTree::Group(markup)) = toks.get(at + 2) {
+            // Markup that does not parse is reported by its own `html!`.
+            if let Ok(parsed) = parse(markup.stream())
+                && parsed.forced_component.is_none()
+                && !parsed.has_script
+            {
+                for mut read in parsed.client_code.into_iter().chain(parsed.nested_code) {
+                    read.loops = loops.iter().chain(&read.loops).cloned().collect();
+                    code.push(read);
+                }
+            }
+            let directive = proc_macro2::Ident::new(INLINE_DIRECTIVE, markup.span());
+            let mut marked = quote::quote! { @ #directive };
+            marked.extend(markup.stream());
+            let mut marked = proc_macro2::Group::new(markup.delimiter(), marked);
+            marked.set_span(markup.span());
+            out.extend(toks[at..at + 2].iter().cloned());
+            out.extend([TokenTree::Group(marked)]);
+            at += 3;
+            continue;
+        }
+        match &toks[at] {
+            TokenTree::Group(group) => {
+                let mut inner = proc_macro2::Group::new(
+                    group.delimiter(),
+                    place_inline(group.stream(), loops, code),
+                );
+                inner.set_span(group.span());
+                out.extend([TokenTree::Group(inner)]);
+            }
+            other => out.extend([other.clone()]),
+        }
+        at += 1;
+    }
+    out
+}
+
 /// Exactly one parent, optionally preceded by a doctype.
 ///
 /// The parent is a literal element, one component tag, or a `<>…</>`
@@ -1536,6 +1452,7 @@ struct Parser {
     /// Where each component `<script>` opens.
     scripts: Vec<Span>,
     client_code: Vec<ClientSource>,
+    nested_code: Vec<ClientSource>,
     /// The `pp-for` of each `<template>` being parsed, outermost first.
     loops: Vec<String>,
     /// See [`Parsed::loops`].
@@ -1559,150 +1476,9 @@ struct Parser {
     slots: Vec<Span>,
     client_tags: Vec<(String, Span)>,
     root_element: Option<(Vec<String>, Vec<String>)>,
-    /// In a `#[component]`'s template: its parameters and its body's `let`s,
-    /// the Rust values its `pp.props` holds.
-    own: Option<Vec<String>>,
-    /// The template is a client component's definition: `{...pp.props.rest}`
-    /// spreads the object a tag hands it, in the browser.
-    client: bool,
-    /// The first `pp.props` value the template reads that [`Parser::own`]
-    /// does not hold, and where.
-    undeclared: std::cell::RefCell<Option<(String, Span)>>,
-    /// The first value the server renders that ends in `.length`, which a
-    /// Rust value has no field for: the path as written, and where.
-    length: std::cell::RefCell<Option<(String, Span)>>,
-}
-
-/// The Rust value `pp.props.user.name` reads, `user.name`: the tokens
-/// after `pp.props.`, when every one after it is a `.` and a name. Anything
-/// else (an operator, a call, a literal, `pp.props` alone) is JavaScript.
-pub fn props_path(stream: &TokenStream) -> Option<TokenStream> {
-    let toks: Vec<TokenTree> = stream.clone().into_iter().collect();
-    // `{pp.props.$value}` in a `macro_rules!`: the value the macro is handed.
-    if let [
-        TokenTree::Ident(pp),
-        TokenTree::Punct(first),
-        TokenTree::Ident(props),
-        TokenTree::Punct(second),
-        TokenTree::Group(value),
-    ] = toks.as_slice()
-        && pp == "pp"
-        && props == "props"
-        && first.as_char() == '.'
-        && second.as_char() == '.'
-        && value.delimiter() == Delimiter::None
-    {
-        return Some(value.stream());
-    }
-    match toks.as_slice() {
-        [
-            TokenTree::Ident(pp),
-            TokenTree::Punct(first),
-            TokenTree::Ident(props),
-            TokenTree::Punct(second),
-            TokenTree::Ident(_),
-            ..,
-        ] if pp == "pp"
-            && props == "props"
-            && first.as_char() == '.'
-            && second.as_char() == '.' => {}
-        _ => return None,
-    }
-    for pair in toks[5..].chunks(2) {
-        match pair {
-            [TokenTree::Punct(dot), TokenTree::Ident(_)] if dot.as_char() == '.' => {}
-            _ => return None,
-        }
-    }
-    // The first name is the browser's, `userName`; the Rust value is
-    // `user_name`. The fields after it are the value's own.
-    let TokenTree::Ident(first) = &toks[4] else {
-        unreachable!("matched above");
-    };
-    // `pp.props.type` reads a parameter declared `r#type`.
-    let rust = raw_if_keyword(proc_macro2::Ident::new(
-        &rust_name(&first.to_string()),
-        first.span(),
-    ));
-    Some(
-        std::iter::once(TokenTree::Ident(rust))
-            .chain(toks[5..].iter().cloned())
-            .collect(),
-    )
-}
-
-/// Whether quoted text holds what looks like a value to interpolate, which
-/// a quoted value never is: `"Hi {pp.props.name}"`.
-fn quotes_a_value(text: &str) -> bool {
-    text.contains("{pp.props.")
-}
-
-/// `pp.props.children`, as [`props_path`] gives it: the `children: Html`
-/// argument.
-fn is_children_path(path: &TokenStream) -> bool {
-    let mut tokens = path.clone().into_iter();
-    matches!(
-        (tokens.next(), tokens.next()),
-        (Some(TokenTree::Ident(ident)), None) if ident == "children"
-    )
 }
 
 impl Parser {
-    /// The Rust value a `{…}` group reads, when it reads one: the group is
-    /// `pp.props.` and a path, nothing else, and the path is the Rust value,
-    /// `pp.props.user.name` as `user.name`. It is then written as a server
-    /// value: the server renders it, or a client component sends it as a
-    /// prop. Anything more in the braces is JavaScript.
-    fn rust_value(&self, g: &proc_macro2::Group) -> Option<TokenStream> {
-        let path = props_path(&g.stream())?;
-        if let Some(own) = &self.own
-            && let Some(TokenTree::Ident(first)) = path.clone().into_iter().next()
-            && first != "children"
-            && !own.iter().any(|own| {
-                let first = first.to_string();
-                own.strip_prefix("r#").unwrap_or(own) == first.strip_prefix("r#").unwrap_or(&first)
-            })
-        {
-            self.undeclared
-                .borrow_mut()
-                .get_or_insert((first.to_string(), first.span()));
-        }
-        // A client definition reads it as JavaScript, where it is a count.
-        if !self.client
-            && let Some(TokenTree::Ident(last)) = path.clone().into_iter().last()
-            && last == "length"
-            && path.clone().into_iter().count() > 1
-        {
-            let written: String = g.stream().to_string().split_whitespace().collect();
-            self.length
-                .borrow_mut()
-                .get_or_insert((written, last.span()));
-        }
-        Some(path)
-    }
-
-    /// `{...attrs}` whose object is a Rust value: the server spread.
-    fn rust_spread(&self, g: &proc_macro2::Group) -> Option<TokenStream> {
-        if self.client {
-            return None;
-        }
-        let toks: Vec<TokenTree> = g.stream().into_iter().collect();
-        let dots = toks
-            .iter()
-            .take_while(|tt| matches!(tt, TokenTree::Punct(p) if p.as_char() == '.'))
-            .count();
-        if dots != 3 {
-            return None;
-        }
-        let path: TokenStream = toks[3..].iter().cloned().collect();
-        props_path(&path)
-    }
-
-    /// Whether the token `n` ahead is a `{pp.props.…}` group, a Rust value.
-    fn rust_value_at(&self, n: usize) -> bool {
-        matches!(self.peek_at(n), Some(TokenTree::Group(g)) if props_path(&g.stream()).is_some())
-    }
-
     fn peek(&self) -> Option<&TokenTree> {
         self.toks.get(self.pos)
     }
@@ -1735,6 +1511,20 @@ impl Parser {
         self.server_values.push(ServerValue { span, what });
     }
 
+    /// Read a leading `@inline`, if there is one.
+    ///
+    /// `html!` writes it in front of a template it finds inside a server
+    /// value of its own markup; see [`place_inline`].
+    fn inline_directive(&mut self) -> bool {
+        let written = self.is_punct(0, '@')
+            && matches!(self.peek_at(1), Some(TokenTree::Ident(id)) if id == INLINE_DIRECTIVE);
+        if written {
+            self.next();
+            self.next();
+        }
+        written
+    }
+
     /// Read a leading `@component "name"`, if there is one.
     ///
     /// Nobody writes this by hand. `#[component]` injects it in front of the
@@ -1743,10 +1533,8 @@ impl Parser {
     /// the inside. `@` opens nothing in the grammar, so a template that
     /// starts with one is unambiguously the attribute talking.
     /// Read `[user_name count]` after `@component "key"`: the parameters of
-    /// the component the template is the markup of, then, in a second list,
-    /// its body's top-level `let`s. `#[component]` writes both; a list left
-    /// out is empty.
-    fn parameter_list(&mut self) -> Option<Vec<String>> {
+    /// the component the template is the markup of. `#[component]` writes it.
+    fn parameter_list(&mut self) -> Vec<String> {
         match self.peek() {
             Some(TokenTree::Group(group)) if group.delimiter() == Delimiter::Bracket => {
                 let names = group
@@ -1758,21 +1546,10 @@ impl Parser {
                     })
                     .collect();
                 self.next();
-                Some(names)
+                names
             }
-            _ => None,
+            _ => Vec::new(),
         }
-    }
-
-    /// `@client`, and nothing after it: a flag the template is written with.
-    fn named_flag(&mut self, flag: &str) -> bool {
-        let written = self.is_punct(0, '@')
-            && matches!(self.peek_at(1), Some(TokenTree::Ident(ident)) if ident == flag);
-        if written {
-            self.next();
-            self.next();
-        }
-        written
     }
 
     fn named_directive(&mut self, directive: &str) -> Option<String> {
@@ -1830,19 +1607,25 @@ impl Parser {
                     return Ok(());
                 }
                 Some(TokenTree::Punct(p)) if p.as_char() == '<' => self.element(ops)?,
-                // `{name}` naming a Rust value: rendered here, as `{pp.props.name}` is.
-                Some(TokenTree::Group(g))
-                    if g.delimiter() == Delimiter::Brace && self.rust_value(g).is_some() =>
-                {
-                    let g = g.clone();
-                    let value = self.rust_value(&g).expect("checked by the guard");
-                    self.next();
-                    if is_children_path(&value) {
-                        self.mark_root(Root::Loose(g.span(), "`{pp.props.children}`"));
+                // `@{expr}`: a Rust expression, rendered here.
+                Some(TokenTree::Punct(p)) if p.as_char() == '@' && self.brace_at(1) => {
+                    self.next(); // '@'
+                    let Some(TokenTree::Group(g)) = self.next() else {
+                        unreachable!("checked by `brace_at`");
+                    };
+                    let children = is_children(&g);
+                    let what = if children {
+                        "`@{children}`"
+                    } else {
+                        "`@{expr}`"
+                    };
+                    self.mark_root(Root::Loose(g.span(), what));
+                    if children {
                         self.children_at.get_or_insert(ops.len());
                         ops.push(Op::Children);
                     } else {
-                        self.mark_root(Root::Loose(g.span(), "`{pp.props.…}`"));
+                        // A template inside the value renders in this one.
+                        let value = place_inline(g.stream(), &self.loops, &mut self.nested_code);
                         ops.push(Op::Text(value));
                     }
                 }
@@ -1891,11 +1674,28 @@ impl Parser {
         matches!(self.peek_at(n), Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Brace)
     }
 
+    /// Does the braced group `n` ahead open with the spread's `..`?
+    fn spread_at(&self, n: usize) -> bool {
+        let Some(TokenTree::Group(g)) = self.peek_at(n) else {
+            return false;
+        };
+        g.stream()
+            .into_iter()
+            .take(2)
+            .filter(|tt| matches!(tt, TokenTree::Punct(p) if p.as_char() == '.'))
+            .count()
+            == 2
+    }
+
     /// Does the token `n` ahead close off a run of text?
     fn ends_text_run(&self, n: usize) -> bool {
         match self.peek_at(n) {
             None => true,
-            Some(TokenTree::Punct(p)) => p.as_char() == '<',
+            // A bare `@` is text: `@media`, an email address. It only ends a
+            // run when it is the one that opens `@{expr}`.
+            Some(TokenTree::Punct(p)) => {
+                p.as_char() == '<' || (p.as_char() == '@' && self.brace_at(n + 1))
+            }
             Some(TokenTree::Group(g)) => g.delimiter() == Delimiter::Brace,
             _ => false,
         }
@@ -2241,36 +2041,46 @@ impl Parser {
     /// comments, quotes and template literals included, with no `{…}`
     /// binding, which in JavaScript is a block and in CSS is a rule.
     ///
-    /// A data `<script>` is written as text, or as one Rust value,
-    /// `{pp.props.data}`, rendered as JSON through `::rahti::RenderJs`.
-    /// `<style>` is copied as written: `@media` and the brace of a
-    /// `@keyframes` block are CSS, not Rust.
+    /// A data `<script>` lifts `@{expr}`, rendered as JavaScript source
+    /// through `::rahti::RenderJs`. `@@{` is a literal `@{`. See
+    /// [`raw_script`]. `<style>` is copied as written: `@media` and the brace
+    /// of a `@keyframes` block are CSS, not Rust.
     fn raw_text(&mut self, name: &str, ops: &mut Vec<Op>) -> Result<(), Error> {
-        if name == "script"
-            && let Some(TokenTree::Group(group)) = self.peek()
-            && group.delimiter() == Delimiter::Brace
-        {
-            let (group, span) = (group.clone(), group.span());
-            let Some(value) = props_path(&group.stream()) else {
-                return Err(Error {
-                    span,
-                    msg: crate::authoring::DATA_SCRIPT_VALUE.into(),
-                });
-            };
-            self.next();
-            if !self.closes_raw_text(name) {
-                return self.err("rahti: a data `<script>` holds one value, `{pp.props.data}`");
+        if name == "script" {
+            if self.is_punct(0, '@') && self.brace_at(1) {
+                let start = self.pos;
+                self.next(); // '@'
+                let Some(TokenTree::Group(g)) = self.next() else {
+                    unreachable!("checked by `brace_at`");
+                };
+                if self.closes_raw_text(name) {
+                    self.server_value(g.span(), ServerUse::Script);
+                    ops.push(Op::ScriptText(g.stream()));
+                    return Ok(());
+                }
+                self.pos = start;
+            } else if self.brace_at(0) {
+                let start = self.pos;
+                let Some(TokenTree::Group(g)) = self.next() else {
+                    unreachable!("checked by `brace_at`");
+                };
+                if self.closes_raw_text(name) {
+                    return Err(Error {
+                        span: g.span(),
+                        msg: crate::authoring::DATA_SCRIPT_VALUE.into(),
+                    });
+                }
+                self.pos = start;
             }
-            self.server_value(span, ServerUse::Script);
-            ops.push(Op::ScriptText(value));
-            return Ok(());
         }
-        let Some((contents, _)) = self.raw_body(name)? else {
+        let Some((contents, span)) = self.raw_body(name)? else {
             return Ok(());
         };
         if name == "script" {
-            ops.push(Op::Static(contents));
-            return Ok(());
+            if contents.contains("@{") {
+                self.server_value(span, ServerUse::Script);
+            }
+            return raw_script(&contents, span, ops);
         }
         ops.push(Op::Static(contents));
         Ok(())
@@ -2303,7 +2113,7 @@ impl Parser {
                     "rahti[RAHTI_SCRIPT_BODY]: a `<{name}>` body is one raw string with two `#`s: \
                      `<{name}>r##\"…\"##</{name}>`.\n  It reaches the browser exactly as \
                      written (quotes, `\"#fff\"`, template literals and comments included), \
-                     and a route file's script reads a Rust value as `pp.props.name`. Only a body \
+                     and `@{{expr}}` inside a `<script>` is still interpolated. Only a body \
                      that contains `\"##` needs a third `#`."
                 ),
             });
@@ -2313,7 +2123,7 @@ impl Parser {
 
     /// A component script, compiled ahead of time and registered: the
     /// template carries only `<script pp-script="key" pp-data='[…]'></script>`.
-    /// The runtime runs the registered function with the `{pp.props.…}` values from
+    /// The runtime runs the registered function with the `@{…}` values from
     /// `pp-data`, in order, as `__pp_server`.
     fn component_script(&mut self, mut markup: String, ops: &mut Vec<Op>) -> Result<(), Error> {
         let Some((body, span)) = self.raw_body("script")? else {
@@ -2321,7 +2131,21 @@ impl Parser {
             ops.push(Op::Static(markup));
             return Ok(());
         };
-        let source = normalize_newlines(&body);
+        let mut source = String::new();
+        let mut values = Vec::new();
+        for segment in script_segments(&body, span)? {
+            match segment {
+                ScriptSegment::Text(text) => source.push_str(&text),
+                ScriptSegment::Value(expr) => {
+                    source.push_str(&format!("__pp_server[{}]", values.len()));
+                    values.push(expr);
+                }
+            }
+        }
+        if !values.is_empty() {
+            self.server_value(span, ServerUse::Script);
+        }
+        let source = normalize_newlines(&source);
         if source.trim().is_empty() {
             markup.push('>');
             ops.push(Op::Static(markup));
@@ -2331,6 +2155,9 @@ impl Parser {
         let key = format!("s{:016x}", fnv1a64(&source));
         markup.push_str(&format!(" {SCRIPT_ATTR}=\"{key}\""));
         ops.push(Op::Static(markup));
+        if !values.is_empty() {
+            ops.push(Op::ScriptData(values));
+        }
         ops.push(Op::Static(">".into()));
         self.client_code.push(ClientSource {
             kind: ClientKind::Script,
@@ -2483,7 +2310,7 @@ impl Parser {
         Ok(ops)
     }
 
-    /// `<Card title="…" count={pp.props.n}>…</Card>`: a component call.
+    /// `<Card title="…" count=@{n}>…</Card>`: a component call.
     ///
     /// The tag names a `#[component]` function; props name its parameters,
     /// by their Rust names. Children become the `children` argument. A
@@ -2543,7 +2370,7 @@ impl Parser {
     /// what the tag hands the browser.
     ///
     /// A Rust prop's value is a Rust expression: a literal as written
-    /// (`title="…"`, `count=3`), or `{pp.props.name}`. A bare prop is JSX's boolean
+    /// (`title="…"`, `count=3`), or `@{expr}`. A bare prop is JSX's boolean
     /// shorthand: `<Card wide>` passes `wide: true`. A `{…}` value is the
     /// writer's client code, handed to a client component: a callback
     /// (`on_pick`), another prop, `key` or `pp-ref`.
@@ -2565,32 +2392,15 @@ impl Parser {
                 return Ok((props, client));
             }
 
-            // `{...pp.props.attrs}`: server attributes, which a component
-            // takes as one prop.
-            let server_spread = match self.peek() {
-                Some(TokenTree::Group(g)) => {
-                    let toks: Vec<TokenTree> = g.stream().into_iter().collect();
-                    let dots = toks
-                        .iter()
-                        .take_while(|tt| matches!(tt, TokenTree::Punct(p) if p.as_char() == '.'))
-                        .count();
-                    let rest: TokenStream = toks.iter().skip(dots).cloned().collect();
-                    (dots == 3)
-                        .then(|| props_path(&rest))
-                        .flatten()
-                        .and_then(|path| path.into_iter().next())
-                }
-                _ => None,
-            };
-            if let Some(value) = server_spread {
-                let prop = browser_name(&value.to_string());
+            if self.is_punct(0, '@') && self.brace_at(1) && self.spread_at(1) {
                 return self.err(format!(
-                    "rahti[RAHTI_SPREAD_ON_COMPONENT]: `{{...pp.props.{prop}}}` on `<{name}>` spreads server \
-                     attributes, and a component's props are named.\n  Declare `{value}: rahti::Attrs` on \
-                     `{name}`, pass it as one prop, `<{name} {value}={{pp.props.{prop}}} />`, and spread it \
-                     on the element inside `{name}` with `{{...pp.props.{prop}}}`. A client component \
-                     takes no `Attrs`: spread the writer's JavaScript object on its tag, `{{...rest}}`.\n  \
-                     run: cargo rahti explain RAHTI_SPREAD_ON_COMPONENT"
+                    "rahti[RAHTI_SPREAD_ON_COMPONENT]: `@{{..attrs}}` spreads attributes onto an element, and `<{name}>` \
+                     is a component.\n  Its props are its parameters, so they are named: \
+                     `<{name} class=\"…\" />`. To forward a set of attributes, give `{name}` an \
+                     `attrs: ::rahti::Attrs` prop, pass it by name (`<{name} attrs=@{{attrs}} />`), \
+                     and spread it onto the element `{name}` renders with `@{{..attrs}}`. A client \
+                     component takes no `Attrs`: spread the writer's JavaScript object on its tag, \
+                     `{{...rest}}`.\n  run: cargo rahti explain RAHTI_SPREAD_ON_COMPONENT"
                 ));
             }
             // `{...rest}`: the writer's object, every key of it a prop of the
@@ -2667,11 +2477,9 @@ impl Parser {
                 html_name.push_str(&part);
             }
             let bound = self.is_punct(0, '=') && self.brace_at(1);
-            // A quoted value is a Rust string, `once="yes"`, and
-            // `{pp.props.online}` a Rust value: only client code can be a
-            // handler.
-            let binding = bound && !self.rust_value_at(1);
-            if let Some(msg) = crate::authoring::client_prop_mistake(name, &html_name, binding) {
+            // A quoted value is a Rust string, `once="yes"`: only client
+            // code can be a handler.
+            if let Some(msg) = crate::authoring::client_prop_mistake(name, &html_name, bound) {
                 return Err(Error {
                     span: prop.span(),
                     msg,
@@ -2724,23 +2532,6 @@ impl Parser {
                             ::rahti::client::TagLiteral::__literal(#value, #source)
                         },
                     ));
-                    continue;
-                }
-                // `title={heading}` with a Rust `heading`: a Rust prop, as
-                // `title={pp.props.heading}` is.
-                if !attribute.starts_with("on-")
-                    && !matches!(attribute.as_str(), "key" | "pp-ref")
-                    && let Some(value) = self.rust_value(&g)
-                {
-                    // A type error is at the value's name, as it is in markup.
-                    let at = value
-                        .clone()
-                        .into_iter()
-                        .next()
-                        .map_or(g.span(), |first| first.span());
-                    let mut value = proc_macro2::Group::new(Delimiter::Parenthesis, value);
-                    value.set_span(at);
-                    props.push((prop, TokenTree::Group(value).into()));
                     continue;
                 }
                 let source = binding_source(&g)?;
@@ -2800,7 +2591,7 @@ impl Parser {
                         });
                     }
                     self.next();
-                    if unquote(&repr).is_some_and(|text| quotes_a_value(&text)) {
+                    if unquote(&repr).is_some_and(|text| text.contains("@{")) {
                         return Err(Error {
                             span: lit.span(),
                             msg: crate::authoring::server_value_in_text(&html_name),
@@ -2839,21 +2630,37 @@ impl Parser {
                         msg: crate::authoring::unbraced_literal(name, &html_name, &written),
                     });
                 }
+                // `@{expr}`, parenthesised so the expression stays one value.
+                Some(TokenTree::Punct(p)) if p.as_char() == '@' && self.brace_at(1) => {
+                    if attribute.starts_with("on-") {
+                        return Err(Error {
+                            span: p.span(),
+                            msg: crate::authoring::server_value_as_handler(&attribute),
+                        });
+                    }
+                    self.next(); // '@'
+                    let Some(TokenTree::Group(g)) = self.next() else {
+                        unreachable!("checked by `brace_at`");
+                    };
+                    let mut value = proc_macro2::Group::new(Delimiter::Parenthesis, g.stream());
+                    value.set_span(g.span());
+                    props.push((prop, TokenTree::Group(value).into()));
+                }
                 _ => {
                     return self.err(format!(
-                        "rahti: `{html_name}` needs a value: `\"text\"`, a braced literal such as `{{3}}` or `{{false}}`, `{{pp.props.name}}` or `{{…}}`"
+                        "rahti: `{html_name}` needs a value: `\"text\"`, a braced literal such as `{{3}}` or `{{false}}`, `@{{expr}}` or `{{…}}`"
                     ));
                 }
             }
         }
     }
 
-    /// `<x-card label="New" rows={pp.props.rows} on-pick={(v) => setPicked(v)}>`: a
+    /// `<x-card label="New" rows=@{rows} on-pick={(v) => setPicked(v)}>`: a
     /// client component's tag.
     ///
     /// Everything on it is a prop but `key`, `pp-ref` and `slot`. A string
     /// is written as the attribute, a `{…}` is the writer's client code, an
-    /// `{pp.props.…}` a server value serialized for the prop, and `{...rest}` makes
+    /// `@{…}` a server value serialized for the prop, and `{...rest}` makes
     /// every key of the object a prop. The children are this template's
     /// markup, placed at the component's `<slot>`s.
     fn client_tag(&mut self, name: String, open: Span, ops: &mut Vec<Op>) -> Result<(), Error> {
@@ -2921,6 +2728,15 @@ impl Parser {
                 return Ok(props);
             }
 
+            if self.is_punct(0, '@') && self.brace_at(1) {
+                return self.err(format!(
+                    "rahti[RAHTI_SPREAD_ON_COMPONENT]: `@{{…}}` where a prop name goes spreads Rust attributes, and \
+                     `<{tag}>` is a client component, whose props are checked by name.\n  Pass \
+                     each as a named prop, `<{tag} title=@{{title}}>`, or a JavaScript \
+                     object as `{{...object}}`."
+                ));
+            }
+
             // `{...object}`, which stands where a name would.
             if self.brace_at(0) {
                 let Some(TokenTree::Group(g)) = self.next() else {
@@ -2944,8 +2760,7 @@ impl Parser {
             let name_span = self.span_now();
             let name = self.attr_name()?;
             let bound = self.is_punct(0, '=') && self.brace_at(1);
-            let binding = bound && !self.rust_value_at(1);
-            if let Some(msg) = crate::authoring::client_prop_mistake(tag, &name, binding) {
+            if let Some(msg) = crate::authoring::client_prop_mistake(tag, &name, bound) {
                 return Err(Error {
                     span: name_span,
                     msg,
@@ -2980,7 +2795,7 @@ impl Parser {
                             msg: crate::authoring::handler_as_text(&name),
                         });
                     }
-                    if quotes_a_value(&value) {
+                    if value.contains("@{") {
                         return Err(Error {
                             span,
                             msg: crate::authoring::server_value_in_text(&name),
@@ -2991,6 +2806,24 @@ impl Parser {
                         name,
                         value: Some(value),
                         span,
+                    });
+                }
+                Some(TokenTree::Punct(p)) if p.as_char() == '@' && self.brace_at(1) => {
+                    let span = p.span();
+                    if name.starts_with("on-") {
+                        return Err(Error {
+                            span,
+                            msg: crate::authoring::server_value_as_handler(&name),
+                        });
+                    }
+                    self.next(); // '@'
+                    let Some(TokenTree::Group(g)) = self.next() else {
+                        unreachable!("checked by `brace_at`");
+                    };
+                    props.push(ClientProp::Server {
+                        name,
+                        expr: g.stream(),
+                        span: g.span(),
                     });
                 }
                 Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Brace => {
@@ -3012,7 +2845,7 @@ impl Parser {
                 }
                 _ => {
                     return self.err(format!(
-                        "rahti: `{name}` needs a string literal, `{{expr}}` or `{{pp.props.name}}` as \
+                        "rahti: `{name}` needs a string literal, `{{expr}}` or `@{{expr}}` as \
                          its value"
                     ));
                 }
@@ -3023,7 +2856,7 @@ impl Parser {
     /// Everything between the tag name and the `>`, in written order.
     ///
     /// Collected before any of it is emitted, because one attribute decides
-    /// how all of them are written: a `{...pp.props.spread}` anywhere in the tag means
+    /// how all of them are written: a `@{..spread}` anywhere in the tag means
     /// the open tag is assembled at runtime. See [`emit_attributes`].
     fn tag_attributes(&mut self, tag: &str) -> Result<Vec<TagAttr>, Error> {
         let mut attrs = Vec::new();
@@ -3037,15 +2870,15 @@ impl Parser {
                 return Ok(attrs);
             }
 
-            // `{...attrs}` whose object is a Rust value: the server spread.
-            if let Some(TokenTree::Group(g)) = self.peek()
-                && g.delimiter() == Delimiter::Brace
-                && let Some(path) = self.rust_spread(g)
-            {
-                let span = g.span();
-                self.next();
-                self.server_value(span, ServerUse::Spread);
-                attrs.push(TagAttr::Spread(path));
+            // `@{..expr}`: a spread, which stands where a name would.
+            if self.is_punct(0, '@') && self.brace_at(1) {
+                let span = self.span_now();
+                self.next(); // '@'
+                let Some(TokenTree::Group(g)) = self.next() else {
+                    unreachable!("checked by `brace_at`");
+                };
+                self.server_value(g.span(), ServerUse::Spread);
+                attrs.push(TagAttr::Spread(spread_expr(&g, span)?));
                 continue;
             }
 
@@ -3107,7 +2940,7 @@ impl Parser {
                             msg: crate::authoring::handler_as_text(&name),
                         });
                     }
-                    if quotes_a_value(&value) {
+                    if value.contains("@{") {
                         return Err(Error {
                             span,
                             msg: crate::authoring::server_value_in_text(&name),
@@ -3141,21 +2974,24 @@ impl Parser {
                         value: Some(value),
                     });
                 }
-                // `{name}` naming a Rust value: the attribute as `{pp.props.name}`
-                // writes it, or none at all.
-                Some(TokenTree::Group(g))
-                    if g.delimiter() == Delimiter::Brace
-                        && !is_native_event_name(&name)
-                        && !matches!(name.as_str(), "key" | "pp-ref")
-                        && !tag.contains('.')
-                        && self.rust_value(&g).is_some() =>
-                {
-                    let expr = self.rust_value(&g).expect("checked by the guard");
-                    self.next();
+                // `@{expr}`: a Rust expression. Whether it produces an
+                // attribute at all is the value's to say, so the name travels
+                // with it.
+                Some(TokenTree::Punct(p)) if p.as_char() == '@' && self.brace_at(1) => {
+                    if is_native_event_name(&name) {
+                        return Err(Error {
+                            span: p.span(),
+                            msg: crate::authoring::server_value_as_handler(&name),
+                        });
+                    }
+                    self.next(); // '@'
+                    let Some(TokenTree::Group(g)) = self.next() else {
+                        unreachable!("checked by `brace_at`");
+                    };
                     let boolean = is_boolean_attribute(&name);
                     attrs.push(TagAttr::Value {
                         name,
-                        expr,
+                        expr: g.stream(),
                         boolean,
                     });
                 }
@@ -3183,7 +3019,7 @@ impl Parser {
                 }
                 _ => {
                     return self.err(format!(
-                        "rahti: `{name}` needs a string literal, `{{expr}}` or `{{pp.props.name}}` as \
+                        "rahti: `{name}` needs a string literal, `{{expr}}` or `@{{expr}}` as \
                          its value"
                     ));
                 }
@@ -3303,8 +3139,8 @@ fn is_data_script_type(value: &str) -> bool {
 
 /// Turn a tag's attributes into writes.
 ///
-/// Without a `{...pp.props.spread}`, every attribute folds into `markup`, which
-/// becomes a single `push_str`, and only an `{pp.props.…}` survives as an op; a
+/// Without a `@{..spread}`, every attribute folds into `markup`, which
+/// becomes a single `push_str`, and only an `@{…}` survives as an op; a
 /// dynamic attribute takes its name with it, since the value is what decides
 /// whether the attribute exists.
 ///
@@ -3363,7 +3199,7 @@ pub fn write_literal_attribute(markup: &mut String, name: &str, value: Option<&s
 }
 
 /// The static markup of a client component's tag up to its `>`: every
-/// literal and `{…}` prop, written in order. Each `{pp.props.…}` prop is left out,
+/// literal and `{…}` prop, written in order. Each `@{…}` prop is left out,
 /// for the caller to write where it stands; `None` stands in for it in the
 /// returned pieces.
 /// The attributes a component's tag hands the browser, `{…}` props, `key`
@@ -3436,15 +3272,58 @@ fn client_spread_source(g: &proc_macro2::Group) -> Result<String, Error> {
                 "rahti[RAHTI_SPREAD_SYNTAX]: a `{…}` where an attribute name goes is a spread of a \
                   JavaScript object, written `{...object}`: three dots, then the object.\n  A \
                   binding is an attribute's value, `title={label}`, and a set of attributes \
-                  computed in Rust is spread as `{...pp.props.attrs}`."
+                  computed in Rust is spread as `@{..attrs}`."
                     .into(),
         });
     }
     binding_source(g)
 }
 
+/// The expression inside `@{..expr}`, or an error explaining what was meant.
+///
+/// `..` is Rust's own spread, the token that finishes a struct literal, so a
+/// Rust author reads `@{..attrs}` the way they read `..Default::default()`.
+/// Three dots are the client spread, `{...object}`, which takes a JavaScript
+/// object and no `@`; the two dialects never trade places, so three dots
+/// after an `@` are refused with both spellings.
+fn spread_expr(g: &proc_macro2::Group, span: Span) -> Result<TokenStream, Error> {
+    let toks: Vec<TokenTree> = g.stream().into_iter().collect();
+    let dots = toks
+        .iter()
+        .take_while(|tt| matches!(tt, TokenTree::Punct(p) if p.as_char() == '.'))
+        .count();
+
+    if dots == 3 {
+        return Err(Error {
+            span: g.span(),
+            msg: "rahti[RAHTI_SPREAD_SYNTAX]: a spread of Rust attributes is `@{..attrs}`: two dots, the \
+                  way a Rust struct literal spreads.\n  Three dots are the client runtime's \
+                  spread of a JavaScript object, written without the `@`: `{...object}`."
+                .into(),
+        });
+    }
+    if dots != 2 {
+        return Err(Error {
+            span,
+            msg: "rahti[RAHTI_SPREAD_SYNTAX]: expected an attribute name, or a spread.\n  \
+                  A Rust value goes in an attribute's value (`class=@{name}`), and \
+                  `@{..attrs}` spreads a set of them onto the element."
+                .into(),
+        });
+    }
+
+    let expr: TokenStream = toks[2..].iter().cloned().collect();
+    if expr.is_empty() {
+        return Err(Error {
+            span: g.span(),
+            msg: "rahti[RAHTI_SPREAD_SYNTAX]: `@{..}` spreads nothing. Name what it spreads: `@{..attrs}`.".into(),
+        });
+    }
+    Ok(expr)
+}
+
 // ------------------------------------------------------------------ script
-// A script body written as a raw string: JavaScript verbatim.
+// A script body written as a raw string: JavaScript verbatim, `@{…}` lifted.
 
 /// How many `#`s a raw string literal is written with: `r##"…"##` is two;
 /// anything that is not a raw string is zero.
@@ -3463,369 +3342,98 @@ fn raw_string_contents(repr: &str) -> Option<String> {
     unquote(repr)
 }
 
-/// A Rust value a template's JavaScript reads as `pp.props.name`: its
-/// browser name, each member path read under it (an empty one is the whole
-/// value, `*` each element of an array, an empty key a row read for nothing
-/// of its own), and where it is first read. `name` is empty for a read of
-/// the whole `pp.props`, which names no value.
-#[derive(Debug, Clone)]
-pub struct RustRead {
-    pub name: String,
-    pub paths: Vec<Vec<String>>,
-    pub span: Span,
+/// Emit a raw-string script body: the JavaScript as written, with each
+/// `@{expr}` parsed as a Rust expression and lifted into an
+/// [`Op::ScriptText`].
+///
+/// Finding the end of an `@{…}` counts braces, skipping Rust string and char
+/// literals so `@{format!("{}", x)}` ends where it should.
+fn raw_script(js: &str, span: Span, ops: &mut Vec<Op>) -> Result<(), Error> {
+    for segment in script_segments(js, span)? {
+        match segment {
+            ScriptSegment::Text(text) => ops.push(Op::Static(text)),
+            ScriptSegment::Value(expr) => ops.push(Op::ScriptText(expr)),
+        }
+    }
+    Ok(())
 }
 
-/// Each `pp.props` value the client code of one template reads inside
-/// JavaScript, in the order first read: directly, or through the row of a
-/// `pp-for` over it. `loops` is every `pp-for` of the template. A handler is
-/// read only when `handlers`: in a template with no script of its own, a
-/// handler reads the script of whichever file places it.
-pub fn rust_reads(sources: &[ClientSource], loops: &[String], handlers: bool) -> Vec<RustRead> {
-    let mut found: Vec<RustRead> = Vec::new();
-    let mut add = |name: String, path: Vec<String>, span: Span| match found
-        .iter_mut()
-        .find(|read| read.name == name)
-    {
-        Some(read) => {
-            if !read.paths.contains(&path) {
-                read.paths.push(path);
-            }
-        }
-        None => found.push(RustRead {
-            name,
-            paths: vec![path],
-            span,
-        }),
-    };
-    for source in sources {
-        let code = match source.kind {
-            ClientKind::Script => crate::Code::Script,
-            ClientKind::Expression => crate::Code::Expression,
-            ClientKind::Handler if handlers => crate::Code::Handler,
-            ClientKind::Handler => continue,
-        };
-        // What a `pp-for` repeats is read for its rows, which the code
-        // inside the loop reads for themselves.
-        let collection = source.kind == ClientKind::Expression
-            && source.attribute.is_none()
-            && source.element.is_none()
-            && loops
-                .iter()
-                .any(|directive| loop_collection(directive).as_deref() == Some(&source.source));
-        if collection && let Some((root, mut path)) = js_path(&source.source) {
-            path.extend(["*".to_string(), String::new()]);
-            if let Some((name, path)) = row_path(&root, path, &source.loops) {
-                add(name, path, source.span);
-            }
+enum ScriptSegment {
+    Text(String),
+    Value(TokenStream),
+}
+
+/// A raw-string script body split at each `@{expr}`.
+///
+/// Finding the end of an `@{…}` counts braces, skipping Rust string and char
+/// literals so `@{format!("{}", x)}` ends where it should.
+fn script_segments(js: &str, span: Span) -> Result<Vec<ScriptSegment>, Error> {
+    let mut segments = Vec::new();
+    let mut run = String::new();
+    let mut rest = js;
+    while let Some(at) = rest.find("@{") {
+        // `@@{` is an escaped, literal `@{`.
+        if rest[..at].ends_with('@') {
+            run.push_str(&rest[..at - 1]);
+            run.push_str("@{");
+            rest = &rest[at + 2..];
             continue;
         }
-        for read in crate::props_reads(code, &source.source) {
-            let mut path = vec!["props".to_string()];
-            path.extend(read.path);
-            if let Some((name, path)) = props_value("pp", path) {
-                add(name, path, source.span);
-            }
-        }
-        if source.loops.is_empty() {
-            continue;
-        }
-        for read in crate::name_reads(code, &source.source) {
-            if read.name == "pp" {
-                continue;
-            }
-            if let Some((name, path)) = row_path(&read.name, read.path, &source.loops) {
-                add(name, path, source.span);
-            }
-        }
-    }
-    for read in &mut found {
-        if read.paths.iter().any(Vec::is_empty) {
-            read.paths = vec![Vec::new()];
-        }
-    }
-    found
-}
-
-/// The `pp.props` value a read of `name` under `path` is: `pp` read under
-/// `props` and a name. A read of `pp.props` with no name after it is the
-/// whole bag, named `""`.
-fn props_value(name: &str, path: Vec<String>) -> Option<(String, Vec<String>)> {
-    if name != "pp" || path.first().map(String::as_str) != Some("props") {
-        return None;
-    }
-    let mut rest = path.into_iter().skip(1);
-    match rest.next() {
-        Some(value) => Some((value, rest.collect())),
-        None => Some((String::new(), Vec::new())),
-    }
-}
-
-/// The `pp.props` value and path a read of `name` under `path` reaches,
-/// written inside `loops` (outermost first): a loop row's read is a read of
-/// each element of what its loop repeats. `None` for anything else.
-fn row_path(name: &str, path: Vec<String>, loops: &[String]) -> Option<(String, Vec<String>)> {
-    for (at, directive) in loops.iter().enumerate().rev() {
-        let rows = crate::scope::loop_names(directive)?;
-        let Some(position) = rows.iter().position(|row| *row == name) else {
-            continue;
-        };
-        // The index of a row is a number of the browser's.
-        if position > 0 {
-            return None;
-        }
-        let (root, mut full) = js_path(&loop_collection(directive)?)?;
-        full.push("*".to_string());
-        full.extend(path);
-        return row_path(&root, full, &loops[..at]);
-    }
-    props_value(name, path)
-}
-
-/// `project.owner?.name` as its first name and the keys after it; `None`
-/// for anything else.
-fn js_path(text: &str) -> Option<(String, Vec<String>)> {
-    let joined = text.trim().replace("?.", ".");
-    let mut parts = joined.split('.').map(str::trim);
-    let identifier = |part: &str| {
-        part.chars()
-            .next()
-            .is_some_and(|first| first.is_ascii_alphabetic() || first == '_' || first == '$')
-            && part
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
-    };
-    let root = parts.next().filter(|part| identifier(part))?.to_string();
-    let mut path = Vec::new();
-    for part in parts {
-        if !identifier(part) {
-            return None;
-        }
-        path.push(part.to_string());
-    }
-    Some((root, path))
-}
-
-/// Declare `declarations` at the top of the template's script, and send
-/// `data` after what its script already reads as `__pp_server`. A template
-/// with no script is given one, at the end of its root element.
-fn declare_in_script(
-    ops: &mut Vec<Op>,
-    code: &mut Vec<ClientSource>,
-    declarations: &str,
-    data: Vec<TokenStream>,
-    span: Span,
-) -> Result<(), Error> {
-    if let Some(script) = code.iter_mut().find(|code| code.kind == ClientKind::Script) {
-        let written = format!(" {SCRIPT_ATTR}=\"{}\"", script.key);
-        script.source = format!("{declarations}{}", script.source);
-        script.key = format!("s{:016x}", fnv1a64(&script.source));
-        let at = ops
-            .iter()
-            .position(|op| matches!(op, Op::Static(markup) if markup.contains(&written)))
-            .ok_or_else(|| Error {
+        run.push_str(&rest[..at]);
+        let after = &rest[at + 2..];
+        let Some(end) = closing_brace(after) else {
+            return Err(Error {
                 span,
-                msg: crate::authoring::RUST_READ_SCRIPT_PLACE.into(),
-            })?;
-        if let Op::Static(markup) = &mut ops[at] {
-            *markup = markup.replace(&written, &format!(" {SCRIPT_ATTR}=\"{}\"", script.key));
-        }
-        if data.is_empty() {
-            return Ok(());
-        }
-        match ops.get_mut(at + 1) {
-            Some(Op::ScriptData(values)) => values.extend(data),
-            _ => ops.insert(at + 1, Op::ScriptData(data)),
-        }
-        return Ok(());
-    }
-
-    // The root's closing tag is the last one the template writes.
-    let place = ops
-        .iter()
-        .rposition(|op| matches!(op, Op::Static(markup) if markup.contains("</")));
-    let Some(at) = place.filter(|at| *at == ops.len() - 1) else {
-        return Err(Error {
-            span,
-            msg: crate::authoring::RUST_READ_SCRIPT_PLACE.into(),
-        });
-    };
-    let Op::Static(markup) = ops.remove(at) else {
-        unreachable!("selected as static markup above");
-    };
-    let close = markup.rfind("</").expect("selected for its closing tag");
-    let key = format!("s{:016x}", fnv1a64(declarations));
-    let mut written = vec![Op::Static(format!(
-        "{}<script {SCRIPT_ATTR}=\"{key}\"",
-        &markup[..close]
-    ))];
-    if !data.is_empty() {
-        written.push(Op::ScriptData(data));
-    }
-    written.push(Op::Static(format!("></script>{}", &markup[close..])));
-    ops.splice(at..at, written);
-    code.push(ClientSource {
-        kind: ClientKind::Script,
-        key,
-        source: declarations.to_string(),
-        span,
-        tokens: None,
-        loops: Vec::new(),
-        attribute: None,
-        element: None,
-        component: None,
-        text: false,
-    });
-    Ok(())
-}
-
-/// The object a route file's JavaScript reads its `pp.props` from. A route
-/// file is rendered from the route's description, not a tag, so the runtime
-/// holds no props for it: `pp.props.rows` in its code is compiled to read
-/// this, which the file's script declares from the server's data.
-pub const ROUTE_PROPS: &str = "__pp_props";
-
-/// The Rust name a `pp.props` name reads: `userName` is `user_name`, the
-/// reverse of how a parameter's prop is named.
-pub fn rust_name(browser: &str) -> String {
-    // A constant is read as it is written: `pp.props.PAGE_SIZE`.
-    if !browser.chars().any(|c| c.is_ascii_lowercase()) {
-        return browser.to_string();
-    }
-    let mut out = String::with_capacity(browser.len() + 4);
-    for c in browser.chars() {
-        if c.is_ascii_uppercase() {
-            out.push('_');
-            out.push(c.to_ascii_lowercase());
-        } else {
-            out.push(c);
-        }
-    }
-    out
-}
-
-/// The name `pp.props` holds a Rust value under: `user_name` is
-/// `userName`, and a constant, `PAGE_SIZE`, is read as it is written.
-pub fn browser_name(rust: &str) -> String {
-    let rust = rust.strip_prefix("r#").unwrap_or(rust);
-    if !rust.chars().any(|c| c.is_ascii_lowercase()) {
-        return rust.to_string();
-    }
-    prop_name(&parameter_attribute(rust))
-}
-
-/// A route file's template, once [`kind`] says it is one: each `pp.props`
-/// value its JavaScript reads is sent through `pp-data`, cut down to the
-/// paths read (`rahti::client::project`), and declared at the top of its
-/// script as a key of [`ROUTE_PROPS`], which its code reads in its place.
-pub fn into_route(parsed: &mut Parsed) -> Result<(), Error> {
-    let handlers = parsed.has_script;
-    let reads = rust_reads(&parsed.client_code, &parsed.loops, handlers);
-    if reads.is_empty() {
-        return Ok(());
-    }
-    if let Some(whole) = reads.iter().find(|read| read.name.is_empty()) {
-        return Err(Error {
-            span: whole.span,
-            msg: crate::authoring::ROUTE_PROPS_WHOLE.into(),
-        });
-    }
-    for source in &mut parsed.client_code {
-        let code = match source.kind {
-            ClientKind::Script => crate::Code::Script,
-            ClientKind::Expression => crate::Code::Expression,
-            ClientKind::Handler if handlers => crate::Code::Handler,
-            ClientKind::Handler => continue,
+                msg:
+                    "rahti[RAHTI_SCRIPT_VALUE]: `@{` in a raw-string `<script>` is never closed — \
+                      write `@{expr}`, or `@@{` for a literal `@{`"
+                        .into(),
+            });
         };
-        let mut reads = crate::props_reads(code, &source.source);
-        reads.sort_by_key(|read| std::cmp::Reverse(read.span.start));
-        for read in reads {
-            source.source.replace_range(read.span, ROUTE_PROPS);
+        let source = after[..end].trim();
+        let expr = TokenStream::from_str(source).map_err(|_| Error {
+            span,
+            msg: format!("rahti[RAHTI_SCRIPT_VALUE]: `@{{{source}}}` in a `<script>` is not a Rust expression"),
+        })?;
+        if expr.is_empty() {
+            return Err(Error {
+                span,
+                msg: "rahti[RAHTI_SCRIPT_VALUE]: `@{}` in a `<script>` is empty — write `@{expr}`"
+                    .into(),
+            });
         }
-    }
-    let sent = parsed
-        .ops
-        .iter()
-        .find_map(|op| match op {
-            Op::ScriptData(values) => Some(values.len()),
-            _ => None,
-        })
-        .unwrap_or(0);
-    let mut declarations = format!("const {ROUTE_PROPS} = {{ ");
-    let mut data = Vec::new();
-    for (index, read) in reads.iter().enumerate() {
-        declarations.push_str(&format!("{}: __pp_server[{}], ", read.name, sent + index));
-        let name = raw_if_keyword(proc_macro2::Ident::new(&rust_name(&read.name), read.span));
-        // A value read whole is written as it is, so the compiler still
-        // knows its type where a state starts from it.
-        if read.paths.iter().any(Vec::is_empty) {
-            data.push(quote::quote_spanned! {read.span=> #name });
-            continue;
+        if !run.is_empty() {
+            segments.push(ScriptSegment::Text(std::mem::take(&mut run)));
         }
-        let paths = read.paths.iter().map(|path| {
-            let keys = path.iter();
-            quote::quote! { &[#(#keys),*] }
-        });
-        data.push(quote::quote_spanned! {read.span=>
-            ::rahti::client::project(&#name, &[#(#paths),*])
-        });
+        // Parsed from text, the tokens would be located at the whole `html!`
+        // call; an error in them — a name never imported — belongs to the
+        // script they are written in.
+        segments.push(ScriptSegment::Value(located(expr, span)));
+        rest = &after[end + 1..];
     }
-    declarations.push_str("}; ");
-    let span = reads[0].span;
-    declare_in_script(
-        &mut parsed.ops,
-        &mut parsed.client_code,
-        &declarations,
-        data,
-        span,
-    )?;
-    parsed.has_script = true;
-    parsed.has_client_code = true;
-    Ok(())
+    run.push_str(rest);
+    if !run.is_empty() {
+        segments.push(ScriptSegment::Text(run));
+    }
+    Ok(segments)
 }
 
-/// What in a binding's tokens is Rust and never JavaScript: a path
-/// (`rahti::asset`), a macro (`format!(…)`), a borrow (`&user`) or a `?`
-/// that ends it.
-fn rust_syntax(tokens: &TokenStream) -> Option<(Span, &'static str)> {
-    let toks: Vec<TokenTree> = tokens.clone().into_iter().collect();
-    if let Some(TokenTree::Punct(first)) = toks.first()
-        && first.as_char() == '&'
-        && first.spacing() == proc_macro2::Spacing::Alone
-    {
-        return Some((first.span(), "borrows with `&`"));
-    }
-    if let Some(TokenTree::Punct(last)) = toks.last()
-        && last.as_char() == '?'
-    {
-        return Some((last.span(), "ends in `?`"));
-    }
-    for (at, tt) in toks.iter().enumerate() {
-        match tt {
-            TokenTree::Punct(p)
-                if p.as_char() == ':'
-                    && p.spacing() == proc_macro2::Spacing::Joint
-                    && matches!(toks.get(at + 1), Some(TokenTree::Punct(q)) if q.as_char() == ':') =>
-            {
-                return Some((p.span(), "names a Rust path with `::`"));
+/// `tokens`, resolved where they were and reported at `at`.
+fn located(tokens: TokenStream, at: Span) -> TokenStream {
+    tokens
+        .into_iter()
+        .map(|mut token| {
+            if let TokenTree::Group(group) = &token {
+                let mut inner =
+                    proc_macro2::Group::new(group.delimiter(), located(group.stream(), at));
+                inner.set_span(group.span().located_at(at));
+                token = TokenTree::Group(inner);
+            } else {
+                token.set_span(token.span().located_at(at));
             }
-            TokenTree::Punct(p)
-                if p.as_char() == '!'
-                    && p.spacing() == proc_macro2::Spacing::Alone
-                    && at > 0
-                    && matches!(toks[at - 1], TokenTree::Ident(_))
-                    && matches!(toks.get(at + 1), Some(TokenTree::Group(_))) =>
-            {
-                return Some((toks[at - 1].span(), "calls a Rust macro"));
-            }
-            TokenTree::Group(g) => {
-                if let Some(found) = rust_syntax(&g.stream()) {
-                    return Some(found);
-                }
-            }
-            _ => {}
-        }
-    }
-    None
+            token
+        })
+        .collect()
 }
 
 /// The collection of `pp-for="item in items"` or `pp-for="(item, i) in items"`.
@@ -3848,6 +3456,15 @@ pub fn fnv1a64(input: &str) -> u64 {
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
     hash
+}
+
+/// `@{children}`: the group holds the one identifier `children`.
+fn is_children(group: &proc_macro2::Group) -> bool {
+    let mut tokens = group.stream().into_iter();
+    matches!(
+        (tokens.next(), tokens.next()),
+        (Some(TokenTree::Ident(ident)), None) if ident == "children"
+    )
 }
 
 /// Could the markup so far end in a dollar sign once it is rendered?
@@ -3894,51 +3511,51 @@ fn refuse_raw_brace(text: &str, span: Span) -> Result<(), Error> {
     Ok(())
 }
 
-/// `{3}`, `{-3}`, `{1.5}`, `{true}` or `{false}`: the literal as Rust
-/// tokens and as the browser reads it, or `None` for any other `{…}`. A
-/// number the browser could not read the same, `{0xff}`, `{3u8}` or
-/// `{1e3}`, is refused.
-fn braced_literal(g: &proc_macro2::Group) -> Result<Option<(TokenStream, String)>, Error> {
-    if g.delimiter() != Delimiter::Brace {
-        return Ok(None);
-    }
-    let toks: Vec<TokenTree> = g.stream().into_iter().collect();
-    let (minus, lit) = match toks.as_slice() {
-        [TokenTree::Ident(word)] if word == "true" || word == "false" => {
-            return Ok(Some((
-                TokenTree::Ident(word.clone()).into(),
-                word.to_string(),
-            )));
+/// The index of the `}` that closes an `@{` whose contents start at `text`.
+///
+/// Counts braces in Rust, so it skips what Rust skips: string literals, raw
+/// strings (a template nested in `@{…}` is one: `html! { <li>"…"</li> }`), and
+/// char literals such as `'{'`.
+fn closing_brace(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut depth = 0usize;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'{' => depth += 1,
+            b'}' if depth == 0 => return Some(i),
+            b'}' => depth -= 1,
+            b'r' if !(i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_')) => {
+                let hashes = bytes[i + 1..].iter().take_while(|&&b| b == b'#').count();
+                if bytes.get(i + 1 + hashes) == Some(&b'"') {
+                    let close = format!("\"{}", "#".repeat(hashes));
+                    let from = i + 2 + hashes;
+                    i = text[from..]
+                        .find(&close)
+                        .map_or(bytes.len(), |at| from + at + close.len());
+                    continue;
+                }
+            }
+            b'"' => {
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'"' {
+                    i += if bytes[i] == b'\\' { 2 } else { 1 };
+                }
+            }
+            b'\'' => {
+                // A char literal, `'{'` or `'\n'`; a lifetime has no closing quote.
+                let escaped = bytes.get(i + 1) == Some(&b'\\');
+                let width = if escaped { 2 } else { 1 };
+                if bytes.get(i + 1 + width) == Some(&b'\'') {
+                    i += 2 + width;
+                    continue;
+                }
+            }
+            _ => {}
         }
-        [TokenTree::Literal(lit)] => (false, lit),
-        [TokenTree::Punct(p), TokenTree::Literal(lit)] if p.as_char() == '-' => (true, lit),
-        _ => return Ok(None),
-    };
-    let repr = lit.to_string();
-    if !repr.starts_with(|c: char| c.is_ascii_digit()) {
-        return Ok(None);
+        i += 1;
     }
-    let plain = repr.replace('_', "");
-    let decimal = {
-        let mut parts = plain.splitn(2, '.');
-        let whole = parts.next().unwrap_or("");
-        let fraction = parts.next();
-        !whole.is_empty()
-            && whole.bytes().all(|b| b.is_ascii_digit())
-            && fraction.is_none_or(|f| !f.is_empty() && f.bytes().all(|b| b.is_ascii_digit()))
-    };
-    if !decimal {
-        return Err(Error {
-            span: lit.span(),
-            msg: format!(
-                "rahti: `{{{repr}}}` is not a number the browser reads the same.\n  \
-                 Write it as a plain decimal, `{{3}}` or `{{1.5}}`; the parameter's type says \
-                 what it is."
-            ),
-        });
-    }
-    let source = if minus { format!("-{plain}") } else { plain };
-    Ok(Some((g.stream(), source)))
+    None
 }
 
 /// Recover the contents of a Rust string literal, plain or raw.
@@ -4004,16 +3621,53 @@ fn unquote(repr: &str) -> Option<String> {
     Some(out)
 }
 
-/// A client `{…}` binding, braces included, exactly as the author wrote it.
-///
-/// The macro has no opinion on what is inside — that is the client runtime's
-/// expression, in its language, and it gets copied through. The source text
-/// is the token's own; `to_string` is only the fallback, because it respaces.
-///
-/// A binding written in a `macro_rules!` template is the one whose source
-/// text is not what it holds: the braces keep the template's span, so the
-/// text still reads `{points[$i]?.x}` after the macro put `0` where `$i`
-/// stood. [`expanded`] writes what was substituted into that text.
+/// `{3}`, `{-3}`, `{1.5}`, `{true}` or `{false}`: the literal as Rust
+/// tokens and as the browser reads it, or `None` for any other `{…}`. A
+/// number the browser could not read the same, `{0xff}`, `{3u8}` or
+/// `{1e3}`, is refused.
+fn braced_literal(g: &proc_macro2::Group) -> Result<Option<(TokenStream, String)>, Error> {
+    if g.delimiter() != Delimiter::Brace {
+        return Ok(None);
+    }
+    let toks: Vec<TokenTree> = g.stream().into_iter().collect();
+    let (minus, lit) = match toks.as_slice() {
+        [TokenTree::Ident(word)] if word == "true" || word == "false" => {
+            return Ok(Some((
+                TokenTree::Ident(word.clone()).into(),
+                word.to_string(),
+            )));
+        }
+        [TokenTree::Literal(lit)] => (false, lit),
+        [TokenTree::Punct(p), TokenTree::Literal(lit)] if p.as_char() == '-' => (true, lit),
+        _ => return Ok(None),
+    };
+    let repr = lit.to_string();
+    if !repr.starts_with(|c: char| c.is_ascii_digit()) {
+        return Ok(None);
+    }
+    let plain = repr.replace('_', "");
+    let decimal = {
+        let mut parts = plain.splitn(2, '.');
+        let whole = parts.next().unwrap_or("");
+        let fraction = parts.next();
+        !whole.is_empty()
+            && whole.bytes().all(|b| b.is_ascii_digit())
+            && fraction.is_none_or(|f| !f.is_empty() && f.bytes().all(|b| b.is_ascii_digit()))
+    };
+    if !decimal {
+        return Err(Error {
+            span: lit.span(),
+            msg: format!(
+                "rahti: `{{{repr}}}` is not a number the browser reads the same.\n  \
+                 Write it as a plain decimal, `{{3}}` or `{{1.5}}`; the parameter's type says \
+                 what it is."
+            ),
+        });
+    }
+    let source = if minus { format!("-{plain}") } else { plain };
+    Ok(Some((g.stream(), source)))
+}
+
 /// A prop binding that is an object literal, `{{ id: 1 }}`, written as
 /// `{({ id: 1 })}`: bare, its two braces are the runtime's server template
 /// block, never evaluated.
@@ -4027,6 +3681,16 @@ fn object_in_parentheses(source: String) -> String {
     }
 }
 
+/// A client `{…}` binding, braces included, exactly as the author wrote it.
+///
+/// The macro has no opinion on what is inside — that is the client runtime's
+/// expression, in its language, and it gets copied through. The source text
+/// is the token's own; `to_string` is only the fallback, because it respaces.
+///
+/// A binding written in a `macro_rules!` template is the one whose source
+/// text is not what it holds: the braces keep the template's span, so the
+/// text still reads `{points[$i]?.x}` after the macro put `0` where `$i`
+/// stood. [`expanded`] writes what was substituted into that text.
 fn binding_source(g: &proc_macro2::Group) -> Result<String, Error> {
     let Some(written) = g.span().source_text() else {
         return Ok(printed(&TokenTree::Group(g.clone())));

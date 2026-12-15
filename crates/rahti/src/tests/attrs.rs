@@ -358,7 +358,7 @@ fn an_empty_set_is_empty() {
 
 // ------------------------------------------------------------ braces
 
-/// A spread's values are data, like every `{pp.props.…}` value: their braces are
+/// A spread's values are data, like every `@{…}` value: their braces are
 /// written as references, so a stored `{…}` cannot open a client expression.
 #[test]
 fn a_spread_value_cannot_open_a_client_expression() {

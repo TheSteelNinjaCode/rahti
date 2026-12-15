@@ -17,7 +17,7 @@ pub async fn page() -> Result<Html> {
     let order = find_order().await?
         .ok_or_else(|| Error::new(StatusCode::NOT_FOUND, "Order not found"))?;
 
-    Ok(html! { <h1>{pp.props.order.number}</h1> })
+    Ok(html! { <h1>@{order.number}</h1> })
 }
 ```
 
@@ -64,17 +64,15 @@ An `error.rs` exports:
 use crate::rahti::{ErrorInfo, Html, html};
 
 pub fn error(error: ErrorInfo) -> Html {
-    let reason = error.reason();
-    let message = error.message();
     let reference = error
         .request_id()
         .map(|id| format!("Reference: {id}"));
 
     html! {
         <section>
-            <h1>{pp.props.reason}</h1>
-            <p>{pp.props.message}</p>
-            <small>{pp.props.reference}</small>
+            <h1>@{error.reason()}</h1>
+            <p>@{error.message()}</p>
+            <small>@{reference}</small>
         </section>
     }
 }

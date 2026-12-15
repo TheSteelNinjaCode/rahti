@@ -23,7 +23,7 @@ mounts: every template the route reaches, written by the server per request,
 as JSON text. The runtime parses each template in the browser and runs the
 client code `html!` compiled into `/_rahti/client.js`, and nothing else.
 
-A Rust value written as `{pp.props.name}` is escaped in HTML text and attributes, braces
+`@{...}` interpolation escapes values in HTML text and attributes, braces
 included: `&`, `<`, `>` become references, quotes too in an attribute, and
 `{` and `}` become `&#123;` and `&#125;`. That is one layer, applied once.
 Braces are not HTML-special, but the runtime looks up every `{…}` in a
@@ -31,8 +31,8 @@ template it reads: a bare name reads the file's state, and the exact source
 of a compiled binding runs that binding. Nothing is compiled in the browser,
 so no new code runs, but an unescaped stored `{count}` would show the file's
 state, or run a binding the page already carries, instead of the user's
-text. The runtime reads `&#123;` as a brace and never as a binding. Server
-attribute spreads (`{...pp.props.attrs}`) and a string prop on a client component's tag follow
+text. The runtime reads `&#123;` as a brace and never as a binding. Attribute
+spreads (`@{..attrs}`) and a string prop on a client component's tag follow
 the same rule. `Html` values bypass escaping because they are already
 trusted, and keep their braces live.
 
@@ -50,13 +50,11 @@ parser reads inside a script's text. A prop that is not a string reaches its tag
 runtime reads as a value, never evaluates, with a brace inside a string
 written `\u007b` and `<` written `\u003c`.
 
-A route file's JavaScript reads a Rust value as `pp.props.name`, any
-`Serialize` value, sent as data beside the script and never written into its
-source. Rahti JSON-quotes strings and writes `<` as `\u003c`, so user data
-cannot inject `</script>` or an HTML comment opener; a data block's
-`{pp.props.data}` is written the same way. A client component's script reads
-a server value as a prop. Do not build JavaScript source with `format!` and
-inject it as trusted HTML.
+Inside a route file's `<script>`, write a server value as `@{value}`, any
+`Serialize` value. Rahti JSON-quotes strings and writes `<` as `\u003c`, so user
+data cannot inject `</script>` or an HTML comment opener. A client
+component's script holds no `@{…}`: a server value reaches it as a prop. Do
+not build JavaScript source with `format!` and inject it as trusted HTML.
 
 PulsePoint text bindings escape rendered values. The runtime writes markup
 only through its `pulsepoint` Trusted Types policy, the one policy the default

@@ -11,7 +11,7 @@ fn Shown(count: u32, offset: i32, ratio: f64, open: bool, wide: bool, limit: Opt
     let limit = limit.map_or("none".to_string(), |n| n.to_string());
     let summary = format!("{count} {offset} {ratio} {open} {wide} {limit}");
     html! {
-        <p>{pp.props.summary}</p>
+        <p>@{summary}</p>
     }
 }
 

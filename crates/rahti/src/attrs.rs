@@ -70,7 +70,7 @@ pub fn attribute<T: Render + ?Sized>(name: &str, value: &T, boolean: bool, out: 
 /// ```
 /// # use rahti::{Attrs, html};
 /// let extra = Attrs::new().set("id", "avatar").unset("stroke-width");
-/// html! { <svg class="size-4" {...pp.props.extra}>"…"</svg> };
+/// html! { <svg class="size-4" @{..extra}>"…"</svg> };
 /// ```
 ///
 /// [`set`](Attrs::set) writes an attribute, replacing one the tag already had;
@@ -203,16 +203,16 @@ impl<'a> IntoIterator for &'a Attrs {
     }
 }
 
-/// Something `{...pp.props.attrs}` can spread onto an element.
+/// Something `@{..attrs}` can spread onto an element.
 ///
 /// Implemented for [`Attrs`], for pairs in an array, slice, `Vec` or map, and
 /// for an `Option` of any of them — so a spread that is sometimes nothing is
-/// `{...pp.props.maybe}` rather than a branch around the whole tag.
+/// `@{..maybe}` rather than a branch around the whole tag.
 #[diagnostic::on_unimplemented(
-    message = "`{Self}` cannot be spread onto an element with `{{...pp.props.…}}`",
+    message = "`{Self}` cannot be spread onto an element with `@{{..…}}`",
     label = "spread an `Attrs` or `(name, value)` pairs",
-    note = "`{{...pp.props.attrs}}` takes an `Attrs`, an array, slice, `Vec` or map of `(name, value)` string pairs, or an `Option` of one",
-    note = "to write one attribute, name it: `title={{pp.props.value}}`",
+    note = "`@{{..attrs}}` takes an `Attrs`, an array, slice, `Vec` or map of `(name, value)` string pairs, or an `Option` of one",
+    note = "to write one attribute, name it: `title=@{{value}}`",
     note = "run: cargo rahti explain RAHTI_SPREAD"
 )]
 pub trait Attributes {

@@ -38,19 +38,16 @@ fn parse_ok(src: &str) -> Parsed {
 /// The ops of a block, joined the way `emit` would write them.
 ///
 /// Interpolation has no value until runtime, so it is shown as it was
-/// written: `{pp.props.userName}` for the Rust value `user_name`,
-/// `{...pp.props.attrs}` for a server spread and `{pp.props.children}` for
-/// the children. A value that is no path, which only the compiler's own ops
-/// hold, is shown as `{pp.props.expr}`.
+/// written: `@{expr}` for Rust and `@{children}` for the children binding.
 fn show(ops: &[Op]) -> String {
     let mut out = String::new();
     for op in ops {
         match op {
             Op::Static(s) => out.push_str(s),
-            Op::Text(expr) => out.push_str(&rust(expr)),
+            Op::Text(expr) => out.push_str(&format!("@{{{expr}}}")),
             // The name travels with the value now, so the op writes the whole
             // attribute — quotes included.
-            Op::Attr { name, expr, .. } => out.push_str(&format!("{name}=\"{}\"", rust(expr))),
+            Op::Attr { name, expr, .. } => out.push_str(&format!("{name}=\"@{{{expr}}}\"")),
             Op::OpenTag(attrs) => {
                 for attr in attrs {
                     match attr {
@@ -59,20 +56,18 @@ fn show(ops: &[Op]) -> String {
                             write_literal_attribute(&mut out, name, value.as_deref());
                         }
                         TagAttr::Value { name, expr, .. } => {
-                            out.push_str(&format!(" {name}=\"{}\"", rust(expr)));
+                            out.push_str(&format!(" {name}=\"@{{{expr}}}\""));
                         }
-                        TagAttr::Spread(expr) => {
-                            out.push_str(&format!(" {{...{}", &rust(expr)[1..]));
-                        }
+                        TagAttr::Spread(expr) => out.push_str(&format!(" @{{..{expr}}}")),
                     }
                 }
             }
-            Op::ScriptText(expr) => out.push_str(&rust(expr)),
+            Op::ScriptText(expr) => out.push_str(&format!("@{{{expr}}}")),
             Op::ScriptData(values) => {
                 let values: Vec<String> = values.iter().map(|v| format!("@{{{v}}}")).collect();
                 out.push_str(&format!(" pp-data=\"[{}]\"", values.join(",")));
             }
-            Op::Children => out.push_str("{pp.props.children}"),
+            Op::Children => out.push_str("@{children}"),
             Op::DollarGuard => out.push_str("@dollar"),
             Op::Component(call) => {
                 out.push('<');
@@ -109,7 +104,7 @@ fn show(ops: &[Op]) -> String {
                     match piece {
                         Ok(markup) => out.push_str(&markup),
                         Err(ClientProp::Server { name, expr, .. }) => {
-                            out.push_str(&format!(" {name}=\"{}\"", rust(expr)));
+                            out.push_str(&format!(" {name}=\"@{{{expr}}}\""));
                         }
                         Err(_) => unreachable!("only a server prop is left to the caller"),
                     }
@@ -124,26 +119,6 @@ fn show(ops: &[Op]) -> String {
     out
 }
 
-/// A Rust value as a template reads it: `user.first_name` as
-/// `{pp.props.user.first_name}`, an expression as `{pp.props.expr}`.
-fn rust(expr: &TokenStream) -> String {
-    let written = expr.to_string().replace(" . ", ".");
-    let is_path = !written.is_empty()
-        && written
-            .split('.')
-            .all(|part| !part.is_empty() && part.chars().all(|c| c.is_alphanumeric() || c == '_'));
-    if !is_path {
-        return format!("@{{{written}}}");
-    }
-    let (first, rest) = written
-        .split_once('.')
-        .map_or((written.as_str(), None), |(a, b)| (a, Some(b)));
-    match rest {
-        Some(rest) => format!("{{pp.props.{}.{rest}}}", browser_name(first)),
-        None => format!("{{pp.props.{}}}", browser_name(first)),
-    }
-}
-
 /// The markup a block renders.
 fn render(src: &str) -> String {
     show(&parse_ok(src).ops)
@@ -152,25 +127,10 @@ fn render(src: &str) -> String {
 /// The template the browser is sent for a client component's markup, its
 /// parameters named in `params`, and what its function is left to work out.
 fn client(src: &str, params: &[&str]) -> (String, ClientValues, Vec<ClientSource>) {
-    client_lets(src, params, &[])
-}
-
-/// [`client`] for a component whose body binds `lets` above its template.
-fn client_lets(
-    src: &str,
-    params: &[&str],
-    lets: &[&str],
-) -> (String, ClientValues, Vec<ClientSource>) {
-    let mut parsed = parse_ok(&format!(
-        "@component Card [{}] [{}] @client {src}",
-        params.join(" "),
-        lets.join(" ")
-    ));
+    let mut parsed = parse_ok(src);
     let params: Vec<String> = params.iter().map(|param| param.to_string()).collect();
-    let lets: Vec<String> = lets.iter().map(|name| name.to_string()).collect();
     let mut code = Vec::new();
-    let browser = parsed.browser_params.clone();
-    let values = into_client(&mut parsed.ops, &params, &lets, &browser, &mut code);
+    let values = into_client(&mut parsed.ops, &params, &mut code);
     (show(&parsed.ops), values, code)
 }
 
@@ -348,7 +308,7 @@ fn a_namespace_prefix_with_nothing_after_it_is_refused() {
 /// `rahti::attribute` that `false` means "no attribute" rather than the word.
 #[test]
 fn a_boolean_attribute_name_is_marked_as_one() {
-    let parsed = parse_ok(r#"<input disabled={pp.props.off} />"#);
+    let parsed = parse_ok(r#"<input disabled=@{off} />"#);
     let marked = parsed
         .ops
         .iter()
@@ -361,12 +321,12 @@ fn a_boolean_attribute_name_is_marked_as_one() {
 #[test]
 fn an_aria_attribute_is_not_boolean() {
     for src in [
-        "<span aria-hidden={pp.props.flag}>x</span>",
-        "<span aria-expanded={pp.props.flag}>x</span>",
-        "<div contenteditable={pp.props.flag}>x</div>",
-        "<div draggable={pp.props.flag}>x</div>",
-        "<div spellcheck={pp.props.flag}>x</div>",
-        "<input autocomplete={pp.props.flag} />",
+        "<span aria-hidden=@{flag}>x</span>",
+        "<span aria-expanded=@{flag}>x</span>",
+        "<div contenteditable=@{flag}>x</div>",
+        "<div draggable=@{flag}>x</div>",
+        "<div spellcheck=@{flag}>x</div>",
+        "<input autocomplete=@{flag} />",
     ] {
         let parsed = parse_ok(src);
         let marked = parsed
@@ -427,8 +387,8 @@ fn the_boolean_table_leaves_the_enumerated_ones_out() {
 #[test]
 fn a_spread_is_an_attribute_of_its_own() {
     assert_eq!(
-        render(r#"<div class="a" {...pp.props.extra}>"x"</div>"#),
-        "<div class=\"a\" {...pp.props.extra}>x</div>"
+        render(r#"<div class="a" @{..extra}>"x"</div>"#),
+        "<div class=\"a\" @{..extra}>x</div>"
     );
 }
 
@@ -436,7 +396,7 @@ fn a_spread_is_an_attribute_of_its_own() {
 /// have to go through the same list for a later one to replace an earlier one.
 #[test]
 fn a_spread_takes_the_whole_tag_with_it() {
-    let parsed = parse_ok(r#"<div class="a" id={pp.props.n} {...pp.props.extra}>"x"</div>"#);
+    let parsed = parse_ok(r#"<div class="a" id=@{n} @{..extra}>"x"</div>"#);
     let attrs = parsed
         .ops
         .iter()
@@ -453,10 +413,10 @@ fn a_spread_takes_the_whole_tag_with_it() {
 }
 
 /// And a tag without one is untouched: its attributes still fold into the
-/// static markup, and only a `{pp.props.…}` value survives to runtime.
+/// static markup, and only an `@{…}` value survives to runtime.
 #[test]
 fn a_tag_without_a_spread_builds_nothing() {
-    let parsed = parse_ok(r#"<div class="a" id={pp.props.n}>"x"</div>"#);
+    let parsed = parse_ok(r#"<div class="a" id=@{n}>"x"</div>"#);
 
     assert!(!parsed.ops.iter().any(|op| matches!(op, Op::OpenTag(_))));
 }
@@ -464,32 +424,32 @@ fn a_tag_without_a_spread_builds_nothing() {
 #[test]
 fn a_spread_may_stand_alone_or_beside_a_binding() {
     assert_eq!(
-        render(r#"<div {...pp.props.extra}>"x"</div>"#),
-        "<div {...pp.props.extra}>x</div>"
+        render(r#"<div @{..extra}>"x"</div>"#),
+        "<div @{..extra}>x</div>"
     );
     // A handler beside the spread keeps its inert name, as it does on a tag
     // built at compile time.
     assert_eq!(
-        render(r#"<div><button onclick={save()} {...pp.props.extra}>"x"</button></div>"#),
-        "<div><button pp-onclick=\"{save()}\" {...pp.props.extra}>x</button></div>"
+        render(r#"<div><button onclick={save()} @{..extra}>"x"</button></div>"#),
+        "<div><button pp-onclick=\"{save()}\" @{..extra}>x</button></div>"
     );
     // The root is written like any other element: nothing is added to it.
     assert_eq!(
-        render(r#"<button onclick={save()} {...pp.props.extra}>"x"</button>"#),
-        "<button pp-onclick=\"{save()}\" {...pp.props.extra}>x</button>"
+        render(r#"<button onclick={save()} @{..extra}>"x"</button>"#),
+        "<button pp-onclick=\"{save()}\" @{..extra}>x</button>"
     );
     assert_eq!(
-        render(r###"<label {...pp.props.extra}><input /><script>r##"const a = 1;"##</script></label>"###)
+        render(r###"<label @{..extra}><input /><script>r##"const a = 1;"##</script></label>"###)
             .split("<input")
             .next()
             .unwrap(),
-        "<label {...pp.props.extra}>"
+        "<label @{..extra}>"
     );
 }
 
 #[test]
 fn several_spreads_are_folded_in_written_order() {
-    let parsed = parse_ok(r#"<div {...pp.props.a} {...pp.props.b}>"x"</div>"#);
+    let parsed = parse_ok(r#"<div @{..a} @{..b}>"x"</div>"#);
     let attrs = parsed
         .ops
         .iter()
@@ -501,6 +461,16 @@ fn several_spreads_are_folded_in_written_order() {
 
     assert_eq!(attrs.len(), 2);
     assert!(attrs.iter().all(|a| matches!(a, TagAttr::Spread(_))));
+}
+
+/// Three dots are the client spread, which takes no `@`. After one they are
+/// refused with both spellings, so each dialect keeps its own.
+#[test]
+fn three_dots_in_the_server_dialect_are_refused_with_both_spreads() {
+    let message = error(r#"<div @{...extra}>"x"</div>"#);
+
+    assert!(message.contains("@{..attrs}"), "{message}");
+    assert!(message.contains("{...object}"), "{message}");
 }
 
 #[test]
@@ -540,7 +510,7 @@ fn a_client_spread_is_three_dots_and_one_per_element() {
     assert!(twice.contains("spreads twice"), "{twice}");
 
     // Beside a server spread it is one of each.
-    parse_ok(r#"<span {...pp.props.attrs} {...rest}></span>"#);
+    parse_ok(r#"<span @{..attrs} {...rest}></span>"#);
 }
 
 /// `{...rest}` on a component's tag spreads the writer's object into its
@@ -572,73 +542,47 @@ fn a_component_tag_spreads_one_object() {
     assert!(message.contains("{ ...a, ...b }"), "{message}");
 }
 
-/// A Rust value in the name position is a spread written without its dots,
-/// and the message names both spreads.
+#[test]
+fn a_spread_of_nothing_is_refused() {
+    assert!(error(r#"<div @{..}>"x"</div>"#).contains("spreads nothing"));
+}
+
+/// A Rust value in the name position is the other way of writing this wrong,
+/// and the message names both shapes.
 #[test]
 fn a_rust_value_where_a_name_belongs_is_refused() {
-    let message = error(r#"<div {pp.props.extra}>"x"</div>"#);
+    let message = error(r#"<div @{extra}>"x"</div>"#);
 
-    assert!(message.contains("RAHTI_SPREAD_SYNTAX"), "{message}");
-    assert!(message.contains("{...object}"), "{message}");
-    assert!(message.contains("{...pp.props.attrs}"), "{message}");
+    assert!(message.contains("class=@{name}"), "{message}");
+    assert!(message.contains("@{..attrs}"), "{message}");
 }
 
 /// A component's props are named, and an attribute set has no way to know
 /// which of them it is filling. The message says what to do instead.
 #[test]
 fn a_spread_on_a_component_tag_is_refused() {
-    let message = error(r#"<div><Card {...pp.props.extra} /></div>"#);
+    let message = error(r#"<div><Card @{..extra} /></div>"#);
     assert!(message.contains("RAHTI_SPREAD_ON_COMPONENT"), "{message}");
-    assert!(message.contains("as one prop"), "{message}");
-    assert!(message.contains("`extra: rahti::Attrs`"), "{message}");
-    assert!(message.contains("extra={pp.props.extra}"), "{message}");
-    // A client component takes no `Attrs`: the message says what it takes.
-    assert!(
-        message.contains("spread the writer's JavaScript object on its tag, `{...rest}`"),
-        "{message}"
-    );
+    assert!(message.contains("attrs: ::rahti::Attrs"), "{message}");
 }
 
 // ------------------------------------------------------------ interpolation
 
-/// `{pp.props.rows.length}` alone is read on the server as a Rust field,
-/// which a `Vec` does not have: it is refused with the count to write. In
-/// JavaScript, and in a client component's markup, it is the array's length,
-/// and a value named `length` is a value like any other.
-#[test]
-fn a_length_the_server_would_read_as_a_field_is_refused() {
-    let message = error(r#"<p>{pp.props.userRows.length}" rows"</p>"#);
-    assert!(message.contains("RAHTI_PROPS_LENGTH"), "{message}");
-    assert!(
-        message.contains("let count = user_rows.len();"),
-        "{message}"
-    );
-    assert!(message.contains("{pp.props.count}"), "{message}");
-
-    for allowed in [
-        r#"<p>{pp.props.rows.length > 0}</p>"#,
-        r#"<p>{pp.props.length}</p>"#,
-        r#"@component Card [rows] [] @client <p>{pp.props.rows.length}</p>"#,
-    ] {
-        parse_ok(allowed);
-    }
-}
-
 #[test]
 fn rust_interpolation_in_text_becomes_a_render_call() {
-    let parsed = parse_ok(r#"<h1>{pp.props.title}</h1>"#);
+    let parsed = parse_ok(r#"<h1>@{title}</h1>"#);
     assert!(matches!(parsed.ops[1], Op::Text(_)), "expected a text op");
-    assert_eq!(show(&parsed.ops), "<h1>{pp.props.title}</h1>");
+    assert_eq!(show(&parsed.ops), "<h1>@{title}</h1>");
 }
 
 #[test]
 fn rust_interpolation_in_an_attribute_becomes_an_attr_call() {
-    let parsed = parse_ok(r#"<a href={pp.props.url}>"x"</a>"#);
+    let parsed = parse_ok(r#"<a href=@{url}>"x"</a>"#);
     assert!(
         parsed.ops.iter().any(|op| matches!(op, Op::Attr { .. })),
         "expected an attribute op"
     );
-    assert_eq!(show(&parsed.ops), "<a href=\"{pp.props.url}\">x</a>");
+    assert_eq!(show(&parsed.ops), "<a href=\"@{url}\">x</a>");
 }
 
 /// The two sides are told apart by the `@`, and only by it.
@@ -683,6 +627,14 @@ fn client_binding_contents_are_not_interpreted() {
     assert_eq!(
         render(r#"<p>{user.name ?? "anon"}</p>"#),
         "<p>{user.name ?? &quot;anon&quot;}</p>".replace("&quot;", "\"")
+    );
+}
+
+#[test]
+fn expressions_may_be_arbitrary_rust() {
+    assert_eq!(
+        render(r#"<p>@{format!("{}-{}", a, b)}</p>"#),
+        "<p>@{format ! (\"{}-{}\" , a , b)}</p>"
     );
 }
 
@@ -807,12 +759,12 @@ fn a_binding_after_a_dollar_sign_is_guarded() {
 #[test]
 fn a_binding_after_a_rendered_value_is_guarded() {
     assert_eq!(
-        render("<p>{pp.props.symbol}{price}</p>"),
-        "<p>{pp.props.symbol}@dollar{price}</p>"
+        render("<p>@{symbol}{price}</p>"),
+        "<p>@{symbol}@dollar{price}</p>"
     );
     assert_eq!(
-        render("<p>{pp.props.children}{price}</p>"),
-        "<p>{pp.props.children}@dollar{price}</p>"
+        render("<p>@{children}{price}</p>"),
+        "<p>@{children}@dollar{price}</p>"
     );
     assert_eq!(
         render("<p><Tag />{price}</p>"),
@@ -903,6 +855,36 @@ fn style_body_is_not_parsed() {
     assert!(out.contains(".a { color: red; }"), "{out}");
 }
 
+/// `@{expr}` in a component script is a server value: the compiled script
+/// reads it as `__pp_server[i]`, and the page carries the values as the
+/// script's `pp-data` JSON array, in order.
+#[test]
+fn script_server_values_become_pp_data() {
+    let parsed = parse_ok(
+        r###"<script>r##"const [n, setN] = pp.state(@{initial}); const s = @{label};"##</script>"###,
+    );
+    assert_eq!(
+        script_source(&parsed),
+        "const [n, setN] = pp.state(__pp_server[0]); const s = __pp_server[1];"
+    );
+    let out = show(&parsed.ops);
+    assert!(
+        out.ends_with(" pp-data=\"[@{initial},@{label}]\"></script>"),
+        "{out}"
+    );
+}
+
+/// The end of an `@{…}` is found by counting braces, past Rust strings.
+#[test]
+fn a_script_finds_the_end_of_a_nested_expression() {
+    let parsed =
+        parse_ok(r###"<script>r##"const a = @{format!("{}}", x)}; const b = 1;"##</script>"###);
+    assert_eq!(
+        script_source(&parsed),
+        "const a = __pp_server[0]; const b = 1;"
+    );
+}
+
 /// A bare `@` stays JavaScript; only `@` followed by a `{…}` group is lifted.
 #[test]
 fn a_bare_at_in_a_script_stays_raw() {
@@ -910,19 +892,19 @@ fn a_bare_at_in_a_script_stays_raw() {
     assert_eq!(script_source(&parsed), "const p = a @ b;");
 }
 
-/// `@{` in a script is the script's own text.
+/// `@@{` is a literal `@{`, for the rare script that needs one.
 #[test]
-fn an_at_brace_in_a_script_stays_raw() {
-    let parsed = parse_ok(r###"<script>r##"const css = '@{ not rust }';"##</script>"###);
+fn a_script_escapes_a_literal_at_brace() {
+    let parsed = parse_ok(r###"<script>r##"const css = '@@{ not rust }';"##</script>"###);
     assert_eq!(script_source(&parsed), "const css = '@{ not rust }';");
 }
 
 /// A script with attributes is not a component script: a `type`d data block
-/// is its text as written, or one Rust value, `{pp.props.data}`, written as
-/// JSON through `RenderJs`. Anything else between its tags is refused.
+/// is written as it stands, its `@{…}` rendered in place through `RenderJs`.
 #[test]
-fn a_typed_script_is_its_text_or_one_value() {
-    let parsed = parse_ok(r#"<script type="application/json">{pp.props.data}</script>"#);
+fn a_typed_script_is_written_with_its_values_in_place() {
+    let parsed =
+        parse_ok(r###"<script type="application/json">r##"{"count": @{count}}"##</script>"###);
     assert!(
         parsed.ops.iter().any(|op| matches!(op, Op::ScriptText(_))),
         "{:?}",
@@ -930,19 +912,9 @@ fn a_typed_script_is_its_text_or_one_value() {
     );
     assert_eq!(
         show(&parsed.ops),
-        "<script type=\"application/json\">{pp.props.data}</script>"
+        "<script type=\"application/json\">{\"count\": @{count}}</script>"
     );
     assert!(parsed.client_code.is_empty());
-
-    // Text is written as it stands, braces included.
-    let parsed = parse_ok(r###"<script type="application/json">r##"{"count": 1}"##</script>"###);
-    assert_eq!(
-        show(&parsed.ops),
-        "<script type=\"application/json\">{\"count\": 1}</script>"
-    );
-
-    let message = error(r#"<script type="application/json">{count + 1}</script>"#);
-    assert!(message.contains("RAHTI_DATA_SCRIPT"), "{message}");
 }
 
 /// `<style>` keeps the raw-text rule even for `@media`/`@keyframes`: the `@`
@@ -978,6 +950,12 @@ fn a_script_is_javascript_verbatim() {
         source.contains("`${greeting}, it's ${new Date().getFullYear()}`"),
         "{source}"
     );
+}
+
+#[test]
+fn an_unclosed_at_brace_in_a_script_is_an_error() {
+    let msg = error(r###"<script>r##"const a = @{x;"##</script>"###);
+    assert!(msg.contains("never closed"), "{msg}");
 }
 
 /// A body that is one JavaScript string is still just JavaScript.
@@ -1126,28 +1104,28 @@ fn the_files_script_beside_its_children_is_accepted() {
 
 #[test]
 fn children_are_placed_where_they_are_interpolated() {
-    let parsed = parse_ok(r#"<main>{pp.props.children}</main>"#);
+    let parsed = parse_ok(r#"<main>@{children}</main>"#);
     assert!(parsed.ops.iter().any(|op| matches!(op, Op::Children)));
     assert_eq!(parsed.children_at, Some(1));
-    assert_eq!(show(&parsed.ops), "<main>{pp.props.children}</main>");
+    assert_eq!(show(&parsed.ops), "<main>@{children}</main>");
 }
 
-/// Any other value is just a value, even one named after the children.
+/// Any other value is just a value, even one built from the children.
 #[test]
 fn only_the_bare_name_places_children() {
-    let parsed = parse_ok(r#"<main>{pp.props.childrenCount}</main>"#);
+    let parsed = parse_ok(r#"<main>@{children.clone()}</main>"#);
     assert!(!parsed.ops.iter().any(|op| matches!(op, Op::Children)));
     assert_eq!(parsed.children_at, None);
 }
 
-/// Every component places its children with `{pp.props.children}`, which a client
+/// Every component places its children with `@{children}`, which a client
 /// component's markup is sent as a `<slot>`; an authored `<slot>` is
 /// refused, with the form to write.
 #[test]
 fn a_slot_is_written_as_children() {
-    let client = r####"@component Card <section class="card">{pp.props.children}<script>r##"const [open] = pp.state(false);"##</script></section>"####;
+    let client = r####"@component Card <section class="card">@{children}<script>r##"const [open] = pp.state(false);"##</script></section>"####;
     accepted_as(client, "src/components/card.rs");
-    accepted_as(r#"<main>{pp.props.children}</main>"#, "src/app/layout.rs");
+    accepted_as(r#"<main>@{children}</main>"#, "src/app/layout.rs");
 
     for (src, file) in [
         (
@@ -1162,7 +1140,7 @@ fn a_slot_is_written_as_children() {
     ] {
         let msg = rejected_as(src, file);
         assert!(msg.contains("RAHTI_SLOT"), "{src}: {msg}");
-        assert!(msg.contains("{pp.props.children}"), "{src}: {msg}");
+        assert!(msg.contains("@{children}"), "{src}: {msg}");
     }
 }
 
@@ -1194,8 +1172,7 @@ fn call(parsed: &Parsed) -> &ComponentCall {
 
 #[test]
 fn component_props_keep_their_order_and_values() {
-    let parsed =
-        parse_ok(r#"<div><Card title="Profile" count={3} wide flag={pp.props.isOn} /></div>"#);
+    let parsed = parse_ok(r#"<div><Card title="Profile" count={3} wide flag=@{is_on} /></div>"#);
     let call = call(&parsed);
     let props: Vec<(String, String)> = call
         .props
@@ -1218,7 +1195,7 @@ fn component_props_keep_their_order_and_values() {
             ":: rahti :: client :: TagLiteral :: __literal (true , \"{true}\")".into()
         )
     );
-    // `{pp.props.expr}` is parenthesised so the expression stays one value.
+    // `@{expr}` is parenthesised so the expression stays one value.
     assert_eq!(props[3], ("flag".into(), "(is_on)".into()));
     assert!(call.children.is_none(), "self-closing passes no children");
 }
@@ -1298,7 +1275,7 @@ fn client_code_on_a_component_tag_is_recorded() {
     // What it must not catch: Rust values on the tag, and client code in
     // the markup between its tags.
     let parsed = parse_ok(
-        r#"<div><Button title="x" count={pp.props.n}><span onclick={save()}>{label}</span></Button></div>"#,
+        r#"<div><Button title="x" count=@{n}><span onclick={save()}>{label}</span></Button></div>"#,
     );
     assert!(call(&parsed).client.is_empty());
 }
@@ -1307,7 +1284,7 @@ fn client_code_on_a_component_tag_is_recorded() {
 fn static_component_attributes_still_require_an_explicit_attrs_prop() {
     for source in [
         r#"<Button aria-label="Save" />"#,
-        r#"<Button data-state={pp.props.state} />"#,
+        r#"<Button data-state=@{state} />"#,
         r#"<Button aria-hidden />"#,
     ] {
         let message = error(source);
@@ -1404,7 +1381,7 @@ fn a_prop_needs_a_usable_value() {
 #[test]
 fn a_component_tag_hands_its_client_code_on() {
     let parsed = parse_ok(
-        r#"<div><Button variant="outline" count={pp.props.n} on_pick={(v) => pick(v)} wide>"Go"</Button></div>"#,
+        r#"<div><Button variant="outline" count=@{n} on_pick={(v) => pick(v)} wide>"Go"</Button></div>"#,
     );
     assert_eq!(
         show(&parsed.ops),
@@ -1505,7 +1482,7 @@ fn a_native_handler_on_a_component_tag_is_refused() {
     // What it must not catch: a callback, a prop whose name starts with `on`
     // given a value that is no code, and a handler between the tags.
     parse_ok(
-        r#"<div><Picker on_pick={choose} online={pp.props.online} once="yes"><button onclick={choose()}>"x"</button></Picker></div>"#,
+        r#"<div><Picker on_pick={choose} online=@{online} once="yes"><button onclick={choose()}>"x"</button></Picker></div>"#,
     );
 }
 
@@ -1514,28 +1491,12 @@ fn a_native_handler_on_a_component_tag_is_refused() {
 fn a_client_tags_props_are_refused_where_they_cannot_work() {
     let msg = error(r#"<div><Picker on_pick="choose()" /></div>"#);
     assert!(msg.contains("RAHTI_QUOTED_HANDLER"), "{msg}");
+    let msg = error(r#"<div><Picker on_pick=@{handler} /></div>"#);
+    assert!(msg.contains("RAHTI_SERVER_HANDLER"), "{msg}");
     let msg = error(r#"<div><Picker label="a" label="b" /></div>"#);
     assert!(msg.contains("written twice"), "{msg}");
-    for quoted in [
-        r#"<div><Picker label="Hi {pp.props.name}" /></div>"#,
-        r#"<div><a title="Open {pp.props.name}">"Open"</a></div>"#,
-    ] {
-        let msg = error(quoted);
-        assert!(
-            msg.contains("RAHTI_SERVER_VALUE_IN_TEXT"),
-            "{quoted}: {msg}"
-        );
-    }
-}
-
-/// An object literal handed to a component is written in parentheses:
-/// `{{…}}` is the runtime's server template block.
-#[test]
-fn an_object_literal_prop_is_written_in_parentheses() {
-    assert_eq!(
-        render(r#"<div><x-dynamic is={tab} card={{ id: 1 }} rows={rows} /></div>"#),
-        r#"<div><x-dynamic is="{tab}" card="{({ id: 1 })}" rows="{rows}"></x-dynamic></div>"#
-    );
+    let msg = error(r#"<div><Picker label="Hi @{name}" /></div>"#);
+    assert!(msg.contains("RAHTI_SERVER_VALUE_IN_TEXT"), "{msg}");
 }
 
 /// `<x-dynamic>` renders the component its `is` prop names.
@@ -1622,64 +1583,55 @@ fn a_template_is_a_route_file_a_client_component_or_server_markup() {
         ),
         Kind::Client
     );
-    // JavaScript that reads `pp.props` is client code; a lone
-    // `{pp.props.title}` is a Rust value, and leaves the component on the
-    // server unless its function says it is a client one.
     assert_eq!(
         kind_of(
-            r#"@component Card <div>{pp.props.title ?? ""}</div>"#,
+            r#"@component Card <div>{pp.props.title}</div>"#,
             "src/components/card.rs"
         ),
         Kind::Client
     );
-    for src in [
-        r#"@component Card <div>{pp.props.title}</div>"#,
-        r#"@component Card <div>{pp.props.children}</div>"#,
-    ] {
-        assert_eq!(
-            kind_of(src, "src/components/card.rs"),
-            Kind::Server,
-            "{src}"
-        );
-    }
     assert_eq!(
         kind_of(
-            r#"@component Card [title] [] @client <div>{pp.props.title}</div>"#,
+            r#"@component Card <div>@{children}</div>"#,
             "src/components/card.rs"
         ),
-        Kind::Client
+        Kind::Server
     );
     // A component written in a route file is still a component.
     assert_eq!(
         kind_of(r#"@component Card <div>"x"</div>"#, "src/app/page.rs"),
         Kind::Server
     );
-    // A helper's template renders where it is placed.
+    // A helper's template, and one placed inline, render where they are
+    // placed.
     assert_eq!(kind_of(r#"<li>"x"</li>"#, "src/helpers.rs"), Kind::Server);
+    let inline = parse(TokenStream::from_str("@inline <li>{x}</li>").unwrap())
+        .ok()
+        .expect("the template parses");
+    assert_eq!(kind("src/app/page.rs", &inline), Kind::Server);
 }
 
 /// A client component's markup is sent once, so what differs per tag is a
-/// prop: `{pp.props.label}` reads the parameter, and a body `let` read that
-/// way is worked out where the tag renders. A spread of server attributes,
-/// or a data script holding a Rust value, in markup the browser is sent
-/// unread is written as it stands, and is refused.
+/// prop: `@{label}` reads the parameter, and any other `@{…}` is worked out
+/// where the tag renders. Its script is sent as written, so a server value
+/// there, or a spread of server attributes, is refused.
 #[test]
 fn a_client_component_reads_its_parameters_as_props() {
     for src in [
-        r#"@component Badge [label] [] @client <span title={pp.props.label}>{pp.props.label}</span>"#,
-        r#"@component Badge [n] [] @client <span>{pp.props.children}<Icon />{pp.props.n}</span>"#,
-        r#"@component Badge [n] [] @client <span><Chip count={pp.props.n} /></span>"#,
+        r#"@component Badge <span title=@{label}>@{label}{pp.props.x}</span>"#,
+        r#"@component Badge <span>@{children}<Icon />@{format!("{n}")}{pp.props.x}</span>"#,
+        r#"@component Badge <span><Chip count=@{n} />{pp.props.x}</span>"#,
     ] {
         accepted_as(src, "src/components/badge.rs");
     }
     for (src, written) in [
         (
-            r####"@component Badge <span {...pp.props.attrs}><script>r##"const a = 1;"##</script></span>"####,
-            "`{...pp.props.attrs}`",
+            r#"@component Badge <span @{..attrs}>{pp.props.x}</span>"#,
+            "`@{..attrs}`",
         ),
         (
-            r####"@component Badge <span><script type="application/json">{pp.props.data}</script><script>r##"const a = 1;"##</script></span>"####,
-            "`{pp.props.data}`",
+            r####"@component Badge <span><script>r##"const a = @{n};"##</script></span>"####,
+            "`@{…}`",
         ),
     ] {
         let msg = rejected_as(src, "src/components/badge.rs");
@@ -1688,67 +1640,31 @@ fn a_client_component_reads_its_parameters_as_props() {
     }
 }
 
-/// A parameter's `{pp.props.userName}` stays its prop, a body `let` read
-/// that way is a prop of its own name worked out per tag,
-/// `{pp.props.children}` is the slot, and each binding written is
+/// `@{user_name}` is `{pp.props.userName}`, any other `@{…}` the next
+/// computed prop, `@{children}` the slot, and each binding written is
 /// registered as the writer's own would be.
 #[test]
 fn a_client_components_server_values_become_props() {
-    let (template, values, code) = client_lets(
-        r#"<p title={pp.props.userName}>{pp.props.userName}" "{pp.props.initials}{pp.props.children}</p>"#,
+    let (template, values, code) = client(
+        r#"<p title=@{user_name}>@{user_name}" "@{initials(user_name)}@{children}</p>"#,
         &["user_name"],
-        &["initials"],
     );
     assert_eq!(
         template,
-        r#"<p title="{pp.props.userName}">{pp.props.userName} {pp.props.initials}<slot></slot></p>"#
+        r#"<p title="{pp.props.userName}">{pp.props.userName} {pp.props.rahtiValue0}<slot></slot></p>"#
     );
-    let computed: Vec<String> = values
-        .computed
-        .iter()
-        .map(|(attribute, expr)| format!("{attribute}={expr}"))
-        .collect();
-    assert_eq!(computed, ["initials=initials"]);
+    let computed: Vec<String> = values.computed.iter().map(ToString::to_string).collect();
+    assert_eq!(computed, ["initials (user_name)"]);
     let keys: Vec<&str> = code.iter().map(|code| code.key.as_str()).collect();
     assert_eq!(
         keys,
         [
             "pp.props.userName",
             "pp.props.userName",
-            "pp.props.initials"
+            "pp.props.rahtiValue0"
         ]
     );
     assert!(code.iter().all(|code| code.kind == ClientKind::Expression));
-}
-
-/// A field of a `Prop<T>` is read in the browser, which holds the value;
-/// a field of a value the server knows is worked out where the tag renders,
-/// so rustc still checks the field.
-#[test]
-fn a_props_field_is_read_where_its_value_is() {
-    let mut parsed = parse_ok(
-        r#"@component Card [card owner] [] [card] @client <p title={pp.props.card.title}>{pp.props.card.author.name}" "{pp.props.owner.name}</p>"#,
-    );
-    let mut code = Vec::new();
-    let browser = parsed.browser_params.clone();
-    assert_eq!(browser, ["card"]);
-    let values = into_client(
-        &mut parsed.ops,
-        &["card".to_string(), "owner".to_string()],
-        &[],
-        &browser,
-        &mut code,
-    );
-    assert_eq!(
-        show(&parsed.ops),
-        r#"<p title="{pp.props.card.title}">{pp.props.card.author.name} {pp.props.rahtiValue0}</p>"#
-    );
-    let computed: Vec<String> = values
-        .computed
-        .iter()
-        .map(|(attribute, expr)| format!("{attribute}={expr}"))
-        .collect();
-    assert_eq!(computed, ["rahti-value0=owner . name"]);
 }
 
 /// A component placed in a client component's markup is its tag: a string
@@ -1756,14 +1672,13 @@ fn a_props_field_is_read_where_its_value_is() {
 /// and the call is noted for the function to check.
 #[test]
 fn a_component_in_a_client_components_markup_is_its_tag() {
-    let (template, values, _) = client_lets(
-        r#"<div><Chip label="New" count={3} name={pp.props.name} total={pp.props.total} on_pick={pick} aria_label={tip} key={id} /></div>"#,
+    let (template, values, _) = client(
+        r#"<div><Chip label="New" count={3} name=@{name} total=@{rows.len()} on_pick={pick} aria_label={tip} key={id} /></div>"#,
         &["name"],
-        &["total"],
     );
     assert_eq!(
         template,
-        r#"<div><x-chip label="New" count="{3}" name="{pp.props.name}" total="{pp.props.total}" on-pick="{pick}" aria-label="{tip}" key="{id}"></x-chip></div>"#
+        r#"<div><x-chip label="New" count="{3}" name="{pp.props.name}" total="{pp.props.rahtiValue0}" on-pick="{pick}" aria-label="{tip}" key="{id}"></x-chip></div>"#
     );
     let [call] = values.nested.as_slice() else {
         panic!("one nested call: {:?}", values.nested);
@@ -1785,15 +1700,15 @@ fn a_component_in_a_client_components_markup_is_its_tag() {
 #[test]
 fn server_values_outside_client_components_are_accepted() {
     accepted_as(
-        r####"<main>{pp.props.title}<p title={pp.props.t}>{n}</p><Card /><Chip count={pp.props.n} /><script>r##"const n = {pp.props.count};"##</script></main>"####,
+        r####"<main>@{title}<p title=@{t}>{n}</p><Card /><Chip count=@{n} /><script>r##"const n = @{count};"##</script></main>"####,
         "src/app/page.rs",
     );
     accepted_as(
-        r#"@component Card <section class={pp.props.class}>{pp.props.children}</section>"#,
+        r#"@component Card <section class=@{class}>@{children}</section>"#,
         "src/components/card.rs",
     );
     accepted_as(
-        r####"@component Badge <span title={pp.props.title}>{pp.props.children}<Chip /><script>r##"const [on] = pp.state(false);"##</script></span>"####,
+        r####"@component Badge <span title={pp.props.title}>@{children}<Chip /><script>r##"const [on] = pp.state(false);"##</script></span>"####,
         "src/components/badge.rs",
     );
 }
@@ -1858,7 +1773,7 @@ fn a_fragment_is_server_markups_root_only() {
     let msg = rejected_as(r#"<><h1>"a"</h1><p>"b"</p></>"#, "src/app/page.rs");
     assert!(msg.contains("RAHTI_ONE_ROOT"), "{msg}");
     let msg = rejected_as(
-        r#"@component Pair <><b>{pp.props.a ?? ""}</b><i>"b"</i></>"#,
+        r#"@component Pair <><b>{pp.props.a}</b><i>"b"</i></>"#,
         "src/components/pair.rs",
     );
     assert!(msg.contains("RAHTI_ONE_ROOT"), "{msg}");
@@ -1888,12 +1803,11 @@ fn an_empty_fragment_is_allowed() {
 /// Interpolation, bindings and scripts are ordinary fragment children.
 #[test]
 fn a_fragment_holds_any_node() {
-    let parsed =
-        parse_ok(r###"<><p>{pp.props.title}</p><script>r##"const a = 1;"##</script></>"###);
+    let parsed = parse_ok(r###"<><p>@{title}</p><script>r##"const a = 1;"##</script></>"###);
     assert!(parsed.ops.iter().any(|op| matches!(op, Op::Text(_))));
     let out = show(&parsed.ops);
     assert!(
-        out.starts_with("<p>{pp.props.title}</p><script pp-script=\"s"),
+        out.starts_with("<p>@{title}</p><script pp-script=\"s"),
         "{out}"
     );
     assert!(out.ends_with("\"></script>"), "{out}");
@@ -1946,13 +1860,13 @@ fn text_outside_the_root_is_rejected() {
 
 #[test]
 fn interpolation_outside_the_root_is_rejected() {
-    assert!(error(r#"{pp.props.title}<p>"a"</p>"#).contains("`{pp.props"));
+    assert!(error(r#"@{title}<p>"a"</p>"#).contains("`@{expr}`"));
     assert!(error(r#"{count}<p>"a"</p>"#).contains("`{expr}`"));
 }
 
 #[test]
 fn children_outside_the_root_are_rejected() {
-    assert!(error(r#"{pp.props.children}<p>"a"</p>"#).contains("`{pp.props.children}`"));
+    assert!(error(r#"@{children}<p>"a"</p>"#).contains("`@{children}`"));
 }
 
 #[test]
@@ -2045,16 +1959,94 @@ fn the_component_directive_names_the_block() {
     assert_eq!(show(&parsed.ops), "<article>x</article>");
 }
 
+/// `html!` writes `@inline` in front of a template it finds in a server
+/// value of the block's own markup, and reads that template's code with the
+/// block's; nobody types the directive.
+#[test]
+fn a_template_in_a_server_value_of_the_blocks_markup_is_marked_inline() {
+    let written = |parsed: &Parsed| show(&parsed.ops).replace(' ', "");
+    let parsed = parse_ok(
+        r#"<ul>@{if admin { html! { <li onclick={pick()}>{tick}</li> } } else { Html::empty() }}</ul>"#,
+    );
+    assert!(
+        written(&parsed).contains("html!{@inline<li"),
+        "{}",
+        written(&parsed)
+    );
+    let read: Vec<&str> = parsed
+        .nested_code
+        .iter()
+        .map(|code| code.source.as_str())
+        .collect();
+    assert_eq!(read, ["pick()", "tick"]);
+    // The block's own code is its own: nothing the page runs is added.
+    assert!(parsed.client_code.is_empty());
+    assert!(!parsed.has_client_code);
+
+    // The loops the value is written in come before the template's own.
+    let parsed = parse_ok(
+        r#"<ul><template pp-for="row in rows"><li key={row.id}>@{html! { <template pp-for="cell in row.cells"><b key={cell.id}>{cell.v}</b></template> }}</li></template></ul>"#,
+    );
+    let cell = parsed
+        .nested_code
+        .iter()
+        .find(|code| code.source == "cell.v")
+        .expect("the nested binding is read");
+    assert_eq!(cell.loops, ["row in rows", "cell in row.cells"]);
+
+    // A template with a script is not read with this one: it is refused as
+    // server markup holding a script.
+    let parsed = parse_ok(
+        r####"<div>@{html! { <p>{own}<script>r##"const own = 1;"##</script></p> }}</div>"####,
+    );
+    assert!(
+        written(&parsed).contains("html!{@inline<p"),
+        "{}",
+        written(&parsed)
+    );
+    assert!(parsed.nested_code.is_empty());
+
+    // Between a component's tags the template is still written here, and
+    // reads this template's scope.
+    let parsed = parse_ok(r#"<div><Frame>@{html! { <p>{tick}</p> }}</Frame></div>"#);
+    let read: Vec<&str> = parsed
+        .nested_code
+        .iter()
+        .map(|code| code.source.as_str())
+        .collect();
+    assert_eq!(read, ["tick"]);
+
+    // A prop or an attribute value is a value the component or element
+    // places, and is left as written.
+    for src in [
+        r#"<div><Frame body=@{html! { <p>{tick}</p> }} /></div>"#,
+        r#"<div title=@{html! { <p>{tick}</p> }}></div>"#,
+    ] {
+        let parsed = parse_ok(src);
+        assert!(parsed.nested_code.is_empty(), "{src}");
+    }
+}
+
+#[test]
+fn the_inline_directive_is_read_before_the_markup() {
+    let parsed = parse(TokenStream::from_str("@inline <p>{tick}</p>").unwrap())
+        .ok()
+        .expect("the template parses");
+    assert!(parsed.inline);
+    assert_eq!(show(&parsed.ops), "<p>{tick}</p>");
+    assert!(!parse_ok("<p>{tick}</p>").inline);
+}
+
 /// The root element's attributes are recorded, for the checks that need to
 /// know what a component's root is written with.
 #[test]
 fn the_root_elements_attributes_are_recorded() {
-    let parsed = parse_ok(r#"<article class="card" id={pp.props.id} hidden={!open}>"x"</article>"#);
+    let parsed = parse_ok(r#"<article class="card" id=@{id} hidden={!open}>"x"</article>"#);
     let (names, spreads) = parsed.root_element.expect("the root is an element");
     assert_eq!(names, ["class", "id", "hidden"]);
     assert!(spreads.is_empty());
 
-    let parsed = parse_ok(r#"<article {...pp.props.attrs} class="card">"x"</article>"#);
+    let parsed = parse_ok(r#"<article @{..attrs} class="card">"x"</article>"#);
     let (names, spreads) = parsed.root_element.expect("the root is an element");
     assert_eq!(names, ["class"]);
     assert_eq!(spreads, ["attrs"]);
@@ -2140,10 +2132,43 @@ fn escape_attr_covers_the_quote() {
 
 // ---------------------------------------------- server values in client code
 
+/// A server value as a native handler: the browser decodes the HTML escaping
+/// before the handler runs, so the value could end its string and execute.
+#[test]
+fn a_server_value_cannot_be_a_handler() {
+    for src in [
+        r#"<button onclick=@{handler}>"x"</button>"#,
+        r#"<form onsubmit={save(event)} onclick=@{handler}>"x"</form>"#,
+    ] {
+        let msg = error(src);
+        assert!(
+            msg.contains("makes a server value a JavaScript handler"),
+            "{msg}"
+        );
+        assert!(msg.contains("@{name}"), "{msg}");
+    }
+}
+
+/// `@{…}` inside a client binding is copied through as browser source, never
+/// interpolated — in text, in an attribute, nested in a call, or in a
+/// handler.
+#[test]
+fn a_server_value_inside_client_code_is_refused() {
+    for src in [
+        "<p>{greet(@{name})}</p>",
+        r#"<p title={label + @{suffix}}>"x"</p>"#,
+        r#"<button onclick={pick(@{id})}>"x"</button>"#,
+        "<p>{items.filter((i) => i.id === @{id})}</p>",
+    ] {
+        let msg = error(src);
+        assert!(msg.contains("is not interpolated"), "{src}: {msg}");
+    }
+}
+
 /// The refusals must not catch the ordinary forms around them.
 #[test]
 fn server_values_beside_client_code_still_parse() {
-    parse_ok(r#"<button onclick={pick(id)} title={pp.props.name}>{pp.props.label}</button>"#);
+    parse_ok(r#"<button onclick={pick(id)} title=@{name}>@{label}</button>"#);
     parse_ok(r#"<p data-email="a@b.c" on-select={choose}>{user.email}</p>"#);
     parse_ok(r#"<input value={draft} oninput={setDraft(event.target.value)} />"#);
 }
@@ -2403,7 +2428,7 @@ fn inert_event_metadata_is_generated_instead_of_authored() {
 fn a_raw_identifier_prop_is_refused_with_the_html_spelling() {
     for (src, plain) in [
         (r##"<div><Input r#type="number" /></div>"##, "type"),
-        (r##"<div><Label r#for={pp.props.id} /></div>"##, "for"),
+        (r##"<div><Label r#for=@{id} /></div>"##, "for"),
         (r##"<div><Card r#title="x" /></div>"##, "title"),
     ] {
         let msg = error(src);
@@ -2413,7 +2438,7 @@ fn a_raw_identifier_prop_is_refused_with_the_html_spelling() {
             "{src}: {msg}"
         );
     }
-    parse_ok(r#"<div><Input type="number" for={pp.props.id} title="x" /></div>"#);
+    parse_ok(r#"<div><Input type="number" for=@{id} title="x" /></div>"#);
 }
 
 /// A JSX name is refused on a component's tag as on an element, with the
@@ -2443,20 +2468,23 @@ fn a_jsx_name_on_a_component_tag_is_refused() {
 }
 
 /// A server value on a component tag fills a typed Rust parameter, whatever
-/// the parameter is called: `online={pp.props.online}` is a `bool` prop
-/// named `online`, not a handler.
+/// the parameter is called: `online=@{…}` is a `bool` prop named `online`,
+/// not a handler. The element the component renders is where a server value
+/// as a handler is refused.
 #[test]
 fn a_server_value_prop_may_start_with_on() {
-    let parsed = parse_ok(
-        r#"<div><Card title={pp.props.title} online={pp.props.online} once={pp.props.once} /></div>"#,
-    );
+    let parsed = parse_ok(r#"<div><Card title=@{title} online=@{online} once=@{once} /></div>"#);
     let names: Vec<String> = call(&parsed)
         .props
         .iter()
         .map(|(p, _)| p.to_string())
         .collect();
     assert_eq!(names, ["title", "online", "once"]);
-    parse_ok(r#"<div><Card online={pp.props.online} /></div>"#);
+    parse_ok(r#"<div><Card online=@{online} /></div>"#);
+
+    // On an element the same spelling is a handler, and is refused.
+    let msg = error(r#"<div><button onclick=@{handler}>"x"</button></div>"#);
+    assert!(msg.contains("onclick"), "{msg}");
 }
 
 /// The pieces of a binding's tokens, as `token_pieces` lists them.
@@ -2532,7 +2560,7 @@ fn a_substituted_literal_is_the_token_it_holds() {
     let parsed = parse(tokens.into_iter().collect()).unwrap_or_else(|e| panic!("{}", e.msg));
     assert_eq!(show(&parsed.ops), "<p title=\"Totals\">Sum</p>");
 
-    // An expression keeps its group: it is one value.
+    // An expression keeps its group: it is one value, for `@{…}` to read.
     let sum = wrapped("1 + 1");
     assert!(matches!(substituted_token(sum), TokenTree::Group(_)));
 }
@@ -2671,30 +2699,51 @@ fn a_template_in_an_unknown_file_is_not_refused_for_its_script() {
     assert_eq!(kind("", &plain), Kind::Server);
 }
 
+/// An object literal handed to a component is written in parentheses:
+/// `{{…}}` is the runtime's server template block.
+#[test]
+fn an_object_literal_prop_is_written_in_parentheses() {
+    assert_eq!(
+        render(r#"<div><x-dynamic is={tab} card={{ id: 1 }} rows={rows} /></div>"#),
+        r#"<div><x-dynamic is="{tab}" card="{({ id: 1 })}" rows="{rows}"></x-dynamic></div>"#
+    );
+}
+
+/// A typed data `<script>` accepts `@{data}` directly and refuses a JS binding.
+#[test]
+fn a_typed_script_accepts_a_rust_value_and_refuses_a_binding() {
+    let parsed = parse_ok(r#"<script type="application/ld+json">@{data}</script>"#);
+    assert!(
+        parsed
+            .ops
+            .iter()
+            .any(|op| matches!(op, Op::ScriptText(expr) if expr.to_string() == "data"))
+    );
+
+    let message = error(r#"<script type="application/json">{count + 1}</script>"#);
+    assert!(message.contains("RAHTI_DATA_SCRIPT"), "{message}");
+}
+
 /// A `Callback` written alone in text or as a non-event attribute is a
 /// function where a value is shown, and is refused; handed to a handler it
 /// is what the handler runs.
 #[test]
 fn a_callback_written_as_a_value_is_refused() {
     let callbacks = ["on_pick".to_string()];
-    let text = parse_ok(r#"<p>{pp.props.on_pick}</p>"#);
-    let err = callback_as_value(&text.ops, &callbacks).expect("refused in text");
+    let text = parse_ok(r#"<p>{pp.props.onPick}</p>"#);
+    let err = callback_as_value(&text.ops, &text.client_code, &callbacks).expect("refused in text");
     assert!(err.msg.contains("RAHTI_CALLBACK_AS_VALUE"), "{}", err.msg);
     assert!(err.msg.contains("in text"), "{}", err.msg);
 
-    let attribute = parse_ok(r#"<p title={pp.props.on_pick}>"x"</p>"#);
-    let err = callback_as_value(&attribute.ops, &callbacks).expect("refused as an attribute");
+    let attribute = parse_ok(r#"<p title={pp.props.onPick}>"x"</p>"#);
+    let err = callback_as_value(&attribute.ops, &attribute.client_code, &callbacks)
+        .expect("refused as an attribute");
     assert!(err.msg.contains("as the value of `title`"), "{}", err.msg);
 
-    let handed = parse_ok(r#"<button onclick={pp.props.on_pick}>"x"</button>"#);
-    assert!(callback_as_value(&handed.ops, &callbacks).is_none());
+    let handed = parse_ok(r#"<button onclick={pp.props.onPick}>"x"</button>"#);
+    assert!(callback_as_value(&handed.ops, &handed.client_code, &callbacks).is_none());
     let value = parse_ok(r#"<p title={pp.props.card.title}>{pp.props.card}</p>"#);
-    assert!(callback_as_value(&value.ops, &callbacks).is_none());
-    let reads: Vec<String> = alone_reads(&value.ops)
-        .into_iter()
-        .map(|read| read.read)
-        .collect();
-    assert_eq!(reads, ["pp.props.card.title", "pp.props.card"]);
+    assert!(callback_as_value(&value.ops, &value.client_code, &callbacks).is_none());
 }
 
 /// Markup the browser runtime refuses to render is refused here, where it
@@ -2844,7 +2893,7 @@ fn a_braced_number_the_browser_reads_otherwise_is_refused() {
 #[test]
 fn a_value_read_twice_is_handed_to_each_tag_as_a_clone() {
     let mut parsed = parse_ok(
-        r#"<div><Card item={pp.props.item} label={pp.props.label} count={3} /><Card item={pp.props.item.child} /><p>{pp.props.other}</p></div>"#,
+        r#"<div><Card item=@{item} label=@{label} count={3} /><Card item=@{item.child} /><p>@{other}</p></div>"#,
     );
     share_repeated(&mut parsed.ops);
     let values: Vec<String> = parsed

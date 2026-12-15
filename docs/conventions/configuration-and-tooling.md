@@ -263,12 +263,10 @@ the root 404 runs only when neither claims a path.
 wherever a template links a file that ships with the application:
 
 ```rust
-let styles = rahti::asset("/css/styles.css");
-let main_js = rahti::asset("/js/main.js");
 html! {
     <head>
-        <link href={pp.props.styles} rel="stylesheet" />
-        <script type="module" src={pp.props.mainJs}></script>
+        <link href=@{rahti::asset("/css/styles.css")} rel="stylesheet" />
+        <script type="module" src=@{rahti::asset("/js/main.js")}></script>
     </head>
 }
 ```
@@ -435,7 +433,7 @@ Class composition and conflict resolution are separate operations:
 
 - Rust may join base, variant, size, and caller class strings as data.
   A helper named `cn` does not imply that those strings have been merged.
-- `class="..."`, `class={pp.props.classes}`, and `Attrs::set("class", classes)`
+- `class="..."`, `class=@{classes}`, and `Attrs::set("class", classes)`
   write data. Neither Tailwind nor PulsePoint automatically calls `twMerge`
   on every class attribute. The last token in a static class list is not a
   general guarantee of CSS precedence.
@@ -472,8 +470,8 @@ replaces it with `px-2` while retaining `py-2`. The caller's string arrives as
 `pp.props.extra`, and the binding and the script are inside the one element
 root. Do not format `"{twMerge(...)}"` in Rust or place JavaScript in an
 `Attrs` value: strings remain data, and the browser never compiles them. A
-client component's Rust values reach it as parameters, read as
-`pp.props.name`. See "Client components" in
+client component's script holds no `@{...}`; a server value reaches it as a
+parameter, read as `pp.props.name`. See "Client components" in
 `rendering-and-components.md`.
 
 The runtime is the shipped asset `public/js/pp-reactive-v2.min.js`, replaced
@@ -601,7 +599,7 @@ follows a value into its Rust type are the compiler's, and the compile that
 follows reports them.
 
 Everything Rust evaluates needs a build: code outside the templates, a
-Rust value a template reads as `pp.props`, a component tag or one of its props, a template added or
+`@{…}` value, a component tag or one of its props, a template added or
 removed. The line names the reason, `Building: src/app/page.rs: Rust outside
 the templates changed.`, with the line the edit changed when the reason is
 inside a template (`src/app/page.rs: line 14: a value or a component
@@ -1106,7 +1104,7 @@ any case. `cargo rahti check` puts the same command in a problem's `next`,
 and the MCP `explain` tool returns the entry with the section's text.
 
 A type that cannot stand where it was written is reported by the compiler
-with a code too: a value `pp.props` cannot write (`RAHTI_RENDER`,
+with a code too: a value `@{…}` cannot render (`RAHTI_RENDER`,
 `RAHTI_RENDER_JS`, `RAHTI_SPREAD`), an `#[rpc]` parameter or return type
 (`RAHTI_RPC_PARAM`, `RAHTI_RPC_RETURN`), a job's (`RAHTI_JOB_ARGUMENT`,
 `RAHTI_JOB_RETURN`) and a socket's (`RAHTI_SOCKET_ARGUMENT`).
@@ -1359,7 +1357,7 @@ or expressions stay inline. Opening tags longer than 100 bytes including
 indentation wrap their attributes onto separate lines. The width is a soft
 limit: quoted strings and expressions are never split to satisfy it.
 
-`{…}` bindings and spreads, quoted text,
+Client `{…}` bindings, server `@{…}` expressions and spreads, quoted text,
 attribute values, attribute order, and script/style raw-string contents are
 preserved. Existing multiline expressions remain multiline; the formatter
 does not introduce line breaks inside expressions. Keep visible spaces
@@ -1727,7 +1725,7 @@ A build with no warnings is the finished state. When a warning names an item:
    #[component]
    #[expect(dead_code, reason = "rendered by the pricing page, added next")]
    pub fn PromoBanner(text: &str) -> Html {
-       html! { <p class="banner">{pp.props.text}</p> }
+       html! { <p class="banner">@{text}</p> }
    }
    ```
 

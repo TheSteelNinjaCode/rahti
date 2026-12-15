@@ -1141,13 +1141,13 @@ pub(crate) fn script_problems(scripts: &Value) -> Vec<Problem> {
             column: value["column"].as_u64().unwrap_or(0),
             code: "server-value-open".to_string(),
             message: format!(
-                "`{}` is not typed, so nothing the script makes from it is checked: {}",
+                "`@{{{}}}` is not typed, so nothing the script makes from it is checked: {}",
                 value["expression"].as_str().unwrap_or(""),
                 value["reason"].as_str().unwrap_or("")
             ),
             next: if value["scriptUnplaced"] == true {
                 "move the script into the `html!` of a function written outside the closure, \
-                 `{pp.props.…}` or `macro_rules!` it is in; a type on a `let` does not reach it; see \
+                 `@{…}` or `macro_rules!` it is in; a type on a `let` does not reach it; see \
                  \"Typed server values\" in docs/conventions/pulsepoint.md"
             } else {
                 "give the value a type in Rust; see \"Typed server values\" in \

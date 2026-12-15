@@ -123,7 +123,7 @@ fn tags(ops: &[Op], imports: &Imports, calls: &mut Vec<Value>, rust: &mut RustCa
 /// tag writes it, `prop` as `pp.props` reads it, its `kind`, whether a tag
 /// has to pass it, and for a `Prop` or a `Callback` the type `T` it names.
 ///
-/// - `server`: a value the server knows, `name="…"` or `name={pp.props.…}`, which
+/// - `server`: a value the server knows, `name="…"` or `name=@{…}`, which
 ///   a tag may leave out for its default;
 /// - `prop`: a `Prop<T>`, a value the writer works out, `name={…}`;
 /// - `callback`: a `Callback<T>`, a function the component calls;

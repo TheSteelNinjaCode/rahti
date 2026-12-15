@@ -44,9 +44,9 @@ use rahti_js::template;
 /// ```ignore
 /// html! {
 ///     <main class="prose">
-///         <h1>{pp.props.title}</h1>
+///         <h1>@{title}</h1>
 ///         <p>"Seen "{views}" times — it's that simple."</p>
-///         {pp.props.children}
+///         @{children}
 ///     </main>
 /// }
 /// ```
@@ -68,29 +68,27 @@ use rahti_js::template;
 ///   directly before a text binding — `"$"{price}`, or a value ending in one —
 ///   is written as a binding of its own, `{"$"}{price}`, because the runtime
 ///   keeps `${` as literal text.
-/// - `{pp.props.name}` alone — Rust, rendered here: the value bound to
-///   `name` (`pp.props.userName` is `user_name`), with field reads after it.
-///   Any value implementing `::rahti::Render`. Escaped in both text and attribute position, braces
-///   included; an `Html` value passes through raw. `{pp.props.children}` places the
+/// - `@{expr}` — Rust, rendered here. Any value implementing
+///   `::rahti::Render`. Escaped in both text and attribute position, braces
+///   included; an `Html` value passes through raw. `@{children}` places the
 ///   `children: Html` argument: what sits between a server component's
 ///   tags, or the page a `layout.rs` wraps.
 /// - `<Card title="…">…</Card>`: a tag starting with a capital letter calls
 ///   the server component of that name. Props are its parameters, written as
-///   literals or `{pp.props.name}`; the children between the tags become its
+///   literals or `@{expr}`; the children between the tags become its
 ///   `children` argument, and a self-closing tag passes none.
 /// - `<x-card label="…" on-pick={…}>…</x-card>`: a client component's tag.
 ///   It names the PascalCase item in scope (`Card`), whose definition the
 ///   page that renders the tag carries. A literal is a string prop, `{…}` a
-///   client one, and `{pp.props.name}` a server value serialized for the prop and
+///   client one, and `@{expr}` a server value serialized for the prop and
 ///   checked against the component's parameter of that name. The children
 ///   are written here and read this template's scope; the component places
 ///   them at its `<slot>`s.
 /// - `<>…</>`: a fragment, several sibling roots for a server component.
 /// - `<script>` and `<style>` hold text, not markup: each body is one raw
-///   string, always `r##"…"##`, emitted as written. A route file's
-///   JavaScript reads a Rust value as `pp.props.name`: each one read reaches
-///   its script once, cut down to the fields read, carried in its `pp-data`.
-///   A data `<script>` may hold one value instead, `{pp.props.data}`.
+///   string, always `r##"…"##`, emitted as written. `@{expr}` inside a
+///   `<script>` is the one exception: the value reaches the script as
+///   `__pp_server[i]`, carried in its `pp-data`.
 ///
 /// What the template is decides what it expands to. A route file's template
 /// (a page, layout, error or 404) and server markup render per request into
@@ -128,8 +126,8 @@ pub fn shapes(_input: proc_macro::TokenStream) -> proc_macro::TokenStream {
 /// pub fn UserCard(name: &str, children: Html) -> Html {
 ///     html! {
 ///         <article class="user-card">
-///             <h2>{pp.props.name}</h2>
-///             {pp.props.children}
+///             <h2>@{name}</h2>
+///             @{children}
 ///         </article>
 ///     }
 /// }
@@ -139,9 +137,9 @@ pub fn shapes(_input: proc_macro::TokenStream) -> proc_macro::TokenStream {
 /// parent element `html!` already requires. In markup it is called as a tag —
 /// `<UserCard name="Ada"><Badge text="Rust" /></UserCard>` — where the props
 /// are named attributes and whatever sits between the tags becomes the
-/// `children: Html` argument, placed with `{pp.props.children}`. It is still an ordinary
+/// `children: Html` argument, placed with `@{children}`. It is still an ordinary
 /// function, which is the form expression contexts use:
-/// `let cards = Html::concat(users.iter().map(|u| UserCard(u, Html::empty())));`.
+/// `@{Html::concat(users.iter().map(|u| UserCard(u, Html::empty())))}`.
 ///
 /// A component whose markup has a `<script>` or reads `pp.props` is a client
 /// component instead: its template is sent once, as its definition, and its
@@ -333,30 +331,21 @@ fn expand(mut parsed: Parsed, file: &str) -> Result<TokenStream, parse::Error> {
     template::check(&parsed, kind, file)?;
     if template::is_loading_file(file) && kind == Kind::Route {
         template::mark_server_only(&mut parsed.ops);
-    } else if kind == Kind::Route {
-        template::into_route(&mut parsed)?;
     }
     if kind == Kind::Client {
         let params = std::mem::take(&mut parsed.params);
-        let lets = std::mem::take(&mut parsed.body_lets);
-        let browser = std::mem::take(&mut parsed.browser_params);
-        template::into_client(
-            &mut parsed.ops,
-            &params,
-            &lets,
-            &browser,
-            &mut parsed.client_code,
-        );
+        template::into_client(&mut parsed.ops, &params, &mut parsed.client_code);
     }
     let sources = std::mem::take(&mut parsed.client_code);
 
     // A name the code reads and nothing supplies. A route file's template
     // is checked when it holds the file's script: a template a helper in the
     // same file builds reads that script's names, which it cannot see.
+    let read = [sources.as_slice(), parsed.nested_code.as_slice()].concat();
     if kind == Kind::Client || (kind == Kind::Route && parsed.has_script) {
-        names::check(&sources)?;
+        names::check(&read)?;
     }
-    check_hooks(&sources)?;
+    check_hooks(&read)?;
 
     // A script's function is named after its component, or its route file,
     // so a stack frame in the client registry says which one threw.
@@ -575,8 +564,8 @@ impl Emitter {
                     #render(#used(#value, &mut __rahti_uses), &mut __rahti);
                 });
             }
-            // `name={pp.props.value}`: the whole attribute, because the value is
-            // what says whether there is one. A `None` writes nothing, and a
+            // `name=@{expr}`: the whole attribute, because the value is what
+            // says whether there is one. `href=@{None}` writes nothing, and a
             // `false` on an attribute HTML reads by presence writes nothing
             // either; see `rahti::attribute` and `BOOLEAN_ATTRS` in
             // `rahti-js`.
@@ -591,7 +580,7 @@ impl Emitter {
                     #attribute(#name, #value, #boolean, &mut __rahti);
                 });
             }
-            // The attributes of a tag carrying `{...pp.props.spread}`, assembled so a
+            // The attributes of a tag carrying `@{..spread}`, assembled so a
             // later one replaces an earlier one rather than being written
             // beside it.
             Op::OpenTag(attrs) => {
@@ -652,14 +641,14 @@ impl Emitter {
                     ::rahti::client::write_script_data(&[#(#values),*], &mut __rahti);
                 });
             }
-            // `{pp.props.…}` inside a data `<script>` body.
+            // `@{…}` inside a data `<script>` body.
             Op::ScriptText(expr) => {
                 let value = Borrowed::new(&expr);
                 let render = value.callee(quote! { ::rahti::RenderJs:: }, "render_js_into");
                 self.body
                     .extend(quote_spanned! {value.first=> #render(#value, &mut __rahti); });
             }
-            // `children` is a plain binding, so `{pp.props.children}` where there is
+            // `children` is a plain binding, so `@{children}` where there is
             // none fails with rustc's ordinary "cannot find value" error. A
             // layout is called with `<slot />`, where its page goes.
             Op::Children => {
@@ -688,7 +677,7 @@ impl Emitter {
         }
     }
 
-    /// `<x-card …>…</x-card>`: its static pieces, each `{pp.props.…}` prop
+    /// `<x-card …>…</x-card>`: its static pieces, each `@{…}` prop
     /// serialized and checked against the component's props struct, its
     /// children written here and read in this template's scope, and the
     /// component's definition noted for the route's imports.
@@ -770,7 +759,7 @@ impl Emitter {
 /// knows the declaration order, hands them to the function. The function is
 /// its first argument, so the compiler knows each parameter's type before it
 /// reads a prop: a value of another type is reported at that value, and
-/// `{pp.props.title}` with `title: String` is passed as the `&str` the parameter
+/// `@{&title}` with `title: String` is passed as the `&str` the parameter
 /// takes, as a call would pass it. The tag's children become the `children`
 /// field, built by this same emitter; a self-closing tag passes none.
 ///
@@ -935,7 +924,7 @@ fn children_of(op: &mut Op) -> Option<&mut Vec<Op>> {
     }
 }
 
-/// Every script's server values, reported at the first line of the script
+/// Every script's `@{…}` values, reported at the first line of the script
 /// they are written in rather than across the whole multi-line string:
 /// `rahti-js` locates them at that string, which a stable macro cannot point
 /// inside.

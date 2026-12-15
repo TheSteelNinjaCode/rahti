@@ -154,7 +154,7 @@ pub fn scan(app_dir: &Path) -> Scan {
                 &file,
                 "layout",
                 "pub fn layout(children: Html) -> Html",
-                "put `{pp.props.children}` where the page should render",
+                "put `@{children}` where the page should render",
             ),
             Kind::Error => check_exports(
                 &file,
@@ -203,7 +203,7 @@ pub fn scan(app_dir: &Path) -> Scan {
     }
 
     // A group's outermost layout owns a document without saying so when
-    // there is no `app/layout.rs` above it, and needs its `{pp.props.children}` as much.
+    // there is no `app/layout.rs` above it, and needs its `@{children}` as much.
     for page in entries.iter().filter(|entry| entry.kind == Kind::Page) {
         if let Some(layout) = root_layout(page, &entries)
             && !layout.root
@@ -855,11 +855,11 @@ pub fn check_static_paths(entries: &[Entry], localized: bool) {
     }
 }
 
-/// A root layout places its children with `{pp.props.children}`.
+/// A root layout places its children with `@{children}`.
 ///
-/// The root layout renders with the page's slot at `{pp.props.children}`, and the
+/// The root layout renders with the page's slot at `@{children}`, and the
 /// runtime mounts the route there. A layout that renders its children some
-/// other way (`Html::concat([children])` in a `let`, a helper) gives the route no
+/// other way (`@{Html::concat([children])}`, a helper) gives the route no
 /// place: the document serves and shows nothing below the layout. The macro
 /// cannot catch this, since it never sees the function signature, so the
 /// build does, here, where a layout is known to be a root.
@@ -867,7 +867,7 @@ pub fn check_static_paths(entries: &[Entry], localized: bool) {
 /// Held to files that render markup at all: a pass-through layout
 /// (`{ children }`) has no `html!` block, so there is nothing to place.
 /// Text-scanned with comment lines left out: a doc comment naming
-/// `{pp.props.children}` is prose.
+/// `@{children}` is prose.
 fn check_root_children(file: &str) {
     let src = fs::read_to_string(file).unwrap_or_default();
     let code_contains = |needle: &str| {
@@ -878,13 +878,13 @@ fn check_root_children(file: &str) {
                 line.contains(needle)
             })
     };
-    if code_contains("html!") && !code_contains("{pp.props.children}") {
+    if code_contains("html!") && !code_contains("@{children}") {
         panic!(
-            "rahti: {file} is a root layout with no `{{pp.props.children}}`.\n  \
-             The route is mounted where the root layout places `{{pp.props.children}}`; \
+            "rahti: {file} is a root layout with no `@{{children}}`.\n  \
+             The route is mounted where the root layout places `@{{children}}`; \
              children rendered any other way have no place, and the page shows \
              nothing below the layout.\n  \
-             Put `{{pp.props.children}}` where the page should render."
+             Put `@{{children}}` where the page should render."
         );
     }
 }

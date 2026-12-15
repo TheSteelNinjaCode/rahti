@@ -22,7 +22,7 @@
 //! call with anything else, a setter handed to other code, a field written
 //! in place — and the state has no shape and none of its reads are looked at.
 //!
-//! A state that starts from a server value, `pp.state(pp.props.…)`, holds that
+//! A state that starts from a server value, `pp.state(@{…})`, holds that
 //! value until it is given something else, and the macro cannot see what a
 //! server value is. The compiler can (see `rahti::shape`). So a read the
 //! response does not have is not refused here: it becomes a [`SeedProbe`], a
@@ -67,7 +67,7 @@ use std::collections::BTreeSet;
 pub struct SeedProbe {
     /// The `pp-script` key of the script the server value is written in.
     pub script: String,
-    /// Which of that script's server values, counted from zero.
+    /// Which of that script's `@{…}` values, counted from zero.
     pub index: usize,
     /// A block to run beside that value, which names it [`seed_ident`].
     pub tokens: TokenStream,
@@ -586,7 +586,7 @@ pub enum Finding {
 /// What a server value is read through.
 #[derive(Debug, Clone, PartialEq)]
 pub enum From {
-    /// `const name = pp.props.…`.
+    /// `const name = @{…}`.
     Constant(String),
     /// A state given nothing but the server value it starts from.
     State(String),
@@ -648,7 +648,7 @@ fn parse_loop(directive: &str) -> Option<Loop<'_>> {
 enum Meaning<'a> {
     State(&'a str),
     Setter(&'a str),
-    /// A server value that is not state, `const name = pp.props.…`: its name and
+    /// A server value that is not state, `const name = @{…}`: its name and
     /// which of the script's server values it is.
     Server(&'a str, usize),
     /// The row of the loop at this depth, counted from the outermost.
@@ -1254,7 +1254,7 @@ fn join(origins: &[&Origin], shapes: &Shapes) -> Result<Joined, (&'static str, S
             Origin::Empty => {}
             Origin::Server(Some(index)) if seed.is_none() => seed = Some(*index),
             // A second server value, or one read some other way.
-            Origin::Server(_) => other.push("{pp.props.…}"),
+            Origin::Server(_) => other.push("@{…}"),
             Origin::Unknown(written) => other.push(written),
             Origin::Rpc { rpc, steps } => {
                 let Some(response) = shapes.response(rpc) else {

@@ -8,6 +8,11 @@ pub use rahti_js::scope::*;
 use crate::parse::{ClientSource, Error};
 
 /// Refuses the first name the block's code reads that nothing supplies.
+///
+/// `sources` is the template's own code followed by the code of the
+/// script-less templates written inline in its markup
+/// (`Parsed::nested_code`), which reads this block's scope as the
+/// template's own does.
 pub fn check(sources: &[ClientSource]) -> Result<(), Error> {
     let Some(unknown) = unknown(sources).into_iter().next() else {
         return Ok(());

@@ -6,7 +6,7 @@
 //! test compiles a small crate that makes every mistake once and reads what
 //! rustc printed.
 //!
-//! Where rustc printed it is held too: an error about a `{pp.props.…}` value is
+//! Where rustc printed it is held too: an error about an `@{…}` value is
 //! underlined at that value, never across the `html!` that contains it.
 //!
 //! The crate is written under `target/`, builds into a target directory of
@@ -38,19 +38,18 @@ pub struct Row {
 }
 
 pub fn text(row: Row) -> Html {
-    html! { <p>{pp.props.row}</p> }
+    html! { <p>@{row}</p> }
 }
 
 pub fn spread(count: u32) -> Html {
-    html! { <div {...pp.props.count}></div> }
+    html! { <div @{..count}></div> }
 }
 
 pub fn attribute(row: Row) -> Html {
-    let bytes = row.name.as_bytes();
     html! {
         <a
             class="link"
-            href={pp.props.bytes}
+            href=@{row.name.as_bytes()}
         >
             "Open"
         </a>
@@ -59,21 +58,20 @@ pub fn attribute(row: Row) -> Html {
 
 #[component]
 pub fn Badge(label: &str, count: u32) -> Html {
-    html! { <span title={pp.props.label}>{pp.props.count}</span> }
+    html! { <span title=@{label}>@{count}</span> }
 }
 
 pub fn prop(row: Row, owned: String) -> Html {
-    let label = owned.as_str();
     html! {
         <div>
-            <Badge label={pp.props.label} count={pp.props.row} />
+            <Badge label=@{&owned} count=@{row} />
         </div>
     }
 }
 
 #[component]
 pub fn Frame(tone: Option<Row>, children: Html) -> Html {
-    html! { <section class={pp.props.tone}>{pp.props.children}</section> }
+    html! { <section class=@{tone}>@{children}</section> }
 }
 
 #[component]
@@ -83,12 +81,12 @@ pub fn Counted(value: Prop<String>, on_input: Callback<String>) -> Html {
 
 #[component]
 pub fn Loose(label: &str) -> Html {
-    html! { <b title={pp.props.label}>{pp.props.title}</b> }
+    html! { <b title=@{label}>{pp.props.title}</b> }
 }
 
 #[component]
 pub fn Chip(attrs: Attrs) -> Html {
-    html! { <b {...pp.props.attrs}>"chip"<script> r##"const on = 1;"##</script></b> }
+    html! { <b @{..attrs}>"chip"<script> r##"const on = 1;"##</script></b> }
 }
 
 #[component]
@@ -119,7 +117,7 @@ pub mod page;
 #[component]
 pub fn Scripted(label: &str) -> Html {
     html! {
-        <b>{pp.props.label}
+        <b>@{label}
             // A space before the literal keeps this script apart from the
             // route file's, which a test finds by its text.
             <script> r##"
@@ -140,7 +138,7 @@ pub fn script(row: Row) -> Html {
     html! {
         <div>
             <script>r##"
-                const row = pp.props.row;
+                const row = @{row};
                 console.log(row);
             "##</script>
         </div>
@@ -223,16 +221,16 @@ fn compile() -> String {
 fn a_value_of_the_wrong_type_is_told_what_to_write() {
     let errors = errors();
     let expected = [
-        // `{pp.props.row}` in markup.
-        "`Row` cannot be written into `html!` with `{pp.props.…}`",
-        "bind `let text = value.to_string();` above the template, or interpolate a field of it",
+        // `@{row}` in markup.
+        "`Row` cannot be written into `html!` with `@{…}`",
+        "call `.to_string()`, or interpolate a field of it",
         "run: cargo rahti explain RAHTI_RENDER",
-        // `pp.props.row` in a route file's script.
-        "`Row` cannot be read as `pp.props` in a route file's JavaScript",
+        // `@{row}` in a script.
+        "`Row` cannot be written into a `<script>` with `@{…}`",
         "add `#[derive(serde::Serialize)]` to `Row`",
         "run: cargo rahti explain RAHTI_RENDER_JS",
-        // `{...pp.props.count}`.
-        "`u32` cannot be spread onto an element with `{...pp.props.…}`",
+        // `@{..count}`.
+        "`u32` cannot be spread onto an element with `@{..…}`",
         "run: cargo rahti explain RAHTI_SPREAD",
         // An rpc parameter and an rpc's answer.
         "`Row` cannot be an `#[rpc]` parameter",
@@ -293,31 +291,31 @@ fn lands_on(message: &str, line: &str, value: &str, width: usize) {
 }
 
 /// A value in markup, in an attribute, and spread: the underline is the
-/// name the value is bound to, and nothing else.
+/// expression inside `@{…}`, and nothing else.
 #[test]
 fn a_markup_value_is_underlined_where_it_is_written() {
     lands_on(
         "`Row` cannot be written into `html!`",
-        "html! { <p>{pp.props.row}</p> }",
+        "html! { <p>@{row}</p> }",
         "row}",
         3,
     );
     lands_on(
         "`[u8]` cannot be written into `html!`",
-        "href={pp.props.bytes}",
-        "bytes}",
-        "bytes".len(),
+        "href=@{row.name.as_bytes()}",
+        "row.name.as_bytes()",
+        "row.name.as_bytes()".len(),
     );
     lands_on(
         "`u32` cannot be spread onto an element",
-        "html! { <div {...pp.props.count}></div> }",
+        "html! { <div @{..count}></div> }",
         "count}",
         5,
     );
     // A block that asks whether it was handed markup asks the same value.
     lands_on(
         "`Row` cannot be written into `html!`",
-        "<section class={pp.props.tone}>",
+        "<section class=@{tone}>",
         "tone}",
         4,
     );
@@ -329,7 +327,7 @@ fn a_markup_value_is_underlined_where_it_is_written() {
 #[test]
 fn a_script_value_is_reported_at_its_script() {
     lands_on(
-        "`Row` cannot be read as `pp.props` in a route file's JavaScript",
+        "`Row` cannot be written into a `<script>`",
         "<script>r##\"",
         "r##\"",
         1,
@@ -343,15 +341,15 @@ fn a_script_value_is_reported_at_its_script() {
 fn a_component_prop_is_underlined_where_it_is_written() {
     lands_on(
         "mismatched types",
-        "<Badge label={pp.props.label} count={pp.props.row} />",
-        "row}",
-        "row".len(),
+        "<Badge label=@{&owned} count=@{row} />",
+        "{row}",
+        "{row}".len(),
     );
     let errors = errors();
     assert!(errors.contains("expected `u32`, found `Row`"), "{errors}");
     assert!(
         !errors.contains("expected `&str`"),
-        "`let label = owned.as_str();` is a `&str`:\n{errors}"
+        "`&owned` coerces to `&str`:\n{errors}"
     );
 }
 
@@ -385,7 +383,7 @@ fn a_component_tag_is_held_to_the_props_its_signature_declares() {
         "Pass it on the tag: `<Counted value={…} />`. A spread, `{...rest}`, fills only a prop a tag may leave out.",
         "A prop a tag may leave out is declared `value: Option<Prop<String>>`.",
         "run: cargo rahti explain RAHTI_PROP_MISSING",
-        "a value the server knows is written `name=\"…\"` or `name={pp.props.…}`",
+        "a value the server knows is written `name=\"…\"` or `name=@{…}`",
     ] {
         assert!(errors.contains(expected), "no `{expected}` in:\n{errors}");
     }
@@ -414,7 +412,7 @@ fn a_component_tag_is_held_to_the_props_its_signature_declares() {
 fn a_components_own_prop_refusals_land_on_the_prop() {
     lands_on(
         "rahti[RAHTI_PROP_UNDECLARED]: `Loose` reads `pp.props.title`",
-        "<b title={pp.props.label}>{pp.props.title}</b>",
+        "<b title=@{label}>{pp.props.title}</b>",
         "title}",
         "title".len(),
     );
