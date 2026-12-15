@@ -282,13 +282,13 @@ window.format = {
     },
     Entry {
         code: "RAHTI_SERVER_VALUE_IN_CLIENT",
-        meaning: "A client component's markup is sent once and rendered in the browser. In\
-                  its markup `@{param}` reads a parameter and any other `@{…}` is worked\
-                  out where its tag renders, each handed on the tag as a prop. Its script is\
-                  sent as written, so a server value there is refused, and so is\
-                  `@{..attrs}`: read the parameter as `pp.props.name` instead.",
-        wrong: "#[component]\npub fn Badge(label: &str) -> Html {\n    html! {\n        <span>\n            <script>r##\"const text = @{label};\"##</script>\n        </span>\n    }\n}",
-        right: "#[component]\npub fn Badge(label: &str) -> Html {\n    html! {\n        <span>\n            @{label}\n            <script>r##\"const text = pp.props.label;\"##</script>\n        </span>\n    }\n}",
+        meaning: "A client component's markup is sent once and rendered in the browser. In \
+                  its markup and component `<script>`, `@{param}` reads a parameter and any \
+                  other `@{…}` is worked out where its tag renders, each handed on the tag \
+                  as a prop. `@{..attrs}` and a `@{…}` in a data `<script>` are refused \
+                  there: spread `{...pp.props.rest}` or pass the value as a prop instead.",
+        wrong: "#[component]\npub fn Badge(attrs: Attrs) -> Html {\n    html! {\n        <span @{..attrs}>\n            <script>r##\"const [n] = pp.state(0);\"##</script>\n        </span>\n    }\n}",
+        right: "#[component]\npub fn Badge(rest: Prop<serde_json::Value>) -> Html {\n    html! {\n        <span {...pp.props.rest}>\n            <script>r##\"const [n] = pp.state(0);\"##</script>\n        </span>\n    }\n}",
         document: RENDER,
         section: "Server and Client Components",
     },

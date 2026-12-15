@@ -277,7 +277,7 @@ let aria = caller.only(|name| name.starts_with("aria-"));
 before a component adds to it.
 
 `<script>` and `<style>` bodies are raw text. Browser JavaScript/CSS braces
-remain literal. `@{...}` is supported inside a route file's `<script>`; it is
+remain literal. `@{...}` is supported inside a `<script>` (route or client component); it is
 not lifted inside `<style>`.
 
 ### Class composition and Tailwind conflicts
@@ -322,9 +322,9 @@ In a route file's script each `@{expr}` is a server value. Its value is written 
 element's `pp-data`, and the compiled script reads it where the `@{…}` stood,
 so an `@{…}` goes where a JavaScript value goes — `const name =
 @{user.name};`, `pp.state(@{count})` — never inside a string literal or
-as part of a name. Write `@@{` for a literal `@{`. A client component's
-script is sent once for every instance, so it holds no `@{…}` and reads its
-props as `pp.props.name` (see "Server and Client Components"). A data block, `<script type="application/json">` or
+as part of a name. Write `@@{` for a literal `@{`. In a client component's
+script, `pp.props.name` reads a declared parameter directly, and `@{expr}`
+works out a server value per tag and hands it on the tag as a prop (see "Server and Client Components"). A data block, `<script type="application/json">` or
 `<script type="application/ld+json">`, is not a component script. It holds
 either text, `r##"…"##` (with `@{…}` rendered in place), or one Rust value,
 `@{data}`, written as JSON; any JavaScript binding in it is refused
@@ -648,13 +648,15 @@ each tag to it.
   declares is refused in the component (`RAHTI_PROP_UNDECLARED`).
 - **A parameter is sent under its browser name**: `user_name` is the
   attribute `user-name`, read as `pp.props.userName`.
-- **In its markup, `@{param}` reads a parameter**, as a server component's
-  would, and the browser reads it from the tag. Any other `@{expr}` is worked
-  out on the server for each tag and handed on the tag as a prop of its own:
+- **In its markup and component `<script>`, `@{param}` reads a parameter**, as a
+  server component's would, and the browser reads it from the tag. Any other
+  `@{expr}` is worked out on the server for each tag (with any `let` statements
+  above `html!`) and handed on the tag as a prop of its own:
   `@{initials(user_name)}` runs in Rust where the tag renders.
-- **Its script reads `pp.props.name`** and holds no `@{…}`, and its markup
-  spreads no `@{..attrs}` (`RAHTI_SERVER_VALUE_IN_CLIENT`): the script is
-  sent as written, once.
+- **Its script reads `pp.props.name`** for declared parameters and may use
+  `@{expr}` for server-computed values; `@{..attrs}` on an element and `@{…}`
+  in a data `<script>` are refused (`RAHTI_SERVER_VALUE_IN_CLIENT`): spread
+  `{...pp.props.rest}` or pass the value as a prop instead.
 - **`pp.props` is typed from the parameters, and from nothing else**:
   `start: i32` is a `number`, `label: &str` a `string`, `value:
   Prop<String>` a `string`, `on_change: Callback<i32>` a function of one

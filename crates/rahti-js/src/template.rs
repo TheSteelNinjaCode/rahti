@@ -960,6 +960,29 @@ fn convert(
                 }
                 ops.push(Op::ClientTag(tag));
             }
+            Op::ScriptData(script_values) => {
+                // Rewrite each `__pp_server[i]` in the component's `<script>`
+                // into the parameter or computed prop (`pp.props.rahtiValueN`),
+                // recompute the script hash key, and drop `pp-data` since the
+                // values travel as tag props.
+                let replacements: Vec<String> = script_values
+                    .iter()
+                    .map(|expr| value_binding(expr, params, values))
+                    .collect();
+                if let Some(script) = code.iter_mut().find(|s| s.kind == ClientKind::Script) {
+                    let old_key = script.key.clone();
+                    let mut rewritten = script.source.clone();
+                    for (i, binding) in replacements.iter().enumerate() {
+                        rewritten = rewritten.replace(&format!("__pp_server[{i}]"), binding);
+                    }
+                    let new_key = format!("s{:016x}", fnv1a64(&rewritten));
+                    script.source = rewritten;
+                    script.key = new_key.clone();
+                    if let Some(Op::Static(open)) = ops.last_mut() {
+                        *open = open.replace(&old_key, &new_key);
+                    }
+                }
+            }
             other => ops.push(other),
         }
     }
@@ -2141,9 +2164,6 @@ impl Parser {
                     values.push(expr);
                 }
             }
-        }
-        if !values.is_empty() {
-            self.server_value(span, ServerUse::Script);
         }
         let source = normalize_newlines(&source);
         if source.trim().is_empty() {

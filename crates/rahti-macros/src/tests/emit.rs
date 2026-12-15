@@ -288,10 +288,18 @@ fn a_client_definitions_server_value_is_a_prop() {
         ),
         "{out}"
     );
-    let msg = refused(
+    let script_out = code(
         &format!(
-            "@component \"{COMPONENT}#Card\" <div><script>r##\"const a = @{{label}};\"##</script></div>"
+            "@component \"{COMPONENT}#Card\" [label] <div><script>r##\"const a = @{{label}}; const b = @{{ui}};\"##</script></div>"
         ),
+        COMPONENT,
+    );
+    assert!(
+        script_out.contains("const a = pp.props.label; const b = pp.props.rahtiValue0;"),
+        "{script_out}"
+    );
+    let msg = refused(
+        &format!("@component \"{COMPONENT}#Card\" <div @{{..attrs}}>{{pp.props.a}}</div>"),
         COMPONENT,
     );
     assert!(msg.contains("RAHTI_SERVER_VALUE_IN_CLIENT"), "{msg}");

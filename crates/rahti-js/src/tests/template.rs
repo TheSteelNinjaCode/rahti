@@ -1621,6 +1621,7 @@ fn a_client_component_reads_its_parameters_as_props() {
         r#"@component Badge <span title=@{label}>@{label}{pp.props.x}</span>"#,
         r#"@component Badge <span>@{children}<Icon />@{format!("{n}")}{pp.props.x}</span>"#,
         r#"@component Badge <span><Chip count=@{n} />{pp.props.x}</span>"#,
+        r####"@component Badge <span><script>r##"const a = @{n};"##</script></span>"####,
     ] {
         accepted_as(src, "src/components/badge.rs");
     }
@@ -1630,7 +1631,7 @@ fn a_client_component_reads_its_parameters_as_props() {
             "`@{..attrs}`",
         ),
         (
-            r####"@component Badge <span><script>r##"const a = @{n};"##</script></span>"####,
+            r#"@component Badge <span><script type="application/json">@{n}</script>{pp.props.x}</span>"#,
             "`@{…}`",
         ),
     ] {
@@ -1638,6 +1639,35 @@ fn a_client_component_reads_its_parameters_as_props() {
         assert!(msg.contains("RAHTI_SERVER_VALUE_IN_CLIENT"), "{src}: {msg}");
         assert!(msg.contains(written), "{src}: {msg}");
     }
+}
+
+/// `@{…}` inside a client component's `<script>` becomes its prop (`pp.props.name`
+/// for a parameter, `pp.props.rahtiValue0` for a computed expression), its hash
+/// key updates to match, and no `pp-data` is emitted.
+#[test]
+fn a_client_components_script_server_values_become_props() {
+    let mut parsed = parse_ok(
+        r####"<div><script>r##"const a = @{user_name}; const b = @{ui};"##</script></div>"####,
+    );
+    let params = vec!["user_name".to_string()];
+    let values = into_client(&mut parsed.ops, &params, &mut parsed.client_code);
+    let template = show(&parsed.ops);
+    let computed: Vec<String> = values.computed.iter().map(ToString::to_string).collect();
+    assert_eq!(computed, ["ui"]);
+    let script = parsed
+        .client_code
+        .iter()
+        .find(|s| s.kind == ClientKind::Script)
+        .expect("script registered");
+    assert_eq!(
+        script.source,
+        "const a = pp.props.userName; const b = pp.props.rahtiValue0;"
+    );
+    assert!(
+        template.contains(&format!("pp-script=\"{}\"", script.key)),
+        "{template}"
+    );
+    assert!(!template.contains("pp-data"), "{template}");
 }
 
 /// `@{user_name}` is `{pp.props.userName}`, any other `@{…}` the next

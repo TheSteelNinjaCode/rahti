@@ -275,9 +275,8 @@ pub fn server_value_in_client(what: crate::template::ServerUse) -> String {
     use crate::template::ServerUse;
     let (written, instead) = match what {
         ServerUse::Script => (
-            "a server value in its script, `@{…}`,",
-            "Read the parameter in the script as `pp.props.label`; in markup, `@{label}` \
-             reads it too.",
+            "a server value in a data `<script>`, `@{…}`,",
+            "Read the value in a component `<script>` or pass it as a prop.",
         ),
         ServerUse::Spread => (
             "`@{..attrs}`",

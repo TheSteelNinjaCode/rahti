@@ -252,6 +252,27 @@ fn a_client_component_has_its_definition_beside_the_function() {
     );
 }
 
+/// Statements before a client component's `html!` stay in the function so
+/// computed `@{…}` values in its markup and script see the `let`s they name.
+#[test]
+fn a_client_component_keeps_statements_before_its_markup() {
+    let out = expanded(
+        r###"pub fn Toggle(class: &str) -> Html {
+            let button_class = format!("btn {class}");
+            let seed = class.len();
+            html! {
+                <button class=@{button_class}>
+                    <script>r##"const n = @{seed};"##</script>
+                </button>
+            }
+        }"###,
+    );
+    assert!(out.contains("let button_class = format !"), "{out}");
+    assert!(out.contains("let seed = class . len ()"), "{out}");
+    assert!(out.contains("\"rahti-value0\""), "{out}");
+    assert!(out.contains("\"rahti-value1\""), "{out}");
+}
+
 /// A file that names the macro by its path keeps that path.
 #[test]
 fn a_client_definition_expands_through_the_path_it_was_written_by() {

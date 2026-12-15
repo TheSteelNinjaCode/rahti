@@ -77,7 +77,15 @@ pub fn expand(attr: TokenStream, item: TokenStream, file: &str) -> Result<TokenS
 
     let key = component::definition_key(file, &name);
     let mut returned = Vec::new();
-    let stamped = stamp_body(body.stream(), &key, &name, body.span(), &mut returned)?;
+    let mut statements = TokenStream::new();
+    let stamped = stamp_body(
+        body.stream(),
+        &key,
+        &name,
+        body.span(),
+        &mut returned,
+        &mut statements,
+    )?;
 
     // A template with a `<script>`, or one that reads `pp.props`, is a client
     // component's: sent once as written and rendered in the browser.
@@ -86,7 +94,7 @@ pub fn expand(attr: TokenStream, item: TokenStream, file: &str) -> Result<TokenS
             .is_ok_and(|parsed| parsed.has_script || parsed.reads_props)
     });
     if client {
-        return client_component(&toks[..body_index], &name, &key, &returned);
+        return client_component(&toks[..body_index], &name, &key, &returned, &statements);
     }
 
     let fn_idx = toks[..body_index]
@@ -152,6 +160,7 @@ fn client_component(
     name: &str,
     key: &str,
     returned: &[(TokenStream, Group)],
+    statements: &TokenStream,
 ) -> Result<TokenStream, Error> {
     let fn_idx = signature
         .iter()
@@ -338,6 +347,7 @@ fn client_component(
         #refused
         #[allow(non_snake_case)]
         #signature {
+            #statements
             #placed
             ::rahti::client::render_tag(
                 #tag,
@@ -714,6 +724,7 @@ fn stamp_body(
     name: &str,
     span: Span,
     returned: &mut Vec<(TokenStream, Group)>,
+    statements: &mut TokenStream,
 ) -> Result<TokenStream, Error> {
     let toks: Vec<TokenTree> = body.into_iter().collect();
     let tail = toks
@@ -729,6 +740,7 @@ fn stamp_body(
     );
     if !returned.is_empty() {
         let mut out: TokenStream = toks[..tail].iter().cloned().collect();
+        *statements = out.clone();
         out.extend(stamped);
         return Ok(out);
     }
