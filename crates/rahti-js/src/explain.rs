@@ -922,6 +922,16 @@ total!({sum(1, 2)})",
         document: RPC,
         section: "Server Value Reads",
     },
+    Entry {
+        code: "RAHTI_RPC_CONTRACT_MANIFEST",
+        meaning: "MCP and agent tooling read RPC and socket contracts from `.rahti/manifest.json` \
+                  at `rpcContractVersion: 1`. The file is missing, older, or incomplete, so run \
+                  `cargo check` in the project to regenerate it.",
+        wrong: "# querying MCP or context before building `.rahti/manifest.json`",
+        right: "cargo check\ncargo rahti context /orders/7 --json",
+        document: RPC,
+        section: "Agent RPC Workflow",
+    },
     // ------------------------------------------------------------- shapes
     Entry {
         code: "RAHTI_COMPONENT_FORM",

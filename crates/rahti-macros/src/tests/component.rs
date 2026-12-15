@@ -85,6 +85,15 @@ fn a_file_that_is_not_a_convention_has_no_name() {
     assert_eq!(identifier("src/main.rs"), None);
 }
 
+#[test]
+fn native_tree_files_get_distinct_identifiers_from_app_routes() {
+    let web = identifier("src/app/android/page.rs").unwrap();
+    let native = identifier("src/native/android/page.rs").unwrap();
+    assert!(native.starts_with("page_"));
+    assert!(is_valid_js_identifier(&native));
+    assert_ne!(web, native);
+}
+
 /// Spans report whatever path rustc was given, which is absolute on some
 /// invocations and uses backslashes on Windows.
 #[test]

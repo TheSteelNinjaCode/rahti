@@ -173,6 +173,9 @@ fn request(
 pub fn changed_since(root: &Path, since_ms: u64) -> Vec<String> {
     let mut changed = Vec::new();
     collect_changed(root, &root.join("src"), since_ms, &mut changed);
+    // Fluent catalogs under `lang/` are embedded into generated `src/routes.rs`
+    // at compile time, so edits there make a running server stale too.
+    collect_changed(root, &root.join("lang"), since_ms, &mut changed);
     for file in ["Cargo.toml", "rahti.config.json", ".env", "build.rs"] {
         let path = root.join(file);
         if let Some(modified) = modified_ms(&path)
@@ -899,6 +902,47 @@ fn route_of(url: &str) -> &str {
     path.split(['?', '#']).next().unwrap_or(path)
 }
 
+/// Whether `.rahti/manifest.json` is older than any source/config/catalog edit.
+pub fn manifest_stale(root: &Path) -> bool {
+    let Some(modified) = modified_ms(&root.join(".rahti/manifest.json")) else {
+        return false;
+    };
+    !changed_since(root, modified).is_empty()
+}
+
+/// Recent backend (`kind: "server"`) errors recorded in `.rahti/dev.log` for `boot`.
+pub fn server_errors(root: &Path, boot: Option<&str>) -> Vec<Value> {
+    let text = fs::read_to_string(root.join(LOG_PATH)).unwrap_or_default();
+    let mut errors = Vec::new();
+    for line in text.lines() {
+        let Ok(entry) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if entry.get("kind").and_then(Value::as_str) != Some("server") {
+            continue;
+        }
+        if boot.is_some_and(|b| entry.get("boot").and_then(Value::as_str) != Some(b)) {
+            continue;
+        }
+        let level = entry
+            .get("level")
+            .and_then(Value::as_str)
+            .unwrap_or("error");
+        if level != "error" {
+            continue;
+        }
+        errors.push(json!({
+            "level": level,
+            "url": entry.get("url").and_then(Value::as_str).unwrap_or(""),
+            "message": entry.get("message").and_then(Value::as_str).unwrap_or(""),
+            "source": entry.get("source").cloned().unwrap_or(Value::Null),
+            "receivedAtMs": entry.get("receivedAtMs").and_then(Value::as_u64).unwrap_or(0),
+        }));
+    }
+    let skip = errors.len().saturating_sub(MAX_BROWSER_PROBLEMS);
+    errors.split_off(skip)
+}
+
 /// Everything an agent needs to decide its next step, with no secrets in it.
 ///
 /// `ok` is the verdict `cargo rahti status` exits with, and `failures` is why
@@ -929,6 +973,7 @@ pub fn status(root: &Path) -> Value {
     let (changed, patched) = unpatched(root, changed_since(root, info.started_at_ms), &live);
     let stale = !changed.is_empty();
     let browser = browser_report(root, Some(&info.boot));
+    let server_errs = server_errors(root, Some(&info.boot));
     notes.extend(browser["notes"].as_array().into_iter().flatten().cloned());
     let mut report = json!({
         "running": true,
@@ -941,6 +986,7 @@ pub fn status(root: &Path) -> Value {
         "patchedFiles": patched,
         "build": failed_build(&live),
         "browser": browser,
+        "serverErrors": server_errs,
         "jobs": live.get("jobs"),
         "scripts": scripts,
         "buildOutput": build_output,
@@ -958,6 +1004,10 @@ pub fn status(root: &Path) -> Value {
         Some("scripts") => {
             "The server is running the current source, but the scripts have type errors, each \
              listed in this report (`scripts` in `--json`). Fix them, then run `cargo rahti status` again."
+        }
+        Some("server") => {
+            "The server recorded a backend error under this boot (`serverErrors` in `--json`; \
+             full record in `.rahti/dev.log`). Fix the cause, run `cargo rahti restart`, and retry the request."
         }
         Some("browser") => {
             "The server is running the current source, and a page it served reported an error, \
@@ -1118,6 +1168,13 @@ pub fn judge(report: &mut Value) {
                 unresolved.len(),
                 unresolved.join(", ")
             ),
+        );
+    }
+    let server_errs = report["serverErrors"].as_array().map_or(0, Vec::len);
+    if server_errs > 0 {
+        fail(
+            "server",
+            format!("{server_errs} backend error(s) recorded under this boot"),
         );
     }
     if let Some(error) = report["jobs"]["storeError"].as_str() {

@@ -126,14 +126,20 @@ pub fn expand(attr: TokenStream, item: TokenStream, file: &str) -> Result<TokenS
 
     check_return(&toks[params_at + 1..], &name)?;
 
-    let wire = options.name.clone().unwrap_or_else(|| name.to_string());
+    let raw_name = name.to_string();
+    let clean_name = raw_name.trim_start_matches("r#");
+    let wire = options
+        .name
+        .clone()
+        .unwrap_or_else(|| clean_name.to_string());
     let vis = visibility(&toks[..keyword]);
-    let shim = Ident::new(&format!("__rahti_job_{name}"), name.span());
+    let shim = Ident::new(&format!("__rahti_job_{clean_name}"), name.span());
 
     let reads = params.iter().map(|param| {
         let ident = &param.name;
         let ty = &param.ty;
-        let key = ident.to_string();
+        let raw_key = ident.to_string();
+        let key = raw_key.trim_start_matches("r#");
         quote! {
             let #ident = ::rahti::jobs::argument::<#ty>(&__arguments, #wire, #key)?;
         }
@@ -149,7 +155,8 @@ pub fn expand(attr: TokenStream, item: TokenStream, file: &str) -> Result<TokenS
         .collect();
     let writes = params.iter().map(|param| {
         let ident = &param.name;
-        let key = ident.to_string();
+        let raw_key = ident.to_string();
+        let key = raw_key.trim_start_matches("r#");
         quote! {
             __arguments.insert(
                 #key.to_string(),
@@ -157,6 +164,22 @@ pub fn expand(attr: TokenStream, item: TokenStream, file: &str) -> Result<TokenS
             );
         }
     });
+
+    let run_at_ident = if names.iter().any(|n| *n == "run_at") {
+        Ident::new("__rahti_run_at", name.span())
+    } else {
+        Ident::new("run_at", name.span())
+    };
+    let delay_ident = if names.iter().any(|n| *n == "delay") {
+        Ident::new("__rahti_delay", name.span())
+    } else {
+        Ident::new("delay", name.span())
+    };
+    let key_ident = if names.iter().any(|n| *n == "key") {
+        Ident::new("__rahti_key", name.span())
+    } else {
+        Ident::new("key", name.span())
+    };
 
     let attempts = optional(options.attempts.map(Literal::u32_suffixed));
     let timeout_secs = optional(options.timeout_secs.map(Literal::u64_suffixed));
@@ -203,6 +226,7 @@ pub fn expand(attr: TokenStream, item: TokenStream, file: &str) -> Result<TokenS
             pub fn payload(
                 #(#declared),*
             ) -> ::core::result::Result<::rahti::serde_json::Value, ::rahti::serde_json::Error> {
+                #[allow(unused_mut)]
                 let mut __arguments = ::rahti::serde_json::Map::new();
                 #(#writes)*
                 ::core::result::Result::Ok(::rahti::serde_json::Value::Object(__arguments))
@@ -228,36 +252,36 @@ pub fn expand(attr: TokenStream, item: TokenStream, file: &str) -> Result<TokenS
             /// Hand this job to the installed queue to run at `run_at`. A
             /// time already past runs it now.
             pub async fn enqueue_at(
-                run_at: ::std::time::SystemTime,
+                #run_at_ident: ::std::time::SystemTime,
                 #(#declared),*
             ) -> ::core::result::Result<::rahti::jobs::JobId, ::rahti::jobs::EnqueueError> {
                 ::rahti::jobs::queue()?
-                    .submit(Self::request(#(#names),*)?.at(run_at))
+                    .submit(Self::request(#(#names),*)?.at(#run_at_ident))
                     .await
             }
 
             /// Hand this job to the installed queue to run once `delay` has
             /// passed.
             pub async fn enqueue_after(
-                delay: ::core::time::Duration,
+                #delay_ident: ::core::time::Duration,
                 #(#declared),*
             ) -> ::core::result::Result<::rahti::jobs::JobId, ::rahti::jobs::EnqueueError> {
                 ::rahti::jobs::queue()?
-                    .submit(Self::request(#(#names),*)?.after(delay))
+                    .submit(Self::request(#(#names),*)?.after(#delay_ident))
                     .await
             }
 
             /// Hand this job to the installed queue unless a pending or
             /// running job holds `key`, which answers `None`.
             pub async fn enqueue_unique(
-                key: &str,
+                #key_ident: &str,
                 #(#declared),*
             ) -> ::core::result::Result<
                 ::core::option::Option<::rahti::jobs::JobId>,
                 ::rahti::jobs::EnqueueError,
             > {
                 ::rahti::jobs::queue()?
-                    .submit_now(Self::request(#(#names),*)?.unique(key))
+                    .submit_now(Self::request(#(#names),*)?.unique(#key_ident))
                     .await
             }
         }

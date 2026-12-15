@@ -190,15 +190,18 @@ layout resolves only the metadata inside its own document tree.
 
 ## Crawlers and Social Previews
 
-A page's body is rendered in the browser by JavaScript: the served body
-holds the route's description, not its markup. A crawler sees the page's
-text, headings and links only when it runs scripts.
+Initial document responses include browser-safe server-rendered HTML in
+`<body>` (wrapped in `<!--pp-ssr-->…<!--/pp-ssr-->`) beside the route's
+`<script type="application/json" pp-app>` description. A crawler or reader
+that runs no script sees the page's server-rendered text, headings, links,
+and `@{…}` values directly; client-only `{…}` bindings and `<template pp-for>`
+lists render when JavaScript mounts.
 
-The metadata is different. Every managed tag — title, description,
-canonical link, robots, Open Graph and Twitter fields — is in the served
-`<head>`, so a reader of the head that runs no script, such as a social
-preview fetcher, gets the complete set. Put what such a reader needs in
-`metadata()` or `Page::new` rather than in the page's markup.
+Every managed head tag — title, description, canonical link, robots, Open
+Graph and Twitter fields — is also in the served `<head>`, so a reader of the
+head that runs no script, such as a social preview fetcher, gets the complete
+set. Put what such a reader needs in `metadata()` or `Page::new` rather than
+in the page's markup.
 
 ## Boundaries
 

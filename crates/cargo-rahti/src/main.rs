@@ -476,7 +476,7 @@ GENERATE:
                        typed props and children. With --field, one that
                        wraps a native input with its label and error, takes
                        the caller's value and error as {{…}} props, and hands
-                       a change back through on-change. Write markup or a
+                       a change back through on_change. Write markup or a
                        script function once: the second place it is needed
                        is where it becomes a component.
     job <name>         Add a #[job] to src/jobs.rs, declare the module, and
@@ -487,10 +487,11 @@ GENERATE:
                        revoked: an adapter, a table and a migration. Needs a
                        project with a database.
     native-routes      Add a route tree for each native package beside the
-                       website's: src/app/android/ and src/app/desktop/, each
-                       with a root layout of its own. A tree that is already
-                       there is left alone. `cargo rahti native init` then
-                       opens each package on its tree.
+                       website's: src/native/android/ and src/native/desktop/,
+                       mounted at /_native/android and /_native/desktop with a
+                       root layout of its own. A tree that is already there is
+                       left alone. `cargo rahti native init` then opens each
+                       package on its tree.
 
 UPGRADE:
     -n, --dry-run      Print what would change, and change nothing.

@@ -191,8 +191,12 @@ where
         return Router::new();
     }
     let origin = crate::app_url::configured();
-    let token = env::var("RAHTI_A2A_TOKEN").ok();
-    let named = env::var("RAHTI_A2A_CALLERS").ok();
+    let token = env::var("RAHTI_A2A_TOKEN")
+        .ok()
+        .filter(|value| !value.trim().is_empty());
+    let named = env::var("RAHTI_A2A_CALLERS")
+        .ok()
+        .filter(|value| !value.trim().is_empty());
     if token.is_none() && named.is_none() && matches!(origin, Configured::Unset) {
         return Router::new();
     }

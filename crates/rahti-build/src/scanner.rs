@@ -18,6 +18,13 @@ pub const METHODS: [&str; 7] = ["get", "post", "put", "patch", "delete", "head",
 /// Written on a line of its own, which is where rustfmt puts it.
 pub const ROOT_MARKER: &str = "pub const ROOT_LAYOUT: bool = true;";
 
+/// The URL prefix under which `src/native/<target>/` trees are mounted.
+///
+/// Leading underscore guarantees it can never collide with a route authored
+/// under `src/app/`, because `_`-prefixed folders there are private and
+/// ignored by the router.
+pub const NATIVE_PREFIX: &str = "_native";
+
 /// One browser-callable function found beneath a Rahti attribute.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Callable {
@@ -63,8 +70,13 @@ pub struct Entry {
     pub page_cache: bool,
     /// For `layout.rs`: this layout owns a document of its own, so no layout
     /// above it wraps the pages below it. Declared with [`ROOT_MARKER`], and
-    /// implicit for `app/layout.rs`. Always `false` for every other kind.
+    /// implicit for `app/layout.rs` and `native/<target>/layout.rs`. Always
+    /// `false` for every other kind.
     pub root: bool,
+    /// When this entry comes from `src/native/<target>/`, the target name
+    /// (for example `"android"` or `"desktop"`). `None` for website routes
+    /// under `src/app/`.
+    pub native: Option<String>,
 }
 
 /// The result of a scan, plus every path cargo must watch to know the scan
@@ -80,6 +92,14 @@ pub struct Scan {
     pub watched: Vec<String>,
 }
 
+/// Sibling `native/` directory beside `app_dir` (`src/native` for `src/app`).
+pub fn native_dir_for(app_dir: &Path) -> std::path::PathBuf {
+    match app_dir.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join("native"),
+        _ => Path::new("native").to_path_buf(),
+    }
+}
+
 pub fn scan(app_dir: &Path) -> Scan {
     if !app_dir.is_dir() {
         panic!("rahti: app directory not found at {}", app_dir.display());
@@ -87,7 +107,13 @@ pub fn scan(app_dir: &Path) -> Scan {
 
     let mut found = Vec::new();
     let mut watched = vec![normalize(app_dir)];
-    walk(app_dir, &mut Vec::new(), &mut found, &mut watched);
+    walk(app_dir, &mut Vec::new(), None, &mut found, &mut watched);
+
+    let native_dir = native_dir_for(app_dir);
+    if native_dir.is_dir() {
+        watched.push(normalize(&native_dir));
+        walk_native(&native_dir, &mut found, &mut watched);
+    }
 
     // Deterministic output regardless of how the filesystem enumerates.
     found.sort_by(|a, b| a.0.cmp(&b.0));
@@ -95,7 +121,7 @@ pub fn scan(app_dir: &Path) -> Scan {
     let mut used_modules = Vec::new();
     let mut entries = Vec::new();
 
-    for (file, dirs, kind) in found {
+    for (file, dirs, kind, native) in found {
         let urls = if kind.is_routable() {
             route::to_urls(&dirs)
         } else {
@@ -177,9 +203,10 @@ pub fn scan(app_dir: &Path) -> Scan {
             _ => {}
         }
         let module = route::module_name(kind, &dirs, &mut used_modules);
-        // `app/layout.rs` has nothing above it, so it is a document root
-        // whether or not it says so.
-        let root = kind == Kind::Layout && (dirs.is_empty() || declares_root(&file));
+        // `app/layout.rs` and `native/<target>/layout.rs` have nothing above
+        // them, so each is a document root whether or not it says so.
+        let root = kind == Kind::Layout
+            && (dirs.is_empty() || (native.is_some() && dirs.len() == 2) || declares_root(&file));
         if root {
             check_root_children(&file);
         }
@@ -199,6 +226,7 @@ pub fn scan(app_dir: &Path) -> Scan {
             static_paths,
             page_cache,
             root,
+            native,
         });
     }
 
@@ -216,10 +244,50 @@ pub fn scan(app_dir: &Path) -> Scan {
     Scan { entries, watched }
 }
 
+type FoundEntry = (String, Vec<String>, Kind, Option<String>);
+
+fn walk_native(native_dir: &Path, out: &mut Vec<FoundEntry>, watched: &mut Vec<String>) {
+    let mut targets = Vec::new();
+
+    for item in fs::read_dir(native_dir)
+        .unwrap_or_else(|e| panic!("rahti: cannot read {}: {e}", native_dir.display()))
+    {
+        let path = item.expect("rahti: unreadable directory entry").path();
+        let name = match path.file_name().and_then(|n| n.to_str()) {
+            Some(n) => n.to_string(),
+            None => continue,
+        };
+
+        if path.is_dir() {
+            if !name.starts_with('_') {
+                targets.push((name, path));
+            }
+        } else if Kind::from_file_name(&name).is_some() {
+            panic!(
+                "rahti: {} lives directly under `{}`.\n  \
+                 Put native screens under a target folder such as `{}/android/` \
+                 or `{}/desktop/`.",
+                normalize(&path),
+                normalize(native_dir),
+                normalize(native_dir),
+                normalize(native_dir),
+            );
+        }
+    }
+
+    targets.sort_by(|a, b| a.0.cmp(&b.0));
+    for (target, path) in targets {
+        watched.push(normalize(&path));
+        let mut dirs = vec![NATIVE_PREFIX.to_string(), target.clone()];
+        walk(&path, &mut dirs, Some(&target), out, watched);
+    }
+}
+
 fn walk(
     dir: &Path,
     dirs: &mut Vec<String>,
-    out: &mut Vec<(String, Vec<String>, Kind)>,
+    native: Option<&str>,
+    out: &mut Vec<FoundEntry>,
     watched: &mut Vec<String>,
 ) {
     let mut children = Vec::new();
@@ -241,7 +309,7 @@ fn walk(
         } else if let Some(kind) = Kind::from_file_name(&name) {
             let file = normalize(&path);
             watched.push(file.clone());
-            out.push((file, dirs.clone(), kind));
+            out.push((file, dirs.clone(), kind, native.map(str::to_string)));
         }
     }
 
@@ -249,7 +317,7 @@ fn walk(
     for (name, path) in children {
         watched.push(normalize(&path));
         dirs.push(name);
-        walk(&path, dirs, out, watched);
+        walk(&path, dirs, native, out, watched);
         dirs.pop();
     }
 }
@@ -312,29 +380,39 @@ fn exported_methods(file: &str) -> Vec<String> {
 /// check the macro places in the shim. The macro remains the authority that
 /// validates arguments against real tokens with a real span.
 fn is_rpc_attribute(line: &str) -> bool {
-    is_attribute(line, "#[rpc")
+    split_attribute(line, "rpc").is_some()
 }
 
 /// The same rule for `#[socket]` and `#[socket(auth)]`.
 fn is_socket_attribute(line: &str) -> bool {
-    is_attribute(line, "#[socket")
+    split_attribute(line, "socket").is_some()
 }
 
-fn is_attribute(line: &str, prefix: &str) -> bool {
-    let Some(rest) = line.strip_prefix(prefix) else {
-        return false;
+/// Split a leading `#[<name>...]` or `#[rahti::<name>...]` attribute from any
+/// trailing tokens on the same line (e.g. `#[rpc] pub async fn f()`).
+fn split_attribute<'a>(line: &'a str, name: &str) -> Option<(&'a str, &'a str)> {
+    let rest = line
+        .strip_prefix("#[rahti::")
+        .or_else(|| line.strip_prefix("#["))?;
+    let after_name = rest.strip_prefix(name)?;
+    let close = if after_name.starts_with(']') {
+        line.len() - after_name.len() + 1
+    } else if after_name.starts_with('(') {
+        let close_paren = after_name.find(")]")?;
+        line.len() - after_name.len() + close_paren + 2
+    } else {
+        return None;
     };
-    rest == "]" || (rest.starts_with('(') && rest.ends_with(")]"))
+    Some((&line[..close], line[close..].trim()))
 }
 
 /// The `#[rpc]` functions in a file, in source order.
 ///
 /// Text-scanned, like [`exported_methods`] — enough to write the dispatcher,
 /// and a wrong guess surfaces as an ordinary rustc error against the real
-/// file. The attribute counts only where it is written as an attribute: on a
-/// line of its own in code, which is where rustfmt puts it. Comments and the
-/// insides of string literals are blanked first ([`code_only`]), so an
-/// `#[rpc]` shown as a sample in a string or kept in a comment is not one.
+/// file. Comments and the insides of string literals are blanked first
+/// ([`code_only`]), so an `#[rpc]` shown as a sample in a string or kept in a
+/// comment is not one.
 ///
 /// Shared with `components.rs`: an rpc reads the same on either side of the
 /// tree, and only what it is reachable from differs.
@@ -353,8 +431,16 @@ fn attribute_functions(file: &str, what: &str, is_attr: fn(&str) -> bool) -> Vec
     let mut found: Vec<Callable> = Vec::new();
     let lines: Vec<&str> = src.lines().collect();
 
-    for (at, attribute) in lines.iter().enumerate().filter(|(_, l)| is_attr(l.trim())) {
-        let Some(name) = lines[at + 1..].iter().find_map(|line| function_in(line)) else {
+    for (at, raw_line) in lines.iter().enumerate().filter(|(_, l)| is_attr(l.trim())) {
+        let (attribute, trailing) =
+            split_attribute(raw_line.trim(), what).expect("matched by is_attr");
+        let name = if !trailing.is_empty() {
+            function_in(trailing)
+        } else {
+            None
+        }
+        .or_else(|| lines[at + 1..].iter().find_map(|line| function_in(line)));
+        let Some(name) = name else {
             panic!(
                 "rahti: {file} has an `#[{what}]` with no function under it.\n  \
                  The attribute goes on the `fn` the browser calls."
@@ -905,7 +991,11 @@ pub fn layout_chain<'a>(entry: &Entry, entries: &'a [Entry]) -> Vec<&'a Entry> {
     }
     let mut chain: Vec<&Entry> = entries
         .iter()
-        .filter(|l| l.kind == Kind::Layout && route::covers(&l.dirs, &entry.dirs))
+        .filter(|l| {
+            l.kind == Kind::Layout
+                && l.native == entry.native
+                && route::covers(&l.dirs, &entry.dirs)
+        })
         .collect();
     chain.sort_by_key(|l| l.dirs.len());
 

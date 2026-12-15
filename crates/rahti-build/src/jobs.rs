@@ -99,7 +99,13 @@ fn normalize(path: &Path) -> String {
 fn functions_in<'a>(items: &'a [Item], out: &mut Vec<&'a syn::ItemFn>) {
     for item in items {
         match item {
-            Item::Fn(f) if f.attrs.iter().any(|a| a.path().is_ident("job")) => out.push(f),
+            Item::Fn(f)
+                if f.attrs
+                    .iter()
+                    .any(|a| a.path().segments.last().is_some_and(|s| s.ident == "job")) =>
+            {
+                out.push(f)
+            }
             Item::Mod(m) => {
                 if let Some((_, items)) = &m.content {
                     functions_in(items, out);

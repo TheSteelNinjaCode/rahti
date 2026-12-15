@@ -38,7 +38,7 @@ rules; nothing below is rebuilt, wrapped or configured per application.
 
 | Need | It is already | What you write |
 | --- | --- | --- |
-| A phone screen, a desktop screen | A route tree per package, opened through `start` | A page under `src/app/android/` or `src/app/desktop/` |
+| A phone screen, a desktop screen | A route tree per package outside `src/app/`, opened through `start` | A screen under `src/native/android/` or `src/native/desktop/` |
 | Room for the status bar, the cutout and the keyboard | Padded by every Android build | Nothing. No safe-area CSS for the top of the page. |
 | Not behaving like a web page | The bridge turns off the WebView's right-click menu, browser keys and link dragging; each tree's stylesheet sets the platform's look | Pages to the checklists in "Make it feel native" |
 | A launch screen | Installed by every Android build | Its two colours, if the defaults are wrong |
@@ -54,7 +54,7 @@ rules; nothing below is rebuilt, wrapped or configured per application.
 | The Content-Security-Policy | The web deployment's, with Trusted Types | Nothing. Never add `'unsafe-inline'` or `'unsafe-eval'` to `script-src`. |
 | Signing a test build | The machine's own key | Nothing |
 | An icon at every size | `cargo rahti native icon <image>` | One square image |
-| Seeing a package's screens while you build them | A browser at the package's size, with `?rahti-native=android` or `?rahti-native=windows` | Nothing: see "Build in a browser, prove on a device" |
+| Seeing a package's screens while you build them | A browser at the package's size on `/_native/android` or `/_native/desktop` (auto-simulates the bridge; `?rahti-native=…` works on any route) | Nothing: see "Build in a browser, prove on a device" |
 | Knowing a change works on a device | `build --target android --debug --device emulator`, then `native/.rahti/build.json` | Nothing |
 | "Can't connect" for a hosted application | The bundled start page | Its words, if they should differ |
 
@@ -209,18 +209,20 @@ reload instead of a build and an install. The emulator and the Windows build
 are for the part the operating system owns, and for the last check.
 
 Open the package's tree in a browser at the package's size — about 400 by 850
-for a phone, a desktop window for Windows — with the simulated bridge on:
+for a phone, a desktop window for Windows:
 
 ```text
-http://127.0.0.1:3000/android?rahti-native=android
-http://127.0.0.1:3000/desktop?rahti-native=windows
+http://127.0.0.1:3000/_native/android
+http://127.0.0.1:3000/_native/desktop
 ```
 
-In development mode the dev client then publishes `window.rahtiNative` in
-that tab, with that `platform` and that platform's allowlist, so `has(...)`
-answers as the package would and a component that reads `platform` (Rahti
-UI's `NativeNavigation`) renders its bottom bar or icon rail. It stays on for
-the tab across reloads and navigation; `?rahti-native=off` turns it off.
+In development mode the dev client automatically publishes `window.rahtiNative`
+on `/_native/android` (`platform = "android"`) and `/_native/desktop`
+(`platform = "windows"`), with that platform's allowlist, so `has(...)` answers
+as the package would and a component that reads `platform` (Rahti UI's
+`NativeNavigation`) renders its bottom bar or icon rail. On any other route,
+`?rahti-native=android` or `?rahti-native=windows` turns the simulated bridge
+on for the tab across reloads and navigation; `?rahti-native=off` turns it off.
 
 Each `invoke` is recorded in `.rahti/dev.log` as a `native` entry with the
 command and its payload, listed by `cargo rahti status` and MCP
@@ -427,11 +429,16 @@ package opens on a tree of its own:
 
 | Tree | URL | For | Build it as |
 | --- | --- | --- | --- |
-| `src/app/` (everything else) | `/…` | Browsers | The website, responsive if it should work in a phone's browser. |
-| `src/app/android/` | `/android/…` | The Android package | An Android application, not a web page: one job per screen, bottom navigation, sheets rather than dialogs, large touch targets, press feedback, the system Back button, pull to refresh on lists. See "Make it feel native". |
-| `src/app/desktop/` | `/desktop/…` | The Windows package | A Windows application, not a web page: dense tables, several panes, a sidebar or menu bar, context menus of its own, keyboard shortcuts. See "Make it feel native". |
+| `src/app/` | `/…` | Browsers | The website, responsive if it should work in a phone's browser. `/android` and `/desktop` stay free for website pages. |
+| `src/native/android/` | `/_native/android/…` | The Android package | An Android application, not a web page: one job per screen, bottom navigation, sheets rather than dialogs, large touch targets, press feedback, the system Back button, pull to refresh on lists. See "Make it feel native". |
+| `src/native/desktop/` | `/_native/desktop/…` | The Windows package | A Windows application, not a web page: dense tables, several panes, a sidebar or menu bar, context menus of its own, keyboard shortcuts. See "Make it feel native". |
 
-One command writes both trees, each with a first page and a root layout that
+Because `_`-prefixed directories inside `src/app/` are private and ignored by
+the router, `/_native/…` can never collide with a website route. Native trees
+are also excluded from static website export (`cargo rahti build --static`),
+and `src/native/<target>/layout.rs` is automatically a document root layout.
+
+One command writes both trees, each with a first screen and a root layout that
 loads the same stylesheet and runtime entry as `src/app/layout.rs`, then the
 tree's own `public/css/android.css` or `public/css/desktop.css` (see "Make it
 feel native"):
@@ -445,7 +452,7 @@ The second line is what points each package at its tree, by recording it as
 `start` in `rahti.native.json`:
 
 ```json
-"start": { "windows": "/desktop", "android": "/android" }
+"start": { "windows": "/_native/desktop", "android": "/_native/android" }
 ```
 
 You do not usually write it. `init` sets an entry when its tree has a page and
@@ -458,7 +465,7 @@ Each tree has its own root layout, so the website's header is not wrapped
 around a phone screen:
 
 ```rust
-// src/app/android/layout.rs
+// src/native/android/layout.rs
 pub const ROOT_LAYOUT: bool = true;
 
 pub fn layout(children: Html) -> Html {
@@ -478,28 +485,28 @@ pub fn layout(children: Html) -> Html {
 The rules, for whoever adds a screen:
 
 - **A screen for one platform goes in that platform's tree and nowhere else.**
-  "Add orders to the Android app" is `src/app/android/orders/page.rs`, and
+  "Add orders to the Android app" is `src/native/android/orders/page.rs`, and
   cannot break the website or the desktop package.
 - **Logic is written once.** RPCs, queries and validation live in a private
-  `_lib` folder or a module the trees import. A tree holds pages and layouts,
+  `_lib` folder or a module the trees import. A tree holds screens and layouts,
   not rules.
-- **Links stay inside the tree.** A page under `/android` links to
-  `/android/…`.
+- **Links stay inside the tree.** A screen under `/_native/android` links to
+  `/_native/android/…`.
 - **A tree is not a permission.** The same router answers all three, so
-  `/android` answers a browser too. What somebody may see is decided by the
-  session, as everywhere else.
+  `/_native/android` answers a browser too. What somebody may see is decided by
+  the session, as everywhere else.
 
 It is a path, and not something the server works out from the request,
 because a path is true everywhere: with `android.remote` the pages come from
 your deployment, which cannot trust a header saying what is asking. There the
 Android package opens the hosted address at `start.android`:
-`https://app.example.com/android`.
+`https://app.example.com/_native/android`.
 
 ## Make it feel native
 
 A package is an Android application or a Windows application. The website is
-the rest of `src/app/`. Every page under `src/app/android/` and
-`src/app/desktop/` looks, feels and behaves like the platform it runs on, and
+`src/app/`. Every screen under `src/native/android/` and
+`src/native/desktop/` looks, feels and behaves like the platform it runs on, and
 nothing on it gives itself away as a web page: no site header, no text that
 selects under a long press, no browser menu on a right-click, no hover a finger
 cannot do. That is the rule for whoever adds a screen, and for a coding agent

@@ -38,17 +38,32 @@ mod tests;
 
 /// The identifier for the file an `html!` block was written in.
 ///
-/// `None` for anything that is not a convention file under the app
-/// directory — a helper module has no route to be identified by.
+/// `None` for anything that is not a convention file under the app directory
+/// or its sibling `native/` tree — a helper module has no route to be
+/// identified by.
 pub fn identifier(file: &str) -> Option<String> {
     let path = file.replace('\\', "/");
     let app_dir = std::env::var(APP_DIR_ENV)
         .unwrap_or_else(|_| DEFAULT_APP_DIR.to_string())
         .replace('\\', "/");
-    let marker = format!("{}/", app_dir.trim_end_matches('/'));
+    let app_trimmed = app_dir.trim_end_matches('/');
+    let app_marker = format!("{app_trimmed}/");
+    let native_dir = match app_trimmed.rsplit_once('/') {
+        Some((parent, _)) if !parent.is_empty() => format!("{parent}/native"),
+        _ => "native".to_string(),
+    };
+    let native_marker = format!("{native_dir}/");
 
     // Spans report the path rustc was given, which may be absolute.
-    let (_, relative) = path.rsplit_once(&marker)?;
+    let (relative, key_source) = if let Some((_, rel)) = path.rsplit_once(&app_marker) {
+        (rel, rel.to_string())
+    } else if let Some((_, rel)) = path.rsplit_once(&native_marker) {
+        // Prefixed so `src/native/android/page.rs` never hashes the same as
+        // a website page at `src/app/android/page.rs`.
+        (rel, format!("_native/{rel}"))
+    } else {
+        return None;
+    };
     let name = relative.rsplit_once('/').map_or(relative, |(_, name)| name);
 
     let kind = match name {
@@ -60,7 +75,7 @@ pub fn identifier(file: &str) -> Option<String> {
         _ => return None,
     };
 
-    Some(format!("{kind}_{:08x}", fnv1a32(relative)))
+    Some(format!("{kind}_{:08x}", fnv1a32(&key_source)))
 }
 
 /// The key a client component's definition is sent under:

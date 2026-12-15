@@ -123,9 +123,19 @@ pub fn folder_path(dirs: &[String]) -> String {
 /// its parent path and everything below it.
 pub fn to_urls(dirs: &[String]) -> Vec<String> {
     let mut urls = vec![String::new()];
+    let mut saw_catch_all: Option<&str> = None;
 
     for dir in dirs {
-        match parse_segment(dir) {
+        let segment = parse_segment(dir);
+        if let Some(catch_all) = saw_catch_all
+            && !matches!(segment, Segment::Group)
+        {
+            panic!(
+                "rahti: `{dir}` sits inside catch-all `{catch_all}`, which is not allowed.\n  \
+                 A `[...param]` or `[[...param]]` folder must be the last route segment."
+            );
+        }
+        match segment {
             Segment::Group => {}
             Segment::Literal(name) => {
                 for url in &mut urls {
@@ -134,16 +144,36 @@ pub fn to_urls(dirs: &[String]) -> Vec<String> {
                 }
             }
             Segment::Dynamic(name) => {
+                if name.is_empty() {
+                    panic!(
+                        "rahti: `{dir}` has an empty parameter name.\n  \
+                         Name the dynamic folder — `[id]` or `[slug]`."
+                    );
+                }
                 for url in &mut urls {
                     url.push_str(&format!("/{{{name}}}"));
                 }
             }
             Segment::CatchAll(name) => {
+                if name.is_empty() {
+                    panic!(
+                        "rahti: `{dir}` has an empty catch-all parameter name.\n  \
+                         Name the catch-all folder — `[...slug]`."
+                    );
+                }
+                saw_catch_all = Some(dir.as_str());
                 for url in &mut urls {
                     url.push_str(&format!("/{{*{name}}}"));
                 }
             }
             Segment::OptionalCatchAll(name) => {
+                if name.is_empty() {
+                    panic!(
+                        "rahti: `{dir}` has an empty optional catch-all parameter name.\n  \
+                         Name the folder — `[[...slug]]`."
+                    );
+                }
+                saw_catch_all = Some(dir.as_str());
                 // The bare parent path, plus the wildcard form.
                 let mut expanded = Vec::with_capacity(urls.len() * 2);
                 for url in &urls {

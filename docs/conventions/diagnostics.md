@@ -357,8 +357,9 @@ Scripts: type-check clean
 `cargo rahti check` reports each as `note[server-value-open]`; a note never
 changes an exit code. `markupBindings` counts the bindings and handlers checked with
 their scripts; an error in one names the Rust line and column of the
-binding. `componentProps` counts the components that declare a `Props` type
-and the props checked against one (see "Typed props" in `pulsepoint.md`). A `jsconfig.json`
+binding. `componentProps` counts the client components whose props are typed
+from their Rust parameters and the tag props checked against them (see "Typed
+props" in `pulsepoint.md`). A `jsconfig.json`
 whose `include` lacks `.rahti/check/*.js` leaves every template unchecked,
 and the check fails saying so rather than passing.
 The check's `status` is `passed`, `failed`, `skipped` (no `jsconfig.json`, so

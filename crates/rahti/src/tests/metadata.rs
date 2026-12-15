@@ -82,3 +82,15 @@ async fn dynamic_metadata_overrides_static_metadata() {
     let body = to_bytes(response.into_body(), 1024).await.unwrap();
     assert_eq!(&body[..], b"<p>post</p>");
 }
+
+#[test]
+fn robots_noindex_shorthand_renders_noindex_nofollow() {
+    let html = inject(
+        "<html><head></head><body>x</body></html>".into(),
+        Metadata::new().robots(Robots::noindex()),
+    );
+    assert!(
+        html.contains("<meta name=\"robots\" content=\"noindex, nofollow\" />"),
+        "{html}"
+    );
+}

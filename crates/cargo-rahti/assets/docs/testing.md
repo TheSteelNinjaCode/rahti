@@ -233,14 +233,15 @@ application's with `crate::install_policies()` before it ends.
 ## Testing a Page
 
 A page's response is its `<head>`, served as the root layout writes it, and
-a body that holds one `<script type="application/json" pp-app>`: the
-description the runtime mounts in the browser. It lists every template the
-route reaches, as JSON text, under `components`, keyed by a route file's path
+a body containing server-rendered HTML wrapped in `<!--pp-ssr-->…<!--/pp-ssr-->`
+followed by `<script type="application/json" pp-app>`: the description the
+runtime hydrates in the browser. It lists every template the route reaches, as
+JSON text, under `components`, keyed by a route file's path
 (`src/app/dashboard/page.rs`) or a client component's `file#Function`
 (`src/components/card.rs#Card`), and the route itself under `route`, root
-layout first and page last. No body markup is served. A router test reads the
-head as written and the description; what the page shows once the runtime
-has mounted it is a browser test's (see "Browser Tests").
+layout first and page last. A router test reads the head, SSR HTML, and the
+description; what the page does once the runtime has hydrated it is a browser
+test's (see "Browser Tests").
 
 Assert the status and a fragment the page must carry, not the whole
 document — a test that snapshots every byte fails on every unrelated edit:

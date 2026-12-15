@@ -136,6 +136,16 @@ fn walk(dir: &Path, parents: &mut Vec<String>, scan: &mut Scan) {
 
     // Deterministic output regardless of how the filesystem enumerates.
     modules.sort();
+    for pair in modules.windows(2) {
+        if pair[0] == pair[1] {
+            let dup = &pair[0];
+            panic!(
+                "rahti: `{}` has both `{dup}.rs` and `{dup}/`, which would emit two `pub mod {dup};` items.\n  \
+                 Keep either the file or the directory, not both.",
+                normalize(dir)
+            );
+        }
+    }
     children.sort();
 
     scan.modules
@@ -370,12 +380,13 @@ fn mod_rs(dir: &Path, modules: &[String]) -> String {
     out
 }
 
-/// Words rustc will not accept as a module name, minus the ones that are not
-/// legal file names anyway.
-const RESERVED: [&str; 30] = [
-    "as", "break", "const", "continue", "crate", "else", "enum", "extern", "false", "fn", "for",
-    "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub", "ref", "return",
-    "self", "static", "struct", "super", "trait", "true", "type",
+/// Words rustc will not accept as a module name (all strict and reserved Rust keywords plus `_`).
+const RESERVED: [&str; 53] = [
+    "_", "Self", "abstract", "as", "async", "await", "become", "box", "break", "const", "continue",
+    "crate", "do", "dyn", "else", "enum", "extern", "false", "final", "fn", "for", "gen", "if",
+    "impl", "in", "let", "loop", "macro", "match", "mod", "move", "mut", "override", "priv", "pub",
+    "ref", "return", "self", "static", "struct", "super", "trait", "true", "try", "type", "typeof",
+    "unsafe", "unsized", "use", "virtual", "where", "while", "yield",
 ];
 
 /// A file name becomes a module name verbatim, so reject the ones that would

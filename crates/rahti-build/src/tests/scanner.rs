@@ -1048,3 +1048,119 @@ fn a_reexported_page_is_let_through() {
     tree.file("page.rs", "pub use crate::shared::page;");
     scan(tree.path());
 }
+
+// ------------------------------------------------------------ native trees
+
+#[test]
+fn native_trees_mount_under_reserved_prefix_without_colliding_with_app_routes() {
+    let base = std::env::temp_dir().join(format!("rahti-build-native-tree-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let app = base.join("src/app");
+    let native = base.join("src/native");
+    fs::create_dir_all(app.join("android")).unwrap();
+    fs::create_dir_all(native.join("android/orders")).unwrap();
+    fs::create_dir_all(native.join("desktop")).unwrap();
+
+    fs::write(
+        app.join("layout.rs"),
+        "pub fn layout(children: Html) -> Html { html! { <html><body>@{children}</body></html> } }",
+    )
+    .unwrap();
+    fs::write(
+        app.join("page.rs"),
+        "pub async fn page() -> Html { todo!() }",
+    )
+    .unwrap();
+    fs::write(
+        app.join("android/page.rs"),
+        "pub async fn page() -> Html { todo!() }",
+    )
+    .unwrap();
+    fs::write(
+        native.join("android/layout.rs"),
+        "pub fn layout(children: Html) -> Html { html! { <html><body>@{children}</body></html> } }",
+    )
+    .unwrap();
+    fs::write(
+        native.join("android/page.rs"),
+        "pub async fn page() -> Html { todo!() }",
+    )
+    .unwrap();
+    fs::write(
+        native.join("android/orders/page.rs"),
+        "pub async fn page() -> Html { todo!() }",
+    )
+    .unwrap();
+    fs::write(
+        native.join("desktop/layout.rs"),
+        "pub fn layout(children: Html) -> Html { html! { <html><body>@{children}</body></html> } }",
+    )
+    .unwrap();
+    fs::write(
+        native.join("desktop/page.rs"),
+        "pub async fn page() -> Html { todo!() }",
+    )
+    .unwrap();
+
+    let scanned = scan(&app);
+    let web_android = scanned
+        .entries
+        .iter()
+        .find(|e| e.file.ends_with("src/app/android/page.rs"))
+        .expect("website /android page");
+    assert_eq!(web_android.urls, vec!["/android"]);
+    assert_eq!(web_android.native, None);
+
+    let native_android = scanned
+        .entries
+        .iter()
+        .find(|e| e.file.ends_with("src/native/android/page.rs"))
+        .expect("native android home");
+    assert_eq!(native_android.urls, vec!["/_native/android"]);
+    assert_eq!(native_android.native.as_deref(), Some("android"));
+    assert_ne!(web_android.module, native_android.module);
+
+    let native_orders = scanned
+        .entries
+        .iter()
+        .find(|e| e.file.ends_with("src/native/android/orders/page.rs"))
+        .expect("native android orders");
+    assert_eq!(native_orders.urls, vec!["/_native/android/orders"]);
+
+    // `src/native/android/layout.rs` is automatically a root layout, and
+    // native pages never inherit `src/app/layout.rs`.
+    let chain = layout_chain(native_orders, &scanned.entries);
+    assert_eq!(chain.len(), 1);
+    assert!(chain[0].file.ends_with("src/native/android/layout.rs"));
+    assert!(chain[0].root);
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+#[should_panic(expected = "Put native screens under a target folder")]
+fn a_convention_file_directly_under_native_is_refused() {
+    let base =
+        std::env::temp_dir().join(format!("rahti-build-native-stray-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let app = base.join("src/app");
+    let native = base.join("src/native");
+    fs::create_dir_all(&app).unwrap();
+    fs::create_dir_all(&native).unwrap();
+    fs::write(
+        app.join("page.rs"),
+        "pub async fn page() -> Html { todo!() }",
+    )
+    .unwrap();
+    fs::write(
+        native.join("page.rs"),
+        "pub async fn page() -> Html { todo!() }",
+    )
+    .unwrap();
+
+    let result = std::panic::catch_unwind(|| scan(&app));
+    let _ = fs::remove_dir_all(&base);
+    if let Err(payload) = result {
+        std::panic::resume_unwind(payload);
+    }
+}

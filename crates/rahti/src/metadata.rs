@@ -196,6 +196,14 @@ impl Robots {
         }
     }
 
+    /// Shorthand for `noindex, nofollow` (sign-in, verification, and private utility pages).
+    pub const fn noindex() -> Self {
+        Self {
+            index: false,
+            follow: false,
+        }
+    }
+
     pub const fn index(mut self, index: bool) -> Self {
         self.index = index;
         self

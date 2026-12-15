@@ -42,12 +42,14 @@ struct ContextRequest {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct DiagnosticsRequest {
     #[schemars(description = "Number of newest JSONL entries to return (1-200; default 50)")]
     limit: Option<usize>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct ConventionRequest {
     #[schemars(
         description = "A section heading, or words from one: \"Forms\", \"Typed Scripts\", \"State Reads\""
@@ -62,6 +64,7 @@ struct ConventionRequest {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct ExplainRequest {
     #[schemars(
         description = "The code a refusal names, as in `rahti[RAHTI_STATE_FIELD]`: \"RAHTI_STATE_FIELD\". Omit it to list every code."
@@ -147,7 +150,7 @@ impl RahtiMcp {
     fn tool_result(result: Result<Value, String>) -> Result<Json<Value>, ErrorData> {
         result
             .map(Json)
-            .map_err(|message| ErrorData::internal_error(message, None))
+            .map_err(|message| ErrorData::invalid_params(message, None))
     }
 }
 

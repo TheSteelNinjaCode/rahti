@@ -77,7 +77,8 @@ pub enum Literal {
     Object,
 }
 
-/// Refuse a proven shape mismatch. Strings may contain JSON text, as form fields do.
+/// Refuse a proven shape mismatch on JSON RPCs. Multipart uploads are skipped
+/// above because `FormData` encodes every field as text.
 pub const fn value(signature: &Signature, key: &str, literal: Literal, at: &str) {
     // Multipart encodes ordinary fields as text, including numbers and booleans.
     if signature.upload {
@@ -88,9 +89,10 @@ pub const fn value(signature: &Signature, key: &str, literal: Literal, at: &str)
         let param = &signature.params[i];
         if eq(param.key, key) {
             let valid = match (param.wire, literal) {
-                (Wire::Opaque, _) | (_, Literal::String) => true,
+                (Wire::Opaque, _) => true,
                 (_, Literal::Null) => param.nullable,
-                (Wire::Number, Literal::Number)
+                (Wire::String, Literal::String)
+                | (Wire::Number, Literal::Number)
                 | (Wire::Boolean, Literal::Boolean)
                 | (Wire::Array, Literal::Array)
                 | (Wire::Object, Literal::Object) => true,
@@ -320,7 +322,7 @@ mod tests {
     const _: () = complete(&RENAME, &["id"], "");
     const _: () = complete(&RENAME, &["note", "id"], "");
     const _: () = value(&RENAME, "id", Literal::Number, "");
-    const _: () = value(&RENAME, "id", Literal::String, "");
+    const _: () = value(&RENAME, "note", Literal::String, "");
     const _: () = value(&RENAME, "note", Literal::Null, "");
 
     fn panic_message(check: impl FnOnce() + std::panic::UnwindSafe) -> String {
@@ -376,6 +378,10 @@ mod tests {
         assert!(message.contains("number literal (line 8)"), "{message}");
         assert!(
             panic_message(|| value(&RENAME, "id", Literal::Null, ""))
+                .contains("RAHTI_RPC_ARGUMENT_TYPE")
+        );
+        assert!(
+            panic_message(|| value(&RENAME, "id", Literal::String, ""))
                 .contains("RAHTI_RPC_ARGUMENT_TYPE")
         );
     }

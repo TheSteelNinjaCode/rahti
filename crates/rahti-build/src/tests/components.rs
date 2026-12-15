@@ -228,6 +228,7 @@ fn page(file: &str, rpcs: &[&str]) -> Entry {
         static_paths: false,
         page_cache: false,
         root: false,
+        native: None,
     }
 }
 

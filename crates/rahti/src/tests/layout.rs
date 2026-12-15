@@ -38,10 +38,15 @@ fn description(document: &str) -> serde_json::Value {
     serde_json::from_str(&document[start..end]).expect("JSON")
 }
 
-/// The document without its description and the dev client: the shell the
-/// root layout's head and body tags are.
+/// The document without its SSR block, its description and the dev client:
+/// the shell the root layout's head and body tags are.
 fn shell_of(document: &str) -> String {
     let mut out = document.to_string();
+    if let Some(start) = out.find(crate::ssr::SSR_START) {
+        let end =
+            start + out[start..].find(crate::ssr::SSR_END).unwrap() + crate::ssr::SSR_END.len();
+        out.replace_range(start..end, "");
+    }
     for open in [
         r#"<script type="application/json" pp-app>"#,
         "<script id=\"rahti-dev\"",
@@ -52,6 +57,13 @@ fn shell_of(document: &str) -> String {
         }
     }
     out
+}
+
+/// The server-rendered HTML range inside the document, if present.
+fn ssr_of(document: &str) -> Option<&str> {
+    let start = document.find(crate::ssr::SSR_START)? + crate::ssr::SSR_START.len();
+    let end = start + document[start..].find(crate::ssr::SSR_END)?;
+    Some(&document[start..end])
 }
 
 /// A nested layout is not given its page: it renders with `<slot />`, and
@@ -101,8 +113,27 @@ async fn the_root_layout_writes_the_document_and_the_route() {
         "<main><slot /></main>"
     );
     assert_eq!(components["src/app/page.rs"]["template"], "<p>hello</p>");
-    // Nothing of the page is served as markup.
-    assert!(!shell_of(&document).contains("hello"), "{document}");
+    // Initial document loads also carry sanitized server-rendered HTML beside the description.
+    assert_eq!(
+        ssr_of(&document),
+        Some("<header>top</header><main><p>hello</p></main>"),
+    );
+}
+
+/// SPA navigation requests skip the SSR HTML layer and send only the description.
+#[tokio::test]
+async fn spa_navigation_omits_the_ssr_layer() {
+    let once = apply_layout(inner, page("<p>hello</p>")).await;
+    let document =
+        crate::ssr::scope_navigation(async { body_of(apply_root_layout(shell, once).await).await })
+            .await;
+
+    assert!(ssr_of(&document).is_none(), "{document}");
+    let app = description(&document);
+    assert_eq!(
+        app["components"]["src/app/page.rs"]["template"],
+        "<p>hello</p>"
+    );
 }
 
 /// The page's tags name client components, and the description lists them.

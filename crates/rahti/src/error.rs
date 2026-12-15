@@ -257,7 +257,10 @@ fn problem_response(status: StatusCode, detail: String) -> Response {
 ///
 /// Anything that is not a failure passes through untouched, so this layer is
 /// inert on every successful request.
-pub async fn apply_error(boundary: fn(ErrorInfo) -> Html, res: Response) -> Response {
+pub async fn apply_error(
+    boundary: impl crate::convention::ErrorFunction,
+    res: Response,
+) -> Response {
     // An rpc answers the page's own URL, so it passes under this layer on its
     // way out. The caller is `fetch`, and a page rendered in place of the JSON
     // it asked for is not something it can read.

@@ -48,6 +48,7 @@ pub mod security;
 #[doc(hidden)]
 pub mod shape;
 mod shutdown;
+mod ssr;
 mod static_export;
 mod statics;
 pub mod testing;

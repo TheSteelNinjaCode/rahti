@@ -63,13 +63,16 @@ pub fn slot() -> Html {
 /// Responses without a [`PageBody`] marker are returned untouched, which is
 /// what keeps `route.rs` handlers and files served out of `public/` from
 /// being wrapped in a page shell.
-pub async fn apply_layout(layout: fn(Html) -> Html, res: Response) -> Response {
+pub async fn apply_layout(
+    layout: impl crate::convention::LayoutFunction,
+    res: Response,
+) -> Response {
     wrap(layout, None, res, false).await
 }
 
 /// Apply a layout and merge the metadata it supplies below its parent.
 pub async fn apply_layout_metadata(
-    layout: fn(Html) -> Html,
+    layout: impl crate::convention::LayoutFunction,
     metadata: Metadata,
     res: Response,
 ) -> Response {
@@ -77,13 +80,16 @@ pub async fn apply_layout_metadata(
 }
 
 /// The same, for the layout that owns the document.
-pub async fn apply_root_layout(layout: fn(Html) -> Html, res: Response) -> Response {
+pub async fn apply_root_layout(
+    layout: impl crate::convention::LayoutFunction,
+    res: Response,
+) -> Response {
     wrap(layout, None, res, true).await
 }
 
 /// Apply a document-owning layout together with its metadata defaults.
 pub async fn apply_root_layout_metadata(
-    layout: fn(Html) -> Html,
+    layout: impl crate::convention::LayoutFunction,
     metadata: Metadata,
     res: Response,
 ) -> Response {
@@ -121,7 +127,7 @@ fn entry(html: Html) -> Entry {
 }
 
 async fn wrap(
-    layout: fn(Html) -> Html,
+    layout: impl crate::convention::LayoutFunction,
     metadata: Option<Metadata>,
     mut res: Response,
     root: bool,
@@ -208,8 +214,26 @@ fn document(root: Html, below: Vec<Entry>, metadata: Metadata, plain: bool) -> S
 
     let description = if plain {
         placed(&entries)
+    } else if !super::ssr::is_navigation() {
+        let total_html: usize = entries.iter().map(|e| e.html.as_str().len()).sum();
+        // Pre-size once for SSR HTML + `pp-app` JSON so `description` never
+        // reallocates across the document wrap.
+        let mut description = String::with_capacity(total_html * 2 + 512);
+        let start_len = description.len();
+        description.push_str(super::ssr::SSR_START);
+        let body_start = description.len();
+        write_placed_ssr(&entries, &mut description);
+        if description.len() == body_start {
+            description.truncate(start_len);
+        } else {
+            description.push_str(super::ssr::SSR_END);
+        }
+        write_description(&entries, super::loading::description(), &mut description);
+        description
     } else {
-        let mut description = String::new();
+        let mut description = String::with_capacity(
+            entries.iter().map(|e| e.html.as_str().len()).sum::<usize>() + 512,
+        );
         write_description(&entries, super::loading::description(), &mut description);
         description
     };
@@ -223,6 +247,32 @@ fn document(root: Html, below: Vec<Entry>, metadata: Metadata, plain: bool) -> S
     // Last before `</body>`, after anything else placed there.
     plan.extend(super::dev::insertion(&shell));
     assemble(shell, plan)
+}
+
+/// Stitch `entries` (outermost layout first, page last) directly into `out` as
+/// sanitized SSR HTML without allocating an intermediate stitched buffer.
+fn write_placed_ssr(entries: &[Entry], out: &mut String) {
+    let Some((first, rest)) = entries.split_first() else {
+        return;
+    };
+    let html = first.html.as_str();
+    if rest.is_empty() {
+        super::ssr::sanitize_into(html, out);
+        return;
+    }
+    if let Some(pos) = super::document::find(html, SLOT) {
+        let before = &html[..pos];
+        let after = &html[pos + SLOT.len()..];
+        if !before.is_empty() {
+            super::ssr::sanitize_into(before, out);
+        }
+        write_placed_ssr(rest, out);
+        if !after.is_empty() {
+            super::ssr::sanitize_into(after, out);
+        }
+    } else {
+        super::ssr::sanitize_into(html, out);
+    }
 }
 
 /// The route's templates as one body: each placed at the first `<slot />`

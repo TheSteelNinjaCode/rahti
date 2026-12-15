@@ -78,7 +78,7 @@ use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade, close_
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::Response;
 use axum::routing::get;
-use futures_util::SinkExt;
+use futures_util::{FutureExt, SinkExt};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
@@ -263,7 +263,22 @@ async fn run(name: String, handler: SocketHandler, mut ws: WebSocket) {
         }
     };
 
-    handler(args, Socket::drive(name, ws)).await;
+    let socket_name = name.clone();
+    if let Err(panic_payload) = std::panic::AssertUnwindSafe(handler(args, Socket::drive(name, ws)))
+        .catch_unwind()
+        .await
+    {
+        let reason = panic_payload
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| panic_payload.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("socket handler panicked");
+        super::dev::record_server(
+            "error",
+            "socket",
+            &format!("rahti: socket `{socket_name}` panicked: {reason}"),
+        );
+    }
 }
 
 /// The first text frame: the arguments, as one JSON object.

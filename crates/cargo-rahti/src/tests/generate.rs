@@ -326,7 +326,8 @@ fn each_native_package_gets_a_route_tree_of_its_own() {
     native_routes(&root).unwrap();
 
     for (folder, package) in [("android", "Android"), ("desktop", "Windows")] {
-        let layout = fs::read_to_string(root.join(format!("src/app/{folder}/layout.rs"))).unwrap();
+        let layout =
+            fs::read_to_string(root.join(format!("src/native/{folder}/layout.rs"))).unwrap();
         // A document of its own, so the website's header is not around it.
         assert!(
             layout.contains("\npub const ROOT_LAYOUT: bool = true;\n"),
@@ -350,10 +351,10 @@ fn each_native_package_gets_a_route_tree_of_its_own() {
         );
         assert!(!layout.contains("__"), "{layout}");
 
-        let page = fs::read_to_string(root.join(format!("src/app/{folder}/page.rs"))).unwrap();
+        let page = fs::read_to_string(root.join(format!("src/native/{folder}/page.rs"))).unwrap();
         assert!(page.contains("pub async fn page() -> Html"), "{page}");
         assert!(
-            page.contains(&format!("Edit src/app/{folder}/page.rs")),
+            page.contains(&format!("Edit src/native/{folder}/page.rs")),
             "{page}"
         );
         assert!(page.contains("class=\"page\""), "{page}");
@@ -395,16 +396,16 @@ fn a_native_stylesheet_that_is_there_is_kept() {
 #[test]
 fn a_tree_that_is_there_is_somebodys() {
     let root = app("native-routes-kept", "{}");
-    fs::create_dir_all(root.join("src/app/android")).unwrap();
-    fs::write(root.join("src/app/android/page.rs"), "// mine\n").unwrap();
+    fs::create_dir_all(root.join("src/native/android")).unwrap();
+    fs::write(root.join("src/native/android/page.rs"), "// mine\n").unwrap();
 
     native_routes(&root).unwrap();
     assert_eq!(
-        fs::read_to_string(root.join("src/app/android/page.rs")).unwrap(),
+        fs::read_to_string(root.join("src/native/android/page.rs")).unwrap(),
         "// mine\n"
     );
-    assert!(!root.join("src/app/android/layout.rs").exists());
-    assert!(root.join("src/app/desktop/page.rs").is_file());
+    assert!(!root.join("src/native/android/layout.rs").exists());
+    assert!(root.join("src/native/desktop/page.rs").is_file());
 
     // Nothing left to write is said, not passed over.
     let message = native_routes(&root).unwrap_err();
@@ -419,12 +420,12 @@ fn the_trees_follow_the_projects_app_directory_and_css_engine() {
     );
     native_routes(&root).unwrap();
 
-    let page = fs::read_to_string(root.join("app/android/page.rs")).unwrap();
+    let page = fs::read_to_string(root.join("native/android/page.rs")).unwrap();
     assert!(page.contains("max-w-2xl"), "{page}");
-    assert!(page.contains("Edit app/android/page.rs"), "{page}");
+    assert!(page.contains("Edit native/android/page.rs"), "{page}");
 
     // No root layout to read the head from: the scaffold's own.
-    let layout = fs::read_to_string(root.join("app/desktop/layout.rs")).unwrap();
+    let layout = fs::read_to_string(root.join("native/desktop/layout.rs")).unwrap();
     assert!(
         layout.contains("rahti::asset(\"/css/styles.css\")"),
         "{layout}"

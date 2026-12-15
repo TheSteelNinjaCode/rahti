@@ -260,7 +260,8 @@ fn an_open_server_value_is_a_note_at_its_place() {
 
 /// A server on old source is a note whose next step is the restart: said,
 /// and not a failure, because applying the edit comes after the check. A
-/// page's error is a problem, and a warning is not.
+/// page error recorded before the latest edits is also a note until restart,
+/// whereas a page error on current source is a hard error, and a warning is not.
 #[test]
 fn a_stale_server_is_a_note_and_a_page_error_is_a_problem() {
     let status = json!({
@@ -280,16 +281,33 @@ fn a_stale_server_is_a_note_and_a_page_error_is_a_problem() {
     assert_eq!(problems.len(), 2);
     assert_eq!(problems[0].code, "stale");
     assert_eq!(problems[0].severity, "note");
-    assert_eq!(problems[1].severity, "error");
     assert_eq!(problems[0].file, "src/app/page.rs");
     assert!(problems[0].next.starts_with("cargo rahti restart"));
-    assert_eq!(problems[1].code, "browser");
+    assert_eq!(problems[1].code, "stale-browser");
+    assert_eq!(problems[1].severity, "note");
     assert_eq!(
         problems[1].message,
         "/board, / reported ×3: save is not defined"
     );
     // The line the failing code was written on, as an editor links it.
     assert_eq!(problems[1].place(), "src/app/board/page.rs:14:1");
+
+    let live_error = json!({
+        "running": true,
+        "stale": false,
+        "changedFiles": [],
+        "browser": { "problems": [
+            {
+                "level": "error", "routes": ["/board"], "count": 1,
+                "message": "save is not defined", "at": ["src/app/board/page.rs:14"],
+            },
+        ]},
+        "jobs": null,
+    });
+    let live = server_problems(&live_error);
+    assert_eq!(live.len(), 1);
+    assert_eq!(live[0].code, "browser");
+    assert_eq!(live[0].severity, "error");
 
     let current = json!({ "running": true, "stale": false, "changedFiles": [], "browser": { "problems": [] } });
     assert!(server_problems(&current).is_empty());

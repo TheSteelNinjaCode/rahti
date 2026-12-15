@@ -4,13 +4,17 @@
 
 PulsePoint is Rahti's browser-side reactive runtime. Rahti routes each
 request on the server, runs the route's Rust, and serves a document whose
-`<head>` is written as it stands and whose body is one description of the
-route: `<script type="application/json" pp-app>`, holding the templates of
-its root layout, nested layouts and page, and the definition of every client
-component they place. PulsePoint reads that description and renders the
-route in the browser: it defines each client component as a custom element,
-runs the scripts, tracks hook state, applies bindings, and handles SPA
-navigation and RPC calls. Nothing in the body renders without JavaScript.
+`<head>` is written as it stands and whose body carries browser-safe
+server-rendered HTML (`<!--pp-ssr-->…<!--/pp-ssr-->`, omitted on SPA
+navigation fetches) beside the route's description:
+`<script type="application/json" pp-app>`, holding the templates of its root
+layout, nested layouts and page, and the definition of every client component
+they place. The browser paints the server-rendered HTML immediately; when
+PulsePoint loads, it reads the description, defines each client component as
+a custom element, runs the scripts, tracks hook state, applies bindings, and
+atomically swaps the live component tree into place without a blank flash.
+Client-only `{…}` bindings, `<template pp-for>` lists, SPA navigation, and
+RPC calls run once JavaScript mounts.
 
 The runtime is a prebuilt asset. There is no JavaScript build step: an
 application ships

@@ -85,13 +85,13 @@
     const batch = queue.splice(0, 50);
     const body = JSON.stringify(batch);
 
-    // Deliberately silent on failure: reporting a failed report through
-    // console.warn/error would enqueue itself forever.
+    // Browsers cap `keepalive` fetch bodies at 64 KiB and reject larger ones
+    // silently; only set `keepalive` when the serialized batch fits safely.
     fetch(logUrl, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body,
-      keepalive: true,
+      keepalive: body.length < 60000,
       credentials: "same-origin",
     }).catch(() => {});
   };
@@ -270,6 +270,17 @@
       else sessionStorage.setItem(key, platform);
     } catch {
       // No storage (a private window, blocked site data): the query alone.
+    }
+    // A native route tree under `/_native/<target>` activates that target's
+    // simulated bridge automatically in dev mode without persisting into
+    // `sessionStorage`, so navigating back to `/` stays a plain browser tab.
+    if (platform === null) {
+      const path = location.pathname;
+      if (path === "/_native/android" || path.startsWith("/_native/android/")) {
+        platform = "android";
+      } else if (path === "/_native/desktop" || path.startsWith("/_native/desktop/")) {
+        platform = "windows";
+      }
     }
     if (!platform || platform === "off") return;
     if (window.rahtiNative) return;

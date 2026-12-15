@@ -138,11 +138,14 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> Result<TokenStream, Error
     let shape = return_shape(&toks[params_at + 1..], &name)?;
     let streamed = check_upload(&params, &name)?;
 
-    let shim = Ident::new(&format!("__rahti_rpc_{name}"), name.span());
+    let raw_name = name.to_string();
+    let wire_name = raw_name.trim_start_matches("r#");
+    let shim = Ident::new(&format!("__rahti_rpc_{wire_name}"), name.span());
     let reads = params.iter().map(|param| {
         let ident = &param.name;
         let ty = &param.ty;
-        let key = ident.to_string();
+        let raw_key = ident.to_string();
+        let key = raw_key.trim_start_matches("r#");
         // Files come out of the parts, everything else out of the payload.
         let read = match param.source {
             Source::Payload => quote! { __call.arg::<#ty>(#key) },
@@ -266,10 +269,12 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> Result<TokenStream, Error
 /// named after the function so that a call naming no `#[rpc]` in its module
 /// fails to resolve. See `rahti::rpc_check`; it exists only at compile time.
 fn signature(name: &Ident, params: &[Param]) -> TokenStream {
-    let marker = marker_ident(&name.to_string(), name.span());
-    let wire = name.to_string();
+    let raw_name = name.to_string();
+    let wire = raw_name.trim_start_matches("r#");
+    let marker = marker_ident(wire, name.span());
     let entries = params.iter().map(|param| {
-        let key = param.name.to_string();
+        let raw_key = param.name.to_string();
+        let key = raw_key.trim_start_matches("r#");
         let ty = &param.ty;
         let (wire, nullable) = wire_shape(ty.clone());
         let wire = Ident::new(wire, name.span());
@@ -364,9 +369,40 @@ fn parse_params(stream: TokenStream, span: Span, func: &Ident) -> Result<Vec<Par
     let mut params = Vec::new();
 
     for group in split_top_level(stream) {
-        let mut toks = group.into_iter();
+        let mut toks = group.into_iter().peekable();
+
+        // Allow `mut name: Type` just like `#[socket]` and `#[job]`.
+        if matches!(toks.peek(), Some(TokenTree::Ident(id)) if id == "mut") {
+            toks.next();
+        }
 
         let name = match toks.next() {
+            Some(TokenTree::Punct(p)) if p.as_char() == '&' => {
+                // Reject `&self` / `&mut self` with the self diagnostic.
+                let mut rest = toks.clone();
+                if matches!(rest.peek(), Some(TokenTree::Ident(id)) if id == "mut") {
+                    rest.next();
+                }
+                if matches!(rest.next(), Some(TokenTree::Ident(id)) if id == "self") {
+                    return Err(Error {
+                        span: p.span(),
+                        msg: format!(
+                            "rahti: `{func}` takes `self`, so it belongs to a type and \
+                             cannot be an `#[rpc]`.\n  \
+                             An rpc is called by name from the browser, with nothing \
+                             to call it on."
+                        ),
+                    });
+                }
+                return Err(Error {
+                    span: p.span(),
+                    msg: format!(
+                        "rahti: every argument of `{func}` needs a plain name.\n  \
+                         The browser sends `{{ name: value }}`, and the name it \
+                         sends is the parameter's."
+                    ),
+                });
+            }
             Some(TokenTree::Ident(id)) if id == "self" => {
                 return Err(Error {
                     span: id.span(),

@@ -220,10 +220,15 @@ impl RpcCall {
         // the value as it stands does not fit — a `String` parameter still
         // gets the characters the browser sent, and a `serde_json::Value`
         // parameter gets the string, since a string already is one.
-        if let Value::String(raw) = value
-            && let Ok(value) = serde_json::from_str::<T>(raw)
-        {
-            return Ok(value);
+        if let Value::String(raw) = value {
+            if raw.is_empty()
+                && let Ok(value) = T::deserialize(&Value::Null)
+            {
+                return Ok(value);
+            }
+            if let Ok(value) = serde_json::from_str::<T>(raw) {
+                return Ok(value);
+            }
         }
 
         // A streaming call stopped reading at the file, so an argument that

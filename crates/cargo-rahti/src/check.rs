@@ -511,21 +511,25 @@ pub fn run(args: &[&str]) -> Result<(), String> {
         report.skip("tests", "the build has errors");
     }
 
-    progress("script types");
-    let scripts = script_check::run(&root);
-    match scripts["status"].as_str() {
-        Some("skipped") => report.skip(
-            "scripts",
-            scripts["reason"].as_str().unwrap_or("nothing to check"),
-        ),
-        _ => {
-            let problems = script_problems(&scripts);
-            report.finish(
+    if built {
+        progress("script types");
+        let scripts = script_check::run(&root);
+        match scripts["status"].as_str() {
+            Some("skipped") => report.skip(
                 "scripts",
-                format!("{} template script(s)", scripts["templateScripts"]),
-                problems,
-            );
+                scripts["reason"].as_str().unwrap_or("nothing to check"),
+            ),
+            _ => {
+                let problems = script_problems(&scripts);
+                report.finish(
+                    "scripts",
+                    format!("{} template script(s)", scripts["templateScripts"]),
+                    problems,
+                );
+            }
         }
+    } else {
+        report.skip("scripts", "the build has errors");
     }
 
     progress("repeated client code");
@@ -1240,7 +1244,8 @@ pub(crate) fn server_problems(status: &Value) -> Vec<Problem> {
         .flatten()
         .filter_map(Value::as_str)
         .collect();
-    if status["stale"] == true {
+    let stale = status["stale"] == true;
+    if stale {
         problems.push(problem(
             changed.first().copied().unwrap_or("").replace('\\', "/"),
             "stale",
@@ -1254,7 +1259,10 @@ pub(crate) fn server_problems(status: &Value) -> Vec<Problem> {
     }
     // Everything a page reported but a warning: the same errors
     // `cargo rahti status` fails on, one per distinct error, at the Rust line
-    // its code was written on when the record names one.
+    // its code was written on when the record names one. When the server is
+    // already stale (files changed since it booted), report those prior-boot
+    // browser errors as notes so `cargo rahti check` validates the current
+    // source before `cargo rahti restart`.
     for entry in status["browser"]["problems"]
         .as_array()
         .into_iter()
@@ -1279,9 +1287,21 @@ pub(crate) fn server_problems(status: &Value) -> Vec<Problem> {
             .map_or((String::new(), 0), |(file, line)| {
                 (file.to_string(), line.parse().unwrap_or(0))
             });
+        let (code, next) = if stale {
+            (
+                "stale-browser",
+                "recorded before the latest edits: run `cargo rahti restart` and reload the route",
+            )
+        } else {
+            (
+                "browser",
+                "fix the cause, run `cargo rahti restart`, and load the route again; the whole \
+                 record is in .rahti/dev.log",
+            )
+        };
         let mut found = problem(
             file,
-            "browser",
+            code,
             format!(
                 "{} reported{count}: {}{}",
                 routes.join(", "),
@@ -1292,8 +1312,7 @@ pub(crate) fn server_problems(status: &Value) -> Vec<Problem> {
                     String::new()
                 }
             ),
-            "fix the cause, run `cargo rahti restart`, and load the route again; the whole \
-             record is in .rahti/dev.log",
+            next,
         );
         // The record names a line and no column: the line's start.
         found.line = line;
@@ -1316,18 +1335,50 @@ pub(crate) fn server_problems(status: &Value) -> Vec<Problem> {
                 .and_then(Value::as_str)
                 .map(|at| format!(" (at {at})"))
                 .unwrap_or_default();
+            let (code, next) = if stale {
+                (
+                    "stale-browser",
+                    "recorded before the latest edits: run `cargo rahti restart` and reload the route",
+                )
+            } else {
+                (
+                    "unresolved",
+                    "load the route: it passes once it loads under this boot with no error",
+                )
+            };
             problems.push(problem(
                 String::new(),
-                "unresolved",
+                code,
                 format!(
                     "{} reported an error before the last restart and has not been loaded \
                      since{count}: {}{at}",
                     route["route"].as_str().unwrap_or("a page"),
                     carried["message"].as_str().unwrap_or("")
                 ),
-                "load the route: it passes once it loads under this boot with no error",
+                next,
             ));
         }
+    }
+    for err in status["serverErrors"].as_array().into_iter().flatten() {
+        let (code, next) = if stale {
+            (
+                "stale-browser",
+                "recorded before the latest edits: run `cargo rahti restart` and retry",
+            )
+        } else {
+            (
+                "server",
+                "fix the backend cause, run `cargo rahti restart`, and retry; the full record is in .rahti/dev.log",
+            )
+        };
+        let url = err["url"].as_str().unwrap_or("");
+        let msg = err["message"].as_str().unwrap_or("");
+        let summary = if url.is_empty() {
+            format!("server recorded an error: {msg}")
+        } else {
+            format!("{url} recorded a server error: {msg}")
+        };
+        problems.push(problem(String::new(), code, summary, next));
     }
     for note in status["browser"]["notes"].as_array().into_iter().flatten() {
         problems.push(problem(

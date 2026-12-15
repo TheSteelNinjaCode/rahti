@@ -19,9 +19,10 @@ script, compiled ahead of time — to `dist/_rahti/client.js`, where each page's
 not a separate template renderer.
 
 Each page is written as the document the server serves: the root layout's
-`<head>` with its metadata, and a body holding the route's description,
-which the runtime mounts in the browser. An exported page therefore renders
-with JavaScript exactly as a served one does; see "Crawlers and Social
+`<head>` with its metadata, browser-safe server-rendered HTML in `<body>`,
+and the route's description, which the runtime mounts in the browser. An
+exported page therefore paints server-rendered HTML without JavaScript and
+activates client interactivity when scripts load; see "Crawlers and Social
 Previews" in `metadata-and-seo.md`.
 
 The generated router includes every non-dynamic `page.rs`. API `route.rs`

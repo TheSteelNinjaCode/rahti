@@ -270,11 +270,11 @@ page renders first, then its result climbs from the deepest layout to the root.
 `@{children}` places the `children: Html`.
 
 Only responses marked as Rahti page bodies are wrapped. JSON, redirects,
-static assets, API routes, and RPC responses remain untouched. A response is
-a page body when it is built from `rahti::Html` — returned directly, inside
-`rahti::Result`, through `Page::new`, or in a `(StatusCode, Html)` tuple. A
-page that returns a `String` or `axum::response::Html` is served as it is,
-with no layout, metadata or error boundary.
+static assets, API routes, and RPC responses remain untouched. A `page`
+function is checked at compile time to return `rahti::Html`, `Page<Html>`,
+`(StatusCode, Html)`, `(StatusCode, Page<Html>)`, `axum::response::Redirect`,
+or a `rahti::Result` of one — raw `String` or `axum::response::Html` returns
+are refused by the compiler (use `route.rs` for non-page responses).
 
 `layout`, `error` and `loading` are synchronous functions that take exactly
 the argument their file convention names: no `async` and no extractors. Read

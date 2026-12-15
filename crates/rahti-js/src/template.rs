@@ -1125,6 +1125,20 @@ pub fn callback_as_value(
                     }
                 }
             }
+            Op::Component(call) => {
+                if let Some(children) = &call.children
+                    && let Some(err) = callback_as_value(children, &[], callbacks)
+                {
+                    return Some(err);
+                }
+            }
+            Op::ClientTag(tag) => {
+                if let Some(children) = &tag.children
+                    && let Some(err) = callback_as_value(children, &[], callbacks)
+                {
+                    return Some(err);
+                }
+            }
             _ => {}
         }
     }
@@ -1143,17 +1157,38 @@ pub fn share_repeated(ops: &mut [Op]) {
 }
 
 /// The Rust value a read starts from: `item` in `(item.name)`.
+///
+/// Paths (`Tone::Success`), macro calls (`format!(...)`), function/constructor
+/// calls (`Some(x)`, `f(x)`), and struct literals (`Item { .. }`) produce
+/// fresh values rather than moving a local, so they are never treated as a
+/// repeated local read.
 fn read_root(expr: &TokenStream) -> Option<String> {
-    let mut first = expr.clone().into_iter().next()?;
+    let mut iter = expr.clone().into_iter();
+    let mut first = iter.next()?;
+    let mut second = iter.next();
     while let TokenTree::Group(group) = &first {
         if group.delimiter() != Delimiter::Parenthesis {
             return None;
         }
-        first = group.stream().into_iter().next()?;
+        let mut inner = group.stream().into_iter();
+        first = inner.next()?;
+        second = inner.next();
     }
-    match first {
-        TokenTree::Ident(name) if name != "true" && name != "false" => Some(name.to_string()),
-        _ => None,
+    let TokenTree::Ident(name) = first else {
+        return None;
+    };
+    if name == "true" || name == "false" {
+        return None;
+    }
+    match second {
+        // `Tone::Success`, `format!(...)`, `Some(x)`, `Item { .. }`
+        Some(TokenTree::Punct(p)) if p.as_char() == ':' || p.as_char() == '!' => None,
+        Some(TokenTree::Group(g))
+            if matches!(g.delimiter(), Delimiter::Parenthesis | Delimiter::Brace) =>
+        {
+            None
+        }
+        _ => Some(name.to_string()),
     }
 }
 
@@ -1207,10 +1242,20 @@ fn clone_repeated(ops: &mut [Op], reads: &std::collections::HashMap<String, usiz
                             .into_iter()
                             .next()
                             .map_or_else(Span::call_site, |first| first.span());
-                        let mut cloned = proc_macro2::Group::new(
-                            Delimiter::Parenthesis,
-                            quote::quote_spanned! {span=> ::rahti::client::__share(&#value) },
-                        );
+                        let already_grouped = {
+                            let mut iter = value.clone().into_iter();
+                            matches!(
+                                (iter.next(), iter.next()),
+                                (Some(TokenTree::Group(g)), None)
+                                    if g.delimiter() == Delimiter::Parenthesis
+                            )
+                        };
+                        let inner = if already_grouped {
+                            quote::quote_spanned! {span=> ::rahti::client::__share(&#value) }
+                        } else {
+                            quote::quote_spanned! {span=> ::rahti::client::__share(&(#value)) }
+                        };
+                        let mut cloned = proc_macro2::Group::new(Delimiter::Parenthesis, inner);
                         cloned.set_span(span);
                         *value = TokenTree::Group(cloned).into();
                     }
@@ -2446,7 +2491,7 @@ impl Parser {
                     return Err(Error {
                         span: g.span(),
                         msg: format!(
-                            "rahti: `<{name}>` spreads two objects; a tag spreads one.\n  \
+                            "rahti[RAHTI_SPREAD_SYNTAX]: `<{name}>` spreads two objects; a tag spreads one.\n  \
                              Join them in the script, `const props = {{ ...a, ...b }};`, and \
                              write `{{...props}}`."
                         ),
@@ -3391,7 +3436,7 @@ fn script_segments(js: &str, span: Span) -> Result<Vec<ScriptSegment>, Error> {
     let mut segments = Vec::new();
     let mut run = String::new();
     let mut rest = js;
-    while let Some(at) = rest.find("@{") {
+    while let Some(at) = find_script_interpolation(rest) {
         // `@@{` is an escaped, literal `@{`.
         if rest[..at].ends_with('@') {
             run.push_str(&rest[..at - 1]);
@@ -3436,6 +3481,32 @@ fn script_segments(js: &str, span: Span) -> Result<Vec<ScriptSegment>, Error> {
         segments.push(ScriptSegment::Text(run));
     }
     Ok(segments)
+}
+
+/// Find the next `@{` outside JavaScript line (`//…`) and block (`/*…*/`) comments.
+fn find_script_interpolation(src: &str) -> Option<usize> {
+    let bytes = src.as_bytes();
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        match (bytes[i], bytes[i + 1]) {
+            (b'/', b'/') => {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            (b'/', b'*') => {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+            }
+            (b'@', b'{') => return Some(i),
+            _ => i += 1,
+        }
+    }
+    None
 }
 
 /// `tokens`, resolved where they were and reported at `at`.

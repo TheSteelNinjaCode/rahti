@@ -597,10 +597,12 @@ The current implementation covers:
   every description with its folder path, and shown in the browser for the
   deepest folder covering the path being opened, a dynamic segment matching
   any one segment;
-- a page served as a description: the root layout's `<head>` as written, and
-  a body holding one `<script type="application/json" pp-app>` with the
+- a page served with browser-safe server-rendered HTML in `<body>`
+  (`<!--pp-ssr-->…<!--/pp-ssr-->`, omitted on `X-PP-Navigation: true` SPA
+  fetches) beside one `<script type="application/json" pp-app>` holding the
   route's templates (root layout, nested layouts, page) and the definition of
-  every client component they place, written in one pass;
+  every client component they place, written in one pass; the root layout's
+  `<head>` is served as written;
 - multiple root layouts, told apart by the first route file of the next
   description, and the full browser load PulsePoint performs when a
   navigation crosses two of them;

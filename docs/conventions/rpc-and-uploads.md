@@ -797,9 +797,10 @@ declare namespace Rahti {
   undescribed.
 - A `response` is the JSON the call resolves to; a stream's is `void`, since
   its events reach `onStream`.
-- `Rahti.Sockets` maps every socket to its `args`, the first frame
-  `pp.socket` sends. `send` and `receive` are `any`: a socket's frames are
-  whatever its handler writes.
+- `Rahti.Sockets` maps every socket to its `args` (the first frame
+  `pp.socket` sends), plus typed `send` and `receive` unions derived from
+  `recv::<T>()`, `send(&...)`, and `typed_sender::<T>()` (falling back to
+  `any` when a frame type cannot be resolved).
 
 `Rpcs` and `Sockets` are the type arguments of the runtime's own
 `PulsePoint.ComponentRuntime<Props, Rpcs, Sockets>` in `public/js/pp.d.ts`.

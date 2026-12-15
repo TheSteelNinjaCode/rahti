@@ -115,13 +115,15 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> Result<TokenStream, Error
 
     let fallible = return_shape(&toks[params_at + 1..], &name)?;
 
-    let shim = Ident::new(&format!("__rahti_socket_{name}"), name.span());
-    let wire = name.to_string();
+    let raw_name = name.to_string();
+    let wire = raw_name.trim_start_matches("r#");
+    let shim = Ident::new(&format!("__rahti_socket_{wire}"), name.span());
 
     let reads = params.iter().map(|param| {
         let ident = &param.name;
         let ty = &param.ty;
-        let key = ident.to_string();
+        let raw_key = ident.to_string();
+        let key = raw_key.trim_start_matches("r#");
         quote! {
             let #ident = match ::rahti::ws::arg::<#ty>(&__args, #wire, #key) {
                 ::core::result::Result::Ok(value) => value,

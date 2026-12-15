@@ -263,13 +263,15 @@ fn header(dir: &str) -> String {
     out
 }
 
-/// Words rustc will not accept as a module name, minus the ones that are not
-/// legal file names anyway. The same list `components` refuses by, because the
-/// failure is the same one: a file name becomes a module name verbatim.
-const RESERVED: [&str; 30] = [
-    "as", "break", "const", "continue", "crate", "else", "enum", "extern", "false", "fn", "for",
-    "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub", "ref", "return",
-    "self", "static", "struct", "super", "trait", "true", "type",
+/// Words rustc will not accept as a module name (all strict and reserved Rust keywords plus `_`).
+/// The same list `components` refuses by, because the failure is the same one:
+/// a file name becomes a module name verbatim.
+const RESERVED: [&str; 53] = [
+    "_", "Self", "abstract", "as", "async", "await", "become", "box", "break", "const", "continue",
+    "crate", "do", "dyn", "else", "enum", "extern", "false", "final", "fn", "for", "gen", "if",
+    "impl", "in", "let", "loop", "macro", "match", "mod", "move", "mut", "override", "priv", "pub",
+    "ref", "return", "self", "static", "struct", "super", "trait", "true", "try", "type", "typeof",
+    "unsafe", "unsized", "use", "virtual", "where", "while", "yield",
 ];
 
 fn check_module_name(name: &str, path: &Path, label: &str) -> String {
@@ -298,6 +300,15 @@ fn check_module_name(name: &str, path: &Path, label: &str) -> String {
             "rahti: `{}` is named after a Rust keyword, so it cannot be a module.\n  \
              Rename it — `{name}s.rs` would work.",
             normalize(path)
+        );
+    }
+
+    if name.chars().any(|c| c.is_ascii_uppercase()) {
+        panic!(
+            "rahti: `{}` is not snake_case, and a `{label}` file's name is its module's.\n  \
+             Rename it `{}.rs`.",
+            normalize(path),
+            name.to_ascii_lowercase()
         );
     }
 

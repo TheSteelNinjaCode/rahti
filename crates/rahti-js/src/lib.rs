@@ -286,18 +286,33 @@ fn expression_free_names(source: &str) -> Result<Vec<String>, Error> {
             at: None,
         });
     }
-    // The newline keeps a trailing `// comment` from swallowing the paren.
-    let wrapped = format!("({source}\n);");
+    // Wrap inside a non-async function so top-level `await` is rejected at
+    // compile time instead of passing `SourceType::mjs()` and breaking the
+    // non-async registry function at runtime. The newline keeps a trailing
+    // `// comment` from swallowing the paren.
+    let prefix = "function __pp_expr() {\nreturn (";
+    let wrapped = format!("{prefix}{source}\n);\n}}");
+    let open = prefix.len() - 1;
+    let close = prefix.len() + source.len() + 2;
     analyze_code(&wrapped, |program| {
         // One statement, whose expression is the parenthesized source itself:
         // `a) + (b` parses too, as a sum, and must not pass as one expression.
-        let [Statement::ExpressionStatement(statement)] = program.body.as_slice() else {
+        let [Statement::FunctionDeclaration(function)] = program.body.as_slice() else {
             return Err(not_one("a binding", "one JavaScript expression"));
         };
-        let Expression::ParenthesizedExpression(parenthesized) = &statement.expression else {
+        if function.span.end as usize != wrapped.len() {
+            return Err(not_one("a binding", "one JavaScript expression"));
+        }
+        let Some(body) = &function.body else {
             return Err(not_one("a binding", "one JavaScript expression"));
         };
-        if parenthesized.span.start != 0 || parenthesized.span.end as usize != wrapped.len() - 1 {
+        let [Statement::ReturnStatement(statement)] = body.statements.as_slice() else {
+            return Err(not_one("a binding", "one JavaScript expression"));
+        };
+        let Some(Expression::ParenthesizedExpression(parenthesized)) = &statement.argument else {
+            return Err(not_one("a binding", "one JavaScript expression"));
+        };
+        if parenthesized.span.start as usize != open || parenthesized.span.end as usize != close {
             return Err(not_one("a binding", "one JavaScript expression"));
         }
         Ok(())

@@ -398,6 +398,7 @@ where
     }
 
     fn call(&mut self, mut request: Request) -> Self::Future {
+        let spa_nav = crate::ssr::is_navigation_request(request.headers());
         let state = self.state;
         let policy = &state.0.policy;
         if !policy.enabled {
@@ -407,12 +408,20 @@ where
                 let uri = request.uri().clone();
                 let response = self.inner.call(request);
                 return Box::pin(async move {
-                    let response = response.await?;
+                    let response = if spa_nav {
+                        crate::ssr::scope_navigation(response).await?
+                    } else {
+                        response.await?
+                    };
                     note_redirect(&uri, &response);
                     Ok(response)
                 });
             }
-            return Box::pin(self.inner.call(request));
+            let response = self.inner.call(request);
+            if spa_nav {
+                return Box::pin(crate::ssr::scope_navigation(response));
+            }
+            return Box::pin(response);
         }
 
         let request_id = choose_request_id(request.headers().get(REQUEST_ID), policy);
@@ -436,9 +445,14 @@ where
 
         Box::pin(async move {
             let _active = active;
-            let mut response = CURRENT_REQUEST_ID
-                .scope(request_id.clone(), response)
-                .await?;
+            let mut response = if spa_nav {
+                crate::ssr::scope_navigation(CURRENT_REQUEST_ID.scope(request_id.clone(), response))
+                    .await?
+            } else {
+                CURRENT_REQUEST_ID
+                    .scope(request_id.clone(), response)
+                    .await?
+            };
             let elapsed = started.elapsed();
             response.headers_mut().insert(REQUEST_ID, header);
 

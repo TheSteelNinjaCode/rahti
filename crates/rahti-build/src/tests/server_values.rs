@@ -311,7 +311,7 @@ fn a_name_also_bound_inside_a_block_is_nobodys() {
     for shadow in [
         "let again = rows.iter().map(|rows| rows.len()).count();",
         "if let Some(rows) = extra { drop(rows); }",
-        "let rows = rows.len();",
+        "let rows = rows.first();",
         "for rows in 0..3 { drop(rows); }",
     ] {
         let page = format!(
@@ -539,4 +539,40 @@ fn each_rahti_function_returns_what_the_table_says() {
         });
         assert!(declared, "`{path}` is not `{returns}` in {file}");
     }
+}
+
+#[test]
+fn common_primitive_bindings_are_inferred() {
+    let tree = crate::tree::Tree::new("server-values-primitives");
+    tree.file("lib.rs", LIB);
+    let page = r###"pub async fn page(flag: bool, role: &str, items: Vec<String>, maybe: Option<String>) -> Html {
+    let empty = String::new();
+    let owned = String::from("ok");
+    let formatted = format!("hi {role}");
+    let is_admin = role == "Admin";
+    let negated = !flag;
+    let has_val = maybe.is_some();
+    let lower = role.to_lowercase();
+    let count = items.len();
+    let picked = if flag { "ulw" } else { "miq" };
+    html! { <section><script>r##"const a = @{empty};"##</script></section> }
+}
+"###;
+    tree.file("app/page.rs", page);
+    let file = tree.path().join("app/page.rs");
+    let found = contexts(page);
+    let ((line, _), context) = found.iter().next().unwrap();
+    let mut sources = Sources::default();
+    let mut scope = Scope::new(&mut sources, &file.to_string_lossy());
+    let mut ty = |expr: &str| slot_type(expr, *line, Some(context), &mut scope).unwrap();
+
+    assert_eq!(ty("empty"), "string");
+    assert_eq!(ty("owned"), "string");
+    assert_eq!(ty("formatted"), "string");
+    assert_eq!(ty("is_admin"), "boolean");
+    assert_eq!(ty("negated"), "boolean");
+    assert_eq!(ty("has_val"), "boolean");
+    assert_eq!(ty("lower"), "string");
+    assert_eq!(ty("count"), "number");
+    assert_eq!(ty("picked"), "string");
 }

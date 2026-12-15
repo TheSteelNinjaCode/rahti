@@ -27,32 +27,49 @@ pub(crate) fn query(command: &str, args: &[&str]) -> Result<(), String> {
             other => positional.push(other),
         }
     }
-    let path = Path::new(root.unwrap_or("."))
+    let start = Path::new(root.unwrap_or("."))
         .canonicalize()
         .map_err(|e| format!("Cannot resolve project: {e}"))?;
-    if !path.join("rahti.config.json").is_file() {
-        return Err(format!("{} has no rahti.config.json", path.display()));
-    }
-    let manifest = std::fs::read(path.join(".rahti/manifest.json")).map_err(|e| {
-        format!(
-            "Run cargo check in {} to generate its manifest: {e}",
-            path.display()
-        )
-    })?;
-    let m: Value = serde_json::from_slice(&manifest)
-        .map_err(|e| format!("Invalid manifest. Run cargo check: {e}"))?;
+    let path = if root.is_some() {
+        if !start.join("rahti.config.json").is_file() {
+            return Err(format!("{} has no rahti.config.json", start.display()));
+        }
+        start
+    } else {
+        start
+            .ancestors()
+            .find(|dir| dir.join("rahti.config.json").is_file())
+            .map(Path::to_path_buf)
+            .ok_or_else(|| format!("{} has no rahti.config.json", start.display()))?
+    };
     let mut value = match (command, positional.as_slice()) {
         ("context", ["history"]) => rahti_build::exercises::history(&path)?,
         ("context", ["exercise"]) => rahti_build::exercises::latest(&path)?,
-        ("context", ["brief", url]) => {
-            context::brief(&context::route(&m, url, &dev_server::status(&path))?)
+        _ => {
+            let manifest = std::fs::read(path.join(".rahti/manifest.json")).map_err(|e| {
+                format!(
+                    "Run cargo check in {} to generate its manifest: {e}",
+                    path.display()
+                )
+            })?;
+            let m: Value = serde_json::from_slice(&manifest)
+                .map_err(|e| format!("Invalid manifest. Run cargo check: {e}"))?;
+            let mut v = match (command, positional.as_slice()) {
+                ("context", ["brief", url]) => {
+                    context::brief(&context::route(&m, url, &dev_server::status(&path))?)
+                }
+                ("context", [url]) | ("inspect", [url]) if url.starts_with('/') => {
+                    context::route_at(&path, &m, url)?
+                }
+                ("inspect", [kind, name]) => context::inspect(&m, kind, name)?,
+                ("diagnose", []) => context::diagnose(&m, &dev_server::status(&path))?,
+                _ => return Err(super::help_for(command)),
+            };
+            if dev_server::manifest_stale(&path) {
+                v["manifestStale"] = Value::Bool(true);
+            }
+            v
         }
-        ("context", [url]) | ("inspect", [url]) if url.starts_with('/') => {
-            context::route_at(&path, &m, url)?
-        }
-        ("inspect", [kind, name]) => context::inspect(&m, kind, name)?,
-        ("diagnose", []) => context::diagnose(&m, &dev_server::status(&path))?,
-        _ => return Err(super::help_for(command)),
     };
     value["projectRoot"] = Value::String(path.display().to_string());
     if compact {

@@ -678,11 +678,19 @@ fn initial(expr: &Expr) -> Option<Binding> {
     }
     match expr {
         Expr::Call(call) => match &*call.func {
-            Expr::Path(function) if function.qself.is_none() => Some(Binding::Call {
-                path: function.path.clone(),
-                awaited,
-                tried,
-            }),
+            Expr::Path(function) if function.qself.is_none() => {
+                if tried == 0
+                    && !awaited
+                    && let Some(lit) = std_call_literal(&function.path)
+                {
+                    return Some(Binding::Literal(lit));
+                }
+                Some(Binding::Call {
+                    path: function.path.clone(),
+                    awaited,
+                    tried,
+                })
+            }
             _ => None,
         },
         Expr::Struct(written) if tried == 0 && !awaited && written.qself.is_none() => {
@@ -695,6 +703,73 @@ fn initial(expr: &Expr) -> Option<Binding> {
             Lit::Bool(_) => Some(Binding::Literal("boolean")),
             _ => None,
         },
+        Expr::Macro(mac) if tried == 0 && !awaited => {
+            if mac.mac.path.is_ident("format") {
+                Some(Binding::Literal("string"))
+            } else {
+                None
+            }
+        }
+        Expr::Binary(bin) if tried == 0 && !awaited => match bin.op {
+            syn::BinOp::Eq(_)
+            | syn::BinOp::Ne(_)
+            | syn::BinOp::Lt(_)
+            | syn::BinOp::Le(_)
+            | syn::BinOp::Gt(_)
+            | syn::BinOp::Ge(_)
+            | syn::BinOp::And(_)
+            | syn::BinOp::Or(_) => Some(Binding::Literal("boolean")),
+            _ => None,
+        },
+        Expr::Unary(un) if tried == 0 && !awaited && matches!(un.op, syn::UnOp::Not(_)) => {
+            Some(Binding::Literal("boolean"))
+        }
+        Expr::MethodCall(call) if tried == 0 && !awaited => {
+            std_method_literal(&call.method.to_string()).map(Binding::Literal)
+        }
+        Expr::If(branch) if tried == 0 && !awaited => {
+            let then_ty = block_literal(&branch.then_branch)?;
+            let (_, else_expr) = branch.else_branch.as_ref()?;
+            let else_ty = match &**else_expr {
+                Expr::Block(b) => block_literal(&b.block)?,
+                other => match initial(other)? {
+                    Binding::Literal(lit) => lit,
+                    _ => return None,
+                },
+            };
+            (then_ty == else_ty).then_some(Binding::Literal(then_ty))
+        }
+        _ => None,
+    }
+}
+
+fn block_literal(block: &syn::Block) -> Option<&'static str> {
+    let syn::Stmt::Expr(expr, None) = block.stmts.last()? else {
+        return None;
+    };
+    match initial(expr)? {
+        Binding::Literal(lit) => Some(lit),
+        _ => None,
+    }
+}
+
+fn std_call_literal(path: &syn::Path) -> Option<&'static str> {
+    let segs: Vec<String> = path.segments.iter().map(|s| s.ident.to_string()).collect();
+    match segs.as_slice() {
+        [a, b] if a == "String" && matches!(b.as_str(), "new" | "from") => Some("string"),
+        [a, b, c] if a == "std" && b == "string" && c == "String" => None,
+        _ => None,
+    }
+}
+
+fn std_method_literal(method: &str) -> Option<&'static str> {
+    match method {
+        "is_some" | "is_none" | "is_empty" | "is_ok" | "is_err" | "contains" | "starts_with"
+        | "ends_with" => Some("boolean"),
+        "to_string" | "to_lowercase" | "to_uppercase" | "trim" | "trim_start" | "trim_end" => {
+            Some("string")
+        }
+        "len" => Some("number"),
         _ => None,
     }
 }

@@ -820,7 +820,7 @@ impl EnvValues {
 
 pub fn llms_txt(name: &str) -> String {
     format!(
-        "# {name}\n\n> A Rahti application. Replace this paragraph with the public service summary an agent should know.\n\n- Home: /\n- MCP discovery: /.well-known/mcp.json\n- MCP endpoint: /mcp/\n\n## Services\n\nDescribe the services, ideal customers, deliverables, constraints, pricing approach, and contact path here. Keep secrets and private implementation details out of this public file.\n"
+        "# {name}\n\n> A Rahti application. Replace this paragraph with the public service summary an agent should know.\n\n- Home: /\n- MCP discovery: /.well-known/mcp.json\n- MCP endpoint: /mcp\n\n## Services\n\nDescribe the services, ideal customers, deliverables, constraints, pricing approach, and contact path here. Keep secrets and private implementation details out of this public file.\n"
     )
 }
 
@@ -2057,8 +2057,8 @@ pub fn agents_md(name: &str, db: bool, ws: bool, a2a: bool) -> String {
          \x20  Do not wire UI with ids, `querySelector`, `addEventListener` or\n\
          \x20  `innerHTML`, and write no `pp-*` or `data-pp-*` attribute it does not name.\n\
          9. Never edit a generated file: `src/routes.rs`, any `mod.rs` under\n\
-         \x20  `src/components/`, `.rahti/`, the built CSS, or\n\
-         \x20  `public/js/pp-reactive-v2.min.js`. The build rewrites them.\n\
+         \x20  `src/components/`, `src/models/` or `src/migrations/`, `.rahti/`,\n\
+         \x20  the built CSS, or `public/js/pp-reactive-v2.min.js`.\n\
          10. A private page needs both: its route in `private_routes` and\n\
          \x20   `#[rpc(auth)]` on every rpc that touches something private, which then\n\
          \x20   authorizes before it reads or writes. Hiding a button protects nothing.\n\
@@ -2228,36 +2228,38 @@ pub fn rules_md(name: &str, db: bool, ws: bool, a2a: bool) -> String {
          `native/.rahti/build.json` records what the last build produced and its\n\
          warnings. See `docs/conventions/native-packaging.md`.\n\n\
          Build and check a package's screens in the browser first: open\n\
-         `/android?rahti-native=android` at phone size, or\n\
-         `/desktop?rahti-native=windows`, and the dev client simulates\n\
-         `window.rahtiNative` for that platform and records each `invoke` and\n\
-         its payload as a `native` entry in `cargo rahti status`. Build for the\n\
-         emulator when the change touches what the operating system owns (the\n\
-         dialog or notification itself, the Back button, the status bar, pull\n\
-         to refresh, push, downloads, storage across a restart), when the user\n\
-         asks for a package, and once before reporting a native feature done.\n\
-         \"Build in a browser, prove on a device\" in\n\
-         `docs/conventions/native-packaging.md` has the full list.\n\n\
+         `/_native/android` at phone size, or `/_native/desktop` at desktop\n\
+         size, and the dev client automatically simulates `window.rahtiNative`\n\
+         for that platform (or pass `?rahti-native=android` / `windows` on any\n\
+         route) and records each `invoke` and its payload as a `native` entry\n\
+         in `cargo rahti status`. Build for the emulator when the change touches\n\
+         what the operating system owns (the dialog or notification itself, the\n\
+         Back button, the status bar, pull to refresh, push, downloads, storage\n\
+         across a restart), when the user asks for a package, and once before\n\
+         reporting a native feature done. \"Build in a browser, prove on a\n\
+         device\" in `docs/conventions/native-packaging.md` has the full list.\n\n\
          A package is an Android or a Windows application, not a web page, and\n\
-         every page under `src/app/android/` and `src/app/desktop/` looks, feels\n\
-         and behaves like that platform: no website header or footer, no text\n\
-         that selects under a press, press feedback (`active:`) rather than\n\
-         hover on Android, the arrow pointer, keyboard shortcuts and its own\n\
-         `ContextMenu` on Windows, the system's dialogs and notifications\n\
-         through `window.rahtiNative`. The bridge turns the WebView's browser\n\
-         behaviour off, the tree's `public/css/android.css` or `desktop.css`\n\
-         sets the platform's look, and \"Make it feel native\" in\n\
+         every screen under `src/native/android/` and `src/native/desktop/`\n\
+         looks, feels and behaves like that platform: no website header or\n\
+         footer, no text that selects under a press, press feedback (`active:`)\n\
+         rather than hover on Android, the arrow pointer, keyboard shortcuts and\n\
+         its own `ContextMenu` on Windows, the system's dialogs and\n\
+         notifications through `window.rahtiNative`. The bridge turns the\n\
+         WebView's browser behaviour off, the tree's `public/css/android.css` or\n\
+         `desktop.css` sets the platform's look, and \"Make it feel native\" in\n\
          `docs/conventions/native-packaging.md` is the checklist each screen is\n\
          built to.\n\n\
-         Each package has its own route tree, and the website keeps the rest:\n\
-         a screen for the Android app goes under `src/app/android/` (`/android`),\n\
-         one for the Windows app under `src/app/desktop/` (`/desktop`), and\n\
-         neither goes anywhere else. Build Android screens for a phone (one job\n\
-         per screen, bottom navigation, sheets) and desktop screens for a desk\n\
-         (tables, panes, a sidebar, shortcuts). RPCs, queries and validation are\n\
-         written once, outside the trees. `cargo rahti generate native-routes`\n\
-         writes both trees when they are missing, and `cargo rahti native init`\n\
-         then opens each package on its own.\n\n\
+         Each package has its own route tree outside `src/app/`, so `src/app/`\n\
+         stays web-only (and website routes like `/android` or `/desktop` never\n\
+         collide): a screen for the Android app goes under `src/native/android/`\n\
+         (`/_native/android`), one for the Windows app under\n\
+         `src/native/desktop/` (`/_native/desktop`), and neither goes anywhere\n\
+         else. Build Android screens for a phone (one job per screen, bottom\n\
+         navigation, sheets) and desktop screens for a desk (tables, panes, a\n\
+         sidebar, shortcuts). RPCs, queries and validation are written once,\n\
+         outside the trees. `cargo rahti generate native-routes` writes both\n\
+         trees when they are missing, and `cargo rahti native init` then opens\n\
+         each package on its own.\n\n\
          A package shows dialogs and notifications the operating system's way,\n\
          with nothing to install or configure: `window.rahtiNative.invoke` with\n\
          `alert`, `confirm`, `notify`, `notification_permission` and, on Android,\n\

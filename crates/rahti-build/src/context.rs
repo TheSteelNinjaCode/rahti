@@ -165,7 +165,12 @@ pub(crate) fn source(
     for item in &parsed.items {
         let Item::Fn(f) = item else { continue };
         let name = f.sig.ident.to_string();
-        if f.attrs.iter().any(|attr| attr.path().is_ident("component")) {
+        if f.attrs.iter().any(|attr| {
+            attr.path()
+                .segments
+                .last()
+                .is_some_and(|s| s.ident == "component")
+        }) {
             let params = f
                 .sig
                 .inputs
@@ -372,13 +377,9 @@ pub fn route(m: &Value, path: &str, status: &Value) -> Result<Value, String> {
         .iter()
         .filter(|item| {
             route["kind"] == "page"
-                && item["covers"].as_str().is_some_and(|prefix| {
-                    prefix == "/"
-                        || path == prefix
-                        || path
-                            .strip_prefix(prefix)
-                            .is_some_and(|tail| tail.starts_with('/'))
-                })
+                && item["covers"]
+                    .as_str()
+                    .is_some_and(|prefix| loading_covers(prefix, path))
         })
         .collect();
     let mut pending = vec![route];
@@ -726,6 +727,49 @@ impl<'a> syn::visit::Visit<'a> for LiteralPaths {
                 .push(text.split(['?', '#']).next().unwrap().to_string());
         }
     }
+}
+
+/// Whether a `loading.rs` `covers` folder pattern (such as `/`, `/customers/[id]`,
+/// `/posts/[...slug]`, or `/docs/[[...slug]]`) covers `path`.
+fn loading_covers(prefix: &str, path: &str) -> bool {
+    let prefix = prefix.trim_matches('/');
+    if prefix.is_empty() {
+        return true;
+    }
+    let path = path
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(path)
+        .trim_matches('/');
+    let p_segs: Vec<&str> = prefix.split('/').collect();
+    let t_segs: Vec<&str> = if path.is_empty() {
+        Vec::new()
+    } else {
+        path.split('/').collect()
+    };
+    let mut i = 0;
+    while i < p_segs.len() {
+        match crate::route::parse_segment(p_segs[i]) {
+            crate::route::Segment::Group => {
+                i += 1;
+            }
+            crate::route::Segment::OptionalCatchAll(_) => return true,
+            crate::route::Segment::CatchAll(_) => return i < t_segs.len(),
+            crate::route::Segment::Dynamic(_) => {
+                if i >= t_segs.len() {
+                    return false;
+                }
+                i += 1;
+            }
+            crate::route::Segment::Literal(lit) => {
+                if t_segs.get(i).copied() != Some(lit.as_str()) {
+                    return false;
+                }
+                i += 1;
+            }
+        }
+    }
+    true
 }
 
 #[cfg(test)]

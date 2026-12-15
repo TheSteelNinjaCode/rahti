@@ -145,6 +145,7 @@ fn entries(files: &[(Kind, &str, &[&str])]) -> Vec<Entry> {
                 // because nothing sits above it. A layout that declares
                 // itself one is built with `as_root`.
                 root: *kind == Kind::Layout && dirs.is_empty(),
+                native: None,
                 dirs,
                 urls,
             }

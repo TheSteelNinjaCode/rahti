@@ -96,11 +96,11 @@ fix the documentation in the same change, and call out the mismatch.
    boolean-attribute list is in `rahti-js`' `template.rs`.
    → rendering-and-components.md "Whether an Attribute Is Written", "Spreading Attributes"
 8. A component is a `#[component]` PascalCase function returning `Html`,
-   its tag written by its name, props as Rust names them
-   (`user_name=@{name}`). With no `<script>` or `pp.props` read it is a
-   server component, taking no `{…}`; otherwise a client one. Its
-   parameters are its props: a serializable value, `Prop<T>` for `{…}`, or
-   `Callback<T>`, which a tag must pass unless in an `Option`.
+   tag written by name, props as Rust names them (`user_name=@{name}`).
+   With no `<script>` or `pp.props` read it is a server component (no `{…}`);
+   otherwise a client one. Parameters are props: a serializable value
+   (optional, via `Default`), `Prop<T>` for `{…}`, or `Callback<T>` (both
+   required unless `Option`).
    → rendering-and-components.md "Components", "Server and Client Components"; pulsepoint.md "Typed props"
 9. Children are an explicit `children: Html` argument placed with
    `@{children}`, in either kind of component; an authored `<slot>` is

@@ -232,9 +232,11 @@ async fn a_page_is_served_as_the_description_of_its_route() {
     assert_eq!(status, StatusCode::OK);
     assert!(body.starts_with("<html lang=\"en\">"), "{body}");
     assert!(
-        body.contains("<body class=\"app\"><script type=\"application/json\" pp-app>"),
+        body.contains("<body class=\"app\"><!--pp-ssr-->")
+            && body.contains("<!--/pp-ssr--><script type=\"application/json\" pp-app>"),
         "{body}"
     );
+    assert!(body.contains("<h1>Users</h1>"), "{body}");
     assert!(body.trim_end().ends_with("</body></html>"), "{body}");
     assert_eq!(
         res.headers().get(header::CONTENT_TYPE).unwrap(),
@@ -258,13 +260,21 @@ async fn a_page_is_served_as_the_description_of_its_route() {
             .starts_with("<section class=\"users\"><h1>Users</h1>"),
         "{app}"
     );
-    // Nothing of the page is served as markup: the runtime renders it.
+    // The served body carries sanitized SSR HTML beside the description:
+    // server markup and escaped values are visible, while client bindings
+    // and handlers stay inside `pp-app`.
     let open = body
         .find("<script type=\"application/json\" pp-app>")
         .unwrap();
     let close = open + body[open..].find("</script>").unwrap();
     let served = format!("{}{}", &body[..open], &body[close..]);
-    assert!(!served.contains("<section"), "{served}");
+    assert!(
+        served.contains("<section class=\"users\"><h1>Users</h1>"),
+        "{served}"
+    );
+    assert!(!served.contains("{count}"), "{served}");
+    assert!(!served.contains("pp-onclick"), "{served}");
+    assert!(!served.contains("start=\"{3}\""), "{served}");
 }
 
 /// Rust values are escaped on the way in, in both positions.

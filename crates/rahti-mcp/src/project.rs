@@ -249,8 +249,12 @@ impl Project {
         if !path.exists() {
             return Ok(json!({ "limit": limit, "entries": [] }));
         }
-        let text = fs::read_to_string(&path)
-            .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+        let text = fs::read_to_string(&path).map_err(|error| {
+            format!(
+                "cannot read {}: {error}",
+                self.shown_path(&path, DIAGNOSTICS_FILE)
+            )
+        })?;
         let lines = text
             .lines()
             .filter(|line| !line.trim().is_empty())
@@ -306,8 +310,12 @@ impl Project {
             .join(CONVENTIONS_DIR)
             .canonicalize()
             .map_err(|error| format!("cannot resolve {CONVENTIONS_DIR}: {error}"))?;
-        let entries = fs::read_dir(&directory)
-            .map_err(|error| format!("cannot read {}: {error}", directory.display()))?;
+        let entries = fs::read_dir(&directory).map_err(|error| {
+            format!(
+                "cannot read {}: {error}",
+                self.shown_path(&directory, CONVENTIONS_DIR)
+            )
+        })?;
         let mut resources = entries
             .filter_map(Result::ok)
             .filter_map(|entry| {
@@ -338,18 +346,27 @@ impl Project {
                     .into_iter()
                     .find(|(candidate, _, _)| candidate == uri)
                     .ok_or_else(|| format!("unknown Rahti resource: {uri}"))?;
-                fs::read_to_string(&path)
-                    .map_err(|error| format!("cannot read {}: {error}", path.display()))
+                fs::read_to_string(&path).map_err(|error| {
+                    format!("cannot read {}: {error}", self.shown_path(&path, uri))
+                })
             }
         }
     }
 
     fn read_json(&self, relative: &str) -> Result<Value, String> {
         let path = self.root.join(relative);
-        let text = fs::read_to_string(&path)
-            .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
-        serde_json::from_str(&text)
-            .map_err(|error| format!("invalid JSON in {}: {error}", path.display()))
+        let shown = self.shown_path(&path, relative);
+        let text =
+            fs::read_to_string(&path).map_err(|error| format!("cannot read {shown}: {error}"))?;
+        serde_json::from_str(&text).map_err(|error| format!("invalid JSON in {shown}: {error}"))
+    }
+
+    fn shown_path(&self, path: &Path, relative: &str) -> String {
+        if self.expose_root {
+            path.display().to_string()
+        } else {
+            relative.to_string()
+        }
     }
 
     fn site_info_path(&self) -> Result<PathBuf, String> {

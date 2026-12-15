@@ -1107,7 +1107,8 @@ fn the_rules_teach_the_native_agent_surface() {
         "not a web page",
         "public/css/android.css",
         "Make it feel native",
-        "/android?rahti-native=android",
+        "/_native/android",
+        "src/native/android/",
     ] {
         assert!(guide.contains(surface), "{surface} is missing:\n{guide}");
     }

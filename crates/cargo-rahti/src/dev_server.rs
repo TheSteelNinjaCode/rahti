@@ -1123,6 +1123,29 @@ pub(crate) fn visit_report(
 /// reported with it.
 pub(crate) fn judge_visit(report: &mut Value, visit: &Value, named: bool) {
     let pages = visit["pages"].as_array().cloned().unwrap_or_default();
+    let server_5xx: Vec<&str> = pages
+        .iter()
+        .filter(|page| {
+            page["outcome"].as_str() == Some("status")
+                && page["status"].as_u64().is_some_and(|code| code >= 500)
+        })
+        .filter_map(|page| page["path"].as_str())
+        .collect();
+    if !server_5xx.is_empty() {
+        report["ok"] = json!(false);
+        let failure = json!({
+            "code": "visit",
+            "message": format!(
+                "{} visited path(s) returned a 5xx server error: {}",
+                server_5xx.len(),
+                server_5xx.join(", ")
+            )
+        });
+        match report["failures"].as_array_mut() {
+            Some(failures) => failures.push(failure),
+            None => report["failures"] = json!([failure]),
+        }
+    }
     let unreached: Vec<&Value> = pages
         .iter()
         .filter(|page| matches!(page["outcome"].as_str(), Some("redirected" | "failed")))
@@ -1174,7 +1197,13 @@ pub(crate) fn count_errors(visit: &mut Value, report: &Value) {
         .cloned()
         .unwrap_or_default();
     for page in visit["pages"].as_array_mut().into_iter().flatten() {
-        let Some(seen) = routes.iter().find(|route| route["route"] == page["path"]) else {
+        let normalized = page["path"]
+            .as_str()
+            .map(|p| p.split(['?', '#']).next().unwrap_or(p));
+        let Some(seen) = routes
+            .iter()
+            .find(|route| route["route"].as_str() == normalized)
+        else {
             continue;
         };
         page["errors"] = seen["errors"].clone();
@@ -1194,7 +1223,14 @@ pub(crate) fn describe_visit(visit: &Value) -> String {
         ));
     }
     if pages.is_empty() {
-        out.push_str("Visit: every page route was loaded and painted; nothing to open\n");
+        let needs_url = visit["needsUrl"].as_array().map_or(0, Vec::len);
+        if needs_url > 0 {
+            out.push_str(&format!(
+                "Visit: no static untested routes to open ({needs_url} dynamic route(s) still need concrete URLs)\n"
+            ));
+        } else {
+            out.push_str("Visit: every page route was loaded and painted; nothing to open\n");
+        }
     } else {
         out.push_str(&format!(
             "Visit: opened {} page(s) in a headless browser\n",
@@ -1659,6 +1695,7 @@ pub(crate) fn describe_scripts(scripts: &Value) -> String {
 /// checked. One line per value, `file:line:column` first as an editor links
 /// it, then the `@{…}` and why it is open, which names the `let` to type.
 fn describe_open_values(scripts: &Value) -> String {
+    const LIMIT: usize = 5;
     let values = &scripts["serverValues"];
     let open = values["open"].as_u64().unwrap_or(0);
     if open == 0 {
@@ -1668,7 +1705,12 @@ fn describe_open_values(scripts: &Value) -> String {
         "  {} template script(s); server values: {} typed, {open} open (unchecked):\n",
         scripts["templateScripts"], values["typed"]
     );
-    for value in values["openValues"].as_array().into_iter().flatten() {
+    let items: Vec<&Value> = values["openValues"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .collect();
+    for value in items.iter().take(LIMIT) {
         out.push_str(&format!(
             "    {}:{}:{} @{{{}}} is open: {}\n",
             text(value, "file"),
@@ -1676,6 +1718,12 @@ fn describe_open_values(scripts: &Value) -> String {
             value["column"],
             text(value, "expression"),
             text(value, "reason")
+        ));
+    }
+    if items.len() > LIMIT {
+        out.push_str(&format!(
+            "    … and {} more (run with --json to see all)\n",
+            items.len() - LIMIT
         ));
     }
     out

@@ -48,7 +48,7 @@ cargo rahti generate <what>
     job-store          Keep jobs and schedule marks in the application's database.
     session-store      Record each session as a row, so sessions can be revoked.
     native-routes      Start a route tree, with its own root layout, for each
-                       native package (src/app/android/, src/app/desktop/).
+                       native package (src/native/android/, src/native/desktop/).
 
     -h, --help         Print this message.
 ";
@@ -524,8 +524,9 @@ struct NativeTree {
 }
 
 /// The trees a native package opens on, by the names `cargo rahti native`
-/// looks for: `start.android` is `/android` and `start.windows` is
-/// `/desktop`.
+/// looks for: `start.android` is `/_native/android` and `start.windows` is
+/// `/_native/desktop`. They live under `src/native/`, beside `src/app/`, so
+/// `/android` and `/desktop` stay free for website routes.
 const NATIVE_TREES: [NativeTree; 2] = [
     NativeTree {
         folder: "android",
@@ -559,7 +560,7 @@ const DEFAULT_HEAD: &str = r#"<meta charset="UTF-8" />
 <script type="module" src=@{rahti::asset("/js/main.js")}></script>"#;
 
 /// The Android tree's look and feel, written once to `public/css/android.css`.
-const ANDROID_CSS: &str = r#"/* The Android package's native look and feel, for every page under /android.
+const ANDROID_CSS: &str = r#"/* The Android package's native look and feel, for every page under /_native/android.
  * Its root layout links this after the project's own stylesheet. It is yours:
  * `cargo rahti generate native-routes` writes it once and never again.
  * See "Make it feel native" in docs/conventions/native-packaging.md.
@@ -605,7 +606,7 @@ img {
 "#;
 
 /// The desktop tree's look and feel, written once to `public/css/desktop.css`.
-const DESKTOP_CSS: &str = r#"/* The Windows package's native look and feel, for every page under /desktop.
+const DESKTOP_CSS: &str = r#"/* The Windows package's native look and feel, for every page under /_native/desktop.
  * Its root layout links this after the project's own stylesheet. It is yours:
  * `cargo rahti generate native-routes` writes it once and never again.
  * See "Make it feel native" in docs/conventions/native-packaging.md.
@@ -648,16 +649,16 @@ const NATIVE_LAYOUT: &str = r#"use crate::rahti::{Html, html};
 
 /// The root layout of the __PACKAGE__ package's own pages.
 ///
-/// The package opens on `/__FOLDER__` — `start` in rahti.native.json, set by
-/// `cargo rahti native init` once this tree has a page.
+/// The package opens on `/_native/__FOLDER__` — `start` in rahti.native.json,
+/// set by `cargo rahti native init` once this tree has a page.
 __BRIEF__
-/// The website is the rest of the app directory, and is not this.
+/// The website lives in `src/app/`, and is not this.
 ///
-/// The marker ends layout inheritance here, so the website's root layout, with
-/// its header and footer, is not wrapped around these pages. Navigating between
-/// this tree and another is a full page load; inside it, it is not.
+/// A native tree is its own document root, so the website's root layout, with
+/// its header and footer, is never wrapped around these screens. Navigating
+/// between this tree and another is a full page load; inside it, it is not.
 ///
-/// Pages and layouts live here. Logic does not: RPCs, queries and validation
+/// Screens and layouts live here. Logic does not: RPCs, queries and validation
 /// are written once, where every tree can import them. See
 /// docs/conventions/native-packaging.md.
 pub const ROOT_LAYOUT: bool = true;
@@ -679,11 +680,11 @@ __HEAD__
 
 const NATIVE_PAGE: &str = r#"use crate::rahti::{Html, html};
 
-/// The first screen of the __PACKAGE__ package: `/__FOLDER__`.
+/// The first screen of the __PACKAGE__ package: `/_native/__FOLDER__`.
 ///
 /// A screen for this platform goes in this folder and nowhere else, and links
-/// stay under `/__FOLDER__`. The same router answers a browser here too, so
-/// what somebody may see is decided by the session, not by the path.
+/// stay under `/_native/__FOLDER__`. The same router answers a browser here
+/// too, so what somebody may see is decided by the session, not by the path.
 pub async fn page() -> Html {
     html! {
         <section class="__SECTION__">
@@ -746,9 +747,14 @@ fn native_routes(root: &Path) -> Result<(), String> {
         ("page", "title", "lede")
     };
 
+    let native_root = match app.rsplit_once('/') {
+        Some((parent, _)) if !parent.is_empty() => format!("{parent}/native"),
+        _ => "native".to_string(),
+    };
+
     let mut wrote = 0;
     for tree in &NATIVE_TREES {
-        let folder = format!("{app}/{}", tree.folder);
+        let folder = format!("{native_root}/{}", tree.folder);
         let dir = root.join(&folder);
         if dir.join("page.rs").is_file() || dir.join("layout.rs").is_file() {
             println!("kept {folder}/: it already has a page or a layout");
@@ -793,8 +799,8 @@ fn native_routes(root: &Path) -> Result<(), String> {
 
     if wrote == 0 {
         return Err(format!(
-            "{app}/android/ and {app}/desktop/ are both there already, and a generator \
-             does not overwrite"
+            "{native_root}/android/ and {native_root}/desktop/ are both there already, and a \
+             generator does not overwrite"
         ));
     }
 

@@ -211,7 +211,10 @@ fn client_component(
         if let Some(err) =
             rahti_js::template::callback_as_value(&parsed.ops, &parsed.client_code, &callbacks)
         {
-            refused = to_compile_error_item(&err, rahti_js::explain::default::COMPONENT);
+            refused.extend(to_compile_error_item(
+                &err,
+                rahti_js::explain::default::COMPONENT,
+            ));
         }
         // Its props are typed by its signature, never by its script.
         if let Some((script, at)) = parsed.client_code.iter().find_map(|code| {
@@ -347,6 +350,8 @@ fn client_component(
         #refused
         #[allow(non_snake_case)]
         #signature {
+            const fn __rahti_prop<T: ::rahti::client::ToProp + ?Sized>() {}
+            #checks
             #statements
             #placed
             ::rahti::client::render_tag(
@@ -366,11 +371,6 @@ fn client_component(
         #[doc(hidden)]
         impl<#(#types,)*> ::rahti::client::TakesClientCode for #ident<#(#types,)*> {}
         #nests
-        // Every prop is sent to the browser, so each is one it can read.
-        const _: () = {
-            const fn __rahti_prop<T: ::rahti::client::ToProp + ?Sized>() {}
-            #checks
-        };
     })
 }
 
@@ -519,10 +519,7 @@ fn companion(signature: &[TokenTree], name: &str) -> Result<TokenStream, Error> 
     let defaults = typed
         .iter()
         .filter(|_| !generic)
-        .filter(|(_, ty)| {
-            !matches!(ty.clone().into_iter().next(), Some(TokenTree::Punct(p)) if p.as_char() == '&')
-                && !matches!(ty.clone().into_iter().next(), Some(TokenTree::Ident(word)) if word == "impl")
-        })
+        .filter(|(_, ty)| !has_uncheckable_default(ty))
         .map(|(_, ty)| {
             let at = ty
                 .clone()
@@ -709,6 +706,26 @@ fn typed_parameters(
     Ok(params)
 }
 
+/// Whether `ty` contains borrowed lifetimes (`&`, `'_`) or `impl Trait`, which
+/// cannot be checked inside a standalone `const _: () = { ...::<#ty>() };`.
+fn has_uncheckable_default(ty: &TokenStream) -> bool {
+    let mut iter = ty.clone().into_iter().peekable();
+    while let Some(tt) = iter.next() {
+        match tt {
+            TokenTree::Punct(p) if p.as_char() == '&' => return true,
+            TokenTree::Punct(p) if p.as_char() == '\'' => {
+                if matches!(iter.peek(), Some(TokenTree::Ident(_))) {
+                    return true;
+                }
+            }
+            TokenTree::Ident(id) if id == "impl" => return true,
+            TokenTree::Group(g) if has_uncheckable_default(&g.stream()) => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Write `@component "key"` in front of the markup the function returns,
 /// and collect that markup.
 ///
@@ -750,6 +767,13 @@ fn stamp_body(
     let all: TokenStream = toks.iter().cloned().collect();
     let stamped = stamp(all, key, Rule::AfterReturn, returned);
     if !returned.is_empty() {
+        // Capture any statements preceding the top-level `return html! { … };`
+        // so client components keep their local bindings for computed `@{…}` props.
+        if let Some(ret_pos) = toks.iter().enumerate().position(|(i, tt)| {
+            matches!(tt, TokenTree::Ident(id) if id == "return") && is_html_call(&toks, i + 1)
+        }) {
+            *statements = toks[..ret_pos].iter().cloned().collect();
+        }
         return Ok(stamped);
     }
 

@@ -25,8 +25,8 @@ async fn status(router: &Router, method: Method, path: &str) -> (StatusCode, Opt
 /// them to any other.
 #[tokio::test]
 async fn a_page_and_the_methods_of_a_route_are_served_as_axum_serves_them() {
-    async fn shown() -> &'static str {
-        "page"
+    async fn shown() -> crate::Html {
+        crate::Html::from_raw("page".to_string())
     }
     async fn read() -> &'static str {
         "read"

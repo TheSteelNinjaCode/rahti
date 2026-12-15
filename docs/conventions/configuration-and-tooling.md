@@ -469,10 +469,10 @@ With `extra="px-8"` the initial merged padding is `px-8`; compact state
 replaces it with `px-2` while retaining `py-2`. The caller's string arrives as
 `pp.props.extra`, and the binding and the script are inside the one element
 root. Do not format `"{twMerge(...)}"` in Rust or place JavaScript in an
-`Attrs` value: strings remain data, and the browser never compiles them. A
-client component's script holds no `@{...}`; a server value reaches it as a
-parameter, read as `pp.props.name`. See "Client components" in
-`rendering-and-components.md`.
+`Attrs` value: strings remain data, and the browser never compiles them. In a
+client component's `<script>`, read parameters as `pp.props.name` or interpolate
+`@{expr}` (which Rahti computes per tag and passes as a prop). See "Client
+components" in `rendering-and-components.md`.
 
 The runtime is the shipped asset `public/js/pp-reactive-v2.min.js`, replaced
 by `cargo rahti upgrade` when the framework ships a new build. Never
@@ -670,9 +670,9 @@ visits using the same static, dynamic and catch-all precedence as status.
 An empty visit list proves nothing. Open the real URL with
 `cargo rahti status --visit /orders/7`.
 
-The `calls` inventory records `kind` as `tag` for markup, `rustCall` for
-a direct component function call and `candidate` for a component used as a
-value. A `tag` entry lists the Rust props written on it as `props` and the
+The `calls` inventory records `kind` as `tag` for markup, `clientTag` for a
+client component tag, `rustCall` for a direct component function call and
+`candidate` for a component used as a value. A `tag` entry lists the Rust props written on it as `props` and the
 `{…}` props of the writer's scope as `client`, including choices in a Rust `match`. It follows resolved imports,
 aliases and qualified component paths in Rust expressions and markup text
 interpolations. It includes helpers and conditional branches in those files.
@@ -698,13 +698,13 @@ parameters and RPC names for its file. Each parameter has its `name` as a
 tag writes it, its `prop` as `pp.props` reads it, its `kind` (`server` for a
 value the server knows, `prop` for a `Prop<T>`, `callback` for a
 `Callback<T>`, `children`), whether a tag has to pass it (`required`), its
-`rustType`, and for a `prop` or `callback` the `type` `T` it names. Socket `send` and `receive` describe the browser's directions.
+`rustType`, and for a `prop` or `callback` the `type` `T` it names. Socket `send` and `receive` describe the browser's directions, and `helpers` lists delegated socket helper functions (`name`, `line`).
 Use `socket.typed_sender::<T>()` to declare a delegated writer. For
 `TypedRpcStream<T>`, inspect `response.chunk` for the event schema.
 Read `types` for each named shape. When `contractComplete` is false, read
 `gaps` before writing a client. `diagnose` collects open contracts and
-unresolved tags alongside the status report. Inspect `server.ok` for the
-runtime verdict. The query itself succeeds when it could produce a report.
+unresolved tags alongside the status report; inspect `server.ok` on `diagnose`
+(or `ok` on `cargo rahti status`) for the runtime verdict. The query itself succeeds when it could produce a report.
 
 For explicit exercises of a local application, see “Local browser exercises”
 in `testing.md`. They can change application data.

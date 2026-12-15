@@ -40,7 +40,9 @@ fn error_boundary<'a>(entry: &Entry, entries: &'a [Entry]) -> Option<&'a Entry> 
     }
     entries
         .iter()
-        .filter(|e| e.kind == Kind::Error && route::covers(&e.dirs, &entry.dirs))
+        .filter(|e| {
+            e.kind == Kind::Error && e.native == entry.native && route::covers(&e.dirs, &entry.dirs)
+        })
         .max_by_key(|e| e.dirs.len())
 }
 
@@ -517,7 +519,12 @@ pub fn routes_rs(
     // on for the whole application without a layout having to silence it.
     let declared_roots: Vec<&&Entry> = wired
         .iter()
-        .filter(|e| e.kind == Kind::Layout && e.root && !e.dirs.is_empty())
+        .filter(|e| {
+            e.kind == Kind::Layout
+                && e.root
+                && !e.dirs.is_empty()
+                && !(e.native.is_some() && e.dirs.len() == 2)
+        })
         .collect();
     for layout in &declared_roots {
         out.push_str(&format!(
@@ -630,7 +637,7 @@ pub fn routes_rs(
 
     let mut static_pages: Vec<&Entry> = entries
         .iter()
-        .filter(|entry| entry.kind == Kind::Page)
+        .filter(|entry| entry.kind == Kind::Page && entry.native.is_none())
         .collect();
     static_pages.sort_by(|a, b| a.file.cmp(&b.file));
     out.push_str("/// Pages the in-process static exporter considers.\n");
@@ -1136,8 +1143,12 @@ pub fn manifest_json(manifest: &Manifest) -> String {
             .map(|name| format!("\"{name}\""))
             .collect::<Vec<_>>()
             .join(", ");
+        let native = match &entry.native {
+            Some(target) => format!(", \"native\": \"{target}\""),
+            None => String::new(),
+        };
         out.push_str(&format!(
-            "    {{ \"url\": \"{url}\", \"kind\": \"{}\", \"methods\": [{methods}], \"metadata\": {}, \"staticPaths\": {}, \"pageCache\": {}, \"rpcs\": [{rpcs}], \"authRpcs\": [{auth_rpcs}], \"file\": \"{}\" }}{comma}\n",
+            "    {{ \"url\": \"{url}\", \"kind\": \"{}\", \"methods\": [{methods}], \"metadata\": {}, \"staticPaths\": {}, \"pageCache\": {}, \"rpcs\": [{rpcs}], \"authRpcs\": [{auth_rpcs}]{native}, \"file\": \"{}\" }}{comma}\n",
             entry.kind.label(),
             entry.metadata,
             entry.static_paths,
