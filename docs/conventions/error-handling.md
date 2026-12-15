@@ -17,7 +17,7 @@ pub async fn page() -> Result<Html> {
     let order = find_order().await?
         .ok_or_else(|| Error::new(StatusCode::NOT_FOUND, "Order not found"))?;
 
-    Ok(html! { <h1>@{order.number}</h1> })
+    Ok(html! { <h1>{pp.props.order.number}</h1> })
 }
 ```
 
@@ -43,8 +43,18 @@ when the exact text is intentionally safe, stable, and useful to every client.
 only the client text.
 
 `Error::message()` returns the diagnostic for server-side decisions. It is not
-a value to copy into a response. The `ErrorInfo::message()` handed to a page
-boundary is already the environment-appropriate client message.
+a value to copy into a response. `Error::status()` is its HTTP status and
+`Error::details()` the value `with_details` attached (see "RPC Failures"),
+`None` without one, so a test can assert both:
+
+```rust
+let error = save(input).await.unwrap_err();
+assert_eq!(error.status(), StatusCode::CONFLICT);
+assert_eq!(error.details(), Some(&serde_json::json!({ "field": "email" })));
+```
+
+The `ErrorInfo::message()` handed to a page boundary is already the
+environment-appropriate client message.
 
 ## Page Boundaries
 
@@ -54,15 +64,17 @@ An `error.rs` exports:
 use crate::rahti::{ErrorInfo, Html, html};
 
 pub fn error(error: ErrorInfo) -> Html {
+    let reason = error.reason();
+    let message = error.message();
     let reference = error
         .request_id()
         .map(|id| format!("Reference: {id}"));
 
     html! {
         <section>
-            <h1>@{error.reason()}</h1>
-            <p>@{error.message()}</p>
-            <small>@{reference}</small>
+            <h1>{pp.props.reason}</h1>
+            <p>{pp.props.message}</p>
+            <small>{pp.props.reference}</small>
         </section>
     }
 }
@@ -117,12 +129,11 @@ neither `error` nor `requestId` can be overwritten. A non-object value is put
 under `details`. Details reach the RPC wire only: a page boundary, a Problem
 Details response, and a socket error frame carry the message without them.
 
-The browser receives a PulsePoint `RpcError`: `message` contains `error`,
+The browser receives a `PulsePoint.RuntimeRpcError`: `message` contains `error`,
 `status` contains the HTTP status, `errors` contains the validation field map
 or `{}`, `requestId` contains the correlation id or `null`, and `body` contains
-the parsed JSON response. The 401 and 403 messages are normalized to
-`Authentication required` and `Permission denied`; the original response is
-still available in `body`.
+the parsed JSON response. A 401 or 403 that carries no `error` text reads
+`Authentication required` or `Permission denied`; the response is in `body`.
 
 Structured details follow the same exposure rule as the message: unexpected
 production failures suppress them. Do not put a credential, raw session,

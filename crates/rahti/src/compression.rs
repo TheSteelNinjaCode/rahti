@@ -30,7 +30,7 @@
 //! file it carries — `Last-Modified` or `ETag` — so the compressed bytes are
 //! kept under that name and every later request for the file is answered
 //! from memory. The first request is answered as a page is, at
-//! [`QUALITY`], while the file is compressed again in the background at the
+//! [`BROTLI_QUALITY`] or gzip's [`QUALITY`], while the file is compressed again in the background at the
 //! highest quality; requests after that get the smaller copy. Development
 //! mode keeps nothing, because there the files change under the server.
 //!
@@ -39,11 +39,12 @@
 //! response alone: it carries several kilobytes of state, which a response
 //! that is compressed whole, or not at all, never pays for.
 
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::io::Write;
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, Weak};
+use std::time::Duration;
 
 use axum::body::{Body, Bytes, HttpBody, to_bytes};
 use axum::extract::Request;
@@ -75,12 +76,20 @@ const COMPRESSED_MEDIA: [&str; 5] = [
     "application/gzip",
 ];
 
-/// Level 4 for both encodings, for every response that is compressed as it
-/// is served. Level 4 is the last Brotli level before the hash-chain search,
-/// whose larger tables are set up again for each response: at level 5 a 13 KB
-/// page is 6% smaller but serves about six times fewer requests per second,
-/// and the 230 KB runtime bundle is 7% smaller at about two thirds the
-/// throughput. Gzip output barely shrinks past level 4.
+/// The Brotli level of a body compressed whole as it is served. Level 3
+/// uses half the hash table of level 4, 262 KB against 524 KB, which every
+/// thread compressing holds whatever the page's size: with 24 threads
+/// compressing an 11 KB page, peak memory was 32.9 MB at level 3 and 40.9 MB
+/// at level 4. Level 3 also spends about a sixth less processor time on a
+/// page, which comes out 9% larger (851 bytes against 781). Level 2 shares
+/// level 3's table and writes 895 bytes. From level 5 a hash chain is set up
+/// again for each response, about six times slower for a page 6% smaller.
+const BROTLI_QUALITY: u8 = 3;
+
+/// The gzip level of a body compressed whole as it is served, and the level
+/// of both encodings for a body compressed as it streams. Gzip output barely
+/// shrinks past level 4, and level 3 is zlib's faster search, without lazy
+/// matching.
 const QUALITY: u8 = 4;
 
 /// The quality a public file is compressed at in the background, once.
@@ -247,7 +256,11 @@ impl Encoding {
         let mut out = Vec::with_capacity(input.len() / 4 + 64);
         match self {
             Encoding::Brotli => {
-                let quality = u32::from(if kept { KEPT_BROTLI_QUALITY } else { QUALITY });
+                let quality = u32::from(if kept {
+                    KEPT_BROTLI_QUALITY
+                } else {
+                    BROTLI_QUALITY
+                });
                 // The encoder's writer rather than its one-call entry point,
                 // which measured half again slower on a 13 KB page and fell
                 // further behind with every thread compressing beside it.
@@ -286,8 +299,8 @@ impl Encoding {
 /// The Brotli encoder's working memory for a response compressed as it is
 /// served, kept by the thread that used it.
 ///
-/// One page at [`QUALITY`] takes about 700 KB of it — a 512 KB hash table
-/// and two buffers — whatever the page's size. Asked of the system allocator
+/// One 11 KB page at [`BROTLI_QUALITY`] takes about 430 KB of it — a 262 KB
+/// hash table whatever the page's size, and buffers that grow with it. Asked of the system allocator
 /// for every response, that is memory mapped, cleared and unmapped each
 /// time, which threads do one at a time: 24 threads compressed 93,000 pages
 /// a second that way and 350,000 with the memory kept. A kept piece is
@@ -299,14 +312,109 @@ impl Encoding {
 /// words, each between [`SMALLEST_KEPT_CELL`] and [`LARGEST_KEPT_CELL`], and
 /// the newest replaces the oldest, so what is kept follows the sizes being
 /// served.
+///
+/// What a thread keeps is given back once it has compressed nothing for
+/// [`IDLE_SWEEPS`] sweeps: see [`Shelf`].
 #[derive(Clone, Copy, Debug, Default)]
 struct Scratch;
 
 type Cell<T> = <StandardAlloc as Allocator<T>>::AllocatedMemory;
 
+/// How often the sweeping thread looks for kept encoder memory to give back.
+const SWEEP_EVERY: Duration = Duration::from_secs(1);
+
+/// How many sweeps a thread's kept memory outlives its last use.
+const IDLE_SWEEPS: u64 = 5;
+
+/// The sweeps made so far: the clock a [`Shelf`]'s last use is read by.
+static SWEEPS: AtomicU64 = AtomicU64::new(0);
+
+/// Every thread's shelf, for the sweeping thread.
+static SHELVES: Mutex<Vec<Weak<Shelf>>> = Mutex::new(Vec::new());
+
+/// The sweeping thread, started with the first shelf.
+static SWEEPER: OnceLock<()> = OnceLock::new();
+
+/// One thread's kept encoder memory.
+///
+/// Only its own thread takes and returns cells, so its lock is not waited
+/// on; the sweeping thread takes it to empty a shelf that has not been used
+/// for [`IDLE_SWEEPS`] sweeps, and passes over one that is in use. Keeping
+/// the memory is what lets many threads compress at once (see
+/// [`Scratch`]); giving it back when a thread goes quiet keeps that memory
+/// from being held by a server that has stopped compressing.
+#[derive(Default)]
+struct Shelf {
+    /// The sweep during which the shelf was last given a cell.
+    last_used: AtomicU64,
+    cells: Mutex<KeptCells>,
+}
+
+#[derive(Default)]
+struct KeptCells {
+    bytes: Vec<Cell<u8>>,
+    words: Vec<Cell<u32>>,
+}
+
+impl Shelf {
+    fn kept(&self) -> MutexGuard<'_, KeptCells> {
+        self.cells.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Empties the shelf when it has not been used since `IDLE_SWEEPS`
+    /// before sweep `now`. A shelf in use is passed over.
+    fn release_if_idle(&self, now: u64) {
+        if now.saturating_sub(self.last_used.load(Ordering::Relaxed)) < IDLE_SWEEPS {
+            return;
+        }
+        let released = match self.cells.try_lock() {
+            Ok(mut kept) => std::mem::take(&mut *kept),
+            Err(_) => return,
+        };
+        drop(released);
+    }
+}
+
 thread_local! {
-    static BYTES: RefCell<Vec<Cell<u8>>> = const { RefCell::new(Vec::new()) };
-    static WORDS: RefCell<Vec<Cell<u32>>> = const { RefCell::new(Vec::new()) };
+    static SHELF: Arc<Shelf> = shelf();
+}
+
+/// This thread's shelf, registered with the sweeping thread.
+fn shelf() -> Arc<Shelf> {
+    let shelf = Arc::new(Shelf {
+        last_used: AtomicU64::new(SWEEPS.load(Ordering::Relaxed)),
+        cells: Mutex::default(),
+    });
+    SHELVES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(Arc::downgrade(&shelf));
+    SWEEPER.get_or_init(|| {
+        // Without the thread nothing is given back, as before it existed.
+        let _ = std::thread::Builder::new()
+            .name("rahti-compression-sweep".into())
+            .spawn(|| {
+                loop {
+                    std::thread::sleep(SWEEP_EVERY);
+                    sweep(SWEEPS.fetch_add(1, Ordering::Relaxed) + 1);
+                }
+            });
+    });
+    shelf
+}
+
+/// Empties every idle shelf, and forgets those whose thread has ended.
+fn sweep(now: u64) {
+    SHELVES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .retain(|shelf| {
+            let Some(shelf) = shelf.upgrade() else {
+                return false;
+            };
+            shelf.release_if_idle(now);
+            true
+        });
 }
 
 macro_rules! kept_cells {
@@ -316,10 +424,17 @@ macro_rules! kept_cells {
 
             fn alloc_cell(&mut self, len: usize) -> Cell<$type> {
                 if worth_keeping(len * size_of::<$type>()) {
-                    let cell = $kept.with_borrow_mut(|kept| {
-                        let at = kept.iter().position(|cell| cell.slice().len() == len)?;
-                        Some(kept.remove(at))
-                    });
+                    let cell = SHELF
+                        .try_with(|shelf| {
+                            let mut kept = shelf.kept();
+                            let at = kept
+                                .$kept
+                                .iter()
+                                .position(|cell| cell.slice().len() == len)?;
+                            Some(kept.$kept.remove(at))
+                        })
+                        .ok()
+                        .flatten();
                     if let Some(mut cell) = cell {
                         cell.slice_mut().fill(0);
                         return cell;
@@ -330,11 +445,17 @@ macro_rules! kept_cells {
 
             fn free_cell(&mut self, cell: Cell<$type>) {
                 if worth_keeping(cell.slice().len() * size_of::<$type>()) {
-                    $kept.with_borrow_mut(|kept| {
-                        if kept.len() == KEPT_CELLS {
-                            kept.remove(0);
+                    // A thread that is ending has no shelf left; its cell is
+                    // dropped instead.
+                    let _ = SHELF.try_with(move |shelf| {
+                        shelf
+                            .last_used
+                            .store(SWEEPS.load(Ordering::Relaxed), Ordering::Relaxed);
+                        let mut kept = shelf.kept();
+                        if kept.$kept.len() == KEPT_CELLS {
+                            kept.$kept.remove(0);
                         }
-                        kept.push(cell);
+                        kept.$kept.push(cell);
                     });
                 }
             }
@@ -342,14 +463,15 @@ macro_rules! kept_cells {
     };
 }
 
-kept_cells!(u8, BYTES);
-kept_cells!(u32, WORDS);
+kept_cells!(u8, bytes);
+kept_cells!(u32, words);
 
 fn worth_keeping(bytes: usize) -> bool {
     (SMALLEST_KEPT_CELL..=LARGEST_KEPT_CELL).contains(&bytes)
 }
 
-/// Every other kind of memory the encoder asks for is small at [`QUALITY`]
+/// Every other kind of memory the encoder asks for is small at
+/// [`BROTLI_QUALITY`]
 /// and comes from the system allocator.
 macro_rules! system_cells {
     ($($type:ty),* $(,)?) => {$(

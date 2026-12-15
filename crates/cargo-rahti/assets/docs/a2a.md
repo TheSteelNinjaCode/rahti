@@ -24,8 +24,8 @@ environment; a development server needs nothing more.
 | Variable | Value |
 | --- | --- |
 | `APP_URL` | The application's public origin, which the Agent Card advertises, such as `https://app.example.com`: a scheme and host, with an optional port, and no path, query, or credentials. It must be HTTPS. Development mode also accepts loopback HTTP, such as `http://localhost:3000`, and with `APP_URL` unset advertises the address the server bound. It is the application's one address setting, not an A2A one; see "Application URL" in `configuration-and-tooling.md`. |
-| `RAHTI_A2A_TOKEN` | A randomly generated bearer credential of at least 32 characters, using only letters, digits, `-` and `_`. A request that presents it is the caller named `default`. |
-| `RAHTI_A2A_CALLERS` | Optional. One credential per calling agent, as comma-separated `name=token` pairs: `partner-a=<token>,partner-b=<token>`. A name is lowercase letters, digits, `-` and `_`, and is not `default`; a token follows the rule above. Names and tokens are each unique. |
+| `RAHTI_A2A_TOKEN` | A randomly generated bearer credential of at least 32 characters, using only letters, digits, `-` and `_`. A request that presents it is the caller named `default`, `rahti::a2a::DEFAULT_CALLER`. |
+| `RAHTI_A2A_CALLERS` | Optional. One credential per calling agent, as comma-separated `name=token` pairs: `partner-a=<token>,partner-b=<token>`. A name is 1 to 64 lowercase letters, digits, `-` and `_`, and is not `default`; a token follows the rule above. Names and tokens are each unique. |
 
 The origin and at least one credential are required to mount the endpoints,
 and all three variables are read once at startup. With none set, A2A is
@@ -291,8 +291,8 @@ still `TASK_STATE_WORKING`, for the caller to follow.
 | --- | --- |
 | `SendMessage` | A `message`, or a `task` as described above. |
 | `SendStreamingMessage` | A stream: one `message`, or a `task` followed by its updates. |
-| `GetTask` | The task named by `id`. `historyLength` limits its history; `0` omits it. |
-| `ListTasks` | The caller's tasks, newest first, filtered by `contextId` and `status`, paged by `pageSize` (1 to 100, default 50) and `pageToken`. Artifacts are included only with `includeArtifacts: true`. |
+| `GetTask` | The task named by `id`. `historyLength` limits its history; `0` returns it empty. |
+| `ListTasks` | The caller's tasks, newest first, filtered by `contextId` and `status`, paged by `pageSize` (1 to 100, default 50) and `pageToken`; `historyLength` limits each task's history. Artifacts are included only with `includeArtifacts: true`. |
 | `CancelTask` | Stops a running task and returns it as `TASK_STATE_CANCELED`. |
 | `SubscribeToTask` | A stream: the running task, then its updates. |
 

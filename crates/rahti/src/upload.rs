@@ -484,7 +484,10 @@ async fn copy_file(body: &FileBody, path: &Path) -> io::Result<()> {
 /// hashing them, forwarding them to object storage, writing them out — happens
 /// as they arrive. Nothing is spilled, because nothing is kept.
 ///
-/// ```ignore
+/// ```
+/// # use rahti::{Result, RpcUpload, rpc};
+/// # #[derive(serde::Serialize)]
+/// # pub struct Stored { key: String, written: usize }
 /// #[rpc]
 /// pub async fn receive(note: String, upload: RpcUpload) -> Result<Stored> {
 ///     let key = format!("uploads/{}", upload.safe_name().unwrap_or_default());

@@ -11,12 +11,18 @@ cargo rahti build --static --out site
 
 The default output directory is `dist/`. The command compiles CSS through the
 normal build, disables development-script injection, starts the application's
-normal initialization without binding a listener, renders pages through the
-generated Axum router, copies the configured public directory into the
+normal initialization without binding a listener, requests every page from
+the generated Axum router, copies the configured public directory into the
 output, and writes the client registry — every binding, handler and component
 script, compiled ahead of time — to `dist/_rahti/client.js`, where each page's
-`main.js` imports it. This is build-time rendering by the real application, not a separate
-template renderer.
+`main.js` imports it. This is the real application answering at build time,
+not a separate template renderer.
+
+Each page is written as the document the server serves: the root layout's
+`<head>` with its metadata, and a body holding the route's description,
+which the runtime mounts in the browser. An exported page therefore renders
+with JavaScript exactly as a served one does; see "Crawlers and Social
+Previews" in `metadata-and-seo.md`.
 
 The generated router includes every non-dynamic `page.rs`. API `route.rs`
 handlers are not exported. A successful page is written as:
@@ -50,7 +56,7 @@ pub async fn static_paths() -> Vec<String> {
 }
 
 pub async fn page(Path(slug): Path<String>) -> Html {
-    html! { <h1>@{slug}</h1> }
+    html! { <h1>{pp.props.slug}</h1> }
 }
 ```
 
@@ -181,13 +187,13 @@ pub async fn static_paths() -> Vec<String> {
 }
 
 pub async fn page(Path(n): Path<u32>) -> Html {
-    html! { <h1>"News, page " @{n}</h1> }
+    html! { <h1>"News, page " {pp.props.n}</h1> }
 }
 ```
 
-A page containing PulsePoint RPC or WebSocket calls is still rendered, but
+A page containing PulsePoint RPC or WebSocket calls is still exported, but
 the report warns that those interactions require a running Rahti server. The
-generated HTML and browser reactivity can be hosted as static files; backend
+exported documents and browser reactivity can be hosted as static files; backend
 RPCs, WebSockets, sessions, runtime APIs, and request-time data cannot become
 static merely because the initial document was exported.
 
@@ -237,3 +243,8 @@ if let Some(output) = rahti::static_output() {
     }
 }
 ```
+
+`report.print()` writes the summary to standard output: every redirect, every
+skipped route with its reason, and the first twenty paths of each list of
+written pages with how many more there are. `report.describe()` returns that
+same text as a `String`, for a test or a log.

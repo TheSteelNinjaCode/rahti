@@ -140,7 +140,7 @@ impl Metadata {
     fn tags(&self) -> String {
         let mut out = String::new();
         if let Some(title) = self.rendered_title() {
-            out.push_str("<title data-rahti-metadata=\"\">");
+            out.push_str("<title>");
             escape_text(&title, &mut out);
             out.push_str("</title>");
         }
@@ -151,7 +151,7 @@ impl Metadata {
             meta_name("keywords", &values.join(", "), &mut out);
         }
         if let Some(url) = &self.canonical {
-            out.push_str("<link data-rahti-metadata=\"\" rel=\"canonical\" href=\"");
+            out.push_str("<link rel=\"canonical\" href=\"");
             escape_attr(url, &mut out);
             out.push_str("\" />");
         }
@@ -159,7 +159,7 @@ impl Metadata {
             meta_name("robots", &robots.content(), &mut out);
         }
         for (name, value) in &self.open_graph {
-            out.push_str("<meta data-rahti-metadata=\"\" property=\"og:");
+            out.push_str("<meta property=\"og:");
             escape_attr(name, &mut out);
             out.push_str("\" content=\"");
             escape_attr(value, &mut out);
@@ -277,33 +277,23 @@ pub(crate) fn merge_into_response(metadata: Metadata, response: &mut Response) {
     response.extensions_mut().insert(ResolvedMetadata(merged));
 }
 
-/// The resolved tags, and the body template same-shell navigation reads
-/// them back from.
+/// The resolved tags, in the document's head. The runtime syncs them on a
+/// navigation from the head of the document it fetched.
 pub(crate) fn insertions(html: &str, metadata: Metadata, out: &mut Vec<Insertion>) {
-    plan(html, metadata.tags(), out);
-}
-
-pub(crate) fn plan(html: &str, tags: String, out: &mut Vec<Insertion>) {
-    let template = format!("<template id=\"rahti-metadata\">{tags}</template>");
-
-    // In the head the document has; in one written for it when it has none.
-    if !tags.is_empty() {
-        out.push(if let Some(at) = find(html, "</head>") {
-            Insertion::before(at, tags)
-        } else {
-            let at = open_tag_end(html, "<html").unwrap_or(0);
-            Insertion::after(at, format!("<head>{tags}</head>"))
-        });
+    let tags = metadata.tags();
+    if tags.is_empty() {
+        return;
     }
-
-    out.push(Insertion::before(
-        find(html, "</body>").unwrap_or(html.len()),
-        template,
-    ));
+    // In the head the document has; in one written for it when it has none.
+    out.push(if let Some(at) = find(html, "</head>") {
+        Insertion::before(at, tags)
+    } else {
+        let at = open_tag_end(html, "<html").unwrap_or(0);
+        Insertion::after(at, format!("<head>{tags}</head>"))
+    });
 }
 
-/// The tags and template written into a document, the way a root layout
-/// does it.
+/// The tags written into a document, the way a root layout does it.
 #[cfg(test)]
 fn inject(html: String, metadata: Metadata) -> String {
     let mut plan = Vec::new();
@@ -312,7 +302,7 @@ fn inject(html: String, metadata: Metadata) -> String {
 }
 
 fn meta_name(name: &str, value: &str, out: &mut String) {
-    out.push_str("<meta data-rahti-metadata=\"\" name=\"");
+    out.push_str("<meta name=\"");
     escape_attr(name, out);
     out.push_str("\" content=\"");
     escape_attr(value, out);

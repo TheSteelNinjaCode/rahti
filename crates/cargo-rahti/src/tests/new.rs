@@ -310,7 +310,7 @@ fn a_tailwind_project_pins_the_compiler_it_downloads() {
 /// `pp-component`: the client runtime would treat the whole document as a
 /// component and re-render it, taking `<head>` and `<body>` with it — a blank
 /// page from a freshly scaffolded project. `html!` handles that itself by
-/// naming the `<template>` it injects around `@{children}`, so the scaffolded file
+/// naming the `<template>` it injects around `{pp.props.children}`, so the scaffolded file
 /// writes neither.
 #[test]
 fn the_layout_leaves_the_component_marker_to_the_macro() {
@@ -329,13 +329,13 @@ fn the_layout_leaves_the_component_marker_to_the_macro() {
         "the marker is injected, not written:\n{layout}"
     );
     assert!(
-        markup.contains("@{children}"),
-        "`@{{children}}` is where it goes:\n{layout}"
+        markup.contains("{pp.props.children}"),
+        "`{{pp.props.children}}` is where it goes:\n{layout}"
     );
 }
 
 #[test]
-fn a_new_project_has_managed_metadata_and_navigation_sync() {
+fn a_new_project_has_managed_metadata_and_leaves_the_head_to_the_runtime() {
     let tree = Tree::new("metadata-project");
     scaffold(&tree, true);
     let layout = tree.read("src/app/layout.rs");
@@ -344,8 +344,29 @@ fn a_new_project_has_managed_metadata_and_navigation_sync() {
     assert!(layout.contains("pub fn metadata() -> Metadata"), "{layout}");
     assert!(layout.contains(".title_template("), "{layout}");
     assert!(!layout.contains("<title>"), "{layout}");
-    assert!(client.contains("rahti-metadata"), "{client}");
-    assert!(client.contains("data-rahti-metadata"), "{client}");
+    // The runtime follows the head on navigation; the client entry only
+    // mounts it.
+    assert!(!client.contains("rahti-metadata"), "{client}");
+    assert!(client.contains("pp?.mount?.()"), "{client}");
+}
+
+/// Each starter stylesheet hides a component's markup until the runtime has
+/// defined its tag, with either CSS engine.
+#[test]
+fn a_new_stylesheet_hides_undefined_components() {
+    for tailwind in [true, false] {
+        let tree = Tree::new(if tailwind {
+            "defined-tailwind"
+        } else {
+            "defined-plain"
+        });
+        scaffold(&tree, tailwind);
+        let globals = tree.read("src/app/globals.css");
+        assert!(
+            globals.contains(":not(:defined) {\n  visibility: hidden;\n}"),
+            "{globals}"
+        );
+    }
 }
 
 /// Both engines produce the same project but for the files that must differ.

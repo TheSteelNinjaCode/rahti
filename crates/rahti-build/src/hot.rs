@@ -22,7 +22,7 @@
 use proc_macro2::{Delimiter, Group, TokenStream, TokenTree};
 use rahti_js::template::{ClientKind, ClientSource, Op, parse};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 
 /// How much unchanged text an edit is sent with on each side, before more is
@@ -153,52 +153,84 @@ fn placeless(debug: &str) -> String {
     out
 }
 
-fn flatten(ops: Vec<Op>, out: &mut Vec<Part>) {
-    let mut pending = String::new();
+/// A template's parts as `html!` writes them: each run of static markup it
+/// folds into one write, and each value between. A server component's
+/// children are a template of their own; a client tag's are written in this
+/// one, after its pieces.
+fn flatten(ops: Vec<Op>, out: &mut Vec<Part>, pending: &mut String) {
     for op in ops {
         match op {
             Op::Static(markup) => pending.push_str(&markup),
             Op::Component(mut call) => {
-                out.push(Part::Fixed(std::mem::take(&mut pending)));
+                out.push(Part::Fixed(std::mem::take(pending)));
                 let children = call.children.take();
                 out.push(Part::Value(placeless(&format!("{call:?}"))));
-                if let Some(mut children) = children {
-                    let ops = std::mem::take(&mut children.ops);
-                    children.reads.clear();
-                    out.push(Part::Value(placeless(&format!("{children:?}"))));
-                    flatten(ops, out);
+                if let Some(children) = children {
+                    out.push(Part::Value("children".to_string()));
+                    let mut inner = String::new();
+                    flatten(children, out, &mut inner);
+                    out.push(Part::Fixed(inner));
                     out.push(Part::Value("end of children".to_string()));
                 }
             }
+            Op::ClientTag(mut tag) => {
+                out.push(Part::Fixed(std::mem::take(pending)));
+                let children = tag.children.take();
+                for piece in rahti_js::template::client_tag_pieces(&tag) {
+                    match piece {
+                        Ok(markup) => pending.push_str(&markup),
+                        Err(prop) => {
+                            out.push(Part::Fixed(std::mem::take(pending)));
+                            out.push(Part::Value(placeless(&format!("{prop:?}"))));
+                        }
+                    }
+                }
+                if let Some(children) = children {
+                    flatten(children, out, pending);
+                }
+                pending.push_str(&format!("</{}>", tag.name));
+            }
             other => {
-                out.push(Part::Fixed(std::mem::take(&mut pending)));
+                out.push(Part::Fixed(std::mem::take(pending)));
                 out.push(Part::Value(placeless(&format!("{other:?}"))));
             }
         }
     }
-    out.push(Part::Fixed(pending));
+}
+
+/// What `html!` makes of a route file's template before it writes it: the
+/// Rust values its JavaScript reads, declared in its script.
+fn as_compiled(
+    file: &str,
+    parsed: &mut rahti_js::template::Parsed,
+) -> Result<(), rahti_js::template::Error> {
+    use rahti_js::template::{Kind, into_route, is_loading_file, kind};
+    if kind(file, parsed) == Kind::Route && !is_loading_file(file) {
+        into_route(parsed)?;
+    }
+    Ok(())
 }
 
 /// A template as written: its parts, and the client code it carries.
 struct Template {
     parts: Vec<Part>,
     client: Vec<ClientSource>,
-    /// The line of the component tag of each child block with a `<script>`,
-    /// by block number from 1.
-    block_lines: Vec<usize>,
 }
 
-fn template(body: TokenStream) -> Result<Template, String> {
+fn template(file: &str, body: TokenStream) -> Result<Template, String> {
     let body = without_templates(body);
-    let parsed = std::panic::catch_unwind(|| parse(body))
+    let mut parsed = std::panic::catch_unwind(|| parse(body))
         .map_err(|_| "a template could not be read".to_string())?
         .map_err(|error| format!("a template is refused: {}", error.msg))?;
+    as_compiled(file, &mut parsed)
+        .map_err(|error| format!("a template is refused: {}", error.msg))?;
     let mut parts = Vec::new();
-    flatten(parsed.ops, &mut parts);
+    let mut pending = String::new();
+    flatten(parsed.ops, &mut parts, &mut pending);
+    parts.push(Part::Fixed(pending));
     Ok(Template {
         parts,
         client: parsed.client_code,
-        block_lines: parsed.block_lines,
     })
 }
 
@@ -249,7 +281,7 @@ fn edit(old: &str, new: &str, markup: &[&str]) -> Result<Value, String> {
             if old.trim().is_empty() {
                 return Err(format!(
                     "the change adds markup where the template wrote none of its own, \
-                     between component tags or `@{{…}}` values, so the server has nothing \
+                     between component tags or `{{pp.props.…}}` values, so the server has nothing \
                      to find it by: {changed:?}"
                 ));
             }
@@ -301,7 +333,11 @@ fn added_client_code(
             ),
         };
         let js = js.map_err(|error| format!("client code is not JavaScript: {error}"))?;
-        out.push(json!({ "kind": kind, "key": code.key, "js": js }));
+        // As `html!` registers it: a script that reads nothing of `pp` but
+        // `pp.props` mounts with no hooks.
+        let props_only =
+            code.kind == ClientKind::Script && rahti_js::observes_only_props(&code.source);
+        out.push(json!({ "kind": kind, "key": code.key, "js": js, "propsOnly": props_only }));
     }
     Ok(())
 }
@@ -369,13 +405,23 @@ pub fn refusals(file: &str, source: &str, engine: Option<&str>) -> Vec<Refusal> 
         // Not Rust: the compiler says so better than this can.
         return Vec::new();
     };
+    let rust = rust_names(tokens.clone());
+    let headers = component_headers(file, &source.replace("\r\n", "\n"));
     let mut written = Vec::new();
     invocations(tokens, &mut written);
     written
         .into_iter()
         .filter(|template| !has_macro_variable(template.body.clone()))
         .filter_map(|template| {
-            let (span, message) = refusal(template.body, engine)?;
+            let body = match headers.get(&(template.line, template.column)) {
+                Some(header) => {
+                    let mut headed = header.clone();
+                    headed.extend(template.body);
+                    headed
+                }
+                None => template.body,
+            };
+            let (span, message) = refusal(file, body, engine, rust.as_ref())?;
             let at = span.start();
             Some(Refusal {
                 file: file.to_string(),
@@ -387,14 +433,245 @@ pub fn refusals(file: &str, source: &str, engine: Option<&str>) -> Vec<Refusal> 
         .collect()
 }
 
+/// The header `#[component]` writes in front of each template a component
+/// returns, by the line and column of its `html`: the component's key, its
+/// parameters, its body's `let`s and, for a client component, `@client`.
+/// Its markup is read with it, as `html!` reads it.
+fn component_headers(file: &str, source: &str) -> HashMap<(usize, usize), TokenStream> {
+    use quote::quote;
+    use syn::visit::Visit;
+
+    struct Returned(Vec<(usize, usize)>);
+    impl<'ast> Visit<'ast> for Returned {
+        fn visit_macro(&mut self, invocation: &'ast syn::Macro) {
+            if invocation
+                .path
+                .segments
+                .last()
+                .is_some_and(|segment| segment.ident == "html")
+            {
+                let at = invocation
+                    .path
+                    .segments
+                    .last()
+                    .unwrap()
+                    .ident
+                    .span()
+                    .start();
+                self.0.push((at.line, at.column + 1));
+            }
+            // An `html!` inside the markup is placed by it, not returned.
+        }
+    }
+
+    let mut out = HashMap::new();
+    let Ok(parsed) = syn::parse_file(source) else {
+        return out;
+    };
+    let file = file.replace('\\', "/");
+    for item in &parsed.items {
+        let syn::Item::Fn(function) = item else {
+            continue;
+        };
+        let component = function.attrs.iter().any(|attr| {
+            attr.path()
+                .segments
+                .last()
+                .is_some_and(|segment| segment.ident == "component")
+        });
+        if !component {
+            continue;
+        }
+        let name = function.sig.ident.to_string();
+        let key = format!("{file}#{name}");
+        let ident = |name: &str| match name.strip_prefix("r#") {
+            Some(raw) => proc_macro2::Ident::new_raw(raw, proc_macro2::Span::call_site()),
+            None => proc_macro2::Ident::new(name, proc_macro2::Span::call_site()),
+        };
+        let params: Vec<proc_macro2::Ident> = function
+            .sig
+            .inputs
+            .iter()
+            .filter_map(|input| match input {
+                syn::FnArg::Typed(typed) => match &*typed.pat {
+                    syn::Pat::Ident(pat) => Some(pat.ident.clone()),
+                    _ => None,
+                },
+                syn::FnArg::Receiver(_) => None,
+            })
+            .collect();
+        let (statements, tail) = match function.block.stmts.split_last() {
+            Some((syn::Stmt::Expr(tail, None), statements)) => (statements, Some(tail)),
+            _ => (function.block.stmts.as_slice(), None),
+        };
+        let mut lets: Vec<proc_macro2::Ident> = Vec::new();
+        for statement in statements {
+            if let syn::Stmt::Local(local) = statement {
+                let pat = match &local.pat {
+                    syn::Pat::Type(typed) => &*typed.pat,
+                    pat => pat,
+                };
+                if let syn::Pat::Ident(pat) = pat
+                    && !lets.contains(&pat.ident)
+                {
+                    lets.push(ident(&pat.ident.to_string()));
+                }
+            }
+        }
+        let mut returned = Returned(Vec::new());
+        match tail {
+            Some(tail) => returned.visit_expr(tail),
+            None => returned.visit_block(&function.block),
+        }
+        let client = crate::components::is_client(function);
+        if !client {
+            // A server component's markup reads what its function binds, a
+            // pattern's names included.
+            use quote::ToTokens;
+            lets = rahti_js::template::names_outside_markup(function.block.to_token_stream())
+                .iter()
+                .map(|name| ident(name))
+                .collect();
+        }
+        // The parameters only the browser holds, `Prop<T>` and
+        // `Callback<T>`, as `#[component]` lists them.
+        let browser: Vec<proc_macro2::Ident> = function
+            .sig
+            .inputs
+            .iter()
+            .filter_map(|input| match input {
+                syn::FnArg::Typed(typed) => match &*typed.pat {
+                    syn::Pat::Ident(pat)
+                        if rahti_js::binding_param(
+                            &quote::ToTokens::to_token_stream(&*typed.ty).to_string(),
+                        )
+                        .is_some() =>
+                    {
+                        Some(pat.ident.clone())
+                    }
+                    _ => None,
+                },
+                syn::FnArg::Receiver(_) => None,
+            })
+            .collect();
+        let client = client.then(|| quote! { [#(#browser)*] @client });
+        let header = quote! { @component #key [#(#params)*] [#(#lets)*] #client };
+        for at in returned.0 {
+            out.insert(at, header.clone());
+        }
+    }
+    out
+}
+
+/// Every name the file writes outside its templates: its parameters, its
+/// `let`s, its items and what its `use`s bring in. `None` for a file with a
+/// glob import, whose names cannot be listed.
+fn rust_names(tokens: TokenStream) -> Option<HashSet<String>> {
+    fn walk(tokens: TokenStream, out: &mut HashSet<String>) -> bool {
+        let tokens: Vec<TokenTree> = tokens.into_iter().collect();
+        let mut at = 0;
+        while at < tokens.len() {
+            if invocation_at(&tokens, at).is_some() {
+                at += 3;
+                continue;
+            }
+            match &tokens[at] {
+                TokenTree::Ident(ident) => {
+                    out.insert(ident.to_string().trim_start_matches("r#").to_string());
+                }
+                // `use path::*;`
+                TokenTree::Punct(punct)
+                    if punct.as_char() == '*'
+                        && at >= 2
+                        && matches!(&tokens[at - 1], TokenTree::Punct(p) if p.as_char() == ':')
+                        && matches!(&tokens[at - 2], TokenTree::Punct(p) if p.as_char() == ':') =>
+                {
+                    return false;
+                }
+                TokenTree::Group(group) if !walk(group.stream(), out) => {
+                    return false;
+                }
+                _ => {}
+            }
+            at += 1;
+        }
+        true
+    }
+    let mut out = HashSet::new();
+    walk(tokens, &mut out).then_some(out)
+}
+
+/// A `pp.props` value a route template's JavaScript reads that the file
+/// never names outside its templates: certain not to compile. It is almost
+/// always a misspelling, so it is refused as one.
+fn unresolved(
+    file: &str,
+    parsed: &rahti_js::template::Parsed,
+    rust: &HashSet<String>,
+) -> Option<(proc_macro2::Span, String)> {
+    use rahti_js::template::{Kind, is_loading_file, kind, rust_name, rust_reads};
+    // A template with no script of its own may be placed inside another's
+    // markup and read that one's script, which this cannot see.
+    if !parsed.has_script || kind(file, parsed) != Kind::Route || is_loading_file(file) {
+        return None;
+    }
+    let read = rust_reads(&parsed.client_code, &parsed.loops, parsed.has_script)
+        .into_iter()
+        .find(|read| !read.name.is_empty() && !rust.contains(&rust_name(&read.name)))?;
+    let wanted = rust_name(&read.name);
+    let mut known: Vec<String> = rust.iter().cloned().collect();
+    known.sort();
+    for code in &parsed.client_code {
+        let kind = match code.kind {
+            ClientKind::Expression => rahti_js::Code::Expression,
+            ClientKind::Handler => rahti_js::Code::Handler,
+            ClientKind::Script => rahti_js::Code::Script,
+        };
+        let Some(at) = rahti_js::props_reads(kind, &code.source)
+            .into_iter()
+            .find(|at| at.path.first() == Some(&read.name))
+        else {
+            continue;
+        };
+        let line = if code.tokens.is_none() {
+            rahti_js::place_in_literal(Some(file), code.span, &code.source, at.span.start)
+        } else {
+            String::new()
+        };
+        let place = match code.kind {
+            ClientKind::Expression => "binding",
+            ClientKind::Handler => "handler",
+            ClientKind::Script => "script",
+        };
+        return Some((
+            code.span,
+            rahti_js::authoring::unresolved_name(place, &read.name, &wanted, &known, &line),
+        ));
+    }
+    None
+}
+
 /// The first thing `html!` refuses in one template, and where.
-fn refusal(body: TokenStream, engine: Option<&str>) -> Option<(proc_macro2::Span, String)> {
-    let parsed = match std::panic::catch_unwind(|| parse(body)) {
+fn refusal(
+    file: &str,
+    body: TokenStream,
+    engine: Option<&str>,
+    rust: Option<&HashSet<String>>,
+) -> Option<(proc_macro2::Span, String)> {
+    let mut parsed = match std::panic::catch_unwind(|| parse(body)) {
         Ok(Ok(parsed)) => parsed,
         Ok(Err(error)) => return Some((error.span, error.msg)),
         // A template this cannot read is the compiler's to judge.
         Err(_) => return None,
     };
+    if let Some(rust) = rust
+        && let Some(found) = unresolved(file, &parsed, rust)
+    {
+        return Some(found);
+    }
+    if let Err(error) = as_compiled(file, &mut parsed) {
+        return Some((error.span, error.msg));
+    }
     let mut seen = HashSet::new();
     for code in &parsed.client_code {
         if !seen.insert((code.kind as u8, code.key.as_str())) {
@@ -406,25 +683,46 @@ fn refusal(body: TokenStream, engine: Option<&str>) -> Option<(proc_macro2::Span
             ClientKind::Script => rahti_js::component_script(&code.source).map(drop),
         };
         if let Err(error) = compiled {
+            let place = match (error.at, &code.tokens) {
+                (Some(at), None) => {
+                    rahti_js::place_in_literal(Some(file), code.span, &code.source, at)
+                }
+                _ => String::new(),
+            };
             return Some((
                 code.span,
-                rahti_js::authoring::not_compiled(code.kind, &error),
+                rahti_js::authoring::not_compiled(code.kind, &error, &place),
             ));
         }
     }
-    let read = [parsed.client_code.as_slice(), parsed.nested_code.as_slice()].concat();
+    if let Some((name, code)) = parsed.client_code.iter().find_map(|code| {
+        let kind = match code.kind {
+            ClientKind::Expression => rahti_js::Code::Expression,
+            ClientKind::Handler => rahti_js::Code::Handler,
+            ClientKind::Script => rahti_js::Code::Script,
+        };
+        let (name, _) = rahti_js::hooks::unknown_hooks(kind, &code.source)
+            .into_iter()
+            .next()?;
+        Some((name, code))
+    }) {
+        return Some((code.span, rahti_js::hooks::refusal(&name, "")));
+    }
+    // Names are checked where `html!` checks them: in a template holding a
+    // script, which every name of its file's markup reads. A template a
+    // helper builds reads a script it cannot see.
+    if !parsed.has_script {
+        return None;
+    }
+    let read = parsed.client_code.clone();
     let unknown = rahti_js::scope::unknown_under(&read, engine)
         .into_iter()
         .next()?;
     let code = &read[unknown.source];
-    // Code written as one literal is placed by its line, as `html!` places
-    // it: a span cannot point inside a literal.
+    // Code written as one literal is placed by its file, line and column,
+    // as `html!` places it: a span cannot point inside a literal.
     let line = if code.tokens.is_none() {
-        let before = code.source.get(..unknown.span.start).unwrap_or_default();
-        format!(
-            " (line {})",
-            code.span.start().line + before.matches('\n').count()
-        )
+        rahti_js::place_in_literal(Some(file), code.span, &code.source, unknown.span.start)
     } else {
         String::new()
     };
@@ -491,16 +789,8 @@ pub fn plan(file: &str, compiled: &str, edited: &str) -> Result<Value, String> {
         // Where a refusal points: the first line of this template the edit
         // changed, in the file as it reads now.
         let at = changed_line(&old_lines[line.saturating_sub(1)..], &new_lines, is.line);
-        let (was, is) = (template(was.body)?, template(is.body)?);
-        // The page keeps the ids that were compiled in until a build, and
-        // an edit applied without one cannot add or remove a child block, so
-        // a child block is named by the line its tag was compiled at.
-        origins.extend(code_origins(
-            &was.client,
-            &is.client,
-            &was.block_lines,
-            line,
-        ));
+        let (was, is) = (template(file, was.body)?, template(file, is.body)?);
+        origins.extend(code_origins(&was.client, &is.client, line));
         if was.parts.len() != is.parts.len() {
             return Err(format!("line {at}: a value or a component changed"));
         }
@@ -542,12 +832,7 @@ pub fn plan(file: &str, compiled: &str, edited: &str) -> Result<Value, String> {
 /// the build compiled it at: its own line in `compiled`, or `opened`, the
 /// line of the template, for code the edit added. The server places a
 /// browser error on these lines.
-fn code_origins(
-    compiled: &[ClientSource],
-    now: &[ClientSource],
-    block_lines: &[usize],
-    opened: usize,
-) -> Vec<Value> {
+fn code_origins(compiled: &[ClientSource], now: &[ClientSource], opened: usize) -> Vec<Value> {
     now.iter()
         .map(|code| {
             let was = compiled
@@ -562,13 +847,6 @@ fn code_origins(
             });
             if let Some(attribute) = &code.attribute {
                 origin["attribute"] = json!(attribute);
-            }
-            // Code in children with a `<script>` of their own is that
-            // block's, which `html!` named after the line of its tag.
-            if code.own_scope
-                && let Some(line) = code.block.checked_sub(1).and_then(|at| block_lines.get(at))
-            {
-                origin["child"] = json!(line);
             }
             origin
         })

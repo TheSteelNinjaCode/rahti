@@ -54,7 +54,9 @@ than display text.
 
 `MemoryStore` is process-local, bounded, and safe to share between async
 request tasks. It lazily removes expired entries and evicts the least recently
-used entry when capacity is full. The default capacity is 10,000 entries.
+used entry when capacity is full. The default capacity is 10,000 entries,
+`cache::DEFAULT_MEMORY_CAPACITY`. `store.len()` counts the unexpired entries
+it holds and `store.is_empty()` is whether there are none.
 
 ```rust
 use crate::rahti::cache::{self, MemoryStore};
@@ -94,7 +96,15 @@ connection pooling, key prefixes, and serialization outside the framework
 contract. `Expiration::After` and `Expiration::Never` are the only lifetime
 shapes an adapter must translate. `clear()` means clearing only the namespace
 or database that adapter was configured to own; it must not flush unrelated
-applications on a shared server.
+applications on a shared server. An adapter reports a failure as
+`CacheError::backend(message)`, naming the operation and never a secret
+value:
+
+```rust
+client.get(key).await.map_err(|error| {
+    rahti::cache::CacheError::backend(format!("redis GET failed: {error}"))
+})
+```
 
 Rahti ships the store contract and memory implementation. It does
 not ship a Redis client or create cache configuration in
@@ -103,8 +113,10 @@ dependency, credentials, connection policy, and startup failure behavior.
 
 ## Page Caching
 
-A page opts into caching its complete rendered HTML document with one exact
-export in its `page.rs`:
+A page opts into caching its finished HTML document — the root layout's
+`<head>` with its metadata, and the body's route description with every
+template and component definition in it — with one exact export in its
+`page.rs`:
 
 ```rust
 use crate::rahti::cache::PageCache;
@@ -162,7 +174,7 @@ URL first. See `localization.md`. `cargo rahti check` fails with
 while localization is on: move it under `app/[locale]/`, or delete
 `cache()`.
 
-`X-Rahti-Cache` reports `MISS` when Rahti rendered a page because no entry
+`X-Rahti-Cache` (`cache::CACHE_HEADER`, written `x-rahti-cache`) reports `MISS` when Rahti rendered a page because no entry
 existed, `HIT`
 when it reused one, and `BYPASS` when a declared cache policy was unsafe or
 unavailable for that request or response. A `HEAD` request can reuse an
@@ -192,7 +204,7 @@ cache::revalidate_tag("catalog").await?;
 `revalidate_path` takes a concrete URL path beginning with `/`, without a
 query or fragment. It does not accept a route pattern, and it invalidates that
 path on every host. Tags are application
-defined, non-empty strings. Keep them stable and use one vocabulary for page
+defined, non-empty strings that are not only whitespace and hold no NUL byte. Keep them stable and use one vocabulary for page
 policies and mutations.
 
 Revalidation advances a generation token instead of scanning the backend.

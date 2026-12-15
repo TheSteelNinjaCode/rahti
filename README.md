@@ -141,8 +141,10 @@ account of how Rahti behaves, shipped into every scaffolded project.
 
 ## Status
 
-Early, and released honestly as such: all crates share one version, ship in
-lockstep, and are pre-1.0. Projects keep up without churn — `cargo rahti
+Beta: all crates share one version, ship in lockstep, and are pre-1.0.
+What the documentation teaches at 0.1.0 keeps working through release
+candidate to 1.0: releases fix bugs, fix security problems and add features.
+Projects keep up without churn — `cargo rahti
 upgrade` refreshes scaffold files whose recorded hashes show you never
 edited them, and leaves everything you touched alone.
 

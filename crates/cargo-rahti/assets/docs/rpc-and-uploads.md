@@ -15,9 +15,52 @@ so a component in that layout (a header cart, a sign-out button) posts to the
 mistyped URL and is answered there.
 
 - Page-owned RPC: place `#[rpc]` in the calling `page.rs`.
-- Application component RPC: place it in `src/components/<component>.rs`.
+- Application component RPC: place it in `src/components/<component>.rs`,
+  beside the client component whose script calls it.
 - Do not place `#[rpc]` in layouts, errors, `not-found.rs`, or `route.rs`.
   Expose an ordinary HTTP method from `route.rs` instead.
+
+A component that calls Rust is a client component: its `<script>` makes the
+call, and the `#[rpc]` sits in the same file. A page writes
+`<LikeButton label="Docs" />` and needs nothing else:
+
+```rust
+use crate::rahti::{Html, component, html, rpc};
+use serde::Serialize;
+
+#[component]
+pub fn LikeButton(label: &str) -> Html {
+    html! {
+        <div>
+            <h3>{pp.props.label}</h3>
+            <button onclick={cheer()}>{caption}</button>
+            <script>r##"
+                const [likes, setLikes] = pp.state(0);
+                const [caption, setCaption] = pp.state("Like");
+
+                async function cheer() {
+                    const result = await pp.rpc("like", { likes });
+                    setLikes(result.likes);
+                    setCaption("Liked " + result.likes + " times");
+                }
+            "##</script>
+        </div>
+    }
+}
+
+#[derive(Serialize)]
+pub struct Likes {
+    pub likes: u32,
+}
+
+#[rpc]
+pub async fn like(likes: u32) -> Likes {
+    Likes { likes: likes.saturating_add(1) }
+}
+```
+
+Each `<x-like-button>` the page shows keeps its own `pp.state`, and every
+instance posts to the URL the page is on.
 
 Page RPCs are reachable only on their page URLs, so two different pages may
 reuse a page RPC name. Component RPC names are application-wide because a
@@ -51,6 +94,18 @@ Rules:
 - `Option<T>` accepts an absent/null argument.
 - The original function remains callable from Rust.
 
+JSON integers reach browser scripts as JavaScript `number` values. For
+exact IDs or counters that can exceed ±9,007,199,254,740,991, use decimal
+strings in both directions. Converting an already rounded number to text
+in the browser cannot recover the lost digits.
+
+```rust
+#[rpc]
+pub async fn ticket() -> String {
+    9_007_199_254_740_993_u64.to_string()
+}
+```
+
 From PulsePoint:
 
 ```javascript
@@ -58,7 +113,7 @@ const result = await pp.rpc("greet", { name });
 ```
 
 Successful values resolve from JSON. `Err(Error)` becomes an HTTP status plus
-JSON error message and rejects with a PulsePoint `RpcError`. Its `message` is
+JSON error message and rejects with a `PulsePoint.RuntimeRpcError`. Its `message` is
 the server's `error` text; `status`, `errors`, `requestId`, and `body` expose
 the HTTP status, validation field map, optional correlation id, and full parsed
 JSON response. `errors` is `{}` and `requestId` is `null` when absent. Expected
@@ -376,9 +431,9 @@ these is true (a state that starts from a server value is covered below):
 - its setter is called with anything else: an object or array literal, a
   spread, a `.map(…)`, an updater function, an event value, another state;
 - its setter is named without being called, other than as a `pp.rpc`
-  call's own `.then`: passed to a function, forwarded to a component
-  (`update={setRows}`), handed to a second `.then` or to a promise that is
-  not a `pp.rpc` call;
+  call's own `.then`: passed to a function, handed to a component as a
+  callback (`on_update={setRows}`), handed to a second `.then` or to a
+  promise that is not a `pp.rpc` call;
 - a field is written on it or on one of its rows in place
   (`rows[0].open = true`, `onclick={row.open = !row.open}`);
 - the block has no script, or more than one.
@@ -397,7 +452,7 @@ pub async fn page() -> Html {
                 <li key={domain.id}>{domain.name}</li>
             </template>
             <script>r##"
-                const [domains, setDomains] = pp.state(@{Json(&domains)});
+                const [domains, setDomains] = pp.state(pp.props.domains);
                 async function reload() {
                     setDomains(await pp.rpc("list_domains", {}));
                 }
@@ -425,7 +480,7 @@ A state that is given nothing but the server value it starts from — or
 constant is: every field read off it, against the struct it is made of.
 
 ```javascript
-const [filter, setFilter] = pp.state(@{Json(&filter)});
+const [filter, setFilter] = pp.state(pp.props.filter);
 // …
 setFilter(null);            // contradicts nothing: `filter` is still checked
 ```
@@ -499,7 +554,7 @@ pub async fn page() -> Html {
                 </template>
             </ul>
             <script>r##"
-                const projects = @{Json(&projects)};
+                const projects = pp.props.projects;
             "##</script>
         </section>
     }
@@ -508,8 +563,8 @@ pub async fn page() -> Html {
 
 No rpc gives `projects` a shape, and nothing has to be written for it to have
 one. The build reads the application's structs, the compiler knows the type
-of `Json(&projects)`, and each field read off a top-level
-`const name = @{…}` — in the script, in a binding or handler, and in the
+of `projects`, and each field read off a top-level
+`const name = pp.props.value` — in the script, in a binding or handler, and in the
 rows of a `pp-for` over it — is checked against the struct the value is made
 of. `{project.nmae}` above is `RAHTI_SERVER_VALUE_FIELD`, reported by the
 compiler on the field. Loops are followed as in "Loop rows":
@@ -517,7 +572,7 @@ compiler on the field. Loops are followed as in "Loop rows":
 list, and a list inside a row (`database in project.databases`).
 
 The value may be the struct, a `Vec`, a slice or an `Option` of it, owned or
-borrowed, behind a `Box`, `Rc` or `Arc`, with or without `Json`. Nested
+borrowed, behind a `Box`, `Rc` or `Arc`. Nested
 structs are followed through their fields.
 
 A struct is checked when all of these hold:
@@ -553,7 +608,7 @@ are not checked. These are also left alone:
 - a field name the block assigns anywhere, and what an array, a string or
   any object answers to (`length`, `map`, `toString`);
 - a server value that is not a top-level `const`: one used inside an
-  expression (`@{count} + 1`), or declared with `let`.
+  expression (`pp.props.count + 1`), or declared with `let`.
 
 Each field of a read is checked on its own, so the error names the step that
 failed: for `project.owner.emial` it is `` `project.owner` has no field
@@ -574,8 +629,8 @@ and do not name it from application code.
 In a binding or handler the error lands on the token: the name string, the
 key, or the payload object. A `<script>` body is one Rust string literal,
 which a compiler error cannot point inside, so a script's errors point at its
-first character. A key error names the file line of the call; an unknown
-name is identified by the name in rustc's message.
+first character, and each message names the exact place of the call, `(at
+src/app/page.rs:12:9)`, by file, line and column.
 
 The check is a developer aid, not a security boundary. The server deserializes
 every payload, and the handler validates business rules before side effects
@@ -808,8 +863,8 @@ HTTP 400 with `error`, `code`, `rpc`, `argument`, `expectedType`,
 `receivedType`, and `hint`. `code` is `RAHTI_RPC_MISSING_ARGUMENT` or
 `RAHTI_RPC_ARGUMENT_TYPE`. `receivedType` is a shape such as `string` or
 `missing`, never the input value. `expectedType` is named in the same JSON
-words — `string`, `number`, `boolean`, `array`, `object`, with `or null` for
-an `Option` — and an application's own type by its name alone, such as
+words — `string`, `number`, `boolean`, `array`, `object`, `any JSON value`
+for a `serde_json::Value`, with `or null` for an `Option` — and an application's own type by its name alone, such as
 `Row`; neither it nor `error` carries a Rust path. A custom deserializer that accepts an
 absent argument as null succeeds. Business validation is HTTP 422 with named
 field messages. A missing file and a streaming-upload ordering error are
@@ -921,7 +976,8 @@ response's fields are what its type serializes to, camelCase when it says
 
 By default the URL is the current route. A CSRF cookie is established by a
 page GET and returned as `X-CSRF-Token`. The client includes Rahti/PulsePoint
-wire headers and honors same-origin server redirects. Do not replace
+wire headers. An rpc returns data and never redirects: the script calls
+`pp.redirect(url)` with what it returned. Do not replace
 `pp.rpc(...)` with raw `fetch` unless implementing a distinct external API.
 
 On the wire a call is a POST to the page URL with `X-PP-Function: <name>`
@@ -936,6 +992,31 @@ page, including one that declares no rpc of its own. An application with no
 `#[rpc]` anywhere routes no POST to its pages, which then answer 405.
 
 ## Server Streaming
+
+For a known event shape, use a typed channel. The return type declares
+the event even when a different task produces it.
+
+```rust
+#[rpc]
+pub async fn count(to: u32) -> rahti::TypedRpcStream<u32> {
+    let (send, stream) = rahti::TypedRpcStream::channel(8);
+    tokio::spawn(async move {
+        for value in 1..=to {
+            if !send.send(&value).await { break; }
+        }
+    });
+    stream
+}
+```
+
+The sender, a `rahti::TypedRpcSender<T>`, accepts a reference to the
+declared serializable type; it clones for a second producer, and `send`
+answers `false` once the browser has gone, which is the signal to stop.
+`rahti::Result<TypedRpcStream<T>>` can fail before streaming starts.
+Read `response.chunk` and the named `types` in the contract. Annotate an
+`onStream` callback with `/** @param {Rahti.Chunk<"count">} value */`.
+The awaited result is still void. A typed event does not change the wire
+format.
 
 Return `RpcStream` to produce `text/event-stream`:
 
@@ -957,7 +1038,7 @@ Other construction forms:
 - `RpcSender::is_open()` asks the same question without sending.
 
 `#[rpc]` reads the return shape from how it is spelled: write a fallible rpc
-as `Result<…>` and a stream as `RpcStream`. A type alias such as
+as `Result<…>` and a stream as `RpcStream` or `TypedRpcStream<T>`. A type alias such as
 `type Api<T> = rahti::Result<T>` is taken for a plain serializable value and
 does not compile.
 
@@ -1021,6 +1102,18 @@ Useful APIs:
 Content methods are `async` and fallible, because the file may be on disk:
 `file.bytes().await?` is `Bytes`, and `file.text().await?` is an
 `Option<String>` that is `None` when the content is not UTF-8.
+`file.reader().await?` is an `RpcFileReader`, a `tokio::io::AsyncRead` over
+the file wherever it lives, for reading it a piece at a time rather than all
+at once:
+
+```rust
+use tokio::io::AsyncReadExt;
+
+let mut reader = file.reader().await?;
+let mut chunk = vec![0; 64 * 1024];
+while reader.read(&mut chunk).await? > 0 { /* hash or parse the piece */ }
+```
+
 `safe_name()` returns `Option<String>`. A test that calls an `#[rpc]`
 function directly builds its argument with
 `RpcFile::from_bytes(name, content_type, bytes)`, where `content_type` is an
@@ -1056,8 +1149,10 @@ Rules:
 
 APIs include `name`, `safe_name`, `content_type`, `read_so_far`, `chunk`,
 `save`, `copy_to`, and `collect`. `chunk().await?` is `Option<Bytes>`, `None`
-at the end; `save(path).await?` is the number of bytes written; and
-`collect(spill_at).await?` converts the remaining stream to an `RpcFile`,
+at the end; `save(path).await?` is the number of bytes written;
+`copy_to(&mut writer).await?` consumes the upload into an async writer and is
+the number of bytes copied, unlike `RpcFile::copy_to(path)`, which leaves the
+file readable; and `collect(spill_at).await?` converts the remaining stream to an `RpcFile`,
 spilling to disk past `spill_at` bytes.
 
 ## Limits and Environment
@@ -1077,6 +1172,13 @@ Overrides:
 - `RAHTI_MAX_FILE`
 - `RAHTI_SPILL_THRESHOLD`
 - `RAHTI_SPILL_DIR`
+
+Each default is a constant (`rahti::DEFAULT_MAX_JSON`, `DEFAULT_MAX_UPLOAD`,
+`DEFAULT_MAX_FILE`, `DEFAULT_SPILL_THRESHOLD`) and each variable's name one
+too (`rahti::MAX_JSON_ENV`, `MAX_UPLOAD_ENV`, `MAX_FILE_ENV`,
+`SPILL_THRESHOLD_ENV`, `SPILL_DIR_ENV`). `rahti::max_json()`, `max_upload()`,
+`max_file()`, `spill_threshold()` and `spill_dir()` return the limits in
+effect, read once and resolved as described below.
 
 Values are byte counts; a value that is not a number is logged as a warning
 and the default applies. The effective per-file limit never exceeds the total

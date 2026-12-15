@@ -755,20 +755,19 @@ fn a_carried_error_is_unresolved_until_its_route_loads() {
     assert_eq!(report["errors"], 0);
 }
 
-/// An error Rahti found while it rendered a page is one of that route's,
-/// with the `file.rs:line` it names, whether or not a browser loaded the
-/// page: the status fails on it as on an error a page reported.
+/// An error a page reported is one of that route's, with the `file.rs:line`
+/// it names, even when no load of the page was recorded: the status fails
+/// on it, and the same error twice is one problem counted twice.
 #[test]
-fn an_error_found_while_rendering_is_the_routes_without_a_browser() {
+fn a_reported_error_is_the_routes_without_a_load() {
     let root = project("rendered");
     let address = answer_always(r#"{"boot":"boot-1","jobs":null}"#);
     let info = info_json(&address).replace("\"startedAtMs\":1", "\"startedAtMs\":99999999999999");
     fs::write(root.join(INFO_PATH), info).unwrap();
     let found = json!({
-        "kind": "render", "boot": "boot-1", "level": "error", "url": "/orders",
+        "kind": "browser", "boot": "boot-1", "level": "error", "url": "/orders",
         "receivedAtMs": 7, "at": ["src/app/orders/page.rs:12"], "expression": "tick",
-        "message": "rahti[RAHTI_UNSCOPED_BINDING]: `tick`, read at src/app/orders/page.rs:12, is not declared by the block that renders it: `frame_1`, written at src/components/frame.rs:9.
-    run: cargo rahti explain RAHTI_UNSCOPED_BINDING",
+        "message": "rahti[RAHTI_UNKNOWN_NAME]: `tick`, read at src/app/orders/page.rs:12",
     });
     write_log(&root, &[found.clone(), found]);
 
@@ -786,9 +785,10 @@ fn an_error_found_while_rendering_is_the_routes_without_a_browser() {
     assert_eq!(problems[0]["at"], json!(["src/app/orders/page.rs:12"]));
     assert_eq!(problems[0]["expression"], "tick");
     assert!(
-        problems[0]["message"].as_str().unwrap().starts_with(
-            "rahti[RAHTI_UNSCOPED_BINDING]: `tick`, read at src/app/orders/page.rs:12"
-        ),
+        problems[0]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("rahti[RAHTI_UNKNOWN_NAME]: `tick`, read at src/app/orders/page.rs:12"),
         "{problems:?}"
     );
 }

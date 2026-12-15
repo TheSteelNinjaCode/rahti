@@ -1,6 +1,6 @@
-//! What a template's `@{…}` server value is, read from the Rust around it.
+//! What a Rust value a template reads as `pp.props` is, read from the Rust around it.
 //!
-//! A script takes server values — `const rows = @{Json(&rows)};` — and a type
+//! A script takes server values — `const rows = pp.props.rows;` — and a type
 //! checker that does not know what `rows` is can say nothing about anything
 //! made from it. The compiler knows, but a build script cannot ask it. So
 //! this reads the function the template is written in and answers only when
@@ -14,7 +14,7 @@
 //!     let (cards, total): (Vec<Card>, u64) = tokio::try_join!(…)?;   // a declared tuple
 //!     let Some(first) = projects::first(&session.id).await? else { … };   // what the `Option` holds
 //!     let admin = rahti::authorization::allows("projects.manage");       // a Rahti function
-//!     html! { … <script>r##" const rows = @{Json(&rows)}; "##</script> … }
+//!     html! { … <script>r##" const rows = {pp.props.rows}; "##</script> … }
 //! }
 //! ```
 //!
@@ -75,6 +75,9 @@ pub struct Context {
     /// The names the file brings in from `rahti` with `use`, each with the
     /// path it stands for.
     imports: std::sync::Arc<HashMap<String, Vec<String>>>,
+    /// For a `#[component]`, each parameter but `children`, with its type:
+    /// a client component's props, as `pp.props` holds them.
+    props: Option<Vec<(String, Box<Type>)>>,
 }
 
 /// What a parameter written as a pattern is called in [`Context::untyped`].
@@ -95,6 +98,84 @@ pub struct Open {
 }
 
 impl Context {
+    /// Whether `name` is a parameter only the browser holds, a `Prop` or a
+    /// `Callback` of a `#[component]`.
+    pub fn browser_param(&self, name: &str) -> bool {
+        self.props.as_ref().is_some_and(|props| {
+            props.iter().any(|(param, ty)| {
+                param == name
+                    && rahti_js::binding_param(&quote::ToTokens::to_token_stream(&**ty).to_string())
+                        .is_some()
+            })
+        })
+    }
+
+    /// Whether the function is a `#[component]` that takes a prop.
+    pub fn has_props(&self) -> bool {
+        self.props.as_ref().is_some_and(|props| !props.is_empty())
+    }
+
+    /// The props a client component's script reads, as a TypeScript object
+    /// type: each parameter of the `#[component]` function but `children`,
+    /// under the name `pp.props` holds it (`start_count` is `startCount`),
+    /// and no other. `None` for a function that is not a component.
+    ///
+    /// - a value the server knows is the JSON its type serializes to;
+    /// - a `Prop<T>` is `T`, the value the writer works out;
+    /// - a `Callback<T>` is a function of the values `T` names;
+    /// - in an `Option`, a `Prop` or a `Callback` is one a tag may leave out,
+    ///   `name?:`;
+    /// - a `let` of the body's own, above the template on `line`, is a prop
+    ///   of its own name, which a tag hands when the component reads it.
+    ///
+    /// A type the build cannot read is `any`.
+    pub fn props_type(&self, scope: &mut Scope, line: usize) -> Option<String> {
+        let props = self.props.as_ref()?;
+        let mut fields: Vec<String> = props
+            .iter()
+            .map(|(name, ty)| {
+                let name = prop_name(name);
+                let ty: &Type = ty;
+                let (ty, optional) = match option_inner(ty) {
+                    Some(inner) if binding_inner(inner).is_some() => (inner, "?"),
+                    _ => (ty, ""),
+                };
+                if let Some(arguments) = callback_arguments(ty) {
+                    let parameters = callback_parameters(&arguments, scope);
+                    return format!("{name}{optional}: ({parameters}) => void");
+                }
+                let ty = binding_inner(ty).unwrap_or(ty);
+                let shape = scope.shape(ty, Direction::Send);
+                let typescript = match shape.status {
+                    Status::Resolved | Status::Partial => self::open(&shape.typescript),
+                    Status::Unresolved | Status::Dynamic => "any".to_string(),
+                };
+                format!("{name}{optional}: {typescript}")
+            })
+            .collect();
+        // Each `let` of the body's own, typed as a server value is.
+        let mut lets: Vec<&String> = self
+            .own
+            .iter()
+            .filter(|(name, bindings)| {
+                bindings.iter().all(|(bound, _)| *bound > 0)
+                    && name.as_str() != "children"
+                    && !props.iter().any(|(param, _)| param == *name)
+            })
+            .map(|(name, _)| name)
+            .collect();
+        lets.sort();
+        for name in lets {
+            let typescript = slot_type(name, line, Some(self), scope)
+                .map(|ty| self::open(&ty))
+                .unwrap_or_else(|_| "any".to_string());
+            fields.push(format!("{}: {typescript}", prop_name(name)));
+        }
+        // Each other `{pp.props.…}` of the markup, worked out per tag.
+        fields.push("[value: `rahtiValue${number}`]: any".to_string());
+        Some(format!("{{ {} }}", fields.join("; ")))
+    }
+
     /// The binding of `name` a template on `line` reads: the last one the
     /// function's own body states above it. `Err` says why that is not
     /// certain, or that the name is bound below.
@@ -152,7 +233,7 @@ impl Context {
                     format!(
                         "`{name}` is not bound in this function (a constant, a static or an \
                          item from outside it): bind it above the template, \
-                         `let value: Type = {name};`, and write `@{{Json(&value)}}`"
+                         `let value: Type = {name};`, and write `{{pp.props.value}}`"
                     ),
                 ),
             }),
@@ -247,11 +328,16 @@ struct Functions {
 }
 
 impl Functions {
-    fn function(&mut self, signature: &syn::Signature, block: &syn::Block) {
+    fn function(&mut self, signature: &syn::Signature, block: &syn::Block, component: bool) {
         let mut body = Body::default();
         body.visit_block(block);
+        // A component with no script still has props, which its markup and
+        // its tags are checked against: it answers where its template starts.
         if body.scripts.is_empty() {
-            return;
+            let (true, [template]) = (component, body.templates.as_slice()) else {
+                return;
+            };
+            body.scripts.push(*template);
         }
         let mut own: HashMap<String, Vec<(usize, Stated)>> = HashMap::new();
         let mut state = |name: String, line: usize, stated: Stated| {
@@ -352,11 +438,27 @@ impl Functions {
                 },
             }
         }
+        let props = component.then(|| {
+            signature
+                .inputs
+                .iter()
+                .filter_map(|input| match input {
+                    FnArg::Typed(input) => match &*input.pat {
+                        Pat::Ident(pattern) if pattern.ident != "children" => {
+                            Some((pattern.ident.to_string(), input.ty.clone()))
+                        }
+                        _ => None,
+                    },
+                    FnArg::Receiver(_) => None,
+                })
+                .collect()
+        });
         let context = Context {
             function: signature.ident.to_string(),
             own,
             lines: body.lines,
             imports: self.imports.clone(),
+            props,
         };
         for script in body.scripts {
             self.found.insert(script, context.clone());
@@ -366,13 +468,20 @@ impl Functions {
 
 impl<'ast> Visit<'ast> for Functions {
     fn visit_item_fn(&mut self, item: &'ast syn::ItemFn) {
-        self.function(&item.sig, &item.block);
+        let component = item.attrs.iter().any(|attribute| {
+            attribute
+                .path()
+                .segments
+                .last()
+                .is_some_and(|segment| segment.ident == "component")
+        });
+        self.function(&item.sig, &item.block, component);
         // A function written inside this one answers for its own scripts.
         visit::visit_item_fn(self, item);
     }
 
     fn visit_impl_item_fn(&mut self, item: &'ast syn::ImplItemFn) {
-        self.function(&item.sig, &item.block);
+        self.function(&item.sig, &item.block, false);
         visit::visit_impl_item_fn(self, item);
     }
 }
@@ -383,6 +492,8 @@ impl<'ast> Visit<'ast> for Functions {
 struct Body {
     lines: HashMap<String, Vec<usize>>,
     scripts: Vec<(usize, usize)>,
+    /// Where each `html!` it writes directly starts: its first token.
+    templates: Vec<(usize, usize)>,
 }
 
 impl<'ast> Visit<'ast> for Body {
@@ -396,11 +507,17 @@ impl<'ast> Visit<'ast> for Body {
 
     fn visit_macro(&mut self, invocation: &'ast syn::Macro) {
         direct_scripts(invocation.tokens.clone(), &mut self.scripts);
+        if invocation.path.is_ident("html")
+            && let Some(first) = invocation.tokens.clone().into_iter().next()
+        {
+            let start = first.span().start();
+            self.templates.push((start.line, start.column));
+        }
     }
 }
 
-/// The scripts a template holds itself, not the ones inside a `@{…}` of it:
-/// Rust written there can bind names this cannot see.
+/// The scripts a template holds itself, not the ones of another `html!`
+/// inside it: Rust written there can bind names this cannot see.
 fn direct_scripts(tokens: TokenStream, out: &mut Vec<(usize, usize)>) {
     let trees: Vec<TokenTree> = tokens.into_iter().collect();
     for (at, tree) in trees.iter().enumerate() {
@@ -614,10 +731,27 @@ fn initial(expr: &Expr) -> Option<Binding> {
     }
 }
 
-/// The JSON one `@{…}` of a script is, as a TypeScript type: `Ok` only for
-/// `name`, `&name`, `Json(name)` and `Json(&name)` where the context knows
-/// `name` and it is bound above `line`. Every other value is open, and the
-/// error says why.
+/// The name `pp.props` holds a parameter under: `r#type` is `type` and
+/// `start_count` is `startCount`, as the runtime reads `start-count`.
+fn prop_name(parameter: &str) -> String {
+    let mut out = String::new();
+    let mut upper = false;
+    for c in parameter.trim_start_matches("r#").chars() {
+        if c == '_' {
+            upper = !out.is_empty();
+        } else if upper {
+            out.extend(c.to_uppercase());
+            upper = false;
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// The JSON the Rust value `name` a script reads as `pp.props` is, as a
+/// TypeScript type: `Ok` only where the context knows `name` and it is
+/// bound above `line`. Every other value is open, and the error says why.
 pub fn slot_type(
     expression: &str,
     line: usize,
@@ -636,24 +770,15 @@ pub fn slot_type(
             ..open(
                 None,
                 None,
-                "the script is not written directly in a function's own `html!` (it is inside \
-                 a closure, a `@{…}` or a `macro_rules!`), so none of its values is typed and no \
+                "the script is not written in a function's `html!` (it is inside a \
+                 `macro_rules!`), so none of its values is typed and no \
                  `let` can type one: move the script into the `html!` of a function written \
                  outside it, such as a component the page calls"
                     .to_string(),
             )
         });
     };
-    let Some(name) = bound_name(expression) else {
-        return Err(open(
-            None,
-            None,
-            "it is an expression, not `name`, `&name`, `Json(name)` or `Json(&name)`: bind it \
-             above the template, `let value: Type = …;`, and write `@{Json(&value)}`"
-                .to_string(),
-        ));
-    };
-    let name = name.as_str();
+    let name = expression;
     let (bound_on, binding) = match context.read(name, line)? {
         (bound, Ok(binding)) => (bound, binding),
         (_, Err(PARAMETER_PATTERN)) => {
@@ -686,7 +811,7 @@ pub fn slot_type(
             Some(name),
             Some(*bound_on).filter(|line| *line > 0),
             format!(
-                "`{name}` is {what} with a type that has no shape the build can read (a                  `serde_json::Value`, or a type it could not find in this crate): give it a                  struct type that derives `Serialize`"
+                "`{name}` is {what} with a type that has no shape the build can read (a `serde_json::Value`, or a type it could not find in this crate): give it a struct type that derives `Serialize`"
             ),
         )
     };
@@ -739,7 +864,7 @@ pub fn slot_type(
 
 /// Each server value of the file's scripts whose struct the file declares
 /// private, as `(line, index, struct)`: the line the script's string starts
-/// on, which of its `@{…}` values, counted from zero, and the struct.
+/// on, which of its `{pp.props.…}` values, counted from zero, and the struct.
 ///
 /// `html!` checks the fields a script reads off a server value against the
 /// value's struct, through code generated beside the routes, which cannot
@@ -762,24 +887,17 @@ pub fn private_values(source: &str) -> Vec<(usize, usize, String)> {
         return Vec::new();
     };
     let contexts = contexts(source);
-    let mut literals = Vec::new();
-    crate::template_scripts::literals(tokens, &mut literals);
+    // A route file's script is sent the values its JavaScript reads, in
+    // the order `html!` numbers them.
+    let reads = crate::markup::rust_reads_by_script(tokens);
     let mut out = Vec::new();
-    for literal in literals {
-        let (Some(context), Some(body)) = (
-            contexts.get(&(literal.line, literal.column)),
-            crate::template_scripts::body_of(&literal.text),
-        ) else {
+    for ((line, column), names) in reads {
+        let Some(context) = contexts.get(&(line, column)) else {
             continue;
         };
-        for (index, expression) in crate::template_scripts::server_values(&body)
-            .iter()
-            .enumerate()
-        {
-            let Some(name) = bound_name(expression) else {
-                continue;
-            };
-            let Ok((_, Ok(binding))) = context.read(&name, literal.line) else {
+        for (index, name) in names.iter().enumerate() {
+            let name = rahti_js::template::rust_name(name);
+            let Ok((_, Ok(binding))) = context.read(&name, line) else {
                 continue;
             };
             let ty = match binding {
@@ -792,36 +910,11 @@ pub fn private_values(source: &str) -> Vec<(usize, usize, String)> {
             if let Some(name) = ty.and_then(core_struct)
                 && declared.private.contains(&name)
             {
-                out.push((literal.line, index, name));
+                out.push((line, index, name));
             }
         }
     }
     out
-}
-
-/// The name a server value is written with: `name`, `&name`, `Json(name)`
-/// or `Json(&name)`.
-fn bound_name(expression: &str) -> Option<String> {
-    let parsed = syn::parse_str::<Expr>(expression).ok()?;
-    let mut expr = &parsed;
-    if let Expr::Call(call) = expr
-        && let Expr::Path(function) = &*call.func
-        && function.path.is_ident("Json")
-        && call.args.len() == 1
-    {
-        expr = &call.args[0];
-    }
-    loop {
-        expr = match expr {
-            Expr::Reference(inner) => &inner.expr,
-            Expr::Paren(inner) => &inner.expr,
-            _ => break,
-        };
-    }
-    let Expr::Path(name) = expr else {
-        return None;
-    };
-    Some(name.path.get_ident()?.to_string())
 }
 
 /// The struct a type holds its data in: `Row` for `&[Row]`,
@@ -923,3 +1016,79 @@ pub fn open(shape: &str) -> String {
 #[cfg(test)]
 #[path = "tests/server_values.rs"]
 mod tests;
+
+/// The values a `rahti::client::Callback` is called with, when `ty` is one,
+/// by its last segment: none for `Callback` and `Callback<()>`, each element
+/// of a tuple `Callback<(u32, String)>`, else the one type it names.
+/// `T` of `Option<T>`, by the path's last segment.
+fn option_inner(ty: &Type) -> Option<&Type> {
+    single_argument(ty, "Option")
+}
+
+/// What a parameter a binding fills stands for: `T` of a `Prop<T>`, and a
+/// `Callback<…>` itself.
+fn binding_inner(ty: &Type) -> Option<&Type> {
+    if callback_arguments(ty).is_some() {
+        return Some(ty);
+    }
+    single_argument(ty, "Prop")
+}
+
+/// `T` of `Name<T>`, when `ty` is a path ending in `Name<T>`.
+fn single_argument<'t>(ty: &'t Type, name: &str) -> Option<&'t Type> {
+    let Type::Path(path) = ty else { return None };
+    let segment = path.path.segments.last()?;
+    if path.qself.is_some() || segment.ident != name {
+        return None;
+    }
+    let syn::PathArguments::AngleBracketed(generics) = &segment.arguments else {
+        return None;
+    };
+    generics.args.iter().find_map(|argument| match argument {
+        syn::GenericArgument::Type(ty) => Some(ty),
+        _ => None,
+    })
+}
+
+fn callback_arguments(ty: &Type) -> Option<Vec<Type>> {
+    let Type::Path(path) = ty else { return None };
+    let segment = path.path.segments.last()?;
+    if path.qself.is_some() || segment.ident != "Callback" {
+        return None;
+    }
+    let syn::PathArguments::AngleBracketed(generics) = &segment.arguments else {
+        return Some(Vec::new());
+    };
+    let argument = generics.args.iter().find_map(|argument| match argument {
+        syn::GenericArgument::Type(ty) => Some(ty),
+        _ => None,
+    });
+    Some(match argument {
+        None => Vec::new(),
+        Some(Type::Tuple(tuple)) => tuple.elems.iter().cloned().collect(),
+        Some(Type::Paren(inner)) => vec![(*inner.elem).clone()],
+        Some(ty) => vec![ty.clone()],
+    })
+}
+
+/// A callback's parameters in TypeScript: `value: string` for one value,
+/// `value0: number, value1: string` for several. A type the build cannot
+/// read is `any`.
+fn callback_parameters(arguments: &[Type], scope: &mut Scope) -> String {
+    let typed = |ty: &Type, scope: &mut Scope| {
+        let shape = scope.shape(ty, Direction::Send);
+        match shape.status {
+            Status::Resolved | Status::Partial => open(&shape.typescript),
+            Status::Unresolved | Status::Dynamic => "any".to_string(),
+        }
+    };
+    match arguments {
+        [one] => format!("value: {}", typed(one, scope)),
+        many => many
+            .iter()
+            .enumerate()
+            .map(|(at, ty)| format!("value{at}: {}", typed(ty, scope)))
+            .collect::<Vec<_>>()
+            .join(", "),
+    }
+}

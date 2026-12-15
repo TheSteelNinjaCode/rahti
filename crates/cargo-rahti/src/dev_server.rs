@@ -366,7 +366,7 @@ fn apply_without_build(
 
 /// What `html!` refuses in `sources`, found by reading them: see
 /// `rahti_build::hot::refusals`. In file and line order.
-fn refused<'a>(
+pub(crate) fn refused<'a>(
     root: &Path,
     sources: impl Iterator<Item = (&'a PathBuf, &'a String)>,
 ) -> Vec<rahti_build::hot::Refusal> {
@@ -1657,7 +1657,7 @@ pub(crate) fn describe_scripts(scripts: &Value) -> String {
 /// How much of the scripts' input the check could follow, and each server
 /// value it could not: an open one is `any`, and nothing made from it was
 /// checked. One line per value, `file:line:column` first as an editor links
-/// it, then the `@{…}` and why it is open, which names the `let` to type.
+/// it, then the `{pp.props.…}` and why it is open, which names the `let` to type.
 fn describe_open_values(scripts: &Value) -> String {
     let values = &scripts["serverValues"];
     let open = values["open"].as_u64().unwrap_or(0);
@@ -1670,7 +1670,7 @@ fn describe_open_values(scripts: &Value) -> String {
     );
     for value in values["openValues"].as_array().into_iter().flatten() {
         out.push_str(&format!(
-            "    {}:{}:{} @{{{}}} is open: {}\n",
+            "    {}:{}:{} {} is open: {}\n",
             text(value, "file"),
             value["line"],
             value["column"],
@@ -1744,7 +1744,7 @@ pub(crate) fn describe_sweep(swept: &Value) -> String {
     out
 }
 
-/// `replaced versions (rahti 0.0.106, serde 1.0.200, and 4 more)`.
+/// `replaced versions (rahti 0.1.0, serde 1.0.200, and 4 more)`.
 fn replaced_versions(swept: &Value) -> String {
     let named = list(&swept["replacedVersions"]);
     if named.is_empty() {
@@ -2005,6 +2005,19 @@ fn stage(root: &Path, built: &Path) -> Result<PathBuf, String> {
             staged.display()
         )
     })?;
+
+    // MSVC binaries can refer to the PDB by basename. Keep the matching
+    // symbols beside this boot's executable even when cargo rebuilds.
+    #[cfg(windows)]
+    if let Some(stem) = built.file_stem().and_then(|s| s.to_str()) {
+        let pdb = format!("{}.pdb", stem.replace('-', "_"));
+        let source = built.with_file_name(&pdb);
+        if source.is_file()
+            && let Err(error) = fs::copy(&source, directory.join(&pdb))
+        {
+            eprintln!("[rahti] Could not stage {pdb} for source locations: {error}");
+        }
+    }
 
     for entry in fs::read_dir(&home).into_iter().flatten().flatten() {
         let path = entry.path();

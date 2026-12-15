@@ -57,7 +57,10 @@ Rules:
   takes the types the handler reads with `socket.recv::<T>()`, and its
   `receive` callback gets the types the handler writes with
   `socket.send(&…)` — a struct written out, a variable declared with its
-  type, or a string. A direction the handler reads with `text()` or an
+  type, a string, or a direct echo such as
+  `while let Some(n) = socket.recv::<u32>().await? { socket.send(&n).await; }`.
+  The echo types both directions as `number` when the socket and value
+  names are unambiguous. A direction the handler reads with `text()` or an
   untyped `recv()`, or that it hands the socket or its sender to other code
   for, is open.
 - Return nothing, or `rahti::Result<()>`. A socket answers through its
@@ -71,8 +74,8 @@ Rules:
   a `Socket` — there is no way to construct one by hand.
 
 Placement is the rpc rule: beside the page whose script opens it in that
-`page.rs`, or in the component file that owns the conversation. Not in
-layouts, errors, or `route.rs`.
+`page.rs`, or in the file of the client component whose `<script>` opens it.
+Not in layouts, errors, or `route.rs`.
 
 Unlike page rpcs, **socket names are application-wide** wherever they are
 written. Every connection arrives on one endpoint and is dispatched by name
@@ -93,6 +96,17 @@ component rpc names are.
   same contract as `RpcSender::send`.
 - `socket.text().await` — the next frame as it arrived, for a handler that
   reads it itself.
+- The build follows a socket passed directly to a named helper in the same
+  module, including `self::handle`, by value or as `&socket` or `&mut socket`. Give the helper a
+  single explicit `Socket`, `&Socket` or `&mut Socket` parameter.
+  The contract lists such `helpers` with source lines. An unresolved
+  direct handoff leaves both frame directions open.
+- `socket.typed_sender::<Post>()` returns a cloneable
+  `rahti::ws::TypedSocketSender<Post>`. Use it for broadcast lists and
+  background tasks. Its `send(&post).await` takes the declared serializable
+  type, and `is_open()` checks the connection. The build includes `Post`
+  in the browser receive contract even if another function sends it.
+  A separate untyped sender leaves that direction open.
 - `socket.sender()` — a cloneable `SocketSender` another task may hold. A
   chat room is a list of these: keep one per connection in shared state, and
   a send that returns `false` is a connection to forget.
@@ -100,7 +114,9 @@ component rpc names are.
 - `socket.close().await` — say goodbye first. Dropping the socket closes the
   connection too, so a handler that returns is a conversation that ends:
   both close with the normal code 1000, and the browser does not reconnect.
-- Each direction buffers 32 frames. `send` waits while a slow browser's
+- Each direction buffers 32 frames. A full input queue pauses reads while
+  the pump continues to forward replies and listen for shutdown.
+  `send` waits while a slow browser's
   buffer is full, so a broadcast over many senders spawns a task or sets a
   timeout per sender, and a handler that only sends still drains `recv`.
 - `rahti::auth::session()` answers inside a handler the way it does in an
@@ -109,7 +125,9 @@ component rpc names are.
   left to write a cookie onto. A session revoked in a session store is
   refused at the next handshake; a conversation already open stays open.
 
-Connections close themselves when the process is told to stop, so an open
+A peer closing the connection gets its close frame acknowledged even if it
+has not sent its arguments yet. Connections close themselves when the
+process is told to stop, so an open
 socket never holds Ctrl+C.
 
 ## The Client
@@ -210,7 +228,8 @@ path itself:
 ## The Wire
 
 - The connection is `GET /__pulsepoint/ws?name=<function>` upgraded to a
-  WebSocket. Only the name travels in the URL; the arguments are the first
+  WebSocket; `rahti::ws::WS_PATH` is that path, for a test that connects
+  with a WebSocket client of its own. Only the name travels in the URL; the arguments are the first
   text frame — one JSON object, exactly the payload `pp.rpc` would have
   posted — because a URL is logged by every proxy on the way and an argument
   is data.

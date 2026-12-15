@@ -9,6 +9,8 @@
 //! installed, driven over the DevTools protocol on a profile of its own that
 //! is removed when the visit ends.
 
+#[path = "probe.rs"]
+pub(crate) mod probe;
 use std::io::ErrorKind;
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
@@ -220,6 +222,9 @@ impl Browser {
                 "--no-default-browser-check",
                 "--disable-extensions",
                 "--disable-background-networking",
+                // Each development document holds an EventSource. Retaining
+                // old documents can exhaust the local HTTP connection pool.
+                "--disable-back-forward-cache",
                 "--disable-renderer-backgrounding",
                 "--disable-background-timer-throttling",
                 "--mute-audio",

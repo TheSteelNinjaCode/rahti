@@ -39,6 +39,13 @@ root layout -> nested layouts -> page
 
 A child replaces a scalar field it supplies and inherits every scalar it
 omits. Open Graph, Twitter, and extra named fields merge by key.
+`parent.merge(child)` is that step on two values, for code that builds
+metadata from several sources itself:
+
+```rust
+let mut metadata = Metadata::new().description("Products");
+metadata.merge(Metadata::new().title("Lamps"));
+```
 
 A typical root layout owns the defaults:
 
@@ -55,6 +62,8 @@ pub fn metadata() -> Metadata {
 }
 
 pub fn layout(children: Html) -> Html {
+    let styles = rahti::asset("/css/styles.css");
+    let main_js = rahti::asset("/js/main.js");
     html! {
         <!DOCTYPE html>
         <html lang="en">
@@ -62,10 +71,10 @@ pub fn layout(children: Html) -> Html {
                 <meta charset="UTF-8" />
                 <meta name="viewport"
                       content="width=device-width, initial-scale=1.0" />
-                <link href=@{rahti::asset("/css/styles.css")} rel="stylesheet" />
-                <script type="module" src=@{rahti::asset("/js/main.js")}></script>
+                <link href={pp.props.styles} rel="stylesheet" />
+                <script type="module" src={pp.props.mainJs}></script>
             </head>
-            <body>@{children}</body>
+            <body>{pp.props.children}</body>
         </html>
     }
 }
@@ -112,7 +121,7 @@ pub async fn page(Path(slug): Path<String>) -> Page<Html> {
     let post_title = load_title(&slug).await;
 
     Page::new(
-        html! { <article><h1>@{&post_title}</h1></article> },
+        html! { <article><h1>{pp.props.postTitle}</h1></article> },
         Metadata::new()
             .title(&post_title)
             .description(format!("Read {post_title}")),
@@ -168,18 +177,30 @@ absolute public URLs when a crawler outside the application must fetch them.
 
 ## Client Navigation
 
-Pages sharing a root layout navigate by replacing the body instead of loading
-a new document. Every root response therefore carries the resolved managed
-head in a hidden `rahti-metadata` template. The scaffolded client entry
-copies that set into `document.head` after navigation.
+The `<head>` is served as the root layout wrote it, with the resolved
+metadata tags already in it. On a navigation between pages that share a
+root layout, the runtime brings the head into step with the next document
+itself: it sets `<title>`, and adds or removes each `<meta>` (all but the
+charset) and each `<link>` that loads nothing — canonical, alternate, icon
+— so the head holds the next page's set. Stylesheets, preloads and scripts
+stay as they are. Nothing in `public/js/main.js` or the application takes
+part; keep `main.js` as the scaffold wrote it and import your own modules
+from `public/js/app.js`.
 
-Keep `public/js/main.js` as the scaffold wrote it, and import your own
-modules from `public/js/app.js`. An entry written by hand preserves the
-client registry import and the metadata synchronization. A full browser load needs no JavaScript for SEO:
-the same tags are already rendered directly in the server response's head.
+Crossing into a different root layout performs a full load. Each root
+layout resolves only the metadata inside its own document tree.
 
-Crossing into a different root layout performs a full load. Each
-root layout resolves only the metadata inside its own document tree.
+## Crawlers and Social Previews
+
+A page's body is rendered in the browser by JavaScript: the served body
+holds the route's description, not its markup. A crawler sees the page's
+text, headings and links only when it runs scripts.
+
+The metadata is different. Every managed tag — title, description,
+canonical link, robots, Open Graph and Twitter fields — is in the served
+`<head>`, so a reader of the head that runs no script, such as a social
+preview fetcher, gets the complete set. Put what such a reader needs in
+`metadata()` or `Page::new` rather than in the page's markup.
 
 ## Boundaries
 

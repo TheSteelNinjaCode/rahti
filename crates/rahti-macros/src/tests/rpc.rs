@@ -466,3 +466,9 @@ fn a_value_is_not_a_stream() {
     assert!(out.contains("rpc_ok"), "{out}");
     assert!(!out.contains("rpc_stream"), "{out}");
 }
+
+#[test]
+fn a_typed_stream_uses_the_stream_dispatcher() {
+    let out = expanded("pub async fn count() -> Result<rahti::TypedRpcStream<u64>> { todo!() }");
+    assert!(out.contains(":: rahti :: rpc_stream (value)"), "{out}");
+}

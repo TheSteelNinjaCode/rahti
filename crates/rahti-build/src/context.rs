@@ -1,0 +1,733 @@
+//! Read-only agent views shared by the CLI and MCP. Source inspection happens
+//! during the build. Queries never interpret a user-supplied name as a file.
+use quote::ToTokens;
+use rahti_js::template::{ClientKind, Op};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+use syn::{FnArg, Item, Pat};
+
+type Imports = BTreeMap<String, (String, String)>;
+
+// A component used as a function value is a candidate, even if a
+// later branch or lookup selects a different one.
+struct RustCalls<'a, 's> {
+    imports: &'a Imports,
+    scope: &'a mut crate::shapes::Scope<'s>,
+    calls: Vec<Value>,
+}
+impl RustCalls<'_, '_> {
+    fn record(&mut self, expr: &syn::ExprPath, kind: &str) {
+        if expr.qself.is_some() {
+            return;
+        }
+        let path: Vec<_> = expr
+            .path
+            .segments
+            .iter()
+            .map(|s| s.ident.to_string())
+            .collect();
+        let Some(last) = path.last() else { return };
+        if !last.starts_with(char::is_uppercase) {
+            return;
+        }
+        let resolved = if path.len() == 1 {
+            self.imports.get(last).cloned()
+        } else {
+            self.scope
+                .component_path(&path)
+                .map(|(p, n)| (p.to_string_lossy().replace('\\', "/"), n))
+        };
+        if let Some((file, name)) = resolved {
+            self.calls.push(
+                json!({"kind":kind,"tag":path.join("::"),"file":file,"name":name,
+                "line":expr.path.segments.last().unwrap().ident.span().start().line}),
+            );
+        }
+    }
+}
+
+impl<'ast> syn::visit::Visit<'ast> for RustCalls<'_, '_> {
+    fn visit_local(&mut self, local: &'ast syn::Local) {
+        let start = self.calls.len();
+        syn::visit::visit_local(self, local);
+        if let syn::Pat::Ident(binding) = &local.pat {
+            for candidate in &mut self.calls[start..] {
+                if candidate["kind"] == "candidate" && candidate["initializer"].is_null() {
+                    candidate["initializer"] = json!(binding.ident.to_string());
+                }
+            }
+        }
+    }
+    fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
+        if let syn::Expr::Path(path) = &*call.func {
+            self.record(path, "rustCall");
+            for arg in &call.args {
+                self.visit_expr(arg);
+            }
+        } else {
+            let start = self.calls.len();
+            self.visit_expr(&call.func);
+            for candidate in &mut self.calls[start..] {
+                if candidate["kind"] == "candidate" && candidate["invocationLine"].is_null() {
+                    candidate["invocationLine"] = json!(call.paren_token.span.open().start().line);
+                }
+            }
+            for arg in &call.args {
+                self.visit_expr(arg);
+            }
+        }
+    }
+    fn visit_expr_path(&mut self, path: &'ast syn::ExprPath) {
+        self.record(path, "candidate");
+    }
+}
+
+fn tags(ops: &[Op], imports: &Imports, calls: &mut Vec<Value>, rust: &mut RustCalls<'_, '_>) {
+    for op in ops {
+        if let Op::Text(tokens) = op
+            && let Ok(expr) = syn::parse2::<syn::Expr>(tokens.clone())
+        {
+            syn::visit::Visit::visit_expr(rust, &expr);
+        }
+        let children = match op {
+            Op::Component(call) => {
+                let tag = call.name.to_string();
+                let resolved = imports.get(&tag);
+                calls.push(json!({
+                    "kind":"tag","tag":tag, "line":call.name.span().start().line,
+                    "file":resolved.map(|v|&v.0),"name":resolved.map(|v|&v.1),
+                    "props":call.props.iter().map(|(key,_)|key.to_string()).collect::<Vec<_>>(),
+                    "client":call.client.iter().filter_map(|p| p.name()).collect::<Vec<_>>(),
+                }));
+                &call.children
+            }
+            Op::ClientTag(tag) => {
+                let name = rahti_js::template::tag_component(&tag.name);
+                let resolved = name.as_ref().and_then(|name| imports.get(name));
+                calls.push(json!({
+                    "kind":"clientTag","tag":tag.name, "line":tag.span.start().line,
+                    "file":resolved.map(|v|&v.0),"name":resolved.map(|v|&v.1),
+                    "props":tag.props.iter().filter(|p| p.is_prop()).filter_map(|p| p.name()).collect::<Vec<_>>(),
+                }));
+                &tag.children
+            }
+            _ => continue,
+        };
+        if let Some(children) = children {
+            tags(children, imports, calls, rust);
+        }
+    }
+}
+
+/// One parameter of a `#[component]`, as its tag passes it: `name` as the
+/// tag writes it, `prop` as `pp.props` reads it, its `kind`, whether a tag
+/// has to pass it, and for a `Prop` or a `Callback` the type `T` it names.
+///
+/// - `server`: a value the server knows, `name="…"` or `name={pp.props.…}`, which
+///   a tag may leave out for its default;
+/// - `prop`: a `Prop<T>`, a value the writer works out, `name={…}`;
+/// - `callback`: a `Callback<T>`, a function the component calls;
+/// - `children`: the markup between its tags.
+pub(crate) fn parameter(name: &str, rust_type: &str) -> Value {
+    let name = name.trim_start_matches("r#");
+    let prop = rahti_js::template::prop_name(&rahti_js::template::parameter_attribute(name));
+    let binding = rahti_js::binding_param(rust_type);
+    let kind = match &binding {
+        _ if name == "children" => "children",
+        Some(binding) if binding.callback => "callback",
+        Some(_) => "prop",
+        None => "server",
+    };
+    let mut out = json!({
+        "name": name,
+        "prop": prop,
+        "kind": kind,
+        "required": binding.as_ref().is_some_and(|binding| !binding.optional),
+        "rustType": rust_type,
+    });
+    if let Some(binding) = binding {
+        out["type"] = json!(binding.inner);
+    }
+    out
+}
+
+/// Keep names and locations, never literal values or script bodies.
+pub(crate) fn source(
+    file: &str,
+    parsed: &syn::File,
+    imports: &Imports,
+    scope: &mut crate::shapes::Scope<'_>,
+) -> Value {
+    let mut trace_sites = Vec::new();
+    let mut definitions = Vec::new();
+    let mut blocks = Vec::new();
+    let mut gaps = Vec::new();
+    for item in &parsed.items {
+        let Item::Fn(f) = item else { continue };
+        let name = f.sig.ident.to_string();
+        if f.attrs.iter().any(|attr| attr.path().is_ident("component")) {
+            let params = f
+                .sig
+                .inputs
+                .iter()
+                .filter_map(|arg| {
+                    let FnArg::Typed(t) = arg else { return None };
+                    let Pat::Ident(p) = &*t.pat else { return None };
+                    Some(parameter(
+                        &p.ident.to_string(),
+                        &t.ty.to_token_stream().to_string(),
+                    ))
+                })
+                .collect::<Vec<_>>();
+            let component = crate::components::Component {
+                file: file.to_string(),
+                name: name.clone(),
+                client: crate::components::is_client(f),
+            };
+            definitions.push(json!({"name":name,"line":f.sig.ident.span().start().line,
+                "kind": if component.client { "client" } else { "server" },
+                "tag":component.tag(),"key":component.key(),
+                "parameters":params}));
+        }
+        let mut rust = RustCalls {
+            imports,
+            scope,
+            calls: Vec::new(),
+        };
+        syn::visit::Visit::visit_block(&mut rust, &f.block);
+        let mut templates = Vec::new();
+        crate::markup::find_templates(f.block.to_token_stream(), &mut templates);
+        for template in templates {
+            let Ok(Ok(t)) = std::panic::catch_unwind(|| rahti_js::template::parse(template)) else {
+                gaps.push(format!("Could not inspect a template in {name}"));
+                continue;
+            };
+            for c in &t.client_code {
+                let kind = match c.kind {
+                    ClientKind::Script => "scripts",
+                    ClientKind::Handler => "handlers",
+                    ClientKind::Expression => "expressions",
+                };
+                trace_sites.push(
+                    json!({"kind":kind,"id":format!("{:016x}",rahti_js::template::fnv1a64(&c.key)),
+                    "function":name,"line":c.span.start().line}),
+                );
+            }
+            let mut calls = Vec::new();
+            tags(&t.ops, imports, &mut calls, &mut rust);
+            let mut scripts = Vec::new();
+            for code in t
+                .client_code
+                .iter()
+                .filter(|c| c.kind == ClientKind::Script)
+            {
+                let bindings = rahti_js::component_script(&code.source)
+                    .ok()
+                    .map(|s| s.bindings);
+                let mut reads: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
+                let mut handlers = BTreeSet::new();
+                let mut expressions = BTreeSet::new();
+                for c in &t.client_code {
+                    match c.kind {
+                        ClientKind::Handler => {
+                            handlers.insert(c.span.start().line);
+                        }
+                        ClientKind::Expression => {
+                            expressions.insert(c.span.start().line);
+                        }
+                        ClientKind::Script => continue,
+                    }
+                    // A loop variable or handler event can shadow a script binding.
+                    if let Some((kind, _, local)) =
+                        rahti_js::scope::markup_code(c, Default::default())
+                    {
+                        for (id, _) in rahti_js::free_names(kind, &c.source) {
+                            if !local.contains(id.as_str())
+                                && bindings.as_ref().is_some_and(|names| names.contains(&id))
+                            {
+                                reads.entry(id).or_default().insert(c.span.start().line);
+                            }
+                        }
+                    }
+                }
+                scripts.push(json!({"line":code.span.start().line,
+                    "bindings":bindings,"readLines":reads,"handlerLines":handlers,"expressionLines":expressions}));
+            }
+            if !calls.is_empty() || !scripts.is_empty() {
+                blocks.push(json!({"function":name,"calls":calls,"scripts":scripts}));
+            }
+        }
+        if !rust.calls.is_empty() {
+            blocks.push(json!({"function":name,"calls":rust.calls,"scripts":[]}));
+        }
+    }
+    json!({"traceSites":trace_sites,"definitions":definitions,"blocks":blocks,"gaps":gaps})
+}
+
+fn array<'a>(v: &'a Value, key: &str) -> &'a [Value] {
+    v[key].as_array().map(Vec::as_slice).unwrap_or_default()
+}
+
+fn index(m: &Value) -> Result<&Value, String> {
+    if m["generatedBy"] != "rahti-build"
+        || m["context"]["version"] != 1
+        || !m["context"]["files"].is_object()
+        || array(m, "sockets")
+            .iter()
+            .any(|v| !v["name"].is_string() || !v["file"].is_string())
+        || m["context"]["files"].as_object().is_some_and(|files| {
+            files.values().any(|f| {
+                array(f, "definitions")
+                    .iter()
+                    .any(|v| !v["name"].is_string())
+            })
+        })
+    {
+        return Err("Missing or unsupported agent context. Run cargo check with the current rahti-build in this project.".into());
+    }
+    Ok(&m["context"])
+}
+
+/// One entry per function, even when a source file declares several.
+pub fn components(m: &Value) -> Result<Vec<Value>, String> {
+    let mut result = Vec::new();
+    for (file, info) in index(m)?["files"].as_object().unwrap() {
+        for definition in array(info, "definitions") {
+            let mut item = definition.clone();
+            item["file"] = json!(file);
+            item["fileRpcs"] = json!(
+                array(m, "rpcContracts")
+                    .iter()
+                    .filter(|r| r["file"] == *file)
+                    .map(|r| &r["name"])
+                    .collect::<Vec<_>>()
+            );
+            result.push(item);
+        }
+    }
+    Ok(result)
+}
+
+/// Frame directions are always from the browser's point of view.
+pub fn sockets(m: &Value) -> Result<Vec<Value>, String> {
+    let idx = index(m)?;
+    Ok(array(m, "sockets")
+        .iter()
+        .map(|socket| {
+            let mut result = socket.clone();
+            if let Some(contract) = socket["name"]
+                .as_str()
+                .and_then(|n| idx["sockets"][n].as_object())
+            {
+                result.as_object_mut().unwrap().extend(contract.clone());
+            } else {
+                result["contractComplete"] = json!(false);
+                result["gaps"] = json!(["Socket signature unavailable"]);
+            }
+            result["urls"] = json!(
+                array(m, "routes")
+                    .iter()
+                    .filter(|r| r["file"] == socket["file"])
+                    .map(|r| &r["url"])
+                    .collect::<Vec<_>>()
+            );
+            result
+        })
+        .collect())
+}
+
+fn matching<'a>(m: &'a Value, path: &str) -> Option<&'a Value> {
+    let routes = array(m, "routes");
+    let names: Vec<_> = routes
+        .iter()
+        .filter_map(|r| r["url"].as_str().map(str::to_owned))
+        .collect();
+    let best = crate::dev_server::best_page(&names, path)?;
+    routes.iter().find(|r| r["url"] == best)
+}
+
+/// A concrete URL selects a specific visit. A pattern selects all visits
+/// that resolved to that pattern, including the static-route precedence rule.
+pub fn route(m: &Value, path: &str, status: &Value) -> Result<Value, String> {
+    let idx = index(m)?;
+    let path = path.split(['?', '#']).next().unwrap_or_default();
+    if !path.starts_with('/') {
+        return Err(
+            "Give a route starting with /, for example cargo rahti context /orders/7".into(),
+        );
+    }
+    let route = matching(m, path).ok_or_else(|| {
+        format!("No route matches {path}. Check the project and run cargo check after route edits.")
+    })?;
+    let url = &route["url"];
+    let layouts: Vec<_> = array(m, "layouts")
+        .iter()
+        .filter(|l| array(l, "wraps").contains(url))
+        .collect();
+    let errors: Vec<_> = array(m, "errors")
+        .iter()
+        .filter(|l| array(l, "catches").contains(url))
+        .collect();
+    let loading: Vec<_> = array(m, "loading")
+        .iter()
+        .filter(|item| {
+            route["kind"] == "page"
+                && item["covers"].as_str().is_some_and(|prefix| {
+                    prefix == "/"
+                        || path == prefix
+                        || path
+                            .strip_prefix(prefix)
+                            .is_some_and(|tail| tail.starts_with('/'))
+                })
+        })
+        .collect();
+    let mut pending = vec![route];
+    pending.extend(loading.iter().copied());
+    pending.extend(layouts.iter().chain(&errors).copied());
+    let mut files = BTreeSet::new();
+    let mut referenced = BTreeSet::new();
+    let mut scripts = Vec::new();
+    let mut calls = Vec::new();
+    let mut gaps = Vec::new();
+    while let Some(entry) = pending.pop() {
+        let Some(file) = entry["file"].as_str() else {
+            continue;
+        };
+        if !files.insert(file) {
+            continue;
+        }
+        let info = &idx["files"][file];
+        if info.is_null() && route["kind"] == "page" {
+            gaps.push(format!("No template index for {file}"));
+        }
+        for gap in array(info, "gaps") {
+            gaps.push(format!("{file}: {gap}"));
+        }
+        for block in array(info, "blocks") {
+            for script in array(block, "scripts") {
+                let mut item = script.clone();
+                item["file"] = json!(file);
+                item["function"] = block["function"].clone();
+                scripts.push(item);
+            }
+            for call in array(block, "calls") {
+                let mut item = call.clone();
+                item["caller"] = json!(file);
+                item["function"] = block["function"].clone();
+                calls.push(item);
+                if let (Some(target), Some(name)) = (call["file"].as_str(), call["name"].as_str()) {
+                    referenced.insert((target, name));
+                    pending.push(call);
+                } else {
+                    gaps.push(format!(
+                        "Unresolved component {} at {file}:{}",
+                        call["tag"], call["line"]
+                    ));
+                }
+            }
+        }
+    }
+    let owns = |r: &Value| r["file"].as_str().is_some_and(|f| files.contains(f));
+    let components: Vec<_> = components(m)?
+        .into_iter()
+        .filter(|c| {
+            referenced.contains(&(
+                c["file"].as_str().unwrap_or_default(),
+                c["name"].as_str().unwrap_or_default(),
+            ))
+        })
+        .collect();
+    let sockets: Vec<_> = sockets(m)?.into_iter().filter(owns).collect();
+    let rpcs: Vec<_> = array(m, "rpcContracts")
+        .iter()
+        .filter(|r| owns(r))
+        .map(|r| with_types(r, &m["rpcTypes"]))
+        .collect();
+    let matches = |s: &Value| {
+        s.as_str()
+            .is_some_and(|p| p == path || (url == path && matching(m, p) == Some(route)))
+    };
+    let browser = &status["browser"];
+    let visits: Vec<_> = array(browser, "routes")
+        .iter()
+        .filter(|v| matches(&v["route"]))
+        .collect();
+    let problems: Vec<_> = array(browser, "problems")
+        .iter()
+        .filter(|v| array(v, "routes").iter().any(matches))
+        .collect();
+    let compact = |items: Vec<&Value>, key: &str| {
+        items
+            .into_iter()
+            .map(|v| {
+                let mut item = v.clone();
+                if let Some(obj) = item.as_object_mut() {
+                    obj.remove(key);
+                }
+                item
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut layouts = compact(layouts, "wraps");
+    layouts.sort_by_key(|l| l["file"].as_str().unwrap_or_default().matches('/').count());
+    let errors = compact(errors, "catches");
+    let mut docs = vec!["routing"];
+    if !components.is_empty() {
+        docs.push("rendering-and-components");
+    }
+    if !scripts.is_empty() {
+        docs.push("pulsepoint");
+    }
+    if !sockets.is_empty() {
+        docs.push("websockets");
+    }
+    if !rpcs.is_empty() {
+        docs.push("rpc-and-uploads");
+    }
+    Ok(
+        json!({"path":path,"route":route,"layouts":layouts,"errors":errors,"loading":loading,
+        "routePrivacyKnown":false,"routePolicy":"runtime","files":files,
+        "scope":"Static tags, Rust calls, candidate function references and scripts across these files, including helpers and conditional branches. Runtime execution is not inferred.",
+        "components":components,"calls":calls,"scripts":scripts,"sockets":sockets,"rpcs":rpcs,
+        "gaps":gaps,"docs":docs,"server":{"running":status["running"],"stale":status["stale"],
+        "changedFiles":status["changedFiles"],"next":status["next"]},
+        "browser":{"visits":visits,"problems":problems,"boot":browser["boot"]}}),
+    )
+}
+
+/// A name can have multiple owners. Never choose one by iteration order.
+pub fn inspect(m: &Value, kind: &str, name: &str) -> Result<Value, String> {
+    index(m)?;
+    if kind == "file" {
+        let info = &m["context"]["files"][name];
+        let routes: Vec<_> = array(m, "routes")
+            .iter()
+            .filter(|r| r["file"] == name)
+            .collect();
+        if info.is_null() && routes.is_empty() {
+            return Err(
+                "Use a project-relative source file from the manifest, with forward slashes."
+                    .into(),
+            );
+        }
+        let mut callers = BTreeSet::new();
+        for (file, source) in index(m)?["files"].as_object().unwrap() {
+            if array(source, "blocks")
+                .iter()
+                .any(|b| array(b, "calls").iter().any(|tag| tag["file"] == name))
+            {
+                callers.insert(file);
+            }
+        }
+        return Ok(
+            json!({"file":name,"routes":routes,"templates":info,"calledFrom":callers,
+            "rpcs":array(m,"rpcContracts").iter().filter(|c|c["file"]==name).map(|c|with_types(c,&m["rpcTypes"])).collect::<Vec<_>>(),
+            "sockets":sockets(m)?.into_iter().filter(|c|c["file"]==name).collect::<Vec<_>>()}),
+        );
+    }
+    let entries = match kind {
+        "component" => components(m)?,
+        "socket" => sockets(m)?,
+        "rpc" => array(m, "rpcContracts")
+            .iter()
+            .map(|c| with_types(c, &m["rpcTypes"]))
+            .collect(),
+        "job" => array(m, "jobs").to_vec(),
+        _ => return Err("Choose file, component, socket, rpc or job.".into()),
+    };
+    let hits: Vec<_> = entries.into_iter().filter(|e| e["name"] == name).collect();
+    if hits.is_empty() {
+        return Err(format!(
+            "No {kind} named {name} in this manifest. Check spelling and run cargo check after edits."
+        ));
+    }
+    Ok(json!({"kind":kind,"name":name,"matches":hits}))
+}
+
+/// A contract with the declarations its shapes name, so one entry can be
+/// read alone. The manifest keeps one copy per file; a contract names only
+/// some of them, and a declaration may name others.
+pub fn with_types(contract: &Value, rpc_types: &Value) -> Value {
+    let mut contract = contract.clone();
+    let declared = contract["file"]
+        .as_str()
+        .and_then(|file| rpc_types.get(file))
+        .and_then(Value::as_object);
+    let Some(declared) = declared else {
+        return contract;
+    };
+    // `Page<Row>` is declared under that head and named as `Page`.
+    let name = |head: &str| head.split('<').next().unwrap_or(head).to_string();
+    let mut pending: Vec<String> = [
+        &contract["payload"],
+        &contract["response"],
+        &contract["response"]["chunk"],
+    ]
+    .iter()
+    .filter_map(|part| part["typescript"].as_str())
+    .map(str::to_string)
+    .collect();
+    let mut types = serde_json::Map::new();
+    while let Some(text) = pending.pop() {
+        for word in text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$')) {
+            let found = declared
+                .iter()
+                .find(|(head, _)| name(head) == word && !types.contains_key(*head));
+            if let Some((head, body)) = found {
+                types.insert(head.clone(), body.clone());
+                pending.extend(body.as_str().map(str::to_string));
+            }
+        }
+    }
+    if !types.is_empty() {
+        contract["types"] = Value::Object(types);
+    }
+    contract
+}
+
+/// Report missing evidence separately from observed failures.
+pub fn diagnose(m: &Value, status: &Value) -> Result<Value, String> {
+    let mut gaps = Vec::new();
+    for socket in sockets(m)? {
+        if socket["contractComplete"] != true {
+            gaps.push(json!({"kind":"socket","name":socket["name"],"file":socket["file"],"line":socket["line"],
+                "issues":socket["gaps"],"next":"Check recv::<T>(), typed send values and typed_sender::<T>() delegation in websockets.md."}));
+        }
+    }
+    for rpc in array(m, "rpcContracts") {
+        for part in ["payload", "response"] {
+            if let Some(state) = rpc[part]["schemaStatus"]
+                .as_str()
+                .filter(|s| *s != "resolved")
+            {
+                gaps.push(json!({"kind":"rpc","name":rpc["name"],"file":rpc["file"],"line":rpc["line"],"part":part,"schemaStatus":state,
+                    "next":if state=="stream" {"Declare the event with TypedRpcStream<T> and its channel."} else {"Inspect the Rust signature and serialized fields before using this shape."}}));
+            }
+        }
+    }
+    for (file, info) in index(m)?["files"].as_object().unwrap() {
+        for reason in array(info, "gaps") {
+            gaps.push(json!({"kind":"template","file":file,"reason":reason,"next":"Check the html! template and rerun cargo check."}));
+        }
+        for block in array(info, "blocks") {
+            for tag in array(block, "calls").iter().filter(|t| t["file"].is_null()) {
+                gaps.push(json!({"kind":"component","name":tag["tag"],"file":file,"line":tag["line"],"next":"Verify the component import and definition."}));
+            }
+        }
+    }
+    let mut sites = BTreeMap::<&str, (u64, BTreeSet<&str>)>::new();
+    for problem in array(&status["browser"], "problems") {
+        if problem["atAmbiguous"] == true || problem["atOthers"].as_u64().unwrap_or(0) > 0 {
+            continue;
+        }
+        if let [at] = array(problem, "at")
+            && let Some(site) = at.as_str()
+        {
+            let (count, routes) = sites.entry(site).or_default();
+            *count = count.saturating_add(problem["count"].as_u64().unwrap_or(1));
+            routes.extend(array(problem, "routes").iter().filter_map(Value::as_str));
+        }
+    }
+    let mut suspects: Vec<_> = sites.into_iter().collect();
+    suspects.sort_by_key(|(_, (n, routes))| std::cmp::Reverse((routes.len(), *n)));
+    let ranked: Vec<_> = suspects
+        .into_iter()
+        .take(10)
+        .map(|(site, (count, routes))| json!({"at":site,"count":count,"routes":routes}))
+        .collect();
+    Ok(json!({"contractGaps":gaps,"suspectSites":ranked,"server":status}))
+}
+
+/// A navigation index. Keep contract uncertainty and the need for runtime policy checks visible.
+pub fn brief(view: &Value) -> Value {
+    let symbols = |key: &str| {
+        array(view, key)
+            .iter()
+            .map(|v| {
+                let mut item = json!({"name":v["name"],"file":v["file"]});
+                for field in ["line", "auth", "authRequired", "contractComplete", "gaps"] {
+                    if let Some(value) = v.get(field) {
+                        item[field] = value.clone();
+                    }
+                }
+                item
+            })
+            .collect::<Vec<_>>()
+    };
+    json!({"path":view["path"],"file":view["route"]["file"],"pattern":view["route"]["url"],
+        "routePrivacyKnown":false,"files":view["files"],"components":symbols("components"),
+        "rpcs":symbols("rpcs"),"sockets":symbols("sockets"),"gaps":view["gaps"],
+        "visits":array(&view["browser"],"visits").len(),"problems":array(&view["browser"],"problems").len(),
+        "running":view["server"]["running"],"stale":view["server"]["stale"]})
+}
+
+/// Locate literal references in the application test suite. These are
+/// navigation hints only. A mention cannot establish execution or coverage.
+pub fn route_at(root: &std::path::Path, m: &Value, path: &str) -> Result<Value, String> {
+    let mut view = route(m, path, &crate::dev_server::status(root))?;
+    let pattern = &view["route"]["url"];
+    let mut references = Vec::new();
+    let root = root.canonicalize().map_err(|e| e.to_string())?;
+    let dir = root.join("src/tests");
+    let mut paths = vec![root.join("src/tests.rs")];
+    if dir.canonicalize().is_ok_and(|d| d == dir) {
+        paths.extend(
+            std::fs::read_dir(&dir)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|e| e.path()),
+        );
+    }
+    paths.sort();
+    for file in paths {
+        if file.extension().is_none_or(|s| s != "rs")
+            || !file.canonicalize().is_ok_and(|p| p == file)
+        {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&file) else {
+            continue;
+        };
+        let Ok(parsed) = syn::parse_file(&text) else {
+            continue;
+        };
+        for item in parsed.items {
+            let Item::Fn(f) = item else { continue };
+            if !f
+                .attrs
+                .iter()
+                .any(|a| a.path().segments.last().is_some_and(|s| s.ident == "test"))
+            {
+                continue;
+            }
+            let mut mentions = LiteralPaths::default();
+            syn::visit::Visit::visit_block(&mut mentions, &f.block);
+            if mentions
+                .0
+                .iter()
+                .any(|s| matching(m, s).is_some_and(|r| r["url"] == *pattern))
+            {
+                references.push(json!({"file":file.strip_prefix(&root).unwrap().to_string_lossy().replace('\\',"/"),"line":f.sig.ident.span().start().line,"name":f.sig.ident.to_string()}));
+            }
+        }
+    }
+    view["testReferences"] = json!(references);
+    Ok(view)
+}
+
+#[derive(Default)]
+struct LiteralPaths(Vec<String>);
+impl<'a> syn::visit::Visit<'a> for LiteralPaths {
+    fn visit_lit_str(&mut self, lit: &'a syn::LitStr) {
+        let text = lit.value();
+        if text.starts_with('/') && !text.starts_with("//") {
+            self.0
+                .push(text.split(['?', '#']).next().unwrap().to_string());
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "tests/context.rs"]
+mod tests;

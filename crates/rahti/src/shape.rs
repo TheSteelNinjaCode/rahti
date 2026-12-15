@@ -2,12 +2,12 @@
 //!
 //! A script takes server values that are not state:
 //!
-//! ```ignore
-//! const projects = @{Json(&projects)};
+//! ```js
+//! const projects = {pp.props.projects};
 //! ```
 //!
 //! and the template reads fields off them, in bindings and in `pp-for` rows.
-//! A macro never sees the type of `Json(&projects)`, so it cannot say whether
+//! A macro never sees the type of `projects`, so it cannot say whether
 //! `project.nmae` is a field. The compiler can.
 //!
 //! The build reads every struct of the application that a generated module
@@ -30,9 +30,6 @@ pub trait Shape {
     type Node;
 }
 impl<T: Shape + ?Sized> Shape for &T {
-    type Node = T::Node;
-}
-impl<T: Shape + serde::Serialize> Shape for crate::Json<T> {
     type Node = T::Node;
 }
 impl<T: Shape> Shape for Vec<T> {

@@ -45,12 +45,12 @@ fn an_open_server_value_is_printed_with_its_place_and_reason() {
         "open": 1,
         "openValues": [{
             "file": "src/app/page.rs", "line": 40, "column": 30,
-            "expression": "Json(&rows)", "name": "rows", "boundLine": 12,
+            "expression": "pp.props.rows", "name": "rows", "boundLine": 12,
             "reason": "`rows` is bound on line 12 from a method call, which states no type: \
                        write `let rows: Type = …;`",
         }],
     });
-    let line = "    src/app/page.rs:40:30 @{Json(&rows)} is open: `rows` is bound on line 12 \
+    let line = "    src/app/page.rs:40:30 pp.props.rows is open: `rows` is bound on line 12 \
                 from a method call, which states no type: write `let rows: Type = …;`\n";
 
     let out = describe_scripts(&json!({
@@ -188,7 +188,7 @@ fn a_route_with_a_render_error_is_listed_and_not_counted_as_loaded() {
                 "level": "error",
                 "routes": ["/orders"],
                 "count": 1,
-                "message": "rahti[RAHTI_UNSCOPED_BINDING]: `tick`, read at src/app/orders/page.rs:12",
+                "message": "rahti[RAHTI_UNKNOWN_NAME]: `tick`, read at src/app/orders/page.rs:12",
                 "at": ["src/app/orders/page.rs:12"],
             }],
         },
@@ -200,7 +200,7 @@ fn a_route_with_a_render_error_is_listed_and_not_counted_as_loaded() {
     );
     assert!(out.contains("/orders loads=0 errors=1"), "{out}");
     assert!(
-        out.contains("error on /orders: rahti[RAHTI_UNSCOPED_BINDING]: `tick`"),
+        out.contains("error on /orders: rahti[RAHTI_UNKNOWN_NAME]: `tick`"),
         "{out}"
     );
     assert!(out.contains("at src/app/orders/page.rs:12"), "{out}");
@@ -375,7 +375,11 @@ fn the_server_runs_a_copy_so_cargo_can_replace_its_own_file() {
     let built = target.join("app.exe");
     fs::write(&built, b"first build").unwrap();
 
+    #[cfg(windows)]
+    fs::write(target.join("app.pdb"), b"symbols").unwrap();
     let staged = stage(&root, &built).unwrap();
+    #[cfg(windows)]
+    assert_eq!(fs::read(staged.with_extension("pdb")).unwrap(), b"symbols");
     assert!(staged.starts_with(root.join(".rahti/dev-server")));
     assert_eq!(staged.file_name().unwrap(), "app.exe");
     assert_eq!(fs::read(&staged).unwrap(), b"first build");
@@ -546,14 +550,14 @@ fn a_sweep_names_the_replaced_versions() {
         "removedDirectories": 12,
         "removedReplacedBytes": 200 * mib,
         "removedReplacedDirectories": 8,
-        "replacedVersions": ["rahti 0.0.106", "serde 1.0.200"],
+        "replacedVersions": ["rahti 0.1.0", "serde 1.0.200"],
         "replacedVersionCount": 5,
         "keepDays": 3,
     }));
     assert_eq!(
         removed,
         "Build output: 700.0 MiB after removing 300.0 MiB: 200.0 MiB in 8 build directories \
-         of replaced versions (rahti 0.0.106, serde 1.0.200, and 3 more) and 100.0 MiB in 4 \
+         of replaced versions (rahti 0.1.0, serde 1.0.200, and 3 more) and 100.0 MiB in 4 \
          build directories nothing had written for 3 days."
     );
 
@@ -561,14 +565,14 @@ fn a_sweep_names_the_replaced_versions() {
         "bytes": 700 * mib,
         "replacedBytes": 200 * mib,
         "replacedDirectories": 8,
-        "replacedVersions": ["rahti 0.0.106"],
+        "replacedVersions": ["rahti 0.1.0"],
         "replacedVersionCount": 1,
         "keepDays": 3,
     }));
     assert_eq!(
         dry,
         "Build output: 700.0 MiB, 200.0 MiB of it in 8 build directories of replaced \
-         versions (rahti 0.0.106)."
+         versions (rahti 0.1.0)."
     );
 }
 

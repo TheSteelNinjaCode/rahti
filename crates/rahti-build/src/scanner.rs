@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::Path;
 
-use crate::route::{self, Kind, Segment};
+use crate::route::{self, Kind};
 
 #[cfg(test)]
 #[path = "tests/scanner.rs"]
@@ -37,9 +37,6 @@ pub struct Entry {
     pub urls: Vec<String>,
     /// Module identifier in the generated file.
     pub module: String,
-    /// `pp-component` name the `html!` macro stamps on this file's root
-    /// element. `None` for `route.rs`, which renders no markup.
-    pub component: Option<String>,
     /// For `route.rs`: the methods actually exported.
     pub methods: Vec<String>,
     /// For `page.rs`: the `#[rpc]` functions the browser may call, in the
@@ -97,9 +94,6 @@ pub fn scan(app_dir: &Path) -> Scan {
 
     let mut used_modules = Vec::new();
     let mut entries = Vec::new();
-    // What the macro hashes is the path below the app directory, so strip
-    // the same prefix here.
-    let app_prefix = format!("{}/", normalize(app_dir));
 
     for (file, dirs, kind) in found {
         let urls = if kind.is_routable() {
@@ -160,7 +154,7 @@ pub fn scan(app_dir: &Path) -> Scan {
                 &file,
                 "layout",
                 "pub fn layout(children: Html) -> Html",
-                "put `@{children}` where the page should render",
+                "put `{pp.props.children}` where the page should render",
             ),
             Kind::Error => check_exports(
                 &file,
@@ -183,17 +177,6 @@ pub fn scan(app_dir: &Path) -> Scan {
             _ => {}
         }
         let module = route::module_name(kind, &dirs, &mut used_modules);
-        let relative = file.strip_prefix(&app_prefix).unwrap_or(&file).to_string();
-        // `html!` stamps a page, a layout, an error boundary and the 404. A
-        // `route.rs` renders no block, and a `loading.rs` is static markup
-        // shipped in every document: it has a name only when it writes one.
-        let component = match kind {
-            Kind::Route => None,
-            Kind::Loading => declared_component(&file),
-            _ => Some(
-                declared_component(&file).unwrap_or_else(|| route::component_id(kind, &relative)),
-            ),
-        };
         // `app/layout.rs` has nothing above it, so it is a document root
         // whether or not it says so.
         let root = kind == Kind::Layout && (dirs.is_empty() || declares_root(&file));
@@ -208,7 +191,6 @@ pub fn scan(app_dir: &Path) -> Scan {
             urls,
             module,
             methods,
-            component,
             rpcs,
             auth_rpcs,
             sockets,
@@ -221,7 +203,7 @@ pub fn scan(app_dir: &Path) -> Scan {
     }
 
     // A group's outermost layout owns a document without saying so when
-    // there is no `app/layout.rs` above it, and needs its `@{children}` as much.
+    // there is no `app/layout.rs` above it, and needs its `{pp.props.children}` as much.
     for page in entries.iter().filter(|entry| entry.kind == Kind::Page) {
         if let Some(layout) = root_layout(page, &entries)
             && !layout.root
@@ -873,20 +855,19 @@ pub fn check_static_paths(entries: &[Entry], localized: bool) {
     }
 }
 
-/// A root layout places its children with `@{children}`.
+/// A root layout places its children with `{pp.props.children}`.
 ///
-/// The document's reactive boundary, the `pp-component` element the macro
-/// writes around the children, is anchored on `@{children}`. A layout that renders its
-/// children some other way — `@{Html::concat([children])}`, a helper — still
-/// serves the page, but nothing is injected: the document has no region for
-/// client navigation to swap, and nothing about the served page looks wrong.
-/// The macro cannot catch this — it never sees the function signature — so
-/// the build does, here, where a layout is known to be a root.
+/// The root layout renders with the page's slot at `{pp.props.children}`, and the
+/// runtime mounts the route there. A layout that renders its children some
+/// other way (`Html::concat([children])` in a `let`, a helper) gives the route no
+/// place: the document serves and shows nothing below the layout. The macro
+/// cannot catch this, since it never sees the function signature, so the
+/// build does, here, where a layout is known to be a root.
 ///
 /// Held to files that render markup at all: a pass-through layout
-/// (`{ children }`) has no `html!` block, so there is nothing to anchor and
-/// nothing to check. Text-scanned with comment lines left out, like
-/// [`declared_component`]: a doc comment naming `@{children}` is prose.
+/// (`{ children }`) has no `html!` block, so there is nothing to place.
+/// Text-scanned with comment lines left out: a doc comment naming
+/// `{pp.props.children}` is prose.
 fn check_root_children(file: &str) {
     let src = fs::read_to_string(file).unwrap_or_default();
     let code_contains = |needle: &str| {
@@ -897,13 +878,13 @@ fn check_root_children(file: &str) {
                 line.contains(needle)
             })
     };
-    if code_contains("html!") && !code_contains("@{children}") {
+    if code_contains("html!") && !code_contains("{pp.props.children}") {
         panic!(
-            "rahti: {file} is a root layout with no `@{{children}}`.\n  \
-             The `pp-component` boundary that owns the document's reactive \
-             region is written around `@{{children}}`; children rendered any \
-             other way ship no boundary, and client navigation breaks silently.\n  \
-             Put `@{{children}}` where the page should render."
+            "rahti: {file} is a root layout with no `{{pp.props.children}}`.\n  \
+             The route is mounted where the root layout places `{{pp.props.children}}`; \
+             children rendered any other way have no place, and the page shows \
+             nothing below the layout.\n  \
+             Put `{{pp.props.children}}` where the page should render."
         );
     }
 }
@@ -937,24 +918,6 @@ pub fn layout_chain<'a>(entry: &Entry, entries: &'a [Entry]) -> Vec<&'a Entry> {
 /// The layout that owns this page's document, if it has one.
 pub fn root_layout<'a>(entry: &Entry, entries: &'a [Entry]) -> Option<&'a Entry> {
     layout_chain(entry, entries).into_iter().next()
-}
-
-/// A `pp-component` the author wrote by hand.
-///
-/// `html!` skips its own injection when a block declares one, so the
-/// manifest has to report the same name — otherwise it describes markup
-/// that never ships. Text-scanned, like `exported_methods`, with comment
-/// lines left out: a doc comment explaining the attribute is prose, not
-/// markup, and the macro does not see it either.
-fn declared_component(file: &str) -> Option<String> {
-    let src = fs::read_to_string(file).ok()?;
-    src.lines()
-        .filter(|line| !line.trim_start().starts_with("//"))
-        .find_map(|line| {
-            let (_, rest) = line.split_once("pp-component=\"")?;
-            let (name, _) = rest.split_once('"')?;
-            Some(name.to_string())
-        })
 }
 
 /// Convention files get wired into the router unconditionally, so an empty
@@ -1034,33 +997,10 @@ fn validate(entries: &[Entry]) {
         }
     }
 
-    // A loading region is chosen in the browser, by walking the current path
-    // up one literal segment at a time. `/customers/{id}` is not a path any
-    // browser is ever on, so a `loading.rs` under a dynamic segment would be
-    // built, shipped and never once matched. Refused here rather than left to
-    // be noticed, because nothing about it looks wrong at runtime.
-    for entry in entries.iter().filter(|e| e.kind == Kind::Loading) {
-        if let Some(dir) = entry.dirs.iter().find(|d| {
-            !matches!(
-                route::parse_segment(d),
-                Segment::Group | Segment::Literal(_)
-            )
-        }) {
-            panic!(
-                "rahti: {} sits under the dynamic segment `{dir}`, and a loading \
-                 region is matched by literal path.\n  \
-                 The browser walks the URL it is on up one segment at a time, so \
-                 `{dir}` is never what it looks for.\n  \
-                 Move the file to a static ancestor — the loading region there \
-                 covers every URL below it, dynamic segments included.",
-                entry.file
-            );
-        }
-    }
-
-    // Two regions for one path. The browser takes the first `pp-loading-url`
-    // that matches, so the second would ship in every document and never
-    // show — a route group contributes no segment, which is how two files
+    // Two regions for one path. The runtime shows the deepest region that
+    // covers the path being opened, and of two that cover it equally, only
+    // one can ever show: the other would ship in every description for
+    // nothing. A route group contributes no segment, which is how two files
     // come to cover the same path.
     let mut regions: Vec<(String, &str)> = Vec::new();
     for entry in entries.iter().filter(|e| e.kind == Kind::Loading) {
@@ -1096,31 +1036,11 @@ fn validate(entries: &[Entry]) {
         );
     }
 
-    // Two files stamping the same `pp-component`. The macro derives the
-    // name from the source path with no view of its siblings, so this is the
-    // only place the clash can be caught — and the client runtime would be
-    // unable to tell the two blocks apart.
-    let mut names: Vec<(&str, &str)> = Vec::new();
-    for entry in entries {
-        let Some(component) = &entry.component else {
-            continue;
-        };
-        if let Some((_, other)) = names.iter().find(|(c, _)| *c == component.as_str()) {
-            panic!(
-                "rahti: two files would render `pp-component=\"{component}\"`.\n  \
-                 {other}\n  {}\n  Directory names that differ only in brackets or \
-                 punctuation collapse to the same identifier — rename one segment.",
-                entry.file
-            );
-        }
-        names.push((component, &entry.file));
-    }
-
     // More than one root layout means more than one document shell, and the
-    // client tells them apart by the identity the root layout stamps. A page
-    // with no root layout stamps nothing: navigating to it from either shell
-    // would swap its markup into a document that was never built for it,
-    // instead of loading the page. Held to only where a second root exists,
+    // runtime tells them apart by the root layout at the head of each route's
+    // description. A page with no root layout has none: navigating to it from
+    // either shell would swap its markup into a document that was never built
+    // for it, instead of loading the page. Held to only where a second root exists,
     // because a layout-free app is a legitimate shape on its own.
     let pages: Vec<&Entry> = entries.iter().filter(|e| e.kind == Kind::Page).collect();
     let mut roots: Vec<&str> = pages

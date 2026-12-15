@@ -154,9 +154,11 @@ production observability (outermost)
 
 The response travels outward in reverse. Consequences worth preserving:
 
-- an unsupported locale on a locale-segment route is a 404 before
-  authentication and application middleware run, and middleware may read
-  `rahti::i18n::locale()`;
+- a first segment that names no configured locale is not a locale route's:
+  the request goes where an unclaimed path goes, a `public/` file or the
+  `not-found.rs` page under the authentication guard (see "Routes and
+  Locale Selection" in `localization.md`). On a locale route, middleware
+  may read `rahti::i18n::locale()`;
 - a protected route is refused before application middleware runs;
 - rate-limited and CSRF-refused requests cannot reach application middleware;
 - application middleware runs on both a page-cache hit and miss, while the

@@ -6,10 +6,11 @@
 //! real template and reads what was recorded for it.
 
 use rahti::client::{ClientKind, ClientOrigin};
-use rahti::{Html, html};
+use rahti::{Html, component, html};
 
 const ABOVE: u32 = line!();
-fn card() -> Html {
+#[component]
+fn OriginProbe() -> Html {
     html! {
         <section>
             <p>{origin_probe.name}</p>
@@ -30,7 +31,10 @@ fn recorded(kind: ClientKind) -> Vec<&'static ClientOrigin> {
 
 #[test]
 fn each_binding_handler_and_script_records_its_file_and_line() {
-    assert!(card().as_str().contains("<section"));
+    assert_eq!(
+        <OriginProbe as rahti::client::ClientComponent>::definition().key,
+        "crates/rahti/tests/client_origins.rs#OriginProbe"
+    );
     let expressions = recorded(ClientKind::Expression);
     let handlers = recorded(ClientKind::Handler);
     let scripts = recorded(ClientKind::Script);
@@ -46,8 +50,8 @@ fn each_binding_handler_and_script_records_its_file_and_line() {
             .map(|origin| (origin.key, origin.line))
             .collect()
     };
-    assert_eq!(lines(&expressions), [("origin_probe.name", ABOVE + 4)]);
-    assert_eq!(lines(&handlers), [("originProbe()", ABOVE + 5)]);
+    assert_eq!(lines(&expressions), [("origin_probe.name", ABOVE + 5)]);
+    assert_eq!(lines(&handlers), [("originProbe()", ABOVE + 6)]);
     assert_eq!(scripts.len(), 1);
-    assert_eq!(scripts[0].line, ABOVE + 6);
+    assert_eq!(scripts[0].line, ABOVE + 7);
 }

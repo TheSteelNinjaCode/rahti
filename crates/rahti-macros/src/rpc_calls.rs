@@ -188,11 +188,13 @@ fn is_rust_identifier(name: &str) -> bool {
 /// token is found in the source by its text, one after the other. A script
 /// body is a single literal, and a span cannot point inside a literal on
 /// stable Rust, so everything in a script lands on the script's first
-/// character, and the message says which line of the file it is about.
+/// character, and the message says the file, line and column it is about.
 pub(crate) struct Locator {
     whole: Span,
-    /// The line the source starts on, for code written as one literal.
-    literal_line: Option<usize>,
+    /// The literal's span, for code written as one literal.
+    literal: Option<Span>,
+    /// The file the code is written in, as the build names it.
+    file: Option<String>,
     source: String,
     /// Byte range in the source, and the span of the token or group there.
     tokens: Vec<(Range<usize>, Span)>,
@@ -215,14 +217,15 @@ impl Locator {
             } else {
                 source.span
             },
-            literal_line: (literal && in_macro).then(|| source.span.start().line),
+            literal: (literal && in_macro).then_some(source.span),
+            file: crate::rpc_shapes::current_file(),
             source: source.source.clone(),
             tokens,
         }
     }
 
-    /// `" (line 12)"` for a call in code written as one literal, where the
-    /// span alone does not say; empty where it does.
+    /// `" (at src/app/page.rs:12:9)"` for a call in code written as one
+    /// literal, where the span alone does not say; empty where it does.
     fn line(&self, name: &RpcName) -> String {
         let (RpcName::Literal { span, .. }
         | RpcName::NotLiteral { span }
@@ -231,10 +234,9 @@ impl Locator {
     }
 
     pub(crate) fn line_at(&self, at: usize) -> String {
-        match self.literal_line {
-            Some(first) => {
-                let before = self.source.get(..at).unwrap_or_default();
-                format!(" (line {})", first + before.matches('\n').count())
+        match self.literal {
+            Some(literal) => {
+                rahti_js::place_in_literal(self.file.as_deref(), literal, &self.source, at)
             }
             None => String::new(),
         }

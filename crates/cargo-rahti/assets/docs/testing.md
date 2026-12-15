@@ -232,7 +232,17 @@ application's with `crate::install_policies()` before it ends.
 
 ## Testing a Page
 
-Assert the status and a fragment the page must render, not the whole
+A page's response is its `<head>`, served as the root layout writes it, and
+a body that holds one `<script type="application/json" pp-app>`: the
+description the runtime mounts in the browser. It lists every template the
+route reaches, as JSON text, under `components`, keyed by a route file's path
+(`src/app/dashboard/page.rs`) or a client component's `file#Function`
+(`src/components/card.rs#Card`), and the route itself under `route`, root
+layout first and page last. No body markup is served. A router test reads the
+head as written and the description; what the page shows once the runtime
+has mounted it is a browser test's (see "Browser Tests").
+
+Assert the status and a fragment the page must carry, not the whole
 document — a test that snapshots every byte fails on every unrelated edit:
 
 ```rust
@@ -241,7 +251,37 @@ async fn the_dashboard_renders() {
     let (status, body) = get("/dashboard").await;
 
     assert_eq!(status, StatusCode::OK);
-    assert!(body.contains("<h1"), "{body}");
+    assert!(body.contains("<title>Dashboard"), "{body}");
+    assert!(body.contains("Open orders"), "{body}");
+}
+```
+
+Text a template writes is in the description as written, escaped as HTML
+(`&` reads `&amp;`, a brace `&#123;`), so `contains` finds plain words. The
+markup around it is JSON text: a quote reads `\"` and a closing
+`</script>` reads `<\/script>`, so match words, not tags. To read what the route is made of,
+parse the description:
+
+```rust
+/// The description a page's body carries.
+pub(super) fn description(body: &str) -> rahti::serde_json::Value {
+    const OPEN: &str = "<script type=\"application/json\" pp-app>";
+    let start = body.find(OPEN).expect("a description") + OPEN.len();
+    let end = start + body[start..].find("</script>").expect("a closed description");
+    rahti::serde_json::from_str(&body[start..end]).expect("the description is JSON")
+}
+
+#[tokio::test]
+async fn the_dashboard_places_the_order_card() {
+    let (_, body) = get("/dashboard").await;
+    let description = description(&body);
+
+    let route = description["route"].as_array().expect("a route");
+    assert_eq!(route.last().unwrap()["component"], "src/app/dashboard/page.rs");
+    let page = description["components"]["src/app/dashboard/page.rs"]["template"]
+        .as_str()
+        .expect("the page's template");
+    assert!(page.contains("x-order-card"), "{page}");
 }
 ```
 
@@ -249,29 +289,10 @@ A URL no `page.rs` claims answers with the 404 page and
 `StatusCode::NOT_FOUND`; that is worth one test so a routing mistake is
 caught as a wrong status rather than a missing page.
 
-Rendering a page also tells whether a binding in it will throw in the
-browser for want of its name. A template built on its own, in a `let` or a
-function, reads the scope of the block that renders it, and Rahti follows it
-there in a test build; `rahti::testing::render_errors()` lists what it
-found, each with the `route`, the `file.rs:line` the binding is written
-`at`, and the `message` (`RAHTI_UNSCOPED_BINDING`). Tests share a process,
-so read the route the test asked for:
-
-```rust
-#[tokio::test]
-async fn the_dashboard_binds_only_names_it_can_read() {
-    get("/dashboard").await;
-
-    let errors = rahti::testing::render_errors();
-    assert!(errors.iter().all(|error| error.route != "/dashboard"), "{errors:#?}");
-}
-```
-
-`cargo rahti check` fails on a binding its test run rendered this way,
-whether or not a test reads the list: the binding throws in the browser.
-
-The list is empty under `cargo test --release`, which follows nothing. See
-"Names a Block Can Read" in `pulsepoint.md` for what is reported.
+A binding that reads a name its file does not have is refused by `html!` or
+by the script type check, so no router test looks for one. An error a page
+throws is the browser's to report: assert `errors()` is empty in a browser
+test, and read `cargo rahti status`.
 
 ## Testing an RPC
 
@@ -409,9 +430,11 @@ between the two fails on the first query.
 
 ## Browser Tests
 
-The router tests prove what the server sends. What PulsePoint then does with
-it — state, bindings, effects, the DOM a library builds, what a click or a key
-press changes — happens in a browser. `rahti::browser`, behind the
+The router tests prove what the server sends: the head and the description.
+What PulsePoint then does with it — the page it mounts from the description,
+state, bindings, effects, the DOM a library builds, what a click or a key
+press changes — happens in a browser, and a browser test reads the rendered
+page. `rahti::browser`, behind the
 `browser-test` feature, drives one: it launches the installed Chrome,
 Chromium or Edge headless, speaks the DevTools protocol to it, and needs no
 WebDriver, Node, or browser download. The feature is on for tests only:
@@ -499,11 +522,16 @@ application is served beside the browser that loads it.
   what an rpc or an effect changes; never read it straight after the click.
 - `eval::<T>(js)` reads a value back; `wait_for(js)` polls a condition for up
   to 30 seconds and, when it gives up, names the condition and any page
-  errors. `wait_for_within(js, timeout)` takes its own limit.
+  errors. `wait_for_within(js, timeout)` takes its own limit. The default
+  limit is `rahti::browser::TIMEOUT`, which also bounds each protocol
+  command.
 - `settle()` waits until every `fetch` and XHR the page sent has been
   answered and two animation frames have run since, and when it gives up
   names the requests still unanswered. An event stream and a WebSocket stay
-  open and are not waited for. See "Testing an Optimistic Update" below.
+  open and are not waited for. `settle_within(timeout)` takes its own limit.
+  See "Testing an Optimistic Update" below.
+- `pause(duration)` waits a fixed time, for an animation with no condition
+  to wait on; prefer a `wait_for` wherever there is one.
 - `is_open(selector)` is whether the browser reports the element open with
   `:open`: the picker of a date, time, colour or file input or of a
   `<select>`, a `<details>`, a `<dialog>`. `show_picker(selector)` opens a
@@ -512,12 +540,17 @@ application is served beside the browser that loads it.
   behaviour.
 - `errors()` is every console error, uncaught exception and Content Security
   Policy violation so far. End a journey by asserting it is empty: a script or
-  handler the page's policy blocked fails the test there.
+  handler the page's policy blocked fails the test there. `console()` is
+  everything the console said and every uncaught error so far, each a
+  `level` and a `text`.
 - `RAHTI_BROWSER` names a browser executable when the search does not find
   one. Without a browser, `launch` answers `None` and the test returns early,
   so the suite still passes on a machine that has none. Set
   `RAHTI_BROWSER_REQUIRED=1` where the browser suite must run (CI, a release
   check): a missing browser then fails the test instead of skipping it.
+  `rahti::browser::find_browser()` is that search, `browser_required()`
+  reads the variable, and `Browser::launch_with(path)` launches one
+  executable without either.
 
 ### Testing an Optimistic Update
 
@@ -616,7 +649,8 @@ one runs there: an animation, a library's draw loop, and `click`, which
 waits for a position that holds across two frames. A test of such a page
 could pass on what never rendered or wait thirty seconds and time out with
 no reason given. `goto` therefore ends by waiting for one animation frame,
-and when none comes within five seconds it is an `Err` that says so:
+and when none comes within five seconds (`rahti::browser::FRAME_TIMEOUT`)
+it is an `Err` that says so:
 
 ```text
 http://127.0.0.1:52114/ loaded, but no animation frame ran within 5s: the page is not
@@ -662,3 +696,262 @@ Adding a feature means adding its tests in the same change:
 
 Read `.rahti/dev.log` when something misbehaves in the browser; see
 `diagnostics.md`.
+
+## Local browser exercises
+
+Use a disposable development application with test data. These commands
+execute real handlers and clicks and can persist changes. They are never
+part of `check` or the read-only MCP tools. Start the local development
+server with `cargo rahti restart`. The commands require Chrome, Chromium
+or Edge and use a fresh browser profile without your session. Supply a
+local path without a query or fragment. Use synthetic values only because
+command arguments can appear in process lists and shell history.
+
+### Stress a public handler
+
+```text
+cargo rahti stress rpc sum --path /lab --args '{"values":[2,3]}' --expect 5 --clients 4 --count 10
+cargo rahti stress socket echo --path /lab --args '{}' --frame 7 --expect 7 --clients 4 --count 10 --replies 1
+```
+
+Choose a single-response public JSON RPC or public socket listed by
+`cargo rahti context /lab`. Each RPC client is a sequential loop using
+`pp.rpc` in the same page. Each socket client opens a separate connection,
+sends the arguments frame, then sends the same JSON frame in a burst.
+Choose a socket that sends a fixed number of replies per input without
+unsolicited messages. A heartbeat is excluded from reply counts.
+`--expect` checks every decoded response against a JSON value. Without
+it the check covers completion and frame counts only. An error, mismatch,
+missing reply, unclean socket close, non-1000 close code or timeout fails the command. The report includes completed
+and expected counts, elapsed milliseconds, RPC error status counts and
+RPC latency percentiles. Add `--trace` for per-client sent and received
+counts, first and last reply times from the start of the run, and socket
+close codes where observed. The report omits bodies. Development rate limits still
+apply. These are correctness exercises, not release benchmarks.
+
+The defaults are path `/`, arguments `{}`, one client, one call or send
+per client and one reply per frame. Use up to 64 clients, 10,000 sends per
+client, 256 replies per frame and one million total expected responses.
+Stress and profile accept `--timeout-ms` from 1 to 60,000, default 10,000.
+
+### Profile a cycle
+
+```text
+cargo rahti profile /lab --cycles 4 --steps '[{"click":"#add"},{"selector":"output","text":"added"},{"click":"#clear"},{"selector":"output","text":"empty"}]'
+```
+
+The browser collects garbage and samples JavaScript heap bytes, DOM nodes
+and event listeners before the cycle and after each successful repetition.
+Use 1–50 cycles in the same page. PulsePoint render counts and phase times
+cover the exercise after initial mount when the runtime exposes its perf
+hooks. A full navigation replaces the document and its render counters.
+With no steps the browser samples an idle page.
+
+### Server process memory
+
+Add `--server` to `profile` or `stress` to collect `server.samples` before
+the first cycle and after each attempted cycle. A stress run is one cycle.
+
+```text
+cargo rahti profile /lab --server --cycles 4
+cargo rahti stress rpc sum --server --args '{"values":[2,3]}' --expect 5 --count 20
+```
+
+Each `residentBytes` is the development process working set on Windows or
+RSS from `ps` on other systems. The report includes the PID and boot.
+A missing measurement or changed boot fails the run. Resident memory
+includes shared pages and unrelated requests. A sample can miss a brief
+peak. Use repeated runs and a quiet server before investigating growth.
+These samples cannot isolate live Rust allocations or prove a leak.
+
+### Individual Rust allocations
+
+To identify large allocations across samples, wrap the application
+binary’s allocator in development builds. Install only one global
+allocator. If you already have one, wrap that allocator instead of adding
+a second declaration.
+
+```rust
+#[cfg(debug_assertions)]
+#[global_allocator]
+static ALLOCATOR: rahti::memory::Tracked<std::alloc::System> =
+    rahti::memory::Tracked(std::alloc::System);
+```
+
+Rebuild and restart the application. Run `cargo rahti profile /lab
+--server --cycles 3` with the steps that exercise the suspected growth.
+Each server sample has `allocations.live` entries with an opaque numeric
+`id` and requested `bytes`. Compare IDs only within one boot. A resize
+attempt starts another observation, even if it fails. The tracker reports
+up to 256 live allocations of at least 64 KiB each. `missed` counts
+allocations that arrived while the table was full. Sampling is concurrent
+and can miss short-lived allocations.
+
+`server.survivors` lists IDs absent at baseline and still present in the
+last two samples. Null means there were fewer than three samples or the
+application did not install tracking. Caches, shared work and unrelated
+requests can all survive. On Windows the tracker captures up to 32 return addresses in fixed
+storage and resolves them at sample time. Each `stack` lists up to eight
+resolved Rust source frames, nearest first. Use a build with debug
+symbols. Missing symbols and filtering can leave an empty or partial stack.
+Paths are shortened to `src/…` and may refer to another crate. Other
+platforms report null. No allocation contents or addresses appear in the
+report. Tracking adds overhead to debug runs.
+
+### Runtime dependency traces
+
+```text
+cargo rahti profile /lab --trace --steps '[{"click":"#refresh"},{"selector":"output","text":"ready"}]'
+cargo rahti test --journeys journeys.json --trace
+```
+
+Use a current development build. Only the temporary browser tab installs
+the recorder. A release registry contains no recorder hooks. The trace is
+returned in JSON. Only an explicitly shared summary is persisted. The ordinary stress
+`--trace` reports per-client progress separately.
+
+- Read `trace.documents` in order. A full navigation starts another
+  document. A same-document transition keeps the same time origin.
+  `registered` indicates whether the development registry reached the
+  recorder. An empty trace cannot establish that a component never ran.
+- `events` identifies scripts, handler invocations and expressions by
+  `kind` and `id`. Match both fields in `trace.sourceCandidates`. Identical
+  compiled entries share an ID, so inspect all matching file and line pairs.
+  A zero step is initial work. Other steps indicate the most recently
+  started action, including asynchronous work during an assertion.
+- `sequence` identifies one execution within a document. `parent` and
+  request `initiator` identify an active synchronous caller when observed.
+  An asynchronous handoff may have no active caller.
+- `responseReads` joins a scope name to a request’s `rpc` number by
+  identity of a decoded JSON object or array. The recorder follows up to
+  512 fields per response, including array elements. Check `identityTruncated`.
+  Copies of scope bindings can trigger reads. Primitives, cloned objects
+  and stream chunks cannot be matched this way.
+- A request’s `flow` joins its RPC to the most recent identity read
+  (`name`, event `sequence`, `readMs`) before the first observed mutation
+  in that synchronous window. Inspect `mutation`, `domMs` and
+  `competingRequests`. A scope copy or unrelated DOM write may coincide.
+  Verify with an assertion. Later asynchronous writes can miss the window.
+  The timing-based `scriptSequence` is a separate observation.
+- `sockets` records up to 128 same-origin framework connections per
+  document, with names, timing and incoming frame counts. Join names to
+  `trace.socketCandidates`. A `component` in `trace.sourceCandidates`
+  identifies a component definition matching executed client code.
+  Shared code can match several components. Server-only branches have no trace.
+- `reads` lists scope names fetched by the generated binding prelude.
+  A script event separately lists its scope accesses under `scopeAccesses`,
+  including simple identifiers and framework copies. These are
+  accesses, not proof that a particular value caused an update. Closure
+  internals and binding values stay outside the trace.
+- `requests` tracks same-origin RPC fetches. Compare `startMs`,
+  `headersMs`, `scriptMs` and `startToScriptMs` in the document clock.
+  Look up `requestId` in application logs when the response supplies one.
+  The first component script after headers can belong to another update.
+  Check `overlap` and verify the UI with a text assertion. Missing timings
+  mean the corresponding event was not observed. Stream headers can
+  precede the first chunk. The first DOM mutation after the observed
+  script is recorded under `domMs` and `startToDomMs`. It can be unrelated
+  or invisible. The next animation frame callback time,
+  when observed, cannot confirm a physical display update. Instrumentation
+  itself adds work.
+- Up to 12 documents, 2,048 events and 2,048 RPCs per document are retained.
+  `rpcCount` includes requests beyond that limit. `omittedRequests`
+  counts only RPCs omitted from the detailed list.
+  Each event lists up to 64 names. Check `dropped` and `missedSnapshots`.
+  A navigation can discard events after the last snapshot of a document.
+
+### Failure triage
+
+Start with `diagnosis.category`, `reason`, `statuses` and `next` on each
+failed result. A timed-out UI check distinguishes missing elements,
+disabled controls and text mismatches. For a single cycle, `candidateRpc`
+can identify a failed request during the failing or preceding step in
+the last recorded document. Check the trace before assigning blame.
+Use `cargo rahti diagnose` for recurring browser locations.
+
+### Reproducing a failed case
+
+Use `--repro` with `profile`, `stress` or `test --journeys <file>` only
+when repeating the actions is safe. A failed exercise runs once more in
+a fresh browser against the same development application. Server state
+persists. A repeated write can change data twice. Passing cases run once.
+The first failure still exits nonzero. Inspect `reproduction.outcome`
+for `reproduced`, `passedOnReplay`, `differentFailure` or
+`replayUnavailable`. Compare the cycle, step, reason and HTTP status keys
+in `firstFailure` with the nested `replay` report. A matching symptom is
+evidence for investigation, never proof of a shared root cause.
+
+### Minimizing a journey
+
+`cargo rahti test --journeys journeys.json --minimize` first reproduces
+the failure and then tries up to eight shorter journeys per reproduced
+case. Use only disposable fixtures safe to run up to ten times. The
+server is shared by every attempt. Each trial starts a fresh browser,
+removes blocks of earlier steps and checks the same failing action and
+reason. It restarts from the reduced prefix after a successful cut and
+skips duplicate step sets. A setup failure at a different step does not count.
+
+`minimization.keepSteps` gives one-based indices into the original case.
+Use those steps in their original order. A reduced case is a reproducer
+for a symptom and may still contain unnecessary steps. Inspect `attempts`,
+`budgetReached` and `unavailable`. A failure before step one has no
+action to minimize. Any initial failure still exits nonzero.
+
+### Sharing results with local MCP
+
+Add `--share` to a profile, stress run or journey command. The CLI
+keeps up to 12 completed summaries in `.rahti/exercise.json` within
+256 KiB, newest first, including failed cases. The summary contains test paths and handler
+names, counts, timing, failure step and reason, replay outcome, retained
+step indices and memory statistics. Use synthetic paths. No selectors,
+assertion text, request IDs, payloads or raw traces are saved. Other
+runs leave this file unchanged. Read it with the local MCP `context`
+tool and `{"kind":"exercise"}`. Check `sameBoot`, `sourceStale` and
+`recordedAtMs` before using the result.
+
+Use `cargo rahti context exercise --json` for the latest run or
+`cargo rahti context history --json` for that run and its earlier
+`history`. Local stdio MCP accepts the same kinds. Use synthetic inputs.
+A SHA-256 `caseId` covers the command and workload including inputs,
+excluding sharing and replay options. A hash can reveal guessable values.
+A comparison uses the most recent prior run with a single matching case.
+Null means no such baseline. Compare `baselineMs`, previous outcome,
+step and reason, and current minus previous metric deltas.
+
+`comparisons` in CLI result order and each shared case’s `comparison`
+flag a pass followed by failure. Between passes, a rise of at least 25%
+also needs an absolute increase of 100 ms elapsed, 50 ms RPC p99,
+1 MiB JS heap, 16 MiB resident memory, 100 nodes, 20 listeners or
+five survivors for that metric. Elapsed time is the last cycle’s.
+These flags guide investigation and leave the exit code unchanged.
+Repeat on a quiet machine before drawing performance conclusions.
+
+### Repeat browser journeys
+
+Save a JSON array in `journeys.json` and run
+`cargo rahti test --journeys journeys.json`.
+
+```json
+[
+  {"path":"/lab","steps":[
+    {"click":"#add"},
+    {"selector":"output","text":"added"},
+    {"click":"a.orders"},
+    {"waitPath":"/orders"},
+    {"selector":"h1","text":"Orders"},
+    {"navigate":"/lab"},
+    {"selector":"h1","text":"Lab"}
+  ]}
+]
+```
+
+Each of 1–50 journeys gets a fresh profile and needs a text assertion.
+A step clicks the first matching enabled element or waits until the first
+match contains the given text. After a navigation click, use `waitPath`
+to wait for the exact local destination in the same tab, including a SPA
+transition. Then assert page content to verify the UI has caught up.
+`navigate` requests a local path directly and checks the destination.
+Cookies persist within a journey. Use paths without queries or fragments.
+Use up to 100 steps and a ten-second deadline per journey. The JSON result names
+the failing step and the command exits nonzero. Check `cargo rahti status`
+for errors outside those assertions.

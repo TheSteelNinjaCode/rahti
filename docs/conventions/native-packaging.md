@@ -126,6 +126,18 @@ cargo rahti native devices
 cargo rahti native emulator Medium_Phone
 ```
 
+`init` takes, besides `--identifier`, `--windows` and `--android`:
+
+| Flag | What it sets |
+| --- | --- |
+| `--name <name>` | `productName` and `window.title`, what the installed application is called. The first run defaults it to the cargo package name, title-cased. |
+| `--app-version <v>` | `version`, `major.minor.patch`, all numeric. The first run defaults it to the cargo package version. |
+| `--local <path>` | `local`: depend on a `rahti-native` checkout by path rather than by version. |
+| `-f`, `--force` | Take back a generated file you have edited; what it replaces is not kept. |
+
+A flag on a later run changes the value it names and leaves the rest of
+`rahti.native.json` as it is.
+
 `cargo rahti-native …` reaches the same tool directly, through cargo's own
 subcommand dispatch. If the helper is not installed, `cargo rahti native`
 prints the one line that installs it and does nothing else.
@@ -164,9 +176,10 @@ would only wait on the first one's Cargo lock and look hung.
 
 The build does not hold the caller's output open after it ends. Gradle starts
 a daemon that lives for hours, and on Windows a daemon started under an
-inherited pipe kept that pipe open, so an agent's background task never saw
-the build finish. The tooling's output is piped through the build and copied
-to the log instead, and the build exits when the work does.
+inherited pipe keeps that pipe open, which would leave an agent's background
+task waiting for a build that had ended. The tooling's output is piped
+through the build and copied to the log instead, and the build exits when
+the work does.
 
 A debug Android library is built with line tables only
 (`CARGO_PROFILE_DEV_DEBUG=line-tables-only`, for the build's own process):
@@ -396,7 +409,13 @@ response header the application sends. `AUTH_SECRET` is not read, not written
 and not stored.
 
 Editing this file and re-running `init` is how the shell learns a new window
-size, version or target.
+size, version or target. Keys the example leaves out:
+
+| Key | Default | What it is |
+| --- | --- | --- |
+| `window.resizable` | `true` | Whether the Windows window may be resized. Ignored on Android. |
+| `bundle.icons` | `"native/icons"` | Where the launcher icons live, relative to the project root. The shell reads them from `native/icons/`; leave it as written. |
+| `local` | absent | A `rahti-native` checkout to depend on by path, relative to the project root or absolute, written by `init --local`. For working on the framework itself, and the same checkout the project's own `cargo rahti new --local` named: two copies of one `rahti` version in a dependency graph is a collision cargo refuses. Recorded so every regeneration of `native/Cargo.toml` keeps it. |
 
 ## One application, three route trees
 
@@ -443,14 +462,15 @@ around a phone screen:
 pub const ROOT_LAYOUT: bool = true;
 
 pub fn layout(children: Html) -> Html {
+    let styles = rahti::asset("/css/android.css");
     html! {
         <!DOCTYPE html>
         <html lang="en">
             <head>
                 // the same stylesheet and runtime entry as src/app/layout.rs
-                <link href=@{rahti::asset("/css/android.css")} rel="stylesheet" />
+                <link href={pp.props.styles} rel="stylesheet" />
             </head>
-            <body>@{children}</body>
+            <body>{pp.props.children}</body>
         </html>
     }
 }
@@ -618,6 +638,15 @@ for one request.
 `RAHTI_PUBLIC_DIR` and `RAHTI_SPILL_DIR` are set to the resolved paths before
 the router is built.
 
+`rahti_native::AppPaths::resolve(identifier)`, which works the directories out
+from the environment rather than being handed them by Tauri, takes four
+variables first where they are set: `RAHTI_NATIVE_DATA_DIR` (data),
+`RAHTI_NATIVE_CONFIG_DIR` (config), `RAHTI_NATIVE_CACHE_DIR` (cache) and
+`RAHTI_NATIVE_RESOURCE_DIR`, where the package's read-only files were
+installed. They are how a test runs a native startup against a temporary
+tree instead of the real one. The generated shell asks Tauri for its
+directories and reads none of them.
+
 ### Static assets
 
 **Your `public/` is compiled into the executable**, and written out to
@@ -726,9 +755,9 @@ work this way.
 ### Android and downloads
 
 An Android WebView drops a download unless the application gives it somewhere
-to go, and Tauri's generated one does not. So a link with `download` on it, or
-a response sent as an attachment, worked in a browser and in the Windows
-package and did nothing on a phone.
+to go, and Tauri's generated one does not: left alone, a link with `download`
+on it, or a response sent as an attachment, works in a browser and in the
+Windows package and does nothing on a phone.
 
 Every Android build therefore wires downloads up. The file is fetched from the
 application's own server, with the WebView's cookies, and saved to the device's
@@ -1134,8 +1163,7 @@ application turns zoom controls on, and the shell does not.
 
 ### Why a global and not `pp.native`
 
-Because a reactive block cannot see `pp.native`, and that was measured rather
-than assumed.
+Because a reactive block cannot see `pp.native`.
 
 A component script runs as the function the client registry compiled for it,
 and PulsePoint supplies the `pp` visible inside it. That `pp` is not
@@ -1143,9 +1171,10 @@ and PulsePoint supplies the `pp` visible inside it. That `pp` is not
 `pp` is not visible. Attaching one and reading it back from a page returns
 `undefined`.
 
-Making `pp.native` work would mean changing the runtime bundle, which Rahti
-does not do. `window` *is* reachable from inside a component script, so the
-bridge is a global, and it is the only one: there is no `pp.native`.
+Making `pp.native` work would put a packaging feature into the runtime every
+application ships, packaged or not, and `pp`'s list of hooks and utilities is
+closed. `window` *is* reachable from inside a component script, so the bridge
+is a global, and it is the only one: there is no `pp.native`.
 
 The bridge is a framework-owned script the shell injects before any page script
 runs. PulsePoint's bundle is not edited, patched or wrapped.

@@ -12,28 +12,32 @@ async fn main() {
 }
 
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let project_root = project_argument()?;
-    let project = Project::open(project_root).map_err(std::io::Error::other)?;
-    let service = RahtiMcp::new(project).serve(stdio()).await?;
-    service.waiting().await?;
-    Ok(())
-}
-
-fn project_argument() -> Result<PathBuf, std::io::Error> {
     let mut args = env::args_os().skip(1);
-    let mut project = None;
-    while let Some(argument) = args.next() {
-        if argument == "--project" {
-            let value = args.next().ok_or_else(|| {
-                std::io::Error::new(std::io::ErrorKind::InvalidInput, "--project needs a path")
-            })?;
-            project = Some(PathBuf::from(value));
-        } else {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("unknown argument: {}", argument.to_string_lossy()),
+    let mut root = None;
+    let mut additional = Vec::new();
+    while let Some(option) = args.next() {
+        if option == "--project" && root.is_none() {
+            root = Some(PathBuf::from(
+                args.next().ok_or("--project needs a directory")?,
             ));
+        } else if option == "--also" {
+            let pair = args
+                .next()
+                .and_then(|v| v.into_string().ok())
+                .ok_or("--also needs alias=directory")?;
+            let (alias, path) = pair
+                .split_once('=')
+                .filter(|(_, path)| !path.is_empty())
+                .ok_or("--also needs alias=directory")?;
+            additional.push((alias.to_owned(), Project::open(path)?));
+        } else {
+            return Err(format!("Unexpected argument {option:?}. Use rahti-mcp --project <dir> [--also alias=dir]...").into());
         }
     }
-    project.map_or_else(env::current_dir, Ok)
+    let mut server = RahtiMcp::new(Project::open(root.map_or_else(env::current_dir, Ok)?)?);
+    for (alias, project) in additional {
+        server.add_project(alias, project)?;
+    }
+    server.serve(stdio()).await?.waiting().await?;
+    Ok(())
 }

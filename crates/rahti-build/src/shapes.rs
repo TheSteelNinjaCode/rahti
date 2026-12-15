@@ -441,9 +441,13 @@ impl<'a> Scope<'a> {
     /// [`Self::component_file`], with the name the function is declared by:
     /// `Modal` in `use dialog::Dialog as Modal` is `Dialog` there.
     pub fn component(&mut self, name: &str) -> Option<(PathBuf, String)> {
+        self.component_path(&[name.to_string()])
+    }
+
+    pub(crate) fn component_path(&mut self, path: &[String]) -> Option<(PathBuf, String)> {
         let home = self.home.clone();
         self.functions = true;
-        let located = self.locate(&home, &[name.to_string()], 0);
+        let located = self.locate(&home, path, 0);
         self.functions = false;
         match located {
             Located::Item(module, item) => match *item {

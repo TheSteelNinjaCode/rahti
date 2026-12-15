@@ -166,6 +166,47 @@ async fn serve() -> std::net::SocketAddr {
 
 type Frame = tungstenite::Message;
 
+inventory::submit! {
+    SocketEntry {
+        name: "test_ws_burst",
+        source: "src/tests/ws.rs",
+        auth: false,
+        handler: |_, mut socket| Box::pin(async move {
+            while let Some(seq) = socket.recv::<u32>().await.unwrap() {
+                for _ in 0..8 {
+                    if !socket.send(&seq).await {
+                        return;
+                    }
+                }
+            }
+        }),
+    }
+}
+
+#[tokio::test]
+async fn full_input_queue_still_drains_replies_in_order() {
+    let addr = serve().await;
+    let (mut ws, _) = connect_async(format!("ws://{addr}{WS_PATH}?name=test_ws_burst"))
+        .await
+        .unwrap();
+    ws.send(Frame::text("{}")).await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        for seq in 0..128 {
+            ws.feed(Frame::text(seq.to_string())).await.unwrap();
+        }
+        ws.flush().await.unwrap();
+        for seq in 0..128 {
+            for _ in 0..8 {
+                let reply = ws.next().await.unwrap().unwrap();
+                assert_eq!(reply.into_text().unwrap().as_str(), seq.to_string());
+            }
+        }
+        ws.close(None).await.unwrap();
+    })
+    .await
+    .expect("the socket stopped forwarding replies under backpressure");
+}
+
 #[tokio::test]
 async fn echo_roundtrip() {
     let addr = serve().await;
@@ -182,6 +223,30 @@ async fn echo_roundtrip() {
 
     // Closing from the browser side ends the conversation cleanly.
     ws.close(None).await.unwrap();
+}
+
+#[tokio::test]
+async fn peer_close_is_acknowledged_before_and_after_arguments() {
+    let addr = serve().await;
+    for started in [true, false] {
+        let (mut ws, _) = connect_async(format!("ws://{addr}{WS_PATH}?name=test_ws_echo"))
+            .await
+            .unwrap();
+        if started {
+            ws.send(Frame::text(r#"{"label":"me"}"#)).await.unwrap();
+            ws.send(Frame::text(r#""ready""#)).await.unwrap();
+            assert!(ws.next().await.unwrap().unwrap().is_text());
+        }
+        let close = tungstenite::protocol::CloseFrame {
+            code: tungstenite::protocol::frame::coding::CloseCode::Normal,
+            reason: "done".into(),
+        };
+        ws.close(Some(close.clone())).await.unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(3), ws.next())
+            .await
+            .unwrap();
+        assert_eq!(reply.unwrap().unwrap(), Frame::Close(Some(close)));
+    }
 }
 
 #[tokio::test]

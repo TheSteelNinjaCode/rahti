@@ -590,10 +590,12 @@ impl Browser {
     /// that rolls the guess back. Call `settle` after the action, then
     /// assert what the page shows:
     ///
-    /// ```ignore
+    /// ```no_run
+    /// # async fn example(browser: &mut rahti::browser::Browser) {
     /// browser.click("[data-move='done']").await.unwrap();
     /// browser.settle().await.unwrap();
     /// assert_eq!(browser.text("#column-todo .card").await.unwrap(), "Refused card");
+    /// # }
     /// ```
     ///
     /// An `rpc` call, a streamed response and an upload are all requests it

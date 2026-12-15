@@ -10,87 +10,12 @@
 
 const NOT_JSX: &str = "See \"PulsePoint Is Not JSX\" in docs/conventions/pulsepoint.md.";
 
-/// The events an element fires, by the name an `on…` attribute is written
-/// with after `on`: what a camelCase `onClick` on a component tag most likely
-/// meant to handle, where `onMove` meant a callback prop.
-const DOM_EVENTS: &[&str] = &[
-    "abort",
-    "animationend",
-    "animationiteration",
-    "animationstart",
-    "auxclick",
-    "beforeinput",
-    "beforetoggle",
-    "blur",
-    "cancel",
-    "change",
-    "click",
-    "close",
-    "compositionend",
-    "compositionstart",
-    "compositionupdate",
-    "contextmenu",
-    "copy",
-    "cut",
-    "dblclick",
-    "drag",
-    "dragend",
-    "dragenter",
-    "dragleave",
-    "dragover",
-    "dragstart",
-    "drop",
-    "ended",
-    "error",
-    "focus",
-    "focusin",
-    "focusout",
-    "gotpointercapture",
-    "input",
-    "invalid",
-    "keydown",
-    "keypress",
-    "keyup",
-    "load",
-    "lostpointercapture",
-    "mousedown",
-    "mouseenter",
-    "mouseleave",
-    "mousemove",
-    "mouseout",
-    "mouseover",
-    "mouseup",
-    "paste",
-    "pause",
-    "play",
-    "pointercancel",
-    "pointerdown",
-    "pointerenter",
-    "pointerleave",
-    "pointermove",
-    "pointerout",
-    "pointerover",
-    "pointerup",
-    "reset",
-    "resize",
-    "scroll",
-    "scrollend",
-    "select",
-    "submit",
-    "timeupdate",
-    "toggle",
-    "touchcancel",
-    "touchend",
-    "touchmove",
-    "touchstart",
-    "transitionend",
-    "transitionstart",
-    "volumechange",
-    "wheel",
-];
+/// The `pp-` attributes a template writes: everything else that starts with
+/// `pp-` is the runtime's, or nothing.
+pub const DIRECTIVES: [&str; 2] = ["pp-for", "pp-ref"];
 
-/// An attribute name on a native element that comes from JSX, or a
-/// directive PulsePoint does not have.
+/// An attribute name on a native element that comes from JSX or from another
+/// framework's directives, with the HTML or binding that does its work.
 pub fn attribute_mistake(tag: &str, name: &str) -> Option<String> {
     let normalized = name.to_ascii_lowercase();
     if let Some(event) = normalized.strip_prefix("pp-")
@@ -102,29 +27,32 @@ pub fn attribute_mistake(tag: &str, name: &str) -> Option<String> {
     }
     let rename = |write: &str, why: &str| {
         Some(format!(
-            "rahti[RAHTI_JSX_ATTRIBUTE]: `{name}` is JSX; this is HTML — write `{write}`.\n  {why} {NOT_JSX}"
+            "rahti[RAHTI_JSX_ATTRIBUTE]: `{name}` is JSX; this is HTML: write `{write}`.\n  {why} {NOT_JSX}"
         ))
     };
     match name {
         "className" => return rename("class", "HTML has no `className` attribute."),
         "htmlFor" => return rename("for", "HTML has no `htmlFor` attribute."),
-        "defaultValue" => {
+        _ => {}
+    }
+    match normalized.as_str() {
+        "defaultvalue" => {
             return rename(
-                "defaultvalue",
-                "The lowercase attribute seeds an uncontrolled field once.",
+                "value=\"…\"",
+                "A plain `value` is HTML's own default, which a form's reset returns to.",
             );
         }
-        "defaultChecked" => {
+        "defaultchecked" => {
             return rename(
-                "defaultchecked",
-                "The lowercase attribute seeds an uncontrolled checkbox once.",
+                "checked",
+                "A plain `checked` is HTML's own default, which a form's reset returns to.",
             );
         }
-        "dangerouslySetInnerHTML" => {
+        "dangerouslysetinnerhtml" => {
             return Some(format!(
                 "rahti[RAHTI_INNER_HTML]: `dangerouslySetInnerHTML` does not exist.\n  Render trusted markup on the \
-                 server with `@{{Html::from_raw(…)}}`; a `{{…}}` binding is always escaped. \
-                 {NOT_JSX}"
+                 server: `let body = Html::from_raw(…);` above the template, placed with \
+                 `{{pp.props.body}}`; a `{{…}}` binding is always escaped. {NOT_JSX}"
             ));
         }
         _ => {}
@@ -132,81 +60,48 @@ pub fn attribute_mistake(tag: &str, name: &str) -> Option<String> {
     if let Some(event) = name.strip_prefix("on")
         && event.starts_with(|c: char| c.is_ascii_uppercase())
     {
-        let lowercase = name.to_ascii_lowercase();
-        // On a component tag the name may be a callback prop, which is
-        // kebab-case: `onRowPick` is `on-row-pick`. The headline names the
-        // form that works: the native handler for a DOM event, the callback
-        // prop for any other name.
-        if tag.starts_with(|c: char| c.is_ascii_uppercase()) {
-            let mut callback = String::from("on");
-            for c in event.chars() {
-                if c.is_ascii_uppercase() {
-                    callback.push('-');
-                }
-                callback.push(c.to_ascii_lowercase());
-            }
-            if DOM_EVENTS.contains(&event.to_ascii_lowercase().as_str()) {
-                return rename(
-                    &lowercase,
-                    &format!(
-                        "Event attributes are the native lowercase DOM names, and `{lowercase}` \
-                         handles the DOM event on `{tag}`'s root. A callback prop of `{tag}` is \
-                         kebab-case instead: `{callback}={{…}}`, read as `pp.props.{name}`."
-                    ),
-                );
-            }
-            return rename(
-                &format!("{callback}={{…}}"),
-                &format!(
-                    "A callback prop of `{tag}` is kebab-case on the tag and read as \
-                     `pp.props.{name}`. `{lowercase}` is no DOM event: written that way it is \
-                     a handler on the root that never fires, and no prop."
-                ),
-            );
-        }
         return rename(
-            &lowercase,
+            &name.to_ascii_lowercase(),
             "Event attributes are the native lowercase DOM names.",
         );
     }
 
     let directive = |instead: &str| {
         Some(format!(
-            "rahti[RAHTI_UNKNOWN_DIRECTIVE]: `{name}` is not a PulsePoint directive — PulsePoint has no `pp-if`, \
-             `pp-show`, `pp-else`, `pp-model`, `pp-bind`, `pp-class`, `pp-style`, `pp-spread`, \
-             `pp-text`, `pp-html`, `pp-on`, `pp-key` or `pp-context`.\n  {instead} See \"Complete \
+            "rahti[RAHTI_UNKNOWN_DIRECTIVE]: `{name}` is not a PulsePoint directive: the two a template writes are \
+             `pp-for` (on a `<template>`) and `pp-ref`.\n  {instead} See \"Complete \
              Directive and API Surface\" in docs/conventions/pulsepoint.md."
         ))
     };
-    match name {
+    match normalized.as_str() {
         "pp-if" | "pp-show" | "pp-else" => return directive("Bind the element's `hidden={…}`."),
         "pp-model" | "pp-bind" => {
             return directive("Bind `value={state}` and update it from `oninput`.");
         }
         "pp-class" => return directive("Bind `class={…}`."),
-        "pp-style" => {
-            return directive(
-                "Bind the `style` attribute itself, as CSS text: `style={\"color: \" + color}`.",
-            );
-        }
-        "pp-spread" => {
-            return directive(
-                "Write the spread itself, where an attribute name goes: `<div {...object}>`.",
-            );
-        }
         "pp-text" => return directive("Write the `{…}` binding as the element's text."),
         "pp-html" => {
-            return directive("Render trusted markup on the server with `@{Html::from_raw(…)}`.");
+            return directive(
+                "Render trusted markup on the server: `let body = Html::from_raw(…);` above the \
+                 template, placed with `{pp.props.body}`.",
+            );
         }
         "pp-on" => return directive("Write the native `on…` attribute, such as `onclick={…}`."),
         "pp-key" => return directive("Write a plain `key={…}` on the repeated element."),
-        "pp-context" => {
-            return directive(
-                "Provide a value with a lowercase `<token.provider value={…}>` tag and read it \
-                 with `pp.context(token)`.",
-            );
-        }
         _ => {}
+    }
+    if normalized.starts_with("pp-") && !DIRECTIVES.contains(&normalized.as_str()) {
+        return Some(format!(
+            "rahti[RAHTI_RUNTIME_ATTRIBUTE]: a template writes two `pp-` attributes, `pp-for` (on a `<template>`) \
+             and `pp-ref`; `{name}` is the runtime's to write.\n  Everything else is HTML with a `{{…}}` \
+             binding: `hidden={{…}}`, `value={{…}}`, `class={{…}}`, `style={{…}}`, `{{...object}}`. See \"Template \
+             syntax\" in docs/conventions/pulsepoint.md."
+        ));
+    }
+    if normalized.contains("__pp_") {
+        return Some(format!(
+            "rahti[RAHTI_RUNTIME_ATTRIBUTE]: `{name}` holds `__pp_`, a name the runtime keeps for itself.\n  Rename it."
+        ));
     }
 
     if name == "pp-for" && tag != "template" {
@@ -218,30 +113,297 @@ pub fn attribute_mistake(tag: &str, name: &str) -> Option<String> {
     None
 }
 
-const SERVER_VALUE_FIX: &str = "Hand the value to the script as data — `const name = \
-     @{Json(&name)};` inside `<script>`, or `pp.state(@{Json(&name)})` — and write the \
-     name in the binding: `onclick={pick(name)}`.";
-
-/// `onclick=@{handler}` — a server value as a native handler. The runtime
-/// runs an `on…` attribute as JavaScript, and HTML escaping is not
-/// JavaScript escaping: the browser decodes `&#39;` back to `'` before the
-/// handler runs, so a value that reaches one can close its string and execute.
-pub fn server_value_as_handler(name: &str) -> String {
+/// A literal attribute value holding `__pp_`, which the runtime reads as
+/// one of its own names and refuses to render.
+pub fn runtime_name_in_value(name: &str) -> String {
     format!(
-        "rahti[RAHTI_SERVER_HANDLER]: `{name}=@{{…}}` makes a server value a JavaScript handler.\n  The browser \
-         decodes the HTML escaping before the handler runs, so the value can end its string \
-         and execute. Write the handler as a client binding, `{name}={{…}}`. \
-         {SERVER_VALUE_FIX}"
+        "rahti[RAHTI_RUNTIME_ATTRIBUTE]: the value of `{name}` holds `__pp_`, a name the runtime keeps \
+         for itself, and the block would not be rendered.\n  Rename it."
     )
 }
+
+/// A `<frame>`, which only a `<frameset>` document holds.
+pub fn frame_element() -> String {
+    "rahti[RAHTI_UNRENDERABLE]: a `<frame>` is not rendered; it belongs to a `<frameset>` document, which \
+     HTML no longer has.\n  Write an `<iframe src=\"…\">`."
+        .to_string()
+}
+
+/// A `<template pp-for>` that says more than its loop.
+pub fn loop_template_attribute(other: &str) -> String {
+    format!(
+        "rahti[RAHTI_UNRENDERABLE]: a `<template pp-for=\"…\">` carries `pp-for` alone, and this one also \
+         has {other}, so the block would not be rendered.\n  Put it on the element the loop repeats: \
+         `<template pp-for=\"row in rows\"><li key={{row.id}} class=\"row\">…</li></template>`."
+    )
+}
+
+/// A binding inside a `<template>` that is no loop.
+pub fn binding_in_inert_template() -> String {
+    "rahti[RAHTI_UNRENDERABLE]: a `<template>` with no `pp-for` is inert: the runtime never reads into it, \
+     so a binding in it would leave the block not rendered.\n  Repeat it with \
+     `<template pp-for=\"row in rows\">`, write the markup without the `<template>`, or write a \
+     literal brace as `&#123;`."
+        .to_string()
+}
+
+/// Text written beside the elements of a provider at the top of a loop row.
+pub fn provider_row_text() -> String {
+    "rahti[RAHTI_UNRENDERABLE]: a provider at the top of a `pp-for` row holds the row's elements, and text \
+     beside them would leave the block not rendered.\n  Put the text in an element: \
+     `<Theme.Provider value={row}><span>\"text\"</span>…</Theme.Provider>`."
+        .to_string()
+}
+
+/// The JSX names HTML has another spelling for.
+pub const JSX_NAMES: [&str; 5] = [
+    "className",
+    "htmlFor",
+    "defaultValue",
+    "defaultChecked",
+    "dangerouslySetInnerHTML",
+];
+
+/// A name written on a component's tag that the tag cannot take. `bound`
+/// says its value is a `{…}`: only client code can be a handler, and
+/// `online={pp.props.online}` is an ordinary prop.
+///
+/// Everything on the tag is a prop, so a native handler there is no handler:
+/// a component tells its writer through a callback.
+pub fn client_prop_mistake(tag: &str, name: &str, bound: bool) -> Option<String> {
+    if let Some(event) = name.strip_prefix("on")
+        && event.starts_with(|c: char| c.is_ascii_uppercase())
+    {
+        let mut callback = String::from("on");
+        for c in event.chars() {
+            if c.is_ascii_uppercase() {
+                callback.push('_');
+            }
+            callback.push(c.to_ascii_lowercase());
+        }
+        return Some(format!(
+            "rahti[RAHTI_JSX_ATTRIBUTE]: `{name}` is JSX; a callback of `<{tag}>` is named as its \
+             parameter is: write `{callback}={{…}}`, declared `{callback}: \
+             ::rahti::client::Callback<T>` with `T` what it is called with, and read as \
+             `pp.props.{name}`. {NOT_JSX}"
+        ));
+    }
+    let native = name
+        .strip_prefix("pp-")
+        .filter(|event| crate::template::is_native_event_name(event))
+        .or_else(|| (bound && crate::template::is_native_event_name(name)).then_some(name));
+    if let Some(native) = native {
+        return Some(native_handler_on_component(tag, name, native));
+    }
+    let normalized = name.to_ascii_lowercase();
+    if normalized.starts_with("pp-") && normalized != "pp-ref" {
+        return attribute_mistake(tag, name).or_else(|| {
+            Some(format!(
+                "rahti[RAHTI_RUNTIME_ATTRIBUTE]: `{name}` is not written on a component's tag: the tag takes \
+                 props, `key` and `pp-ref`."
+            ))
+        });
+    }
+    if JSX_NAMES.contains(&name) {
+        return attribute_mistake(tag, name);
+    }
+    None
+}
+
+/// A native handler, `onclick` or `pp-onclick`, written on a component's
+/// tag.
+fn native_handler_on_component(name: &str, written: &str, handler: &str) -> String {
+    let event = &handler[2..];
+    format!(
+        "rahti[RAHTI_HANDLER_ON_COMPONENT]: `{written}` on `<{name}>` is a native handler, and everything on a \
+         component's tag is a prop.\n  A component tells its writer through a callback: \
+         declare `on_{event}: ::rahti::client::Callback<T>` in `{name}`, `T` being what it \
+         is called with (`Callback` for nothing), write `on_{event}={{(value) => …}}` here, \
+         and call `pp.props.on{}?.(value)` in `{name}`'s script.",
+        capitalize(event)
+    )
+}
+
+fn capitalize(word: &str) -> String {
+    let mut chars = word.chars();
+    match chars.next() {
+        Some(first) => first.to_ascii_uppercase().to_string() + chars.as_str(),
+        None => String::new(),
+    }
+}
+
+/// `<slot>` written in a template.
+pub const SLOT: &str = "rahti[RAHTI_SLOT]: a component places its children with `{pp.props.children}`, and `<slot>` is \
+     what `html!` writes for it.\n  Give the component a `children: Html` parameter and write \
+     `{pp.props.children}` where they go: `<section class=\"card\">{pp.props.children}</section>`. See \
+     \"Children\" in docs/conventions/rendering-and-components.md.";
+
+/// A client component written as its `x-` tag.
+pub fn client_tag_written(tag: &str, function: &str) -> String {
+    format!(
+        "rahti[RAHTI_CLIENT_COMPONENT_NAME]: `<{tag}>` is the tag `html!` writes for `{function}`, and a \
+         component is written by its function's name: `<{function} />`.\n  The name resolves \
+         to the function in scope, and its props are checked against its parameters."
+    )
+}
+
+/// An HTML attribute name written on a component's tag.
+pub fn component_attribute(name: &str, attribute: &str) -> String {
+    let param = attribute.replace(['-', ':'], "_");
+    format!(
+        "rahti[RAHTI_COMPONENT_ATTRIBUTE]: `{attribute}` on `<{name}>` is written as an HTML attribute, and a \
+         component's props are its parameters, named as Rust names them.\n  Write `{param}`, \
+         the parameter of `{name}` it fills; pass a set of attributes through an \
+         `attrs: ::rahti::Attrs` prop."
+    )
+}
+
+/// A `<script>` in markup that renders where it is placed.
+pub const SCRIPT_IN_SERVER_MARKUP: &str = "rahti[RAHTI_SCRIPT_IN_SERVER_MARKUP]: this template renders inside whichever file places it, and a \
+     `<script>` belongs to a file: a route file's template or a client component.\n  Give the \
+     markup and its script a `#[component]` of their own, and write its tag, `<Card />`, \
+     where it goes; or move the code into the script of the page that places it.";
+
+/// A route file whose root is a fragment.
+pub const FRAGMENT_ROUTE_ROOT: &str = "rahti[RAHTI_ONE_ROOT]: a route file's template is one element: the runtime mounts it whole.\n  \
+     Wrap the siblings in one element, `<main>…</main>`.";
+
+/// A client component whose root is a fragment.
+pub const CLIENT_FRAGMENT_ROOT: &str = "rahti[RAHTI_ONE_ROOT]: a client component is one element: its tag renders it, and its script \
+     goes inside it.\n  Wrap the siblings in one element.";
+
+/// `{pp.props.rows.length}` alone, which the server reads as the Rust field
+/// `rows.length`. `written` is the path, `pp.props.rows.length`.
+pub fn props_length(written: &str) -> String {
+    let value = written
+        .strip_prefix("pp.props.")
+        .and_then(|path| path.strip_suffix(".length"))
+        .unwrap_or("rows");
+    let rust: Vec<String> = value
+        .split('.')
+        .enumerate()
+        .map(|(at, part)| match at {
+            0 => crate::template::rust_name(part),
+            _ => part.to_string(),
+        })
+        .collect();
+    let rust = rust.join(".");
+    format!(
+        "rahti[RAHTI_PROPS_LENGTH]: `{{{written}}}` alone is a Rust value, `{rust}.length`, \
+         and a Rust value has no `length`.\n  Count it in Rust above the template, `let count = \
+         {rust}.len();`, and write `{{pp.props.count}}`. A struct's own field named `length` is \
+         read the same way, `let length = {rust}.length;`.\n  run: cargo rahti explain \
+         RAHTI_PROPS_LENGTH"
+    )
+}
+
+/// A value a client component's tag cannot hand it: a data `<script>`'s
+/// Rust value, or a spread of server attributes.
+pub fn server_value_in_client(what: crate::template::ServerUse) -> String {
+    use crate::template::ServerUse;
+    let (written, instead) = match what {
+        ServerUse::Script => (
+            "a data `<script>` holding a Rust value, `{pp.props.data}`,",
+            "Take the value as a parameter and read it in the component's script, \
+             `pp.props.data`; or write the data block in the route file.",
+        ),
+        ServerUse::Spread => (
+            "a spread of server attributes, `{...pp.props.attrs}`,",
+            "Spread what its tag is given, `<div {...pp.props.rest}>`, and have the writer pass \
+             it as one prop.",
+        ),
+    };
+    format!(
+        "rahti[RAHTI_SERVER_VALUE_IN_CLIENT]: this is a client component, sent to the browser once and \
+         rendered there, and {written} is written as it stands.\n  {instead} See \"Server and \
+         Client Components\" in docs/conventions/rendering-and-components.md."
+    )
+}
+
+/// A `loading.rs` with something to run.
+pub fn loading_code(what: &str) -> String {
+    format!(
+        "rahti[RAHTI_LOADING_CODE]: a `loading.rs` is shown as written while the page is on its way, \
+         HTML and nothing to run, and this one has {what}.\n  Keep it to markup and \
+         styles; a literal brace is `&#123;`."
+    )
+}
+
+/// A tag with a `.` that names no provider.
+pub fn dotted_tag(name: &str) -> String {
+    format!(
+        "rahti[RAHTI_DOTTED_TAG]: `<{name}>` has a `.` in its name, and the only such tag is a context \
+         provider: `<Theme.Provider value={{theme}}>`.\n  A component is its function's \
+         PascalCase name, `<UserCard />`."
+    )
+}
+
+/// A client component whose function returns more than one template.
+pub fn client_templates(name: &str) -> String {
+    format!(
+        "rahti[RAHTI_CLIENT_TEMPLATES]: `{name}` is a client component, and it returns more than one \
+         `html!`.\n  A client component is one template, sent once and rendered in the \
+         browser: write the branches in it, with `hidden={{…}}` or a `<template pp-for>`, \
+         chosen by its state and props."
+    )
+}
+
+/// A client component whose name gives no tag that names it back.
+pub fn client_component_name(name: &str) -> String {
+    format!(
+        "rahti[RAHTI_CLIENT_COMPONENT_NAME]: `{name}` is a client component, and the tag the browser \
+         renders it by is made of its name's ASCII words: `DialogContent` is \
+         `<x-dialog-content>`.\n  Rename it with ASCII letters and digits, starting with a \
+         capital."
+    )
+}
+
+/// A `<script>` among children or in a `<template>`.
+pub fn script_not_in_root(in_children: bool) -> String {
+    let place = if in_children {
+        "between a component's tags"
+    } else {
+        "inside a `<template>`"
+    };
+    format!(
+        "rahti[RAHTI_SCRIPT_PLACE]: this `<script>` is written {place}, and a file has one `<script>`, inside \
+         its root.\n  Children and a loop's rows read the script of the file they are \
+         written in: move the code there. Markup that needs a scope of its own is a \
+         `#[component]` with a `<script>`, written as its tag, `<Card />`."
+    )
+}
+
+/// A `<script>` with attributes that would run.
+pub const SCRIPT_WITH_ATTRIBUTES: &str = "rahti[RAHTI_SCRIPT_ATTRIBUTES]: a `<script>` in a template is the file's own, written bare, or a \
+     data block with a `type` the browser never runs (`type=\"application/json\"`).\n  A \
+     module or a `src` is loaded by `public/js/app.js`, or in the root layout's `<head>`, which \
+     is served as written.";
+
+/// A client component's tag where the browser moves it out.
+pub fn client_tag_in(tag: &str, container: &str) -> String {
+    format!(
+        "rahti[RAHTI_MOVED_TAG]: `<{tag}>` is written inside a `<{container}>`, and the browser's parser moves \
+         a custom element out of one, so it never renders there.\n  Write the `<option>`s, \
+         `<optgroup>`s or `<col>`s themselves, repeated with a `<template pp-for>`."
+    )
+}
+
+/// `<x-dynamic>` without the component it renders.
+pub const DYNAMIC_WITHOUT_IS: &str = "rahti[RAHTI_DYNAMIC_IS]: `<x-dynamic>` renders the client component its `is` prop names, and \
+     has none.\n  Write `<x-dynamic is={name}>`, where `name` is a tag (`\"x-card\"`).";
+
+/// A bound `selected` on an `<option>`.
+pub const BOUND_SELECTED: &str = "rahti[RAHTI_BOUND_SELECTED]: `selected={…}` on an `<option>` is HTML's default selection, not \
+     the select's value.\n  Bind the value on the `<select>`: `<select value={choice}>`, \
+     an array of values for `<select multiple>`.";
 
 /// `<Input r#type="number">` — a prop written with Rust's raw spelling. A tag
 /// writes a name as HTML does; `r#` is for the parameter's declaration.
 pub fn raw_prop_name(component: &str, name: &str) -> String {
     format!(
-        "rahti[RAHTI_RAW_PROP_NAME]: `r#{name}` on `<{component}>` is Rust's spelling, and a tag writes a prop as \
-         HTML does.\n  Write `{name}=\"…\"`: it fills the parameter `{component}` declares as \
-         `r#{name}`, and only that declaration needs the `r#`."
+        "rahti[RAHTI_RAW_PROP_NAME]: `r#{name}` on `<{component}>` is Rust's spelling of a keyword, and a tag \
+         writes a prop's name bare.\n  Write `{name}=\"…\"`: it fills the parameter `{component}` \
+         declares as `r#{name}`, and only that declaration needs the `r#`."
     )
 }
 
@@ -254,17 +416,29 @@ pub fn handler_as_text(name: &str) -> String {
     )
 }
 
-/// `title="Hi @{name}"` — `@{…}` inside a quoted value, where it is text.
-pub fn server_value_in_text(name: &str) -> String {
+/// `count=3` or `open=false` on a component's tag: a literal that is not a
+/// string is braced, as TSX writes it.
+pub fn unbraced_literal(component: &str, name: &str, written: &str) -> String {
     format!(
-        "rahti[RAHTI_SERVER_VALUE_IN_TEXT]: `@{{…}}` inside the quoted value of `{name}` is text, never interpolated.\n  A \
-         server value is the whole value, unquoted: `{name}=@{{expr}}` — build the text in \
-         Rust (`@{{format!(…)}}`) when it mixes with literal text."
+        "rahti[RAHTI_UNBRACED_LITERAL]: `{name}={written}` on `<{component}>` is written braced: \
+         `{name}={{{written}}}`.\n  A tag writes text quoted, `{name}=\"…\"`, and every other value \
+         in braces, as TSX does; a braced number or `bool` fills a Rust parameter or a `Prop` \
+         alike.\n  run: cargo rahti explain RAHTI_UNBRACED_LITERAL"
     )
 }
 
-/// The refusals a client `{…}` binding gets: markup inside it, a style
-/// object, or a server value. `attr` is the attribute it is the value of, or
+/// `title="Hi {pp.props.name}"`: a value inside a quoted value, where it is text.
+pub fn server_value_in_text(name: &str) -> String {
+    format!(
+        "rahti[RAHTI_SERVER_VALUE_IN_TEXT]: a value written inside the quoted value of `{name}` is \
+         text, never interpolated.\n  A Rust value is the whole value, unquoted: `{name}={{pp.props.label}}`. Build \
+         text that mixes with literal words in Rust above the template, `let label = \
+         format!(…);`."
+    )
+}
+
+/// The refusals a client `{…}` binding gets: markup inside it, or a style
+/// object. `attr` is the attribute it is the value of, or
 /// `None` for a binding in text. `source` is the binding with its braces.
 pub fn binding_mistake(attr: Option<&str>, source: &str) -> Option<String> {
     let inner = source
@@ -288,12 +462,6 @@ pub fn binding_mistake(attr: Option<&str>, source: &str) -> Option<String> {
                     .to_string(),
             );
         }
-    }
-    if code.contains("@{") || code.contains("@ {") {
-        return Some(format!(
-            "rahti[RAHTI_SERVER_VALUE_IN_BINDING]: `@{{…}}` inside a client `{{…}}` binding is not interpolated: the binding is \
-             browser JavaScript, copied through as written.\n  {SERVER_VALUE_FIX}"
-        ));
     }
     None
 }
@@ -389,28 +557,24 @@ pub fn state_field(
     )
 }
 
-/// `<MigrationDialog curent={id}>`, when the component reads no prop of that
-/// name and it is not an attribute its root element would use.
-pub fn prop_not_read(component: &str, prop: &str, read: &[String]) -> String {
-    let reads = if read.is_empty() {
-        "It reads no props".to_string()
+/// How a tag names a component and a prop: `x-date-field` is `DateField`,
+/// `on-pick` is `on_pick`.
+fn as_written(component: &str, prop: &str) -> (String, String) {
+    let component =
+        crate::template::tag_component(component).unwrap_or_else(|| component.to_string());
+    let prop = if crate::template::TAG_ATTRIBUTES.contains(&prop) {
+        prop.to_string()
     } else {
-        let names: Vec<String> = read.iter().map(|name| format!("`{name}`")).collect();
-        format!("It reads {}", names.join(", "))
+        prop.replace('-', "_")
     };
-    format!(
-        "rahti[RAHTI_PROP_NOT_READ]: `<{component}>` is passed `{prop}={{…}}`, and \
-         `{component}` never reads `pp.props.{prop}`.\n  {reads}. A `{{…}}` prop reaches the \
-         component as an attribute of its root element, which its code reads as \
-         `pp.props.name`.\n  Pass one of those names; or, to set an attribute the root \
-         element itself uses, write an HTML attribute name or `data-{prop}`."
-    )
+    (component, prop)
 }
 
-/// `<Dialog on-close={setOpen(false)}>`: a prop whose whole value is a call
+/// `<Dialog on_close={setOpen(false)}>`: a prop whose whole value is a call
 /// that can never give a function. `setter` says why: the callee is a state
 /// setter, or a function of the script that returns no value.
 pub fn prop_called(component: &str, prop: &str, call: &str, callee: &str, setter: bool) -> String {
+    let (component, prop) = as_written(component, prop);
     let why = if setter {
         format!(
             "`{callee}` is a state setter: the call changes state while the page renders, and gives nothing"
@@ -426,72 +590,108 @@ pub fn prop_called(component: &str, prop: &str, call: &str, callee: &str, setter
     )
 }
 
-/// `<Picker value={chosen} />` when `Picker`'s `Props` also requires `update`.
-pub fn prop_missing(component: &str, missing: &[&str]) -> String {
-    // `onlineNow` is written `online-now` on a tag.
-    let attribute = |prop: &str| {
-        let mut out = String::new();
-        for c in prop.chars() {
-            if c.is_ascii_uppercase() {
-                out.push('-');
-            }
-            out.push(c.to_ascii_lowercase());
-        }
-        out
-    };
-    let names: Vec<String> = missing.iter().map(|name| format!("`{name}`")).collect();
-    let written: Vec<String> = missing
-        .iter()
-        .map(|name| format!("{}={{…}}", attribute(name)))
-        .collect();
-    format!(
-        "rahti[RAHTI_PROP_MISSING]: `<{component}>` is not passed {}, which `{component}`'s \
-         `Props` type requires.\n  Pass it on the tag: `<{component} {} />`.\n  A prop a \
-         caller may leave out is declared with `?` in the component's \
-         `@typedef {{…}} Props`, and read as possibly missing.",
-        names.join(", "),
-        written.join(" "),
-    )
+/// A parameter's type as a refusal writes it: `Prop<String>`,
+/// `Callback<(u32, String)>`, from the tokens' text.
+fn written_type(ty: &str) -> String {
+    let ty: String = ty.chars().filter(|c| !c.is_whitespace()).collect();
+    ty.replace(',', ", ")
 }
 
-/// `<Tooltip tip="Saved" />` when `Tooltip`'s `Props` requires `tip`: a
-/// literal or `@{…}` on a component tag fills a parameter of the Rust
-/// function, and only a `{…}` prop reaches `pp.props`.
-pub fn prop_written_for_rust(component: &str, prop: &str) -> String {
-    format!(
-        "rahti[RAHTI_PROP_MISSING]: `<{component}>` is given `{prop}` as a Rust prop, and \
-         `{component}`'s `Props` type requires it as a client prop.\n  A quoted or `@{{…}}` \
-         value on a component tag fills the parameter `{prop}` of the Rust function; it never \
-         reaches `pp.props`. A client prop is a `{{…}}` binding: write `{prop}={{\"…\"}}` for \
-         a literal, or `{prop}={{value}}`.\n  To keep it a Rust value, have the component write \
-         its parameter on its root, `<div {prop}=@{{{prop}}}>`: a prop the root is written \
-         with is not the caller's to pass."
-    )
-}
-
-/// `pp.props.userNmae` in a component whose root element takes no spread and
-/// is not written with that attribute.
-pub fn prop_never_given(prop: &str, props: &[String], line: &str) -> String {
-    let has = if props.is_empty() {
-        "Its root element is written with no attributes".to_string()
+/// The refusal `<Counted />` gets when `Counted` declares `value:
+/// Prop<String>`: what `#[component]` hands `html!` for each prop a tag has
+/// to pass, so the tag that leaves it out is told by its name and type.
+pub fn prop_required(component: &str, param: &str, ty: &str) -> String {
+    let param = param.trim_start_matches("r#");
+    let ty = written_type(ty);
+    let value = if crate::binding_param(&ty).is_some_and(|binding| binding.callback) {
+        "{(value) => …}"
     } else {
-        let names: Vec<String> = props.iter().map(|name| format!("`{name}`")).collect();
-        format!("Its root element gives it {}", names.join(", "))
+        "{…}"
     };
-    // `userName` is written `user-name` on an element.
-    let mut attribute = String::new();
+    format!(
+        "rahti[RAHTI_PROP_MISSING]: `<{component}>` is not passed `{param}`, which \
+         `{component}` declares as `{param}: {ty}`.\n  Pass it on the tag: `<{component} \
+         {param}={value} />`. A spread, `{{...rest}}`, fills only a prop a tag may leave \
+         out.\n  A prop a tag may leave out is declared `{param}: Option<{ty}>`.\n  \
+         run: cargo rahti explain RAHTI_PROP_MISSING"
+    )
+}
+
+/// `Counted` reads `pp.props.title`, and none of its parameters is `title`.
+/// `prop` is the name as `pp.props` holds it, `params` each parameter.
+/// `place` is where the read is, ` (at src/app/page.rs:12:9)`, for a read in a
+/// script; empty where the span says.
+pub fn prop_undeclared(component: &str, prop: &str, params: &[String], place: &str) -> String {
+    let mut param = String::new();
     for c in prop.chars() {
         if c.is_ascii_uppercase() {
-            attribute.push('-');
+            param.push('_');
         }
-        attribute.push(c.to_ascii_lowercase());
+        param.push(c.to_ascii_lowercase());
     }
+    let declared = if params.is_empty() {
+        "It declares no prop".to_string()
+    } else {
+        let names: Vec<String> = params
+            .iter()
+            .map(|name| format!("`{}`", name.trim_start_matches("r#")))
+            .collect();
+        format!("It declares {}", names.join(", "))
+    };
     format!(
-        "rahti[RAHTI_PROP_NEVER_GIVEN]: this component reads `pp.props.{prop}`{line}, a prop \
-         it is never given.\n  {has}: a component's props are the attributes of its root \
-         element, in camelCase.\n  Write the value on the root, `<div {attribute}=@{{value}}>`; \
-         or take `bindings: Bindings` and spread it on the root, `<div @{{..bindings}}>`, for \
-         the caller to pass `{attribute}={{…}}`."
+        "rahti[RAHTI_PROP_UNDECLARED]: `{component}` reads `pp.props.{prop}`{place}, and no \
+         parameter of `{component}` declares `{param}`.\n  {declared}. Every prop a component \
+         reads is a parameter, so its tag is checked against it: `{param}: Prop<T>` for a \
+         value the writer works out in the browser (`{param}={{…}}` on the tag), \
+         `{param}: Callback<T>` for a function the component calls, `Option<…>` around either \
+         when a tag may leave it out, or a Rust type for a value the server knows.\n  run: \
+         cargo rahti explain RAHTI_PROP_UNDECLARED"
+    )
+}
+
+/// A client component's script declares `@typedef {…} Props`: its props are
+/// its parameters, and their types come from the signature.
+/// `place` is where the `@typedef` is, ` (at src/app/page.rs:12:9)`.
+pub fn props_typedef(component: &str, place: &str) -> String {
+    format!(
+        "rahti[RAHTI_PROPS_TYPEDEF]: `{component}`'s script declares a type named \
+         `Props`{place}, and \
+         `{component}`'s props are its parameters: `pp.props` is typed from its signature.\n  \
+         Declare each prop as a parameter and delete the `@typedef`: `value: Prop<String>` for \
+         `value: string`, `Option<Prop<String>>` for `value?: string`, `Callback<String>` for \
+         `(value: string) => void`. A type of the script's own goes under another name.\n  \
+         run: cargo rahti explain RAHTI_PROPS_TYPEDEF"
+    )
+}
+
+/// `Card(value: Prop<String>)`, when `Card` is a server component: nothing
+/// in the browser reads the prop.
+pub fn binding_on_server_component(component: &str, param: &str, ty: &str) -> String {
+    let param = param.trim_start_matches("r#");
+    let prop = crate::template::prop_name(&crate::template::parameter_attribute(param));
+    let ty = written_type(ty);
+    format!(
+        "rahti[RAHTI_BINDING_ON_SERVER_COMPONENT]: `{component}` declares `{param}: {ty}`, \
+         which the browser fills, and `{component}` is a server component: its markup has no \
+         `<script>` and reads no `pp.props`, so nothing reads `{param}`.\n  Read it as \
+         `{{pp.props.{prop}}}` in the markup or the script, which makes `{component}` a client \
+         component; or declare a value the server knows, `{param}: &str`, read the same \
+         way.\n  run: cargo rahti explain RAHTI_BINDING_ON_SERVER_COMPONENT"
+    )
+}
+
+/// `{pp.props.onPick}` in text, or `title={pp.props.onPick}`, for an
+/// `on_pick: Callback<T>`: a function written where a value is shown.
+pub fn callback_as_value(read: &str, attribute: Option<&str>) -> String {
+    let place = match attribute {
+        Some(name) => format!("as the value of `{}`", name.trim()),
+        None => "in text".to_string(),
+    };
+    format!(
+        "rahti[RAHTI_CALLBACK_AS_VALUE]: `{{{read}}}` is written {place}, and it is a \
+         `Callback`: a function, which the page cannot show.\n  Call it from a handler, \
+         `onclick={{{read}(value)}}`, with what the writer is told; to show a value, read \
+         that value.\n  run: cargo rahti explain RAHTI_CALLBACK_AS_VALUE"
     )
 }
 
@@ -522,7 +722,7 @@ pub fn rpc_name_missing() -> String {
         .to_string()
 }
 
-/// `{domians.length}` when the block's script declares `domains` and nothing
+/// `{domians.length}` when the file's script declares `domains` and nothing
 /// declares `domians`. `place` is `script`, `binding` or `handler`, `known`
 /// is what that code could have read, and `line` is where, for code a span
 /// cannot point inside.
@@ -533,8 +733,8 @@ pub fn unknown_name(place: &str, name: &str, known: &[String], line: &str) -> St
     let reads = match place {
         "script" => "A script reads what it declares, `pp`, and the window".to_string(),
         _ => {
-            let from = "what the block's own `<script>` declares at its top level, the rows of \
-                        the `pp-for` it is written in, `pp`, and the window";
+            let from = "what the file's `<script>` declares at its top level, the rows of the \
+                        `pp-for` it is written in, `pp`, and the window";
             // The names are worth listing when none of them was meant, and
             // while they still fit on a line or two.
             if known.is_empty() || !meant.is_empty() {
@@ -561,9 +761,9 @@ pub fn unknown_name(place: &str, name: &str, known: &[String], line: &str) -> St
     };
     format!(
         "rahti[RAHTI_UNKNOWN_NAME]: this {place} reads `{name}`{line}, a name nothing gives \
-         it.{meant}\n  {reads}.\n  Declare `{name}` in the block's script. A value another \
-         script put on the window is read as `window.{name}`, and a value from the block \
-         around this one arrives as a prop, `pp.props.{name}`.{tailwind}"
+         it.{meant}\n  {reads}.\n  Declare `{name}` in the file's script. A value another \
+         script put on the window is read as `window.{name}`, and a value from another file \
+         arrives as a prop, `pp.props.{name}`.{tailwind}"
     )
 }
 
@@ -620,7 +820,13 @@ fn edits(a: &str, b: &str) -> usize {
 
 /// Client code the ahead-of-time compiler refused: a binding, handler or
 /// script that is not JavaScript, or a script that awaits at its top level.
-pub fn not_compiled(kind: crate::template::ClientKind, error: &crate::Error) -> String {
+/// `place` is where in the file the error is, ` (at src/app/page.rs:12:9)`,
+/// for code written as one literal; empty where the span says.
+pub fn not_compiled(
+    kind: crate::template::ClientKind,
+    error: &crate::Error,
+    place: &str,
+) -> String {
     use crate::template::ClientKind;
     if error.message == crate::TOP_LEVEL_AWAIT {
         return format!("rahti[RAHTI_TOP_LEVEL_AWAIT]: {error}");
@@ -631,8 +837,68 @@ pub fn not_compiled(kind: crate::template::ClientKind, error: &crate::Error) -> 
         ClientKind::Script => "this script",
     };
     format!(
-        "rahti[RAHTI_NOT_JAVASCRIPT]: {what} is not JavaScript the browser can run: {error}.\n  Client \
+        "rahti[RAHTI_NOT_JAVASCRIPT]: {what}{place} is not JavaScript the browser can run: {error}.\n  Client \
          code is compiled into the page ahead of time; write a literal brace as \
          `&#123;`."
     )
 }
+
+/// Rust inside a `{…}`, which holds JavaScript: `what` is what it does,
+/// "names a Rust path with `::`".
+pub fn rust_in_binding(what: &str) -> String {
+    format!(
+        "rahti[RAHTI_RUST_IN_BINDING]: this `{{…}}` {what}, which is Rust. `{{…}}` holds \
+         JavaScript, and reads a Rust value as `pp.props.name`: the browser is sent its \
+         data, never its code.\n  Work the value out in a `let` above the template and read \
+         it: `let greeting = t(\"hello\");` then `{{pp.props.greeting}}`."
+    )
+}
+
+/// A `pp.props` name a route file's JavaScript reads that the file binds
+/// nowhere in Rust: `place` is `binding`, `handler` or `script`, `rust` the
+/// name it reads, `known` the names the file binds.
+pub fn unresolved_name(
+    place: &str,
+    name: &str,
+    rust: &str,
+    known: &[String],
+    line: &str,
+) -> String {
+    let meant = closest(rust, known)
+        .map(|known| {
+            format!(
+                " Did you mean `pp.props.{}`?",
+                crate::template::prop_name(&crate::template::parameter_attribute(known))
+            )
+        })
+        .unwrap_or_default();
+    format!(
+        "rahti[RAHTI_UNKNOWN_NAME]: this {place} reads `pp.props.{name}`{line}, the Rust value \
+         `{rust}`, which this file binds nowhere.{meant}\n  A route file's `pp.props` is the \
+         Rust around its template: a parameter or a `let` of the function, read by its name \
+         in camelCase, `user_name` as `pp.props.userName`.\n  Bind it above the template: \
+         `let {rust} = …;`."
+    )
+}
+
+/// A template whose JavaScript reads a Rust value, with no `<script>` and a
+/// root that is not an element to give it one.
+pub const RUST_READ_SCRIPT_PLACE: &str = "rahti[RAHTI_RUST_READ_PLACE]: this template's JavaScript \
+     reads `pp.props`, which is sent to the browser through the template's `<script>`, and \
+     the template has none and no root element to write one in.\n  \
+     Write `<script>r##\"\"##</script>` as the last child of the template's root element, \
+     or read the value on its own, `{pp.props.name}`, which the server writes.";
+
+/// A route file's JavaScript reading the whole `pp.props`.
+pub const ROUTE_PROPS_WHOLE: &str = "rahti[RAHTI_ROUTE_PROPS_WHOLE]: a route file reads each \
+     Rust value by its name, `pp.props.rows`, and this code reads the whole `pp.props`, \
+     which names none of them.\n  A route file's `pp.props` holds exactly the values its \
+     code names, each sent once: write `pp.props.rows` where it is used, or \
+     `const rows = pp.props.rows;` in the script.";
+
+/// A data `<script>` whose body is a binding that is not one Rust value.
+pub const DATA_SCRIPT_VALUE: &str = "rahti[RAHTI_DATA_SCRIPT]: a data `<script>` is written as \
+     text, `r##\"…\"##`, or as one Rust value, `{pp.props.data}`, which is written as JSON. \
+     Bind the value above the template, `let data = …;`, and write \
+     `<script type=\"application/ld+json\">{pp.props.data}</script>`.\n  run: cargo rahti explain \
+     RAHTI_DATA_SCRIPT";

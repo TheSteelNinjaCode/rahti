@@ -6,7 +6,8 @@
 //! `pp.socket(…)` in the bundled runtime; this module is the server half,
 //! and `#[socket]` is what puts a function on it:
 //!
-//! ```ignore
+//! ```
+//! # use rahti::socket;
 //! use rahti::ws::Socket;
 //!
 //! #[socket]
@@ -77,6 +78,7 @@ use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade, close_
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::Response;
 use axum::routing::get;
+use futures_util::SinkExt;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
@@ -274,7 +276,12 @@ async fn first_frame(ws: &mut WebSocket) -> Result<Option<Map<String, Value>>, S
         loop {
             match ws.recv().await {
                 Some(Ok(Message::Text(text))) => return Some(text),
-                Some(Ok(Message::Close(_))) | None => return None,
+                Some(Ok(Message::Close(_))) => {
+                    // Reading the peer's close queues its acknowledgement.
+                    let _ = ws.flush().await;
+                    return None;
+                }
+                None => return None,
                 // Ping and pong are answered below this API; binary has no
                 // place in a JSON wire and is ignored the way stray frames
                 // are everywhere else in it.
@@ -467,7 +474,14 @@ impl Socket {
                             break;
                         }
                     },
-                    msg = ws.recv() => match msg {
+                    // Wait for input capacity inside the selectable read.
+                    // The handler may need us to drain its replies before
+                    // it can read again. A dropped receiver still allows
+                    // the pump to flush a final error frame and close.
+                    (permit, msg) = async {
+                        let permit = in_tx.reserve().await.ok();
+                        (permit, ws.recv().await)
+                    } => match msg {
                         Some(Ok(Message::Text(text))) => {
                             if let Some(is_ping) = control_frame(&text) {
                                 if is_ping
@@ -477,11 +491,16 @@ impl Socket {
                                 }
                                 continue;
                             }
-                            // A handler that stopped reading is not an error;
-                            // the frame simply has nowhere to go.
-                            let _ = in_tx.send(text.to_string()).await;
+                            if let Some(permit) = permit {
+                                permit.send(text.to_string());
+                            }
                         }
-                        Some(Ok(Message::Close(_))) | None => break,
+                        Some(Ok(Message::Close(_))) => {
+                            // Reading the peer's close queues its acknowledgement.
+                            let _ = ws.flush().await;
+                            break;
+                        }
+                        None => break,
                         Some(Ok(_)) => {}
                         Some(Err(_)) => break,
                     },
@@ -551,6 +570,11 @@ impl Socket {
         self.sender.clone()
     }
 
+    /// Give a task a sending handle restricted to one serializable frame type.
+    pub fn typed_sender<T: Serialize>(&self) -> TypedSocketSender<T> {
+        TypedSocketSender(self.sender(), std::marker::PhantomData)
+    }
+
     /// Whether the connection is still open, without sending anything.
     pub fn is_open(&self) -> bool {
         self.sender.is_open()
@@ -566,6 +590,27 @@ impl Socket {
 impl std::fmt::Debug for Socket {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Socket").field("name", &self.name).finish()
+    }
+}
+
+/// A cloneable socket writer whose frame type is visible to the build.
+pub struct TypedSocketSender<T>(SocketSender, std::marker::PhantomData<fn(T)>);
+
+impl<T> Clone for TypedSocketSender<T> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone(), std::marker::PhantomData)
+    }
+}
+
+impl<T: Serialize> TypedSocketSender<T> {
+    /// Send a frame, returning false when delivery is no longer possible.
+    pub async fn send(&self, value: &T) -> bool {
+        self.0.send(value).await
+    }
+
+    /// Whether the connection is still open.
+    pub fn is_open(&self) -> bool {
+        self.0.is_open()
     }
 }
 

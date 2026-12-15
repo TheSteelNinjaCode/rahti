@@ -37,6 +37,10 @@ pub struct Item {
     pub prop: Option<Prop>,
     /// Set for a handler on a native element: what it is bound on.
     pub handler: Option<Handler>,
+    /// Set for a `{pp.props.card.title}` written alone: the parameter it
+    /// reads, `card`. It is the browser's to read, and checked, only when
+    /// that parameter is a `Prop` or a `Callback`; else it is Rust's.
+    pub alone: Option<String>,
 }
 
 /// An `on…` handler: `<form onsubmit={add(event)}>`.
@@ -49,7 +53,11 @@ pub struct Handler {
     pub code: String,
 }
 
-/// A `{…}` prop on a component's tag.
+/// The name a [`Prop`] of a spread, `{...rest}`, is recorded under.
+pub const SPREAD: &str = "...";
+
+/// A `{…}` prop on a component's tag, or a spread of an object's keys
+/// ([`SPREAD`]).
 pub struct Prop {
     /// The component, as the tag names it.
     pub component: String,
@@ -74,38 +82,84 @@ const EVENT_ALIASES: [(&str, &str); 5] = [
 ];
 
 /// The markup of every template in a file, by where the string literal of
-/// the script it belongs to starts: `(line, column)`.
+/// the script it belongs to starts: `(line, column)`. A template with no
+/// script is a client component's, its markup read against its props, and
+/// is found where the template starts.
 pub fn by_script(tokens: TokenStream) -> HashMap<(usize, usize), Vec<Item>> {
     let mut templates = Vec::new();
     find_templates(tokens, &mut templates);
     let mut found = HashMap::new();
     for template in templates {
+        let starts = template
+            .clone()
+            .into_iter()
+            .next()
+            .map(|first| (first.span().start().line, first.span().start().column));
         // A template `html!` refuses is the compiler's to report.
         let parsed = std::panic::catch_unwind(|| rahti_js::template::parse(template));
         let Ok(Ok(parsed)) = parsed else {
             continue;
         };
-        // Each block of the template is its own scope: the template's own,
-        // and children between component tags that carry a `<script>`.
-        let mut blocks: Vec<usize> = parsed.client_code.iter().map(|s| s.block).collect();
-        blocks.sort_unstable();
-        blocks.dedup();
-        for number in blocks {
-            let sources: Vec<&ClientSource> = parsed
-                .client_code
-                .iter()
-                .filter(|source| source.block == number)
-                .collect();
-            if let Some((script, items)) = block(&sources) {
-                found.insert(script, items);
+        // A template is one scope: its script's, read by all its markup,
+        // children between component tags included.
+        let sources: Vec<&ClientSource> = parsed.client_code.iter().collect();
+        if let Some((script, mut items)) = block(&sources, starts) {
+            // A name alone is one the component declares, which `html!`
+            // holds it to; a field after it is what can be misspelled.
+            let fields = rahti_js::template::alone_reads(&parsed.ops)
+                .into_iter()
+                .filter(|read| read.read.split('.').count() > 3);
+            for read in fields {
+                let at = read.span.start();
+                items.push(Item {
+                    line: at.line,
+                    column: at.column,
+                    code: format!("void ({});", read.read),
+                    prop: None,
+                    handler: None,
+                    alone: Some(read.name),
+                });
             }
+            found.insert(script, items);
+        }
+    }
+    found
+}
+
+/// The Rust values each route template's JavaScript reads, by where the
+/// string literal of its script starts. `html!` declares each at the top of
+/// that script, by its own name, so the checker is told the same.
+pub fn rust_reads_by_script(tokens: TokenStream) -> HashMap<(usize, usize), Vec<String>> {
+    let mut templates = Vec::new();
+    find_templates(tokens, &mut templates);
+    let mut found = HashMap::new();
+    for template in templates {
+        let parsed = std::panic::catch_unwind(|| rahti_js::template::parse(template));
+        let Ok(Ok(parsed)) = parsed else {
+            continue;
+        };
+        let Some(script) = parsed
+            .client_code
+            .iter()
+            .find(|source| source.kind == ClientKind::Script)
+        else {
+            continue;
+        };
+        let names: Vec<String> =
+            rahti_js::template::rust_reads(&parsed.client_code, &parsed.loops, true)
+                .into_iter()
+                .map(|read| read.name)
+                .collect();
+        if !names.is_empty() {
+            let start = script.span.start();
+            found.insert((start.line, start.column), names);
         }
     }
     found
 }
 
 /// The tokens inside every `html! { … }`, at any depth: a template written
-/// in another's `@{…}` is a block of its own.
+/// in another's `{pp.props.…}` is a block of its own.
 pub(crate) fn find_templates(tokens: TokenStream, out: &mut Vec<TokenStream>) {
     let trees: Vec<TokenTree> = tokens.into_iter().collect();
     for (at, tree) in trees.iter().enumerate() {
@@ -122,21 +176,31 @@ pub(crate) fn find_templates(tokens: TokenStream, out: &mut Vec<TokenStream>) {
     }
 }
 
-/// The lines for one block's markup, with where its script starts; `None`
-/// unless the block has exactly one script of its own.
-fn block(sources: &[&ClientSource]) -> Option<((usize, usize), Vec<Item>)> {
+/// The lines for one block's markup, with where its script starts, or for
+/// a block with no script where the template `starts`; `None` for a block
+/// with more than one script of its own.
+fn block(
+    sources: &[&ClientSource],
+    starts: Option<(usize, usize)>,
+) -> Option<((usize, usize), Vec<Item>)> {
     let mut scripts = sources
         .iter()
-        .filter(|source| source.kind == ClientKind::Script && !source.foreign);
-    let (Some(script), None) = (scripts.next(), scripts.next()) else {
-        return None;
+        .filter(|source| source.kind == ClientKind::Script);
+    let (at, declared) = match (scripts.next(), scripts.next()) {
+        (Some(script), None) => {
+            let start = script.span.start();
+            (
+                (start.line, start.column),
+                rahti_js::component_script(&script.source).ok()?.bindings,
+            )
+        }
+        (None, _) => (starts?, Default::default()),
+        _ => return None,
     };
-    let declared = rahti_js::component_script(&script.source).ok()?.bindings;
-    let start = script.span.start();
 
     let mut items = Vec::new();
     for &source in sources {
-        if source.foreign || source.kind == ClientKind::Script {
+        if source.kind == ClientKind::Script {
             continue;
         }
         // A `//` would comment out the rest of the one line this is written
@@ -156,14 +220,31 @@ fn block(sources: &[&ClientSource]) -> Option<((usize, usize), Vec<Item>)> {
         };
         let body = match source.kind {
             ClientKind::Handler => handler(source, &code, &declared),
+            // What is shown as text is held to what text can show.
+            ClientKind::Expression if source.text => {
+                format!("((/** @param {{Rahti.Text}} __text */ (__text) => {{}})({code}));")
+            }
             _ => format!("void ({code});"),
         };
         let at = source.span.start();
         let (open, close) = (loops.concat(), "}".repeat(loops.len()));
-        let prop = match (&source.component, &source.attribute, source.kind) {
+        // A client tag names the component of that PascalCase name.
+        let component = source
+            .component
+            .as_deref()
+            .and_then(rahti_js::template::tag_component);
+        let prop = match (component, &source.attribute, source.kind) {
             (Some(component), Some(attribute), ClientKind::Expression) => Some(Prop {
-                component: component.clone(),
+                component,
                 name: camel(attribute),
+                expression: code.clone(),
+                open: open.clone(),
+                close: close.clone(),
+            }),
+            // `{...rest}`: every key of the object is a prop.
+            (Some(component), None, ClientKind::Expression) => Some(Prop {
+                component,
+                name: SPREAD.to_string(),
                 expression: code.clone(),
                 open: open.clone(),
                 close: close.clone(),
@@ -186,9 +267,10 @@ fn block(sources: &[&ClientSource]) -> Option<((usize, usize), Vec<Item>)> {
             code: format!("{open}{body}{close}"),
             prop,
             handler,
+            alone: None,
         });
     }
-    Some(((start.line, start.column), items))
+    Some((at, items))
 }
 
 /// A prop as `pp.props` names it: `online-now` is `onlineNow`.
@@ -292,7 +374,13 @@ fn handler(source: &ClientSource, code: &str, declared: &[String]) -> String {
     // An expression may be a function — `onclick={save}`, `oninput={(e) =>
     // setName(e.target.value)}` — which the runtime calls with the event:
     // written as an argument, its parameter takes the event's type.
-    let body = if rahti_js::expression(code).is_ok() {
+    let body = if is_name(code.trim()) {
+        // A function's name, `onclick={pp.props.onPick}`: called with the
+        // event, so it is held to a function the event can be handed to.
+        format!(
+            "((/** @template T @param {{T & Rahti.HandlerOf<T, {element}, {event}>}} __handled */ (__handled) => {{}})({code}));"
+        )
+    } else if rahti_js::expression(code).is_ok() {
         format!(
             "((/** @param {{Rahti.Handled<{element}, {event}>}} __handled */ (__handled) => {{}})({code}));"
         )
@@ -303,6 +391,18 @@ fn handler(source: &ClientSource, code: &str, declared: &[String]) -> String {
         "(/** @this {{Rahti.ElementOf<{element}>}} @param {{Rahti.On<{element}, {event}>}} event */ \
          function (event) {{ {aliases}{body} }});"
     )
+}
+
+/// A name or a path of one, `save` or `pp.props.onPick`: no call, no code.
+fn is_name(code: &str) -> bool {
+    let word = |part: &str| {
+        let mut chars = part.chars();
+        chars
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_' || c == '$')
+            && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+    };
+    code.replace("?.", ".").split('.').all(word)
 }
 
 #[cfg(test)]

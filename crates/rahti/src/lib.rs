@@ -19,6 +19,7 @@ pub mod cache;
 pub mod client;
 mod compression;
 pub mod convention;
+mod definition;
 mod dev;
 mod document;
 mod env;
@@ -30,6 +31,7 @@ pub mod jobs;
 mod layout;
 mod listen;
 mod loading;
+pub mod memory;
 mod metadata;
 mod middleware;
 pub mod observability;
@@ -50,8 +52,6 @@ mod static_export;
 mod statics;
 pub mod testing;
 pub mod time;
-#[doc(hidden)]
-pub mod unscoped;
 mod upload;
 pub mod validation;
 #[cfg(feature = "ws")]
@@ -70,9 +70,9 @@ pub use assets::{asset, install as install_assets, routes as asset_routes};
 /// The auth layer, under the name generated code calls it by — beside `csrf`
 /// and `revalidate`, which is where it sits in the router.
 /// Attributes decided at runtime: whether one is written, and what a
-/// `@{..spread}` brings. `AttrList` and `attribute` are what `html!` expands
+/// `{...pp.props.spread}` brings. `AttrList` and `attribute` are what `html!` expands
 /// into; `Attrs` and `Attributes` are what an application writes.
-pub use attrs::{AttrList, Attributes, Attrs, Bindings, Presence, attribute};
+pub use attrs::{AttrList, Attributes, Attrs, Presence, attribute};
 pub use auth::layer as auth_guard;
 /// Brotli or gzip over every response the generated router sends.
 pub use compression::layer as compression;
@@ -82,13 +82,10 @@ pub use dev::{DEV_ENV, revalidate, routes as dev_routes};
 /// whether or not it has a database.
 pub use env::load_env;
 pub use error::{Error, ErrorInfo, ErrorSource, Result, apply_error, panic_response};
-pub use html::{
-    Html, Json, PageBody, Render, RenderJs, guard_binding_dollar, mark, raise_braces,
-    render_deferred_children, render_document_children,
-};
+pub use html::{Html, PageBody, Render, RenderJs, guard_binding_dollar};
 pub use layout::{
-    ROOT_LAYOUT_HEADER, apply_layout, apply_layout_metadata, apply_root_layout,
-    apply_root_layout_metadata, root_document, root_document_metadata,
+    apply_layout, apply_layout_metadata, apply_root_layout, apply_root_layout_metadata,
+    root_document, root_document_metadata, slot,
 };
 /// The listener `main` serves on. Binds the configured address; in dev mode a
 /// busy port falls forward to the next free one, in release it is an error.
@@ -97,9 +94,7 @@ pub use layout::{
 /// family, `127.0.0.1` or `[::1]`.
 pub use listen::{listen, local_url};
 /// The app's `loading.rs` files, installed once by the generated router.
-pub use loading::{
-    REGION_ID as LOADING_REGION_ID, URL_ATTR as LOADING_URL_ATTR, install as install_loading,
-};
+pub use loading::install as install_loading;
 pub use metadata::{Metadata, Page, Robots, apply_metadata, merge_metadata};
 /// The `#[socket]` attribute, behind the same feature as the module it
 /// expands against: without `ws` the attribute would write code that names
@@ -112,8 +107,8 @@ pub use rate_limit::{layer as rate_limit, state as rate_limit_state};
 pub use registry::{RpcEntry, RpcHandler, check_rpc_names, dispatch as dispatch_registered};
 pub use rpc::{
     __rpc_extensions, __rpc_scope, RpcArgument, RpcBody, RpcCall, RpcResponse, RpcReturn,
-    RpcSender, RpcStream, csrf, rpc_extension, rpc_failed, rpc_name, rpc_ok, rpc_panic_response,
-    rpc_stream, rpc_unknown,
+    RpcSender, RpcStream, TypedRpcSender, TypedRpcStream, csrf, rpc_extension, rpc_failed,
+    rpc_name, rpc_ok, rpc_panic_response, rpc_stream, rpc_unknown,
 };
 pub use security::layer as security_headers;
 pub use shutdown::{
@@ -125,9 +120,9 @@ pub use static_export::{
 };
 pub use statics::{PUBLIC_DIR_ENV, public_dir, public_files};
 pub use upload::{
-    DEFAULT_MAX_FILE, DEFAULT_MAX_UPLOAD, DEFAULT_SPILL_THRESHOLD, MAX_FILE_ENV, MAX_UPLOAD_ENV,
-    RpcFile, RpcFileReader, RpcUpload, SPILL_DIR_ENV, SPILL_THRESHOLD_ENV, max_file, max_upload,
-    spill_dir, spill_threshold,
+    DEFAULT_MAX_FILE, DEFAULT_MAX_JSON, DEFAULT_MAX_UPLOAD, DEFAULT_SPILL_THRESHOLD, MAX_FILE_ENV,
+    MAX_JSON_ENV, MAX_UPLOAD_ENV, RpcFile, RpcFileReader, RpcUpload, SPILL_DIR_ENV,
+    SPILL_THRESHOLD_ENV, max_file, max_json, max_upload, spill_dir, spill_threshold,
 };
 pub use validation::{VALIDATION_STATUS, Validate, ValidationErrors, ValidationResult, Validator};
 

@@ -4,7 +4,7 @@ use axum::http::{HeaderValue, header};
 use axum::response::{IntoResponse, Response};
 
 use crate::attrs::Presence;
-use crate::unscoped::Carried;
+use crate::definition::Uses;
 
 #[cfg(test)]
 #[path = "tests/html.rs"]
@@ -17,21 +17,25 @@ mod tests;
 /// means going through [`Html::from_raw`], and that is the only place raw
 /// markup can enter.
 ///
-/// In a build with debug assertions it also carries the names a script-less
-/// template in it reads, until a block with a scope places it; see
-/// [`crate::unscoped`]. They are not part of the value.
+/// Beside its text it carries what a route's description needs of it: the
+/// client components its tags name ([`crate::client::Uses`]), and for a
+/// route file's template, the file. Neither is part of the value.
 #[derive(Clone, Default)]
-pub struct Html(String, Carried);
+pub struct Html {
+    text: String,
+    uses: Uses,
+    file: &'static str,
+}
 
 impl std::fmt::Debug for Html {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_tuple("Html").field(&self.0).finish()
+        f.debug_tuple("Html").field(&self.text).finish()
     }
 }
 
 impl PartialEq for Html {
     fn eq(&self, other: &Self) -> bool {
-        self.0 == other.0
+        self.text == other.text
     }
 }
 
@@ -43,13 +47,30 @@ impl Html {
     /// Callers are responsible for the contents. `html!` uses this after it
     /// has escaped every interpolated value.
     pub fn from_raw(raw: String) -> Self {
-        Html(raw, Carried::none())
+        Html {
+            text: raw,
+            uses: Uses::new(),
+            file: "",
+        }
     }
 
-    /// The same markup, carrying `carried` as well.
-    #[cfg(debug_assertions)]
-    pub(crate) fn carrying(mut self, carried: Carried) -> Self {
-        self.1.join(&carried);
+    /// Markup `html!` wrote, with the client components its tags name.
+    #[doc(hidden)]
+    pub fn __using(raw: String, uses: Uses) -> Self {
+        Html {
+            text: raw,
+            uses,
+            file: "",
+        }
+    }
+
+    /// The same markup, as the template of the route file `file`. `html!`
+    /// writes this in a page, a layout, an error page and a 404.
+    #[doc(hidden)]
+    pub fn __route(mut self, file: &'static str) -> Self {
+        if self.file.is_empty() {
+            self.file = file;
+        }
         self
     }
 
@@ -61,7 +82,7 @@ impl Html {
     /// `<Card title="…"></Card>` both arrive here. A component checks for it
     /// with [`Html::is_empty`] when it wants to render a fallback instead.
     pub fn empty() -> Self {
-        Html(String::new(), Carried::none())
+        Html::default()
     }
 
     /// Join several fragments into one value.
@@ -69,11 +90,11 @@ impl Html {
     /// `html!` renders a single parent element, so a list built in a loop is
     /// several `Html` values rather than one. This is how they become the one
     /// value a `children` argument takes — the pieces land side by side
-    /// wherever `@{children}` puts them, inside whatever element the component
+    /// wherever `{pp.props.children}` puts them, inside whatever element the component
     /// wraps them in.
     pub fn concat<I: IntoIterator<Item = Html>>(parts: I) -> Self {
         let mut parts = parts.into_iter();
-        let Some(Html(mut out, mut carried)) = parts.next() else {
+        let Some(mut first) = parts.next() else {
             return Html::empty();
         };
         // A list's rows are about the same size, so the first one and the
@@ -83,33 +104,64 @@ impl Html {
         // is added, where room for exact copies of the first had the buffer
         // fill near the end and double.
         let (remaining, _) = parts.size_hint();
-        let rest = out.len().saturating_mul(remaining);
-        out.reserve(rest.saturating_add(rest / 8));
+        let rest = first.text.len().saturating_mul(remaining);
+        first.text.reserve(rest.saturating_add(rest / 8));
         for part in parts {
-            out.push_str(&part.0);
-            carried.join(&part.1);
+            first.text.push_str(&part.text);
+            first.uses.join(&part.uses);
+            if first.file.is_empty() {
+                first.file = part.file;
+            }
         }
-        Html(out, carried)
+        first
     }
 
     /// Escape a string and wrap the result, for markup built by hand.
     pub fn escape(text: &str) -> Self {
         let mut out = String::with_capacity(text.len());
         escape_text_into(text, &mut out);
-        Html(out, Carried::none())
+        Html::from_raw(out)
     }
 
     pub fn as_str(&self) -> &str {
-        &self.0
+        &self.text
     }
 
     pub fn into_string(self) -> String {
-        self.0
+        self.text
     }
 
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.text.is_empty()
     }
+
+    /// The client components this markup's tags name.
+    pub(crate) fn uses(&self) -> &Uses {
+        &self.uses
+    }
+
+    /// The route file this is the template of, or `""`.
+    pub(crate) fn file(&self) -> &'static str {
+        self.file
+    }
+
+    /// Text, uses and file, apart.
+    pub(crate) fn into_parts(self) -> (String, Uses, &'static str) {
+        (self.text, self.uses, self.file)
+    }
+
+    /// Markup put back together from [`Html::into_parts`].
+    pub(crate) fn from_parts(text: String, uses: Uses, file: &'static str) -> Self {
+        Html { text, uses, file }
+    }
+}
+
+/// What a page response carries beside its text, for the layouts that wrap
+/// it: the client components it names and the route file it is.
+#[derive(Clone, Debug)]
+pub(crate) struct Template {
+    pub(crate) uses: Uses,
+    pub(crate) file: &'static str,
 }
 
 /// Marks a response whose body is a page fragment a layout may wrap.
@@ -122,13 +174,14 @@ pub struct PageBody;
 
 impl IntoResponse for Html {
     fn into_response(self) -> Response {
-        crate::unscoped::unplaced(&self.1);
-        let mut res = self.0.into_response();
+        let (text, uses, file) = self.into_parts();
+        let mut res = text.into_response();
         res.headers_mut().insert(
             header::CONTENT_TYPE,
             HeaderValue::from_static("text/html; charset=utf-8"),
         );
         res.extensions_mut().insert(PageBody);
+        res.extensions_mut().insert(Template { uses, file });
         res
     }
 }
@@ -154,11 +207,11 @@ fn reserve_for_markup(out: &mut String, len: usize) {
 /// Implemented by hand rather than blanket-over-`Display`, so that `Html`
 /// can opt out of escaping while everything else cannot.
 #[diagnostic::on_unimplemented(
-    message = "`{Self}` cannot be written into `html!` with `@{{…}}`",
-    label = "write `@{{value.to_string()}}`, or interpolate a field of it",
+    message = "`{Self}` cannot be written into `html!` with `{{pp.props.…}}`",
+    label = "bind `let text = value.to_string();` above the template, or interpolate a field of it",
     note = "markup and attributes take a string, a number, a `bool`, a `char`, `Html`, or an `Option` of one",
-    note = "a list is rendered in Rust first: `@{{Html::concat(rows.iter().map(|row| html! {{ <li>@{{&row.name}}</li> }}))}}`",
-    note = "to hand the value to a `<script>` as data, write `@{{Json(&value)}}` inside the script",
+    note = "a list is rendered in Rust first: `let items = Html::concat(rows.iter().map(|row| html! {{ <li>{{pp.props.row.name}}</li> }}));`, placed with `{{pp.props.items}}`",
+    note = "to hand the value to a route file's `<script>` as data, read `pp.props.value` in the script",
     note = "run: cargo rahti explain RAHTI_RENDER"
 )]
 pub trait Render {
@@ -188,41 +241,24 @@ pub trait Render {
         Presence::Value
     }
 
-    /// Whether this value may write markup of its own, rather than text.
-    ///
-    /// `html!` asks it of the values a `#[component]` with no client code
-    /// writes: text is escaped and can carry nothing the client runtime
-    /// reads, so a component that writes only text needs no name on its
-    /// root, while markup handed in from elsewhere may hold bindings that
-    /// read the component's scope. The answer for a type this crate does not
-    /// know is "it may".
+    /// The client components this value's tags name, which the template
+    /// placing it carries on. Only markup names any.
     #[doc(hidden)]
-    fn is_markup(&self) -> bool {
-        true
-    }
-
-    /// The bindings this value carries from a script-less template, which
-    /// the block that places it answers for. Only markup carries any.
-    #[doc(hidden)]
-    fn carried(&self) -> Option<&Carried> {
+    fn uses(&self) -> Option<&Uses> {
         None
     }
 }
 
 impl Render for Html {
-    /// Already escaped — passes through, which is what makes `@{children}` and
+    /// Already escaped — passes through, which is what makes `{pp.props.children}` and
     /// nested components compose.
     fn render_into(&self, out: &mut String) {
-        reserve_for_markup(out, self.0.len());
-        out.push_str(&self.0);
+        reserve_for_markup(out, self.text.len());
+        out.push_str(&self.text);
     }
 
-    fn is_markup(&self) -> bool {
-        !self.0.is_empty()
-    }
-
-    fn carried(&self) -> Option<&Carried> {
-        Some(&self.1)
+    fn uses(&self) -> Option<&Uses> {
+        Some(&self.uses)
     }
 }
 
@@ -234,10 +270,6 @@ impl Render for str {
     fn render_attr_into(&self, out: &mut String) {
         escape_attr_into(self, out);
     }
-
-    fn is_markup(&self) -> bool {
-        false
-    }
 }
 
 impl Render for String {
@@ -247,10 +279,6 @@ impl Render for String {
 
     fn render_attr_into(&self, out: &mut String) {
         escape_attr_into(self, out);
-    }
-
-    fn is_markup(&self) -> bool {
-        false
     }
 }
 
@@ -267,24 +295,9 @@ impl<T: Render + ?Sized> Render for &T {
         (**self).attribute_presence(boolean)
     }
 
-    fn is_markup(&self) -> bool {
-        (**self).is_markup()
+    fn uses(&self) -> Option<&Uses> {
+        (**self).uses()
     }
-
-    fn carried(&self) -> Option<&Carried> {
-        (**self).carried()
-    }
-}
-
-/// A value on its way into a block that asks whether it was handed markup:
-/// `markup` is set when the value is, and the value goes on to be written.
-/// `html!` writes this around the value so the one expression is both asked
-/// and rendered, and a type that cannot be rendered is reported there.
-#[doc(hidden)]
-#[inline(always)]
-pub fn mark<'a, T: Render + ?Sized>(value: &'a T, markup: &mut bool) -> &'a T {
-    *markup |= value.is_markup();
-    value
 }
 
 /// Renders the value if present, nothing if not — the usual way to make an
@@ -302,8 +315,9 @@ impl<T: Render> Render for Option<T> {
         }
     }
 
-    /// Absent means the attribute is not written — `href=@{None}` renders no
-    /// `href`, rather than an empty one pointing at the current page. What is
+    /// Absent means the attribute is not written — `href={pp.props.link}`,
+    /// with `link` `None`, renders no `href`, rather than an empty one
+    /// pointing at the current page. What is
     /// present answers for itself, so `Option<bool>` behaves like the `bool`
     /// inside it.
     fn attribute_presence(&self, boolean: bool) -> Presence {
@@ -313,20 +327,17 @@ impl<T: Render> Render for Option<T> {
         }
     }
 
-    fn is_markup(&self) -> bool {
-        self.as_ref().is_some_and(Render::is_markup)
-    }
-
-    fn carried(&self) -> Option<&Carried> {
-        self.as_ref().and_then(Render::carried)
+    fn uses(&self) -> Option<&Uses> {
+        self.as_ref().and_then(Render::uses)
     }
 }
 
 /// A flag, which on a boolean attribute is the attribute itself.
 ///
-/// `disabled=@{false}` writes no `disabled`, because HTML reads that attribute
-/// by whether it is there — `disabled="false"` disables the control. On any
-/// other name the flag is an ordinary value: `aria-hidden=@{false}` writes
+/// `disabled={pp.props.locked}`, with `locked` `false`, writes no `disabled`,
+/// because HTML reads that attribute by whether it is there —
+/// `disabled="false"` disables the control. On any other name the flag is
+/// an ordinary value: `aria-hidden={pp.props.hidden}` writes
 /// `aria-hidden="false"`, which is a different thing from writing nothing.
 impl Render for bool {
     fn render_into(&self, out: &mut String) {
@@ -340,10 +351,6 @@ impl Render for bool {
             (true, false) => Presence::Absent,
         }
     }
-
-    fn is_markup(&self) -> bool {
-        false
-    }
 }
 
 /// Numbers need no escaping, so they go straight in.
@@ -353,10 +360,6 @@ macro_rules! render_via_display {
             fn render_into(&self, out: &mut String) {
                 use ::std::fmt::Write;
                 let _ = write!(out, "{self}");
-            }
-
-            fn is_markup(&self) -> bool {
-                false
             }
         })*
     };
@@ -370,20 +373,12 @@ macro_rules! render_integer {
             fn render_into(&self, out: &mut String) {
                 push_integer(out, false, *self as u64);
             }
-
-            fn is_markup(&self) -> bool {
-                false
-            }
         })*
     };
     (signed: $($ty:ty),*) => {
         $(impl Render for $ty {
             fn render_into(&self, out: &mut String) {
                 push_integer(out, *self < 0, self.unsigned_abs() as u64);
-            }
-
-            fn is_markup(&self) -> bool {
-                false
             }
         })*
     };
@@ -418,10 +413,6 @@ impl Render for char {
     fn render_attr_into(&self, out: &mut String) {
         escape_attr_into(self.encode_utf8(&mut [0; 4]), out);
     }
-
-    fn is_markup(&self) -> bool {
-        false
-    }
 }
 
 render_integer!(unsigned: u8, u16, u32, u64, usize);
@@ -431,164 +422,72 @@ render_via_display!(u128, i128, f32, f64);
 // ------------------------------------------------------------------- script
 // The script half of interpolation. Mirrors `Render` from the document side
 // rather than sharing it, for the reasons below; everything in this section
-// is reached inside a `<script>` body where the macro lifts `@{expr}` past the
-// raw-text rule that would otherwise copy it through as JS source.
+// is reached where a route file's JavaScript reads a Rust value as `pp.props`,
+// or a data `<script>` holds one, `{pp.props.data}`.
 
-/// What `@{…}` inside a `<script>` body can interpolate.
+/// What a route file's JavaScript can read as `pp.props`.
 ///
-/// `@{…}` outside a script renders as HTML: a value is escaped as text or an
+/// `{pp.props.…}` alone in markup renders as HTML: a value is escaped as text or an
 /// attribute, and a string lands without quotes. Inside a script body the
 /// same value has to arrive as self-contained JavaScript source — a number
 /// literal for a number, a quoted string for a string, a JSON literal for a
-/// struct — because the client runtime evaluates the body verbatim. That is a
+/// struct — because the script reads it as data. That is a
 /// different set of rules, owned by JS rather than HTML, so it has its own
 /// trait rather than overloading `Render`.
 ///
-/// ```ignore
+/// ```
+/// # use rahti::{Html, component, html};
+/// # #[derive(Default, serde::Serialize, serde::Deserialize)]
+/// # pub struct User { pub name: String }
+/// # #[component]
+/// # pub fn Profile(user: User, count: i64) -> Html {
 /// html! {
 ///     <section>
-///         <p>"Logged in as "@{user.name}</p>
+///         <p>"Logged in as "{pp.props.user.name}</p>
 ///         <script>r##"
-///             const [count, setCount] = pp.state(@{42});
-///             const [name, setName] = pp.state(@{"Ada"});
-///             const user = @{Json(&user)};
+///             const [count, setCount] = pp.state(pp.props.count);
+///             const user = pp.props.user;
 ///         "##</script>
 ///     </section>
 /// }
+/// # }
 /// ```
 ///
-/// Primitives write themselves through `Display` — a number is `42`, a flag
-/// is `true` — which is the same spelling JS uses. Strings go through
-/// `serde_json::to_string`, which is the JSON string literal the author would
-/// have written by hand. Anything larger wraps itself in [`Json`] and goes
-/// through `serde_json`, which lands as a JSON object, array or literal that
-/// JS reads as its own source before the runtime ever sees it.
+/// Every value goes through `serde_json`, whose JSON is the literal JS reads
+/// as its own source before the runtime ever sees it, so any type that
+/// derives `serde::Serialize` stands in a script as it is written.
 #[diagnostic::on_unimplemented(
-    message = "`{Self}` cannot be written into a `<script>` with `@{{…}}`",
-    label = "wrap it as `Json(&value)`",
-    note = "a script takes a string, a number, a `bool`, a `char` or an `Option` of one as written; anything else is `@{{Json(&value)}}`, whose type derives `serde::Serialize`",
+    message = "`{Self}` cannot be read as `pp.props` in a route file's JavaScript",
+    label = "add `#[derive(serde::Serialize)]` to `{Self}`",
+    note = "JavaScript reads any value whose type implements `serde::Serialize`, as JSON: `const rows = pp.props.rows;`",
     note = "run: cargo rahti explain RAHTI_RENDER_JS"
 )]
 pub trait RenderJs {
     /// Write the value as valid, self-contained JavaScript source.
     ///
     /// Nothing in the output may close the surrounding `<script>` or open a
-    /// conditional comment, which is what [`neutralise_script_breakouts`] is
+    /// conditional comment, which is what [`neutralise_script_breakouts_into`] is
     /// for; implementations route quoted or serialised text through it.
     fn render_js_into(&self, out: &mut String);
 }
 
-impl RenderJs for str {
-    fn render_js_into(&self, out: &mut String) {
-        // A JSON string literal is the spelling the author would have written,
-        // and `serde_json`'s escaping is the one nobody re-implements. The
-        // `<` neutralisation below is what stops a string carrying
-        // `</script>` from ending the script early.
-        let body = serde_json::to_string(self).expect("a `str` always serialises to a JSON string");
-        out.push_str(&neutralise_script_breakouts(&body));
-    }
-}
-
-impl RenderJs for String {
-    fn render_js_into(&self, out: &mut String) {
-        str::render_js_into(self, out);
-    }
-}
-
-impl<T: RenderJs + ?Sized> RenderJs for &T {
-    fn render_js_into(&self, out: &mut String) {
-        (**self).render_js_into(out);
-    }
-}
-
-/// Renders the value if present, `null` if not — the literal JS spells for an
-/// absent optional, the way `Render` spells it as nothing in markup.
-impl<T: RenderJs> RenderJs for Option<T> {
-    fn render_js_into(&self, out: &mut String) {
-        match self {
-            Some(value) => value.render_js_into(out),
-            None => out.push_str("null"),
-        }
-    }
-}
-
-/// Integers and flags need no quoting, so they go straight in — JSON, JS and
-/// HTML spell them the same way.
-macro_rules! render_js_via_display {
-    ($($ty:ty),* $(,)?) => {
-        $(impl RenderJs for $ty {
-            fn render_js_into(&self, out: &mut String) {
-                use ::std::fmt::Write;
-                let _ = write!(out, "{self}");
-            }
-        })*
-    };
-}
-
-render_js_via_display!(
-    bool, u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize
-);
-
-/// A float is written as a number, and `NaN` or an infinity as `null`: a
-/// component script's values arrive as JSON, which has no spelling for them.
-macro_rules! render_js_float {
-    ($($ty:ty),*) => {
-        $(impl RenderJs for $ty {
-            fn render_js_into(&self, out: &mut String) {
-                use ::std::fmt::Write;
-                if self.is_finite() {
-                    let _ = write!(out, "{self}");
-                } else {
-                    out.push_str("null");
-                }
-            }
-        })*
-    };
-}
-
-render_js_float!(f32, f64);
-
-/// A character is a one-character string.
-impl RenderJs for char {
-    fn render_js_into(&self, out: &mut String) {
-        let mut buffer = [0; 4];
-        str::render_js_into(self.encode_utf8(&mut buffer), out);
-    }
-}
-
-/// A `Serialize` value interpolated as a JSON literal inside a `<script>`.
+/// Every `Serialize` value is written as its JSON literal, the spelling JS
+/// reads as its own source: a number is `42`, a flag `true`, a string a quoted
+/// literal, `None` and a non-finite float `null`, and a struct, map or `Vec`
+/// the object or array the author would have written by hand.
 ///
-/// This is the bridge for anything that is not a primitive or a string — a
-/// struct, a map, a `Vec`, a `serde_json::Value` — the way `pp.state(…)`
-/// expects to be seeded: with one literal, not a hand-built object.
-///
-/// ```ignore
-/// let user = User { name: "Ada", admin: true };
-/// let rows: Vec<Row> = query().await?;
-/// html! {
-///     <script>r##"
-///         const user = @{Json(&user)};
-///         const rows = @{Json(&rows)};
-///     "##</script>
-/// }
-/// ```
-///
-/// `serde_json` spells booleans, `null`, numbers, strings and the rest the way
-/// JS does, so its output passes straight through. The one retailoring is
-/// [`neutralise_script_breakouts`]: a `<` inside a string value would close
-/// the surrounding `<script>` in the HTML parser, so it is rewritten as a JS
-/// unicode escape that the HTML parser ignores and the JS parser decodes
-/// back to `<`.
-pub struct Json<T: serde::Serialize>(pub T);
-
-impl<T: serde::Serialize> RenderJs for Json<T> {
+/// The one retailoring is [`neutralise_script_breakouts_into`]: a `<` inside a
+/// string value would close the surrounding `<script>` in the HTML parser, so
+/// it is rewritten as a JS unicode escape that the HTML parser ignores and the
+/// JS parser decodes back to `<`.
+impl<T: serde::Serialize + ?Sized> RenderJs for T {
     fn render_js_into(&self, out: &mut String) {
-        let body = serde_json::to_string(&self.0).expect(
-            "Rahti: `serde_json::to_string` failed on a `Json` interpoland. Its \
+        let body = serde_json::to_string(self).expect(
+            "Rahti: `serde_json::to_string` failed on a `<script>` server value. Its \
              `Serialize` impl returned an error, or a map in it has a key that is not a \
              string. `NaN` and the infinities are not the cause: they are written as `null`.",
         );
-        out.push_str(&neutralise_script_breakouts(&body));
+        neutralise_script_breakouts_into(&body, out);
     }
 }
 
@@ -601,28 +500,29 @@ impl<T: serde::Serialize> RenderJs for Json<T> {
 /// `<` to `\u003c` is invisible to a JSON reader and removes both holes at
 /// once: the JS parser decodes the escape back to `<`, but the HTML parser
 /// never sees a tag start or a comment open.
-fn neutralise_script_breakouts(json: &str) -> String {
-    if !json.contains('<') {
-        // The common case — NaN-free numbers, structs without string data —
-        // so the `\u003c` rewrite does not allocate a fresh `String`.
-        return json.to_string();
+fn neutralise_script_breakouts_into(json: &str, out: &mut String) {
+    let mut from = 0;
+    for (at, byte) in json.bytes().enumerate() {
+        if byte == b'<' {
+            out.push_str(&json[from..at]);
+            out.push_str("\\u003c");
+            from = at + 1;
+        }
     }
-    json.replace('<', "\\u003c")
+    out.push_str(&json[from..]);
 }
 
 // A value's braces are written as character references, in text and in
-// attributes alike. PulsePoint compiles nothing on the page, but it looks up
-// every live `{…}` it finds: a bare name reads the block's state and the exact
-// source of a compiled binding runs that binding. Braces are not HTML-special,
-// so a stored `{count}` would pass HTML escaping untouched and show the
-// block's state instead of the user's text. `&#123;` shows a brace
-// wherever the browser renders it, and inside the root layout's deferred
-// `<template pp-component>` it is raised one more layer (see
-// [`render_deferred_children`]) so the runtime reads a reference rather than
-// the start of an expression. `Html::from_raw` is the trust boundary: markup
-// built through it keeps its braces live.
+// attributes alike. A route file's template reaches the runtime as text, and
+// the runtime looks up every `{…}` in it: a bare name reads the file's
+// state, and the exact source of a compiled binding runs that binding.
+// Braces are not HTML-special, so a stored `{count}` would pass HTML
+// escaping untouched and show the file's state instead of the user's text.
+// The runtime reads `&#123;` as a brace and never as a binding.
+// `Html::from_raw` is the trust boundary: markup built through it keeps its
+// braces live.
 
-fn escape_text_into(text: &str, out: &mut String) {
+pub(crate) fn escape_text_into(text: &str, out: &mut String) {
     escape_into(text, out, false, true);
 }
 
@@ -661,237 +561,6 @@ fn escape_into(text: &str, out: &mut String, attr: bool, braces: bool) {
         from = at + 1;
     }
     out.push_str(&text[from..]);
-}
-
-/// Write a root layout's children into the deferred `<template
-/// pp-component>` that `html!` wraps around its `@{children}`.
-///
-/// The browser decodes one layer of character references while it parses
-/// the response, so a value's `&#123;` would reach the runtime as a bare `{`
-/// and be compiled as an expression. Every single-layer brace reference is
-/// written as `&amp;#123;` instead: the parse leaves `&#123;` standing, and
-/// the runtime renders a literal brace. A reference that is already doubled
-/// has no `&#` to match and passes through, as does everything inside
-/// `<script>` and `<style>`, whose bodies the browser never decodes.
-#[doc(hidden)]
-pub fn render_deferred_children(children: &Html, out: &mut String) {
-    let html = children.as_str();
-    let bytes = html.as_bytes();
-    reserve_for_markup(out, html.len() + 32);
-    // Only a brace reference is rewritten, and a page has few `&` and far
-    // fewer of those, so the pass goes from one `&` to the next and copies
-    // everything between in one piece. `from` is where the text not yet
-    // written starts.
-    let mut from = 0;
-    // Where the pass has read to: past a reference written, or past a body
-    // the browser never decodes.
-    let mut past = 0;
-    // Tags are read only as far as a reference makes it necessary: up to
-    // here, the document is known to be outside `<script>` and `<style>`.
-    let mut outside = 0;
-    for at in memchr::memchr_iter(b'&', bytes) {
-        if at < past {
-            continue;
-        }
-        let Some(reference) = brace_reference_len(&bytes[at..]) else {
-            continue;
-        };
-        if let Some(end) = raw_text_around(html, &mut outside, at) {
-            // Inside a body the browser never decodes: as written.
-            past = end;
-            continue;
-        }
-        out.push_str(&html[from..at]);
-        out.push_str("&amp;");
-        from = at + 1;
-        past = at + reference;
-    }
-    out.push_str(&html[from..]);
-}
-
-/// A block with client code, with every brace reference a value carried
-/// raised one layer, as [`render_deferred_children`] raises a document's.
-///
-/// The runtime compiles such a block from the DOM wherever it lands — in a
-/// layout's chrome outside `@{children}` as much as inside them — and the
-/// browser's parse turns a single-layer `&#123;` into a bare `{` there, which
-/// the runtime would read as an expression. Raised, the parse leaves
-/// `&#123;`, and the runtime renders a brace. A reference already raised
-/// passes through, so a block placed in another, or in a document's deferred
-/// children, comes out the same. Most blocks carry no brace reference and are
-/// handed back untouched.
-#[doc(hidden)]
-pub fn raise_braces(block: Html) -> Html {
-    let bytes = block.as_str().as_bytes();
-    if !memchr::memchr_iter(b'&', bytes).any(|at| brace_reference_len(&bytes[at..]).is_some()) {
-        return block;
-    }
-    let mut out = String::new();
-    render_deferred_children(&block, &mut out);
-    Html::from_raw(out)
-}
-
-/// Room a document's buffer is given beyond the page it wraps. See
-/// [`render_document_children`].
-const DOCUMENT_ROOM: usize = 2048;
-
-/// Write a root layout's children inside the layout's boundary, named `id`.
-///
-/// Children with no client code are written live, inside a layout-invisible
-/// `<pp-fragment>` — the element the client runtime turns the deferred
-/// template into — so the page shows, and reads, without JavaScript. The
-/// fragment is marked `pp-static`: the runtime keeps its markup as served and
-/// never compiles it, so a brace in its text is a character, whoever wrote it.
-/// Any other children go into a deferred `<template>` through
-/// [`render_deferred_children`]: the browser then never sees a `{…}` in an
-/// attribute, a URL or a table before the runtime has rendered it.
-///
-/// Client code is anything the runtime would evaluate or mount: a bare `{`,
-/// a `<script>`, a `<template>` (a loop or children owned by another block).
-/// A brace reference is not: it is text — a value's brace, or one an author
-/// wrote as `&#123;` — and a live page shows it through
-/// [`render_live_children`]. A `<style>` body is CSS, and its braces decide
-/// nothing.
-#[doc(hidden)]
-pub fn render_document_children(children: &Html, id: &str, out: &mut String) {
-    // Room for the page, and for what the wrap writes into the finished
-    // document afterwards — its head furniture, the metadata tags and their
-    // template — so that neither copies the document to make it.
-    out.reserve(children.as_str().len() + DOCUMENT_ROOM);
-    if has_client_code(children.as_str()) {
-        out.push_str("<template pp-component=\"");
-        out.push_str(id);
-        out.push_str("\">");
-        render_deferred_children(children, out);
-        out.push_str("</template>");
-    } else {
-        out.push_str("<pp-fragment style=\"display:contents\" pp-component=\"");
-        out.push_str(id);
-        out.push_str("\" pp-static>");
-        render_live_children(children.as_str(), out);
-        out.push_str("</pp-fragment>");
-    }
-}
-
-/// Write children with no client code where the browser shows them as they
-/// are: every brace reference one encoding layer down.
-///
-/// `html!` sends a brace an author wrote doubled, `&amp;#123;`, for the
-/// runtime to read back inside a deferred template. Served live, nothing reads
-/// it back, so it goes out as `&#123;`, which the browser shows as `{` — the
-/// brace a value carries already arrives that way. Bodies the browser never
-/// decodes, `<script>` and `<style>`, are written as they are.
-fn render_live_children(html: &str, out: &mut String) {
-    let bytes = html.as_bytes();
-    // As in `render_deferred_children`: from one `&` to the next.
-    let mut from = 0;
-    let mut past = 0;
-    let mut outside = 0;
-    for at in memchr::memchr_iter(b'&', bytes) {
-        if at < past {
-            continue;
-        }
-        let doubled = bytes
-            .get(at + 1..at + 5)
-            .is_some_and(|name| name.eq_ignore_ascii_case(b"amp;"));
-        if !doubled || brace_reference_len(&bytes[at + 4..]).is_none() {
-            continue;
-        }
-        if let Some(end) = raw_text_around(html, &mut outside, at) {
-            past = end;
-            continue;
-        }
-        // `&amp;#123;` → `&#123;`: keep the `&`, drop the `amp;`.
-        out.push_str(&html[from..=at]);
-        from = at + 5;
-        past = from;
-    }
-    out.push_str(&html[from..]);
-}
-
-/// Whether `html` holds anything the client runtime evaluates or mounts. See
-/// [`render_document_children`].
-///
-/// Every page passes through here, so the scan looks only for what is rare:
-/// the two tags, whole, and a `{`. Tags are read only around a brace found,
-/// to tell a `<style>` body from markup. `html!` writes element names in
-/// lower case — an upper-case tag is a component call — so the tags are
-/// matched as written, in either case for trusted markup.
-fn has_client_code(html: &str) -> bool {
-    // A searcher is built once: building one costs more than running it over
-    // a page.
-    static TAGS: std::sync::LazyLock<[memchr::memmem::Finder<'static>; 4]> =
-        std::sync::LazyLock::new(|| {
-            ["<script", "<template", "<SCRIPT", "<TEMPLATE"].map(memchr::memmem::Finder::new)
-        });
-    let bytes = html.as_bytes();
-    if TAGS.iter().any(|tag| tag.find(bytes).is_some()) {
-        return true;
-    }
-    let mut outside = 0;
-    // Where a `<style>` body the scan found itself in ends.
-    let mut past = 0;
-    for at in memchr::memchr_iter(b'{', bytes) {
-        if at < past {
-            continue;
-        }
-        match raw_text_around(html, &mut outside, at) {
-            // A `<style>` body: CSS, whose braces open nothing.
-            Some(end) => past = end,
-            None => return true,
-        }
-    }
-    false
-}
-
-/// The length of the brace reference `tail` starts with, if it starts with
-/// one. `tail` starts at the reference's `&`, which is not looked at: a
-/// doubled reference is read from the `;` of its `&amp;`.
-///
-/// A page of escaped text has an `&` in every `&amp;` and `&lt;`, and this
-/// is asked of each, so it is decided a byte at a time: `&lt;` is turned
-/// away at its third byte, with nothing compared against the whole list.
-fn brace_reference_len(tail: &[u8]) -> Option<usize> {
-    let matches = |reference: &str| {
-        tail.get(1..reference.len())
-            .is_some_and(|rest| rest.eq_ignore_ascii_case(&reference.as_bytes()[1..]))
-            .then_some(reference.len())
-    };
-    match (tail.get(1)?, tail.get(2)?) {
-        (b'#', b'1') => matches("&#123;").or_else(|| matches("&#125;")),
-        (b'#', b'x' | b'X') => matches("&#x7b;").or_else(|| matches("&#x7d;")),
-        (b'l' | b'L', b'b' | b'B') => matches("&lbrace;"),
-        (b'r' | b'R', b'b' | b'B') => matches("&rbrace;"),
-        _ => None,
-    }
-}
-
-/// The end of the `<script>` or `<style>` element `at` lies inside, if it
-/// lies inside one.
-///
-/// `outside` is how far the document's tags have been read, and is moved on
-/// to `at`, or past the element found around it. Elements are read in order
-/// from there because a `<script` inside a script's own text opens nothing.
-fn raw_text_around(html: &str, outside: &mut usize, at: usize) -> Option<usize> {
-    let bytes = html.as_bytes();
-    while *outside < at {
-        let Some(found) = memchr::memchr(b'<', &bytes[*outside..at]) else {
-            break;
-        };
-        let open = *outside + found;
-        // Only `<script` and `<style` open such a body, so the next letter
-        // rules out every other tag.
-        let len = match bytes.get(open + 1) {
-            Some(b's' | b'S') => raw_text_element_len(&html[open..]).unwrap_or(1),
-            _ => 1,
-        };
-        *outside = open + len;
-        if *outside > at {
-            return Some(*outside);
-        }
-    }
-    *outside = (*outside).max(at);
-    None
 }
 
 /// Separate a dollar sign from the client binding `html!` is about to write.
@@ -936,36 +605,4 @@ fn trailing_dollar_len(markup: &str) -> Option<usize> {
         None => name == "dollar",
     };
     is_dollar.then_some(name.len() + 2)
-}
-
-/// The length of the `<script>…</script>` or `<style>…</style>` element that
-/// `tail` opens, through its end tag — or the rest of the input when the end
-/// tag is missing. `None` when `tail` opens anything else.
-fn raw_text_element_len(tail: &str) -> Option<usize> {
-    let name = ["script", "style"].into_iter().find(|name| {
-        let after = 1 + name.len();
-        tail.get(1..after)
-            .is_some_and(|tag| tag.eq_ignore_ascii_case(name))
-            && tail[after..].starts_with(|c: char| c.is_ascii_whitespace() || c == '>' || c == '/')
-    })?;
-    // Each `</` is a candidate, compared in place: lowercasing a copy of the
-    // input to search it would copy the rest of the document once per
-    // `<script>` on the page.
-    let mut from = 1;
-    while let Some(found) = tail[from..].find("</") {
-        let close_at = from + found;
-        let after = close_at + 2;
-        if tail
-            .get(after..after + name.len())
-            .is_some_and(|tag| tag.eq_ignore_ascii_case(name))
-        {
-            return Some(
-                tail[close_at..]
-                    .find('>')
-                    .map_or(tail.len(), |end| close_at + end + 1),
-            );
-        }
-        from = after;
-    }
-    Some(tail.len())
 }

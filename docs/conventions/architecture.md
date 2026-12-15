@@ -60,7 +60,7 @@ src/lib.rs::initialize_application
 
 The server runtime exports:
 
-- `Html`, `Render`, `RenderJs`, and `Json`;
+- `Html`, `Render`, and `RenderJs`;
 - `Metadata`, `Page`, and `Robots`: static and request-specific route
   metadata (see `metadata-and-seo.md`);
 - `load_env`: the process's one `.env` reader;
@@ -68,16 +68,21 @@ The server runtime exports:
   binding, handler and component script compiled ahead of time — served as
   `/_rahti/client.js` and written by static export;
 - `Attrs`, `Attributes`, `AttrList`, `Presence`, and `attribute`: whether an
-  attribute is written at all, and what a `@{..spread}` puts on a tag;
-  `Bindings` carries a component tag's `{…}` props;
+  attribute is written at all, and what a `{...pp.props.spread}` puts on a tag;
+- `client` also holds what a client component is: its `Definition` (key,
+  template, imports), the `Uses` a template carries to its route,
+  `Callback<T>`, `ToProp` and the traits (`ClientComponent`,
+  `TakesClientCode`, `RendersOnServer`, `Nests`) whose unmet bounds are the
+  compiler's refusals; the description writer, `write_description`, is in
+  `definition.rs`;
 - `compression`: the Brotli/gzip layer the generated router applies over
   every response, which also keeps the compressed copy of each public file;
 - `middleware` (internal): the form the framework's own request layers take —
   observability, security headers, the rate limiter, CSRF, the session guard
   and the application request pipeline — each a service that calls the rest
   of the router directly;
-- `document` (internal): the framework's own markup — root-layout identity,
-  module preloads, managed metadata, loading regions, the development client —
+- `document` (internal): the framework's own markup — module preloads,
+  managed metadata, the description, the development client —
   decided against a rendered document and written into its buffer together;
 - `asset`, `install_assets`, and `asset_routes`: versioned URLs for public
   files and the client registry, the startup hash that versions them, the
@@ -138,8 +143,9 @@ The server runtime exports:
 - link-time component RPC registration;
 - behind the optional `ws` cargo feature: `rahti::ws` — the socket endpoint,
   the `Socket`/`SocketSender` conversation types, link-time socket
-    registration, same-origin handshake check, and PulsePoint heartbeat
-    replies (see `websockets.md`);
+  registration, same-origin handshake check, bounded queues that drain
+  replies under input pressure, and PulsePoint heartbeat replies (see
+  `websockets.md`);
 - behind the optional `mcp` cargo feature: the bearer-protected Streamable
   HTTP endpoint, its relative canonical redirect, and public discovery;
 - behind the optional `a2a` cargo feature: `rahti::a2a` — the public Agent
@@ -197,36 +203,44 @@ The server runtime exports:
 ### `rahti-macros`
 
 - `html!` reads a template written as tokens — markup, quoted text, `{…}`
-  bindings and `@{…}` values — with each `<script>`/`<style>` body one raw
+  bindings and `{pp.props.…}` Rust values — with each `<script>`/`<style>` body one raw
   string, so JavaScript and CSS never meet the Rust lexer. The grammar is
   `rahti-js`' `template.rs`, which refuses authoring mistakes
   (`authoring.rs`) on the token that caused them. It separates
-  Rust and client expressions, escapes interpolated data, and stamps component
-  boundaries. An
-  uppercase-named tag is a component call: props map to the function's
-  parameters by name, and the tag's children become its `children` argument.
-  A `<>…</>` fragment roots several siblings between comment markers that
-  carry the block's name — or none, when the block has no client code; the
-  runtime raises a named pair into a wrapper boundary at hydration (a `<g>`
-  inside `<svg>`, kept in place inside table rows and sections).
-- In an open tag it also decides attribute *presence*: an `@{…}` value writes
+  Rust values from client expressions (`template::props_path`: a lone
+  `pp.props.` path is the Rust value) and escapes interpolated data. A route
+  file's JavaScript that reads `pp.props.name` is sent that value through its
+  script's `pp-data` (`into_route`). It classifies
+  each template (`template::kind`): a route file's, written per request; a
+  client component's, written once as its definition by `into_client`, which
+  keeps `{pp.props.param}` as the browser's read of the tag, sends a body
+  `let` read that way as a prop worked out per tag, and turns
+  `{pp.props.children}` into `<slot>` and a nested component into its
+  `x-` tag; or server markup, inlined into its writer's. An uppercase-named
+  tag is a component call: props map to the function's parameters by name,
+  `on_…={…}` fills a `Callback`, other `{…}` values are written on a client
+  component's tag, and the tag's children become its `children` argument. A
+  `<>…</>` fragment roots a server component's siblings, written as they are.
+- In an open tag it also decides attribute *presence*: a Rust value writes
   its own name, so `None` writes no attribute, and a `bool` on one of the
   names HTML reads by presence writes `name=""` or nothing. The list of those
   names is in `template.rs`, consulted at compile time — the same `false` means
-  opposite things on `disabled` and on `aria-hidden`. `@{..expr}` spreads an
+  opposite things on `disabled` and on `aria-hidden`. `{...pp.props.attrs}` spreads an
   attribute set onto the element, and a tag carrying one builds its whole open
   tag through `rahti::AttrList` so that a later attribute replaces an earlier
   one instead of being written beside it. `{...object}` in the same place is
   the client spread: it is compiled as a binding of the block and served as
-  the attribute the runtime spreads from.
+  the attribute the runtime spreads from. On a client component's tag the
+  same spread is written on its `x-` tag, where the runtime makes each key a
+  prop, and the script check types the object as `Rahti.Spread<Props>`.
 - `html!` emits authored `on…` handlers as inert `pp-on*` metadata, so neither
   initial parsing nor re-rendering asks the browser to compile inline code.
   PulsePoint installs registered listeners and removes the metadata.
 - `html!` compiles every `{…}` binding, `on…` handler, `pp-for` collection
   and bare `<script>` body through `rahti-js` and registers the result under
   the source the runtime reads back off the page. A component script leaves
-  only `<script pp-script="…" pp-data='[…]'>` in the markup, its `@{…}` values
-  rendered as JSON. Client code that is not JavaScript, and a `{…}` expression
+  only `<script pp-script="…" pp-data='[…]'>` in the markup, the `pp.props`
+  values its file reads rendered as JSON. Client code that is not JavaScript, and a `{…}` expression
   hidden in quoted text, are compile errors.
 - Each `pp.rpc("name", …)` call in that client code is checked against the
   `#[rpc]` it names: `html!` emits constants that reference the rpc's hidden
@@ -238,22 +252,19 @@ The server runtime exports:
   client registry or the runtime.
 - `html!` refuses a name client code reads that nothing supplies
   (`rahti-js`' `scope.rs`, which `cargo rahti restart` and `dev` run on an
-  edited template before they build): a script's own declarations, `pp` and the window for a
-  script; the block's script, the enclosing `pp-for` rows, `pp`, the event
-  and the window for a binding or handler in a block with one script. A
-  template written inside a server value of a block's own markup is handed
-  on with a leading `@inline` and its bindings are read with that block's
-  (`place_inline` in `template.rs`). A template with no script that is
-  neither that nor a `#[component]`'s markup renders in a scope `html!`
-  cannot know: in a build with debug assertions its `Html` carries each name
-  it reads with the `file.rs:line` that wrote it, every block that writes
-  the value passes them on, and the block with a `<script>` that renders it
-  reports a name it does not declare (`RAHTI_UNSCOPED_BINDING`,
-  `rahti::unscoped`) as a `render` record in `.rahti/dev.log`, which
-  `status`, `check` and MCP read as an error of that route.
-- `#[component]` validates a PascalCase function, stamps its returned root
-  when the component carries client code or places markup it was handed,
-  and generates the hidden named-props companion the tag form calls through.
+  edited template before they build): a script's own declarations, `pp` and
+  the window for a script; the file's script, the enclosing `pp-for` rows,
+  `pp`, the event and the window for a binding or handler in a route file or
+  a client component. A template built in a `let` or a function, and a
+  server component's markup, land in whichever template places them, and
+  are read there by the build's script check.
+- `#[component]` validates a PascalCase function and generates the hidden
+  named-props companion the tag form calls through. For a client component
+  it also writes the static `Definition`, keyed `file#Function`, renders the
+  function's body as its tag from its parameters, checks the components its
+  markup places, and implements `ClientComponent`, `TakesClientCode`, and
+  `Nests` when it works out no value per tag; a server component implements
+  `RendersOnServer`.
 - `#[rpc]` preserves the Rust function and generates its request shim,
   registry entry, and the hidden `__RAHTI_RPC_<name>` signature constant
   (`rahti::rpc_check::Signature`) that `pp.rpc` calls are checked against. `#[rpc(auth)]` adds a session check to the shim, ahead of
@@ -352,20 +363,23 @@ It also exports `template_scripts`, which the check runs first: every
 `<script>` of every template under `src/` (test directories aside) is written
 to `.rahti/check/` as the function the runtime runs it as, typed with its
 file's contracts, and a compiler error in one is mapped back to the Rust
-file, line and column. `server_values` gives each `@{…}` of a script a type
+file, line and column. `server_values` gives each `pp.props` value a route
+file's code reads a type
 when the enclosing function binds the name once and plainly — a parameter,
 an extractor's pattern, a declared type, a call to a function of the crate
 with a declared return type or to one of the Rahti functions it lists, a
 `let Some(…) = … else`, a struct literal — and leaves every other value `any`, recording for each
-one the file, line and column of its `@{…}`, the line its name is bound on,
+one the file, line and column of its read, the line its name is bound on,
 and which of those forms it is not, which `status`, `check` and MCP
 `server_status` list. `markup` writes each
 `{binding}`, handler and `pp-for` collection of a block as one line after
 its script, inside the loops it is written in, for the blocks whose scope
 `html!` itself treats as certain: those with exactly one script of their
-own. A component whose script declares a `Props` typedef has `pp.props`
-typed with it, and each `{…}` prop on a tag of that component is checked
-against it from the file the tag is written in.
+own, and a client component's template with none, which is written as an
+empty script of its own. A client component's `pp.props` is typed from its
+`#[component]` parameters, closed, and exported from its module as `Props`;
+each `{…}` prop on a tag of that component is checked against it from the
+file the tag is written in.
 
 ### `cargo-rahti`
 
@@ -476,14 +490,14 @@ against it from the file the tag is written in.
 ### `rahti-mcp`
 
 The read-only MCP server uses the official Rust MCP SDK. Its tools are
-`project_summary`, `list_routes`, `list_components`, `list_rpcs`,
+`project_summary`, `list_projects`, `context`, `list_routes`, `list_components`, `list_rpcs`,
 `list_sockets`, `list_jobs`, `list_database_artifacts`, `site_info`,
 `validate_manifest`, `recent_diagnostics`, `server_status`,
 `browser_status`, `explain`, and `docs`. Local clients launch
 its stdio executable through `.mcp.json`; an opted-in application compiles the
 same tools behind bearer-protected Streamable HTTP at `/mcp/`. It reads
 `rahti.config.json`, generated `.rahti/manifest.json`, convention documents,
-the public `llms.txt`, and a bounded tail of `.rahti/dev.log`; it never mutates
+test references, the public `llms.txt`, and a bounded tail of `.rahti/dev.log`; it never mutates
 the project or inherits a browser session. Generated RPC and socket auth
 metadata is visible to tools, while private route policy remains runtime-owned
 application code. Projects without the feature compile neither the HTTP
@@ -583,29 +597,31 @@ The current implementation covers:
   nested layouts to the page, including titles and templates, descriptions,
   canonical links, robots directives, Open Graph and Twitter fields, with the
   managed head synchronized after same-document navigation;
-- `loading.rs` regions: rendered once at startup, written into every document,
-  and chosen in the browser by walking the current path up to the nearest one
-  — with a build-time refusal of a region under a dynamic segment, which the
-  literal-path walk could never match;
-- multiple root layouts, with the identity Rahti derives for each — written
-  on the boundary around the layout's `@{children}`, as the `<meta>` in its
-  head, and as the response header — and the full browser load PulsePoint
-  performs when a navigation crosses two of them;
-- pages readable without JavaScript: a page with no client code is served
-  live in a layout-invisible `<pp-fragment pp-static>` boundary, which
-  PulsePoint keeps as served, rather than the deferred `<template>` a
-  reactive page takes; a brace shown as text leaves a page live, and a `<noscript>` style in
-  every document lifts the body's hydration cloak when no script runs;
+- `loading.rs` files: static markup rendered once at startup, listed in
+  every description with its folder path, and shown in the browser for the
+  deepest folder covering the path being opened, a dynamic segment matching
+  any one segment;
+- a page served as a description: the root layout's `<head>` as written, and
+  a body holding one `<script type="application/json" pp-app>` with the
+  route's templates (root layout, nested layouts, page) and the definition of
+  every client component they place, written in one pass;
+- multiple root layouts, told apart by the first route file of the next
+  description, and the full browser load PulsePoint performs when a
+  navigation crosses two of them;
+- server components rendered into their writer's markup, and client
+  components defined once as custom elements (`x-` plus the function's name),
+  with Rust parameters as typed props, `Callback<T>` callbacks, children at
+  `<slot>`, and a component `<style>` scoped to its tag;
 - Axum extractors in page handlers, including path parameters and query
   strings — with extractor rejections landing outside the error boundary;
 - server HTML interpolation, browser expression passthrough, safe script
-  seeding, trusted `Html`, optional fragments, concatenated fragments, `@{children}`;
-- server values that can never become client code: braces escaped in every
-  value and spread, raised one encoding layer inside the root layout's
-  deferred template, compile-time refusal of a server value in a handler or
-  a `{…}` binding, a render-time refusal of a handler from a data spread, and
-  `Bindings` as the one carrier of a component tag's `{…}` source, including
-  hyphenated HTML attribute names such as `aria-pressed` and `pp-ref`;
+  seeding, trusted `Html`, optional fragments, concatenated fragments, `{pp.props.children}`;
+- server values that can never become client code: braces escaped one
+  layer in every value and spread, a value client code reads sent as JSON
+  data beside the script and never into its source, a non-string prop
+  written as a JSON binding the runtime reads without running anything,
+  compile-time refusal of Rust code in a `{…}` binding, and a
+  render-time refusal of a handler from a data spread;
 - local and dependency-provided components, nested components, and children;
 - nested component module directories with Rust-valid module names;
 - isolated component instances and component-owned RPCs;
@@ -665,7 +681,7 @@ The current implementation covers:
   preserves the RPC error wire format, emits Problem Details for unbounded HTTP
   failures, redacts private server diagnostics in production, correlates the
   response with its request, and prevents failures from being cached; the
-  bundled PulsePoint client exposes structured `RpcError` fields and client
+  bundled PulsePoint client exposes structured `RuntimeRpcError` fields and client
   component error boundaries;
 - deterministic typed-input validation through `Validator`, including common
   rules, custom checks, named field messages that call a field by its label
@@ -719,20 +735,27 @@ The current implementation covers:
   have it. A state that starts from a server value holds that value or the
   response it is then given, and a field neither has is refused;
 - server value reads checked at compile time: a field read off a script's
-  `const name = @{…}`, or off a row of it, is refused by the compiler when
+  `const name = pp.props.value`, or off a row of it, is refused by the compiler when
   the struct the value is made of has no such field. The build lists every
   `pub` struct of the application that derives `Serialize`, and
   `rahti::shapes!()`, written at the end of the generated `src/routes.rs`,
   gives each a shape the compiler can follow a read through. A read off a
   server value whose struct its file keeps private is a
   `RAHTI_PRIVATE_SERVER_VALUE` warning naming the struct;
-- prop names checked at compile time, per component: a `{…}` prop a
-  component never reads as `pp.props.name` (or destructures) is refused at
-  the tag, a `pp.props.name` a component's root can never be given is
-  refused in the component, and a tag that leaves out a prop the component's
-  `Props` type requires is refused (`RAHTI_PROP_MISSING`). A tag's value is
-  held to its parameter's type where it is written, and coerced as a call
-  would coerce it;
+- props as the signature, per component: every prop is a `#[component]`
+  parameter, a value the server knows, a `rahti::client::Prop<T>` for a
+  `{…}` value, or a `rahti::client::Callback<T>`. Every prop on a tag,
+  `{…}` ones included, is a field of the component's props struct, so a
+  name no parameter has is rustc's "no field named" at the tag; a `{…}`
+  handed to a value the server knows fails `FromBinding`; a `Prop` or
+  `Callback` outside an `Option` that a tag leaves out is a const panic at
+  the tag (`RAHTI_PROP_MISSING`, from the component's
+  `rahti::client::Required` list); a `pp.props.name` no parameter declares
+  is refused in the component (`RAHTI_PROP_UNDECLARED`), and so is a
+  script's `@typedef … Props` (`RAHTI_PROPS_TYPEDEF`) and a `Prop` or
+  `Callback` on a server component (`RAHTI_BINDING_ON_SERVER_COMPONENT`).
+  A tag's Rust value is held to its parameter's type where it is written,
+  and coerced as a call would coerce it;
 - rpc calls held to their file: a `pp.rpc` naming an rpc another file
   declares is refused with that file (`RAHTI_RPC_OTHER_FILE`), and an rpc or
   socket name two files claim where one namespace holds both is a compile
@@ -785,18 +808,19 @@ The current implementation covers:
   block's bindings, handlers and `pp-for` rows, is written to `.rahti/check/`
   and checked by the same compiler against the file's `#[rpc]`s and the
   application's `#[socket]`s, with errors reported at the Rust file, line and
-  column; `@{…}` server values are typed from the function that binds them,
-  a component's `Props` typedef types `pp.props` and the props on its tags,
+  column; the `pp.props` values a route file reads are typed from the function that binds them,
+  a client component's parameters type `pp.props`, closed, and the props on
+  its tags, a component with no `<script>` included,
   and the report counts typed and open values;
 - compile-time authoring refusals in `html!`: JSX forms, directives that do
-  not exist, a name nothing supplies, a prop a component never reads, a
+  not exist, a name nothing supplies, a prop no parameter declares, a
   second `<script>` in a block, and a field an rpc response, a state holding
   one, or a server value does not have;
 - `<>…</>` fragment roots — components with their own state inside table
   rows and sections and inside `<svg>`, and unnamed grouping where no
   wrapper can live (`<select>`) — and single-component composition roots;
 - attribute presence from the value — `Option::None` and a `false` on an
-  HTML boolean attribute write nothing — and `@{..expr}` attribute spreads;
+  HTML boolean attribute write nothing — and `{...pp.props.attrs}` attribute spreads;
 - the client spread `{...object}` of a JavaScript object into an element's
   attributes, and `style={cssText}` for a dynamic style;
 - `cargo rahti fmt` for Rust and authored `html!` markup, and
@@ -826,6 +850,18 @@ The current implementation covers:
 - browser tests through `rahti::browser`, behind the `browser-test` cargo
   feature: the installed Chrome, Chromium or Edge driven headless over the
   DevTools protocol against the application's own router;
+- agent context from the generated manifest, test references and browser
+  evidence through `context`, `inspect`, `diagnose` and MCP, including
+  component declarations, Rust calls and candidate references, script
+  bindings, same-module socket helpers, typed delegated frames and typed stream event schemas.
+  Stdio callers can select a project configured by the launcher;
+- explicit local browser exercises through `stress`, `profile` and
+  `test --journeys` for bounded calls, browser and process memory, render
+  samples, cross-document UI assertions, opt-in failure replay and
+  failure minimization, opt-in large allocation tracking, local MCP
+  history with regression flags, failure triage, Windows allocation
+  stacks and traces linking RPC identity, scope reads, DOM changes,
+  component candidates and sockets (see `testing.md`);
 - optional read-only MCP project inspection over local stdio and secured
   Streamable HTTP, selected with `cargo rahti new --mcp`, with public
   `llms.txt` and well-known discovery, and absent from an application that did
@@ -868,7 +904,8 @@ Generated output is evidence, not an editing surface.
 PulsePoint ships as a prebuilt bundle; building the application does not
 rebuild or bundle that runtime. `html!` compiles authored client bindings and
 scripts ahead of time through `rahti-js` into `/_rahti/client.js`. Both the
-shipped runtime asset and that generated registry are needed for hydration.
+shipped runtime asset and that generated registry are needed to mount a
+page.
 
 The canonical runtime asset in this workspace is:
 

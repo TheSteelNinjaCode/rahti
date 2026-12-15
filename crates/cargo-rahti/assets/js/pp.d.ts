@@ -11,9 +11,6 @@ declare namespace PulsePoint {
   export interface RefObject<T = any> {
       current: T | null;
   }
-  export interface PortalInfo {
-      sourceParent: Element | null;
-  }
   export const PP_CONTEXT_TYPE: unique symbol;
   export type ContextProviderProps<T = any> = {
       value: T;
@@ -73,14 +70,6 @@ declare namespace PulsePoint {
   export type OpenState<T> = T extends object ? T extends ((...args: any[]) => any) | readonly unknown[] ? T : HasEmptyField<T> extends true ? {
       [K in keyof T]: OpenField<T[K]>;
   } : T : T;
-  export type ReducerHook = {
-      <S, A>(reducer: (state: S, action: A) => S, initial: S): [S, (action: A) => void];
-      <S, A, I>(reducer: (state: S, action: A) => S, initialArg: I, init: (arg: I) => S): [S, (action: A) => void];
-  };
-  export type OptimisticHook = {
-      <S>(passthrough: S): [S, (action: S) => void];
-      <S, A>(passthrough: S, reducer: (state: S, action: A) => S): [S, (action: A) => void];
-  };
   /** A ref that starts from a value holds one: nothing sets it to `null`. */
   export interface ValueRef<T> {
       current: T;
@@ -103,23 +92,14 @@ declare namespace PulsePoint {
       layoutEffect(cb: () => void | (() => void), deps?: any[]): void;
       ref: RefHook;
       memo<T>(factory: () => T, deps?: any[]): T;
-      callback<T extends (...args: any[]) => any>(cb: T, deps?: any[]): T;
-      /** A stable function that always runs the latest render's version. */
-      event<T extends (...args: any[]) => any>(cb: T): T;
-      reducer: ReducerHook;
       context<T>(context: PPContext<T>): T;
-      portal<T extends HTMLElement>(ref: RefObject<T>, target?: Element | null): PortalInfo;
       id(): string;
       /**
        * What was thrown, or `null`. Open like a caught value: `error?.message`
        * reads without a guard.
        */
       errorBoundary(): [any, () => void];
-      syncExternalStore<T>(subscribe: (onStoreChange: () => void) => (() => void) | void, getSnapshot: () => T): T;
       imperativeHandle<T>(ref: RefObject<T> | ((instance: T | null) => void) | null | undefined, createHandle: () => T, deps?: any[]): void;
-      transition(): [boolean, (scope: () => void | Promise<unknown>) => void];
-      deferredValue<T>(value: T, initialValue?: T): T;
-      optimistic: OptimisticHook;
       props: Props;
   };
   export type RuntimeRpcOptions = {

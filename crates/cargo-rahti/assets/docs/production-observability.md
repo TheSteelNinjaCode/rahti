@@ -51,6 +51,9 @@ if let Some(request_id) = rahti::observability::request_id() {
 }
 ```
 
+A `RequestId` displays as its text, and `request_id.as_str()` borrows it as a
+`&str`, for a log field or an outgoing header.
+
 Request ids correlate work; they are not credentials, proof of identity, or a
 source of uniqueness for database records. Set `.accept_request_ids(false)`
 when every id must originate in this process.
@@ -140,7 +143,7 @@ tokens, untrusted upload bodies, or personal data that the logging destination
 is not approved to hold.
 
 Rahti-handled backend failures use this event stream in production. In
-development they continue to use the terminal plus `.rahti/dev.log`, avoiding
+development they use the terminal plus `.rahti/dev.log`, avoiding
 duplicate records.
 
 Background jobs write completion, retry, terminal failure, panic, timeout, and

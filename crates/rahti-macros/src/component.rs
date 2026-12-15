@@ -1,8 +1,9 @@
-//! Naming a block for the client runtime.
+//! Naming what a template's client code belongs to.
 //!
-//! Every convention file under `app/` gets a `pp-component` identifier of the
-//! form `<kind>_<hash>`, where the hash covers the file's path below the app
-//! directory:
+//! Every route file under `app/` gets an identifier of the form
+//! `<kind>_<hash>`, which names its script's function in the client registry
+//! so a stack frame says which file threw. The hash covers the file's path
+//! below the app directory:
 //!
 //! ```text
 //! src/app/page.rs                  page_9f2b41c7
@@ -18,12 +19,11 @@
 //! guarantees that — directory names like `[[...slug]]` and `(marketing)`
 //! carry characters no identifier may contain.
 //!
-//! `rahti-build`'s `route.rs` reimplements this and must stay byte-identical;
-//! its `scanner.rs` proves at build time that no two files collide.
+//! It is a name for a stack frame only: a route's description and a runtime
+//! message name the file by its path, [`route_file`].
 //!
-//! Components are named the other way round — after their function rather
-//! than their file, since one file may hold several. See
-//! [`function_identifier`].
+//! A client component's definition is keyed by its file and function
+//! instead, since one file may hold several: see [`definition_key`].
 
 /// Set by `rahti-build` via `cargo:rustc-env`, so a project that moves
 /// its app directory keeps working. rustc passes its own environment to
@@ -63,63 +63,17 @@ pub fn identifier(file: &str) -> Option<String> {
     Some(format!("{kind}_{:08x}", fnv1a32(relative)))
 }
 
-/// The identifier for a `#[component]` function: `UserCard` in
-/// `src/components/user_card.rs` becomes `user_card_3b91f0ae`.
-///
-/// Unlike a convention file, a component is named by its function rather than
-/// by its path — one file may hold several. The hash covers both, so moving a
-/// component between files renames it and two components never collide.
-pub fn function_identifier(file: &str, function: &str) -> String {
-    let name = snake_case(function);
-    let id = format!(
-        "{name}_{:08x}",
-        fnv1a32(&format!("{}#{function}", below_src(file)))
-    );
-
-    // Rust accepts identifiers this ASCII-only check does not, so fall back
-    // to a name that is legal by construction rather than shipping one the
-    // client runtime cannot bind.
-    if is_valid_js_identifier(&id) {
-        id
-    } else {
-        format!(
-            "component_{:08x}",
-            fnv1a32(&format!("{}#{function}", below_src(file)))
-        )
-    }
+/// The key a client component's definition is sent under:
+/// `src/components/ui/dialog.rs#DialogContent`, the file below the crate's
+/// root and the function, so a runtime message names the file to open.
+pub fn definition_key(file: &str, function: &str) -> String {
+    format!("{}#{function}", route_file(file))
 }
 
-/// The part of a path below the crate's `src/`, forward slashes.
-///
-/// Spans report whatever path rustc was given, which is absolute on some
-/// invocations. Hashing that would give a different name on every machine,
-/// and these names ship inside checked-in markup.
-fn below_src(file: &str) -> String {
-    let path = file.replace('\\', "/");
-    match path.rsplit_once("src/") {
-        Some((_, relative)) => relative.to_string(),
-        None => path,
-    }
-}
-
-/// `UserCard` -> `user_card`, `Button` -> `button`, `HTMLBadge` -> `html_badge`.
-fn snake_case(name: &str) -> String {
-    let chars: Vec<char> = name.chars().collect();
-    let mut out = String::with_capacity(name.len() + 4);
-
-    for (i, c) in chars.iter().enumerate() {
-        if c.is_uppercase() && i > 0 {
-            let prev_was_lower = chars[i - 1].is_lowercase() || chars[i - 1].is_numeric();
-            // The last capital of a run belongs to the word it starts:
-            // `HTMLBadge` breaks before `B`, not before `L`.
-            let starts_word = chars.get(i + 1).is_some_and(|n| n.is_lowercase());
-            if (prev_was_lower || starts_word) && !out.ends_with('_') {
-                out.push('_');
-            }
-        }
-        out.extend(c.to_lowercase());
-    }
-    out
+/// A file as the build names it, `src/app/page.rs`: what a route's
+/// description and a runtime message name a route file by.
+pub fn route_file(file: &str) -> String {
+    crate::rpc_shapes::current_file().unwrap_or_else(|| file.replace('\\', "/"))
 }
 
 /// FNV-1a, 32-bit.

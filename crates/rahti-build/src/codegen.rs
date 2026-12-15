@@ -32,16 +32,6 @@ fn ordered(entries: &[Entry]) -> Vec<(&Entry, &String)> {
     pairs
 }
 
-/// What the client calls this root layout.
-///
-/// The layout's `pp-component` name: derived from its path, unique across the
-/// app — `scanner::validate` refuses two files that would stamp the same one
-/// — and already present in the markup, so nothing new has to be invented for
-/// the browser to compare two documents by.
-fn root_id(layout: &Entry) -> &str {
-    layout.component.as_deref().unwrap_or(&layout.module)
-}
-
 /// The `error.rs` that catches this page's failures: the deepest one at or
 /// above it. Nearest boundary wins, as in Next.js.
 fn error_boundary<'a>(entry: &Entry, entries: &'a [Entry]) -> Option<&'a Entry> {
@@ -54,20 +44,18 @@ fn error_boundary<'a>(entry: &Entry, entries: &'a [Entry]) -> Option<&'a Entry> 
         .max_by_key(|e| e.dirs.len())
 }
 
-/// The `loading.rs` files, each with the URL prefix it covers.
+/// The `loading.rs` files, each with the folder path it covers.
 ///
 /// A loading region belongs to no route group: the client picks one at the
 /// start of a navigation, from whatever the app installed, by matching the
-/// path it is on. So every one of them is emitted, sorted by URL so the
-/// generated list is the same for the same tree.
-///
-/// `to_urls` yields exactly one URL here — `validate` refuses a `loading.rs`
-/// under a dynamic segment, which is the only case that produces more.
+/// path being opened against each folder, `[id]` matching any one segment.
+/// So every one of them is emitted, sorted by path so the generated list is
+/// the same for the same tree.
 fn loading_regions(entries: &[Entry]) -> Vec<(String, &Entry)> {
     let mut regions: Vec<(String, &Entry)> = entries
         .iter()
         .filter(|e| e.kind == Kind::Loading)
-        .filter_map(|e| route::to_urls(&e.dirs).into_iter().next().map(|u| (u, e)))
+        .map(|e| (route::folder_path(&e.dirs), e))
         .collect();
     regions.sort_by(|a, b| a.0.cmp(&b.0));
     regions
@@ -581,9 +569,9 @@ pub fn routes_rs(
         out.push_str("    (\n        axum::http::StatusCode::NOT_FOUND,\n        ");
         let nested = nest_calls(&chain, &format!("{}::not_found().await", nf.module));
         match root_layout(&as_page, entries) {
-            // The identity a page carries, so navigating into a 404 is judged
-            // the same way as navigating into any other page.
-            Some(root) => {
+            // The route a page's layers would build: each layout rendered
+            // with its slot, root first, then the 404 page.
+            Some(_) => {
                 let mut sources: Vec<String> = chain
                     .iter()
                     .filter(|entry| entry.metadata)
@@ -597,9 +585,15 @@ pub fn routes_rs(
                     .fold("::rahti::Metadata::new()".to_string(), |merged, source| {
                         format!("::rahti::merge_metadata({merged}, {source})")
                     });
+                let route: Vec<String> = chain
+                    .iter()
+                    .rev()
+                    .map(|layout| format!("{}::layout(::rahti::slot())", layout.module))
+                    .chain([format!("{}::not_found().await", nf.module)])
+                    .collect();
                 out.push_str(&format!(
-                    "::rahti::root_document_metadata(\"{}\", {nested}, {metadata})",
-                    root_id(root)
+                    "::rahti::root_document_metadata(vec![{}], {metadata})",
+                    route.join(", ")
                 ));
             }
             None => out.push_str(&nested),
@@ -746,8 +740,8 @@ pub fn routes_rs(
     }
     let regions = loading_regions(entries);
     if !regions.is_empty() {
-        out.push_str("/// While a navigation is in flight the client shows the nearest\n");
-        out.push_str("/// loading region at or above the URL it is on:\n");
+        out.push_str("/// While a navigation is in flight the client shows the deepest\n");
+        out.push_str("/// loading region covering the path being opened:\n");
         for (url, entry) in &regions {
             out.push_str(&format!("/// - `{url}` and below — {}\n", entry.file));
         }
@@ -919,17 +913,14 @@ pub fn routes_rs(
             if root.metadata {
                 out.push_str(&format!(
                     "        .layer(axum::middleware::map_response(|res| \
-                     ::rahti::apply_root_layout_metadata({}::layout, \"{}\", {}::metadata(), res)))\n",
-                    root.module,
-                    root_id(root),
-                    root.module
+                     ::rahti::apply_root_layout_metadata({}::layout, {}::metadata(), res)))\n",
+                    root.module, root.module
                 ));
             } else {
                 out.push_str(&format!(
                     "        .layer(axum::middleware::map_response(|res| \
-                     ::rahti::apply_root_layout({}::layout, \"{}\", res)))\n",
-                    root.module,
-                    root_id(root)
+                     ::rahti::apply_root_layout({}::layout, res)))\n",
+                    root.module
                 ));
             }
         }
@@ -1094,6 +1085,7 @@ pub fn routes_rs(
 pub struct Manifest<'a> {
     pub entries: &'a [Entry],
     pub components: &'a [String],
+    pub declared: &'a [crate::components::Component],
     pub component_rpcs: &'a [Rpc],
     pub sockets: &'a [Rpc],
     pub jobs: &'a [serde_json::Value],
@@ -1101,12 +1093,14 @@ pub struct Manifest<'a> {
     pub config: &'a Config,
     pub contracts: &'a serde_json::Value,
     pub rpc_types: &'a serde_json::Value,
+    pub context: &'a serde_json::Value,
 }
 
 pub fn manifest_json(manifest: &Manifest) -> String {
     let Manifest {
         entries,
         components,
+        declared,
         component_rpcs,
         sockets,
         jobs,
@@ -1114,6 +1108,7 @@ pub fn manifest_json(manifest: &Manifest) -> String {
         config,
         contracts,
         rpc_types,
+        context,
     } = *manifest;
     let mut out = String::new();
     out.push_str("{\n");
@@ -1129,10 +1124,6 @@ pub fn manifest_json(manifest: &Manifest) -> String {
             .collect::<Vec<_>>()
             .join(", ");
         let comma = if i + 1 == pairs.len() { "" } else { "," };
-        let component = match &entry.component {
-            Some(id) => format!("\"{id}\""),
-            None => "null".to_string(),
-        };
         let rpcs = entry
             .rpcs
             .iter()
@@ -1146,7 +1137,7 @@ pub fn manifest_json(manifest: &Manifest) -> String {
             .collect::<Vec<_>>()
             .join(", ");
         out.push_str(&format!(
-            "    {{ \"url\": \"{url}\", \"kind\": \"{}\", \"methods\": [{methods}], \"component\": {component}, \"metadata\": {}, \"staticPaths\": {}, \"pageCache\": {}, \"rpcs\": [{rpcs}], \"authRpcs\": [{auth_rpcs}], \"file\": \"{}\" }}{comma}\n",
+            "    {{ \"url\": \"{url}\", \"kind\": \"{}\", \"methods\": [{methods}], \"metadata\": {}, \"staticPaths\": {}, \"pageCache\": {}, \"rpcs\": [{rpcs}], \"authRpcs\": [{auth_rpcs}], \"file\": \"{}\" }}{comma}\n",
             entry.kind.label(),
             entry.metadata,
             entry.static_paths,
@@ -1176,16 +1167,15 @@ pub fn manifest_json(manifest: &Manifest) -> String {
             .collect::<Vec<_>>()
             .join(", ");
         let comma = if i + 1 == layouts.len() { "" } else { "," };
-        // `root` is the identity the client compares across a navigation: a
-        // page whose root layout differs from the one on screen is loaded
-        // rather than swapped in.
+        // `root`: the layout writes a document. The runtime compares the
+        // root layout across a navigation, by its file, and loads a page
+        // whose root differs rather than swapping it in.
         let root = entries
             .iter()
             .any(|e| root_layout(e, entries).is_some_and(|r| r.file == layout.file));
         out.push_str(&format!(
-            "    {{ \"file\": \"{}\", \"component\": \"{}\", \"root\": {root}, \"metadata\": {}, \"wraps\": [{urls}] }}{comma}\n",
+            "    {{ \"file\": \"{}\", \"root\": {root}, \"metadata\": {}, \"wraps\": [{urls}] }}{comma}\n",
             layout.file,
-            layout.component.as_deref().unwrap_or(""),
             layout.metadata
         ));
     }
@@ -1206,14 +1196,13 @@ pub fn manifest_json(manifest: &Manifest) -> String {
             .join(", ");
         let comma = if i + 1 == boundaries.len() { "" } else { "," };
         out.push_str(&format!(
-            "    {{ \"file\": \"{}\", \"component\": \"{}\", \"catches\": [{urls}] }}{comma}\n",
-            boundary.file,
-            boundary.component.as_deref().unwrap_or("")
+            "    {{ \"file\": \"{}\", \"catches\": [{urls}] }}{comma}\n",
+            boundary.file
         ));
     }
     out.push_str("  ],\n");
 
-    // Every `loading.rs`, with the URL prefix the browser matches it by.
+    // Every `loading.rs`, with the folder path the browser matches it by.
     // Unlike a layout or a boundary, a loading region covers no fixed set of
     // routes: it answers for whatever path is below it, dynamic segments and
     // future pages included.
@@ -1222,15 +1211,15 @@ pub fn manifest_json(manifest: &Manifest) -> String {
     for (i, (url, entry)) in regions.iter().enumerate() {
         let comma = if i + 1 == regions.len() { "" } else { "," };
         out.push_str(&format!(
-            "    {{ \"file\": \"{}\", \"component\": \"{}\", \"covers\": \"{url}\" }}{comma}\n",
-            entry.file,
-            entry.component.as_deref().unwrap_or("")
+            "    {{ \"file\": \"{}\", \"covers\": \"{url}\" }}{comma}\n",
+            entry.file
         ));
     }
     out.push_str("  ],\n");
 
-    // Component boundary identities live in the markup stamped by the macro;
-    // this list records files and their RPC ownership for tooling.
+    // Each component file: the components it declares, each with its kind,
+    // the tag it is written as and the key a runtime message names it by,
+    // and the rpcs the file owns.
     out.push_str("  \"components\": [\n");
     for (i, file) in components.iter().enumerate() {
         let comma = if i + 1 == components.len() { "" } else { "," };
@@ -1248,8 +1237,22 @@ pub fn manifest_json(manifest: &Manifest) -> String {
             })
             .collect::<Vec<_>>()
             .join(", ");
+        let declares = declared
+            .iter()
+            .filter(|component| &component.file == file)
+            .map(|component| {
+                serde_json::json!({
+                    "name": component.name,
+                    "kind": if component.client { "client" } else { "server" },
+                    "tag": component.tag(),
+                    "key": component.key(),
+                })
+                .to_string()
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
         out.push_str(&format!(
-            "    {{ \"file\": \"{file}\", \"rpcs\": [{rpcs}] }}{comma}\n"
+            "    {{ \"file\": \"{file}\", \"declares\": [{declares}], \"rpcs\": [{rpcs}] }}{comma}\n"
         ));
     }
     out.push_str("  ],\n");
@@ -1342,6 +1345,7 @@ pub fn manifest_json(manifest: &Manifest) -> String {
     } else {
         out.push_str("  \"a2a\": null,\n");
     }
+    out.push_str(&format!("  \"context\": {context},\n"));
     out.push_str("  \"rpcContractVersion\": 1,\n");
     out.push_str(&format!("  \"rpcContracts\": {},\n", contracts));
     out.push_str(&format!("  \"rpcTypes\": {}\n", rpc_types));

@@ -1,15 +1,9 @@
 use super::*;
 use crate::shapes::Sources;
 
-/// The type each `@{…}` expression gets in a page written as `page`, with
+/// The type each Rust name a script reads gets in a page written as `page`, with
 /// `lib` beside it as the crate root and `store` as its `store` module.
-fn types(
-    name: &str,
-    lib: &str,
-    store: &str,
-    page: &str,
-    expressions: &[&str],
-) -> Vec<Option<String>> {
+fn types(name: &str, lib: &str, store: &str, page: &str, names: &[&str]) -> Vec<Option<String>> {
     let tree = crate::tree::Tree::new(name);
     tree.file("lib.rs", lib);
     tree.file("store.rs", store);
@@ -20,9 +14,9 @@ fn types(
     let ((line, _), context) = found.iter().next().unwrap();
     let mut sources = Sources::default();
     let mut scope = Scope::new(&mut sources, &file.to_string_lossy());
-    expressions
+    names
         .iter()
-        .map(|expression| slot_type(expression, *line, Some(context), &mut scope).ok())
+        .map(|name| slot_type(name, *line, Some(context), &mut scope).ok())
         .collect()
 }
 
@@ -53,7 +47,7 @@ pub async fn page(owner: String, limit: u32) -> rahti::Result<Html> {
     let (first, second): (Option<store::Project>, Vec<bool>) = both();
     Ok(html! {
         <section>
-            <script>r##"const rows = @{Json(&rows)};"##</script>
+            <script>r##"const rows = pp.props.rows;"##</script>
         </section>
     })
 }
@@ -64,29 +58,23 @@ pub async fn page(owner: String, limit: u32) -> rahti::Result<Html> {
     let ((line, _), context) = found.iter().next().unwrap();
     let mut sources = Sources::default();
     let mut scope = Scope::new(&mut sources, &file.to_string_lossy());
-    let mut ty = |expression: &str| slot_type(expression, *line, Some(context), &mut scope).ok();
+    let mut ty = |name: &str| slot_type(name, *line, Some(context), &mut scope).ok();
 
     // A function's declared return type, through `.await` and `?`.
-    assert_eq!(ty("Json(&rows)").as_deref(), Some("Project[]"));
-    assert_eq!(ty("Json(rows)").as_deref(), Some("Project[]"));
     assert_eq!(ty("rows").as_deref(), Some("Project[]"));
-    assert_eq!(ty("Json(&newest)").as_deref(), Some("Project | null"));
+    assert_eq!(ty("newest").as_deref(), Some("Project | null"));
     assert_eq!(ty("total").as_deref(), Some("number"));
     // A struct written out, a declared type, a literal, a parameter.
-    assert_eq!(ty("Json(&filter)").as_deref(), Some("Filter"));
+    assert_eq!(ty("filter").as_deref(), Some("Filter"));
     assert_eq!(ty("label").as_deref(), Some("string"));
     assert_eq!(ty("page_size").as_deref(), Some("number"));
-    assert_eq!(ty("&owner").as_deref(), Some("string"));
+    assert_eq!(ty("owner").as_deref(), Some("string"));
     assert_eq!(ty("limit").as_deref(), Some("number"));
     // Each name of a tuple whose type is declared.
-    assert_eq!(ty("Json(&first)").as_deref(), Some("Project | null"));
-    assert_eq!(ty("Json(&second)").as_deref(), Some("boolean[]"));
+    assert_eq!(ty("first").as_deref(), Some("Project | null"));
+    assert_eq!(ty("second").as_deref(), Some("boolean[]"));
 
-    // Anything that is not the name itself is left open.
-    assert_eq!(ty("Json(&rows.len())"), None);
-    assert_eq!(ty("filter.open"), None);
-    assert_eq!(ty("rows.clone()"), None);
-    assert_eq!(ty("limit + 1"), None);
+    // A name nothing binds is left open.
     assert_eq!(ty("nothing_binds_this"), None);
 
     assert_eq!(
@@ -111,7 +99,7 @@ pub async fn page(session: Session) -> rahti::Result<Html> {
     let tried_plain = store::count()?;
     let (left, right) = store::pair();
     let outside = imported_elsewhere::value();
-    html! { <section><script>r##"const a = @{chained};"##</script></section> }
+    html! { <section><script>r##"const a = pp.props.chained;"##</script></section> }
 }
 "###;
     let found = types(
@@ -157,7 +145,7 @@ pub async fn page(session: Session, Form { slug, .. }: Form, extra: Option<u8>) 
     if let Some(inner) = extra {
         drop(inner);
     }
-    let view = html! { <section><script>r##"const a = @{method};"##</script></section> };
+    let view = html! { <section><script>r##"const a = pp.props.method;"##</script></section> };
     let later: u32 = 1;
     view
 }
@@ -168,11 +156,9 @@ pub async fn page(session: Session, Form { slug, .. }: Form, extra: Option<u8>) 
     let ((line, _), context) = found.iter().next().unwrap();
     let mut sources = Sources::default();
     let mut scope = Scope::new(&mut sources, &file.to_string_lossy());
-    let mut why = |expression: &str| {
-        slot_type(expression, *line, Some(context), &mut scope).expect_err(expression)
-    };
+    let mut why = |name: &str| slot_type(name, *line, Some(context), &mut scope).expect_err(name);
 
-    let open = why("Json(&method)");
+    let open = why("method");
     assert_eq!(open.name.as_deref(), Some("method"));
     assert_eq!(open.bound_line, Some(4));
     assert_eq!(
@@ -199,7 +185,7 @@ pub async fn page(session: Session, Form { slug, .. }: Form, extra: Option<u8>) 
             .reason
             .contains("on line 8 from a pattern with no declared type")
     );
-    let open = why("Json(&hidden)");
+    let open = why("hidden");
     assert_eq!(open.bound_line, Some(9));
     assert!(
         open.reason.starts_with(
@@ -233,7 +219,7 @@ pub async fn page(session: Session, Form { slug, .. }: Form, extra: Option<u8>) 
     let open = why("later");
     assert_eq!(open.bound_line, Some(16));
     assert!(open.reason.contains("on line 16, below the template"));
-    let open = why("Json(&LIMIT)");
+    let open = why("LIMIT");
     assert_eq!(
         (open.name.as_deref(), open.bound_line),
         (Some("LIMIT"), None)
@@ -242,17 +228,10 @@ pub async fn page(session: Session, Form { slug, .. }: Form, extra: Option<u8>) 
         open.reason
             .starts_with("`LIMIT` is not bound in this function")
     );
-    let open = why("method.len()");
-    assert_eq!(open.name, None);
-    assert!(open.reason.starts_with("it is an expression, not `name`"));
-
     // A script with no function of its own around it has no value typed.
     let open = slot_type("rows", 1, None, &mut scope).unwrap_err();
     assert!(open.unplaced);
-    assert!(
-        open.reason
-            .contains("not written directly in a function's own `html!`")
-    );
+    assert!(open.reason.contains("not written in a function's `html!`"));
     assert!(open.reason.contains("move the script into the `html!`"));
 }
 
@@ -260,7 +239,7 @@ pub async fn page(session: Session, Form { slug, .. }: Form, extra: Option<u8>) 
 #[test]
 fn a_destructured_parameter_is_typed_by_a_let_of_its_own() {
     let page = "pub fn page(Path(slug): Path<String>) -> Html {\n    let slug: String = slug;\n    \
-                html! { <section><script>r##\"const a = @{slug};\"##</script></section> }\n}\n";
+                html! { <section><script>r##\"const a = pp.props.slug;\"##</script></section> }\n}\n";
     assert_eq!(
         types("server-values-pattern", "", "", page, &["slug"]),
         [Some("string".to_string())]
@@ -281,7 +260,7 @@ fn a_let_that_shadows_is_the_binding_the_template_reads() {
     ] {
         let page = format!(
             "use crate::store;\npub fn page(Path(id): Path<String>) -> rahti::Result<Html> {{\n    {shadow}\n    \
-             Ok(html! {{ <section><script>r##\"const a = @{{id}};\"##</script></section> }})\n}}\n"
+             Ok(html! {{ <section><script>r##\"const a = pp.props.id;\"##</script></section> }})\n}}\n"
         );
         let found = types(
             "server-values-shadow",
@@ -294,7 +273,7 @@ fn a_let_that_shadows_is_the_binding_the_template_reads() {
     }
 
     // A template above the second `let` reads the first.
-    let page = "pub fn page(Path(id): Path<String>) -> Html {\n    let view = html! { <section><script>r##\"const a = @{id};\"##</script></section> };\n    \
+    let page = "pub fn page(Path(id): Path<String>) -> Html {\n    let view = html! { <section><script>r##\"const a = pp.props.id;\"##</script></section> };\n    \
                 let id: i64 = 1;\n    drop(id);\n    view\n}\n";
     assert_eq!(
         types("server-values-shadow-below", "", "", page, &["id"]),
@@ -315,7 +294,7 @@ fn a_name_also_bound_inside_a_block_is_nobodys() {
     ] {
         let page = format!(
             "pub fn page(extra: Option<u8>) -> Html {{\n    let rows: Vec<u32> = Vec::new();\n    {shadow}\n    \
-             html! {{ <section><script>r##\"const a = @{{rows}};\"##</script></section> }}\n}}\n"
+             html! {{ <section><script>r##\"const a = pp.props.rows;\"##</script></section> }}\n}}\n"
         );
         let found = types("server-values-twice", "", "", &page, &["rows", "extra"]);
         assert_eq!(found[0], None, "{shadow}");
@@ -328,7 +307,7 @@ fn a_name_also_bound_inside_a_block_is_nobodys() {
 
 #[test]
 fn a_binding_below_the_template_is_not_the_one_it_reads() {
-    let page = "pub fn page() -> Html {\n    let view = html! { <section><script>r##\"const a = @{later};\"##</script></section> };\n    \
+    let page = "pub fn page() -> Html {\n    let view = html! { <section><script>r##\"const a = pp.props.later;\"##</script></section> };\n    \
                 let later: u32 = 1;\n    view\n}\n";
     assert_eq!(
         types("server-values-below", "", "", page, &["later"]),
@@ -337,13 +316,14 @@ fn a_binding_below_the_template_is_not_the_one_it_reads() {
 }
 
 #[test]
-fn only_a_script_written_directly_in_a_functions_template_has_a_context() {
+fn a_script_in_a_closure_reads_the_function_and_a_macro_body_has_no_context() {
     let page = r###"
 pub fn page(rows: Vec<u32>) -> Html {
+    let items = Html::concat(rows.iter().map(|row| html! { <p><script>r##"const inClosure = pp.props.row;"##</script></p> }));
     html! {
         <section>
-            @{rows.iter().map(|row| html! { <p><script>r##"const inClosure = @{row};"##</script></p> })}
-            <script>r##"const direct = @{Json(&rows)};"##</script>
+            {pp.props.items}
+            <script>r##"const direct = pp.props.rows;"##</script>
         </section>
     }
 }
@@ -352,9 +332,36 @@ macro_rules! panel {
 }
 "###;
     let found = contexts(page);
-    assert_eq!(found.len(), 1);
-    let (line, _) = found.keys().next().unwrap();
-    assert!(page.lines().nth(line - 1).unwrap().contains("const direct"));
+    let mut lines: Vec<usize> = found.keys().map(|(line, _)| *line).collect();
+    lines.sort_unstable();
+    let written: Vec<&str> = lines
+        .iter()
+        .map(|line| page.lines().nth(line - 1).unwrap())
+        .collect();
+    assert_eq!(written.len(), 2, "{written:?}");
+    assert!(written[0].contains("const inClosure"));
+    assert!(written[1].contains("const direct"));
+
+    // In the closure, what the function binds is typed and what the
+    // closure binds is open.
+    let tree = crate::tree::Tree::new("server-values-closure");
+    tree.file("app/page.rs", page);
+    let file = tree.path().join("app/page.rs");
+    let mut sources = Sources::default();
+    let mut scope = Scope::new(&mut sources, &file.to_string_lossy());
+    let closure = &found[found.keys().find(|(line, _)| *line == lines[0]).unwrap()];
+    assert_eq!(
+        slot_type("rows", lines[0], Some(closure), &mut scope)
+            .ok()
+            .as_deref(),
+        Some("number[]")
+    );
+    let open = slot_type("row", lines[0], Some(closure), &mut scope).unwrap_err();
+    assert!(
+        open.reason.contains("inside a block, closure or pattern"),
+        "{}",
+        open.reason
+    );
 }
 
 #[test]
@@ -374,8 +381,8 @@ fn a_part_the_build_could_not_follow_is_any_to_a_checker() {
 }
 
 /// A server value made of a struct the file keeps private is listed, with
-/// its script's line and which `@{…}` it is: the checks generated beside
-/// the routes cannot name that struct.
+/// its script's line and which of the values the script reads it is: the
+/// checks generated beside the routes cannot name that struct.
 #[test]
 fn a_server_value_of_a_private_struct_is_listed() {
     let page = r###"
@@ -386,10 +393,10 @@ pub fn page() -> Html {
     html! {
         <section>
             <script>r##"
-                const count = @{3};
-                const user = @{Json(&user)};
-                const rows = @{Json(&rows)};
-                const first = @{Json(&first)};
+                const count = 3;
+                const user = pp.props.user;
+                const rows = pp.props.rows;
+                const first = pp.props.first;
             "##</script>
         </section>
     }
@@ -408,9 +415,9 @@ struct Row { id: u32 }
     assert_eq!(
         private_values(page),
         [
-            (line, 1, "User".to_string()),
+            (line, 0, "User".to_string()),
+            (line, 1, "Row".to_string()),
             (line, 2, "Row".to_string()),
-            (line, 3, "Row".to_string()),
         ]
     );
 }
@@ -427,9 +434,9 @@ pub fn page() -> Html {
     html! {
         <section>
             <script>r##"
-                const user = @{Json(&user)};
-                const team = @{Json(&team)};
-                const plain = @{plain};
+                const user = pp.props.user;
+                const team = pp.props.team;
+                const plain = pp.props.plain;
             "##</script>
         </section>
     }
@@ -464,7 +471,7 @@ pub async fn page(
     let mine = allows_mine("x");
     Ok(html! {
         <section>
-            <script>r##"const id = @{id};"##</script>
+            <script>r##"const id = pp.props.id;"##</script>
         </section>
     })
 }
@@ -480,8 +487,8 @@ pub async fn page(
             "team",
             "seat",
             "wrapped",
-            "Json(&found)",
-            "Json(&first)",
+            "found",
+            "first",
             "left",
             "admin",
             "owner",

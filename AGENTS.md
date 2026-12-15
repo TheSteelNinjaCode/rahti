@@ -80,31 +80,39 @@ fix the documentation in the same change, and call out the mismatch.
 4. A template is markup written as Rust tokens; only a `<script>` or
    `<style>` body is a string, always `r##"…"##`. Text is quoted, a binding is
    braced JavaScript with double-quoted strings, and `html!` has one authored
-   root: an element, one component tag, or `<>…</>`.
-   → rendering-and-components.md "Templates"; pulsepoint.md "Template Literals"
-5. A server value is `@{rust}` and a client expression is `{javascript}`;
-   never interchange them.
+   root: an element, one component tag, or `<>…</>` (server components
+   only).
+   → rendering-and-components.md "Templates", "Fragments"; pulsepoint.md "Template Literals"
+5. A Rust value is `pp.props.name`: `{pp.props.name}` alone in markup is
+   written on the server; any other `{…}` is JavaScript. An expression is
+   a `let` above the template.
    → pulsepoint.md "Server Values and Client Code"
 6. Runtime values are escaped, braces included; `Html::from_raw` is for
    trusted markup and never carries request data. Client code is written in
-   `html!` only; a component forwards `{…}` props through `bindings: Bindings`.
-   → rendering-and-components.md "Escaping and Trusted Markup", "Client Props: `bindings: Bindings`"
-7. An `@{…}` attribute value decides whether its attribute is written at
-   all. `@{..attrs}` spreads server attributes; `{...object}` spreads a
-   JavaScript object, once per element and never on a component tag. The
+   `html!` only.
+   → rendering-and-components.md "Escaping and Trusted Markup"
+7. A `{pp.props.…}` attribute value decides whether its attribute is
+   written at all. `{...pp.props.attrs}` spreads server attributes;
+   `{...object}` spreads a
+   JavaScript object, once per element or client component tag. The
    boolean-attribute list is in `rahti-js`' `template.rs`.
    → rendering-and-components.md "Whether an Attribute Is Written", "Spreading Attributes"
 8. A component is a `#[component]` PascalCase function returning `Html`,
-   called as a tag with named props written as HTML writes them
-   (`type="number"`, never `r#type` on the tag).
-   → rendering-and-components.md "Components"
-9. Children are an explicit `Html` argument placed with `@{children}`;
-   `<slot />` is refused.
+   its tag written by its name, props as Rust names them
+   (`user_name={pp.props.name}`). A `<script>`, a JavaScript `pp.props`
+   read, or a `Prop` or `Callback` read makes it client, else server,
+   taking no `{…}`. Its parameters are its props: a
+   serializable value, `Prop<T>` for `{…}`, or `Callback<T>`, which a tag
+   must pass unless in an `Option`.
+   → rendering-and-components.md "Components", "Server and Client Components"; pulsepoint.md "Typed props"
+9. Children are an explicit `children: Html` argument placed with
+   `{pp.props.children}`, in either kind of component; an authored `<slot>` is
+   refused. Children read the scope of the file that writes them.
    → rendering-and-components.md "Children"
-10. A block is self-contained with one `<script>`, and its client code reads
-    only names its script, a `pp-for`, `pp`, a handler's event or the window
-    supply. Children between component tags read their writer's state;
-    children with a `<script>` of their own are one element holding it.
+10. A route file or client component has one `<script>`, inside its root;
+    its code reads only its script's names, a `pp-for` row, `pp`, a
+    handler's event and the window. A server component's markup and
+    children carry no `<script>`.
     → pulsepoint.md "Names a Block Can Read"; rendering-and-components.md "One Script, Inside Its Block", "Children"
 11. A page's `#[rpc]` is in that `page.rs` and a component's in its file, and
     `pp.rpc("name", …)` calls one of its own file. After changing an rpc, run
@@ -114,8 +122,9 @@ fix the documentation in the same change, and call out the mismatch.
 12. RPC parameters are owned, deserializable types; return values serialize;
     failures are `rahti::Result<T>`.
     → rpc-and-uploads.md "Rust Signature"
-13. Never write a runtime-managed attribute or comment: `pp-owner`,
-    `pp-script`, `pp-on*`, `pp-prop-*`, `data-pp-*` and the rest.
+13. A template writes two `pp-` attributes, `pp-for` on a `<template>` and
+    `pp-ref`. Every other `pp-` or `__pp_` name, and every `x-` tag but
+    `<x-dynamic is={…}>`, is the runtime's or the compiler's.
     → pulsepoint.md "Runtime-managed — never author"
 14. PulsePoint is the shipped bundle `public/js/pp-reactive-v2.min.js`,
     mounted by `public/js/main.js`. Describe it by its behaviour; documents
@@ -127,10 +136,11 @@ fix the documentation in the same change, and call out the mismatch.
     → architecture.md "The Browser Runtime Asset"
 16. A layout that owns a document declares `pub const ROOT_LAYOUT: bool =
     true;` (`src/app/layout.rs` is a root without it) and places the page
-    with `@{children}`. Rahti writes the root layout's identity.
+    with `{pp.props.children}`. Its `<head>` is served as written; Rahti writes the
+    body as the route's description.
     → routing.md "Root Layouts"
-17. A `loading.rs` takes no arguments, sits on a static segment, and replaces
-    the element marked `pp-loading-content="true"`.
+17. A `loading.rs` takes no arguments and is static markup: no binding,
+    handler, `<script>` or client component.
     → routing.md "Loading Regions"
 18. Development browser and backend failures are written to `.rahti/dev.log`;
     read it when diagnosing, never commit it.
@@ -232,8 +242,9 @@ fix the documentation in the same change, and call out the mismatch.
 48. A component script is browser JavaScript and uses every web API
     directly; PulsePoint wraps none of them.
     → pulsepoint-web-apis.md "Rules"
-49. A function handed to a library is wrapped in `pp.event(…)`, and a
-    library mounts into an empty `<div pp-ref={host}></div>`.
+49. A function handed to a library is a plain function subscribed in
+    `pp.effect` with the dependencies it reads, and a library mounts into an
+    empty `<div pp-ref={host}></div>`.
     → pulsepoint-web-apis.md "DOM Ownership for Games, Three.js and Widgets"
 50. PulsePoint markup is HTML with bindings, never JSX, and its directive,
     hook and utility lists are closed. A refusal reads `rahti[RAHTI_…]` and
@@ -279,11 +290,12 @@ fix the documentation in the same change, and call out the mismatch.
 61. Read whether a native picker is open with `element.matches(":open")`,
     never a flag, and prove it with a browser test.
     → pulsepoint-web-apis.md "Native Pickers and Controls"
-62. A change that makes documented code behave differently, or be refused,
-    records a `BREAKING` entry and a changelog `### Breaking` title, under the
-    version it will be released as, in the same change, and replaces the old
-    form outright.
-    → stability.md "The Surface"; workspace-testing.md "Scaffold or upgrade change"
+62. What the documents teach at 0.1.0 keeps working to 1.0: a change fixes
+    or adds. Breaking or refusing documented code needs the owner's
+    explicit decision first; an approved break records a `BREAKING` entry
+    and a changelog `### Breaking` title, under its release, in the same
+    change.
+    → stability.md "One Rahti", "The Surface"; workspace-testing.md "Scaffold or upgrade change"
 
 ## Repository Map
 
@@ -382,17 +394,16 @@ byte-identical to its canonical file here, so after editing a shipped
 document, copy it over its `assets/docs/` twin in the same change.
 
 Document what Rahti implements today: each feature as it works now and how to
-use it. Rahti is in development and keeps no legacy, so never write about
-older behavior, what "new" versus "existing" projects get, a migration path,
-backward compatibility, or a planned feature. A coding agent reading such a
-sentence goes looking for the legacy path it implies, or builds one; it
-cannot tell a history note or an aspiration from a rule.
+use it. `0.1.0` is the baseline, and what a document teaches keeps working
+to `1.0` (rule 62), so never write about a version before it, what "new"
+versus "existing" projects get, or a planned feature. A coding agent cannot
+tell a history note or an aspiration from a rule.
 
 `changelog.md` is the one exception and the only place for that kind of
 sentence: it records what each release changed, stays in this workspace,
 and ships into no application. The same holds for code and its comments: a
 comment says what the code does, never what it replaced, and nothing is
-kept, accepted or read for the sake of an earlier version.
+kept, accepted or read for the sake of a version before `0.1.0`.
 
 When adding a feature:
 

@@ -187,7 +187,8 @@ Cover fresh generation, local/version dependencies, dry run, unchanged owned
 files, edited files, deleted files, asset copying, and each database backend's
 cargo feature.
 
-A breaking change is an entry in `BREAKING` in
+A breaking change, which needs the owner's decision first (`stability.md`
+"One Rahti"), is an entry in `BREAKING` in
 `crates/cargo-rahti/src/changes.rs`, with a function that finds the
 construct in a project's source, and the same title under `### Breaking`
 in `changelog.md`, both under the version the change will be released as; a `cargo-rahti` test holds the two

@@ -286,12 +286,23 @@ pub async fn apply_error(boundary: fn(ErrorInfo) -> Html, res: Response) -> Resp
 
     // Hand back a page: outer layouts wrap this exactly as they would have
     // wrapped the page that failed.
+    // The route files below the boundary are what failed: the error page
+    // takes their place in the route.
     parts.headers.remove(axum::http::header::CONTENT_LENGTH);
     parts.extensions.remove::<ErrorSource>();
+    parts.extensions.remove::<super::layout::Route>();
     parts.extensions.insert(PageBody);
+    // A development error page shows without the runtime: a server error
+    // can be what stopped it.
+    if super::dev::enabled() && status.is_server_error() {
+        parts.extensions.insert(super::layout::PlainDocument);
+    }
+    let (text, uses, file) = body.into_parts();
+    parts
+        .extensions
+        .insert(super::html::Template { uses, file });
 
-    let mut res =
-        axum::response::Response::from_parts(parts, axum::body::Body::from(body.into_string()));
+    let mut res = axum::response::Response::from_parts(parts, axum::body::Body::from(text));
     res.headers_mut().insert(
         axum::http::header::CONTENT_TYPE,
         axum::http::HeaderValue::from_static("text/html; charset=utf-8"),

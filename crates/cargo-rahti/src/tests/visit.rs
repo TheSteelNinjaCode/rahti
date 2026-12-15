@@ -69,7 +69,15 @@ fn a_visit_opens_each_page_in_a_real_browser() {
             } else {
                 "200 OK"
             };
-            let body = "<!doctype html><title>t</title><p>hello</p>";
+            if request.starts_with(b"GET /events ") {
+                std::thread::spawn(move || {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+                    let _=stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n: open\n\n");
+                    let _ = stream.read(&mut [0u8; 1]);
+                });
+                continue;
+            }
+            let body = "<!doctype html><title>t</title><p>hello</p><script>window.events=new EventSource('/events')</script>";
             let _ = write!(
                 stream,
                 "HTTP/1.1 {status}\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\
@@ -99,6 +107,12 @@ fn a_visit_opens_each_page_in_a_real_browser() {
             ("/missing".to_string(), Outcome::Status(404)),
         ]
     );
+
+    // More full documents than a browser's per-origin HTTP/1 connection pool.
+    let paths: Vec<_> = (0..8).map(|n| format!("/live/{n}")).collect();
+    for (path, outcome) in visit(&base, &paths, &[]).unwrap() {
+        assert_eq!(outcome, Outcome::Painted, "{path}");
+    }
 
     // Port 9 (discard) is not listened on here, so the browser is refused.
     let refused = visit("http://127.0.0.1:9", &["/".to_string()], &[]).unwrap();

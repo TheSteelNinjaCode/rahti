@@ -155,6 +155,8 @@ For diagnostics or branching, `inspect` and `inspect_resource` return:
 | `Denied` | the policy rejected the session/resource |
 | `Undefined` | no policy defines the ability |
 
+`decision.allowed()` is `true` for `Allowed` alone.
+
 Missing resources, session/resource type mismatches, malformed ability names,
 and undefined abilities never grant access. Policy shape failures, malformed
 ability names and enforced undefined abilities are recorded without exposing
@@ -170,6 +172,15 @@ Test all three relevant paths through the real router:
    with 403 first;
 2. a signed-in but unauthorized session receives 403;
 3. an allowed session reaches the operation.
+
+`rahti::authorization::gate()` is the installed gate. Its `abilities()` lists
+the defined names in order and `contains(name)` says whether one is defined,
+so a test can hold every ability a handler names to the installed gate:
+
+```rust
+let gate = rahti::authorization::gate();
+assert!(gate.contains("posts.update"));
+```
 
 Also test ownership boundaries with two distinct users. A successful
 self-update alone does not prove that changing the submitted resource id is

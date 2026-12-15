@@ -283,39 +283,6 @@ fn an_illegal_name_is_dropped_in_release() {
     assert_eq!(list(|list| list.set("id=\"x\" onload", "boom()")), "");
 }
 
-/// The client runtime binds this name, and `html!` has already written the
-/// block's own. A spread does not get to rename a component.
-#[test]
-#[cfg(debug_assertions)]
-#[should_panic(expected = "pp-component")]
-fn a_spread_cannot_write_the_component_name() {
-    let _ = list(|list| list.spread(&Attrs::new().set("pp-component", "elsewhere")));
-}
-
-/// Written on the tag it is honoured, which is the documented way to pin a
-/// block's name — and the refusal above is about where the name came from,
-/// not about the name.
-#[test]
-fn the_component_name_written_on_the_tag_is_kept() {
-    assert_eq!(
-        list(|list| list.set("pp-component", "pinned")),
-        " pp-component=\"pinned\""
-    );
-}
-
-/// The flag comes back down after a spread, so an attribute written after one
-/// is not still treated as part of it.
-#[test]
-fn the_tag_is_the_tag_again_once_a_spread_is_folded_in() {
-    assert_eq!(
-        list(|list| {
-            list.spread(&Attrs::new().set("id", "a"));
-            list.set("pp-component", "pinned");
-        }),
-        " id=\"a\" pp-component=\"pinned\""
-    );
-}
-
 // -------------------------------------------------------------------- attrs
 
 #[test]
@@ -389,83 +356,9 @@ fn an_empty_set_is_empty() {
 
 // -------------------------------------------------------- root event owner
 
-/// On a root that handles its own events, a spread that brings a caller's
-/// handler is refused: one element has one event owner, and the root's run
-/// in its own block's scope.
-#[test]
-#[cfg(debug_assertions)]
-#[should_panic(expected = "one event owner")]
-fn a_spread_cannot_bring_a_handler_onto_a_root_that_owns_its_events() {
-    let _ = list(|list| {
-        list.own_events();
-        list.set_source("onsubmit", "{save(event)}");
-        list.spread(&Bindings::__from_html(&[("onclick", "pick()")]));
-    });
-}
-
-#[test]
-#[cfg(not(debug_assertions))]
-fn a_spread_handler_is_dropped_on_an_owning_root_in_release() {
-    let out = list(|list| {
-        list.own_events();
-        list.spread(&Bindings::__from_html(&[("onclick", "pick()")]));
-    });
-    assert_eq!(out, "");
-}
-
-/// Everything else a spread carries still lands — a class, an id, and a
-/// kebab-case callback prop, which is not a native event.
-#[test]
-fn an_owning_root_still_takes_the_rest_of_a_spread() {
-    let out = list(|list| {
-        list.own_events();
-        list.set_source("onsubmit", "{save(event)}");
-        list.spread(&Attrs::new().set("class", "wide"));
-        list.spread(&Bindings::__from_html(&[("on-select", "pick")]));
-    });
-    assert_eq!(
-        out,
-        " pp-onsubmit=\"{save(event)}\" class=\"wide\" on-select=\"{pick}\""
-    );
-}
-
-/// Without the mark a spread's handler is written as always — carrying a
-/// caller's `onclick` onto a root is the documented use of `bindings`.
-#[test]
-fn a_spread_handler_is_kept_on_a_root_that_does_not_own_its_events() {
-    assert_eq!(
-        list(|list| list.spread(&Bindings::__from_html(&[("onclick", "pick()")]))),
-        " pp-onclick=\"{pick()}\""
-    );
-}
-
-/// A root keeps its own `pp-ref` beside the one its caller forwards: both
-/// names are written, and each is bound in the scope that has it. Data is
-/// never a ref, and replaces as any attribute does.
-#[test]
-fn a_root_keeps_its_own_ref_beside_the_one_a_spread_brings() {
-    let own_first = list(|list| {
-        list.set_source("pp-ref", "{own}");
-        list.spread(&Bindings::__from_html(&[("pp-ref", "box")]));
-    });
-    assert_eq!(own_first, " pp-ref=\"{own}{box}\"");
-
-    let same = list(|list| {
-        list.set_source("pp-ref", "{own}");
-        list.spread(&Bindings::__from_html(&[("pp-ref", "own")]));
-    });
-    assert_eq!(same, " pp-ref=\"{own}\"");
-
-    let data = list(|list| {
-        list.set_source("pp-ref", "{own}");
-        list.spread(&Attrs::new().set("pp-ref", "{other}"));
-    });
-    assert_eq!(data, " pp-ref=\"&#123;other&#125;\"");
-}
-
 // ------------------------------------------------------------ braces
 
-/// A spread's values are data, like every `@{…}` value: their braces are
+/// A spread's values are data, like every `{pp.props.…}` value: their braces are
 /// written as references, so a stored `{…}` cannot open a client expression.
 #[test]
 fn a_spread_value_cannot_open_a_client_expression() {
@@ -479,37 +372,8 @@ fn a_spread_value_cannot_open_a_client_expression() {
     );
 }
 
-/// `Bindings` is the source a component tag wrote, which only `html!` builds,
-/// so its braces stay live while its quotes are still escaped.
-#[test]
-fn bindings_keep_their_source() {
-    let bindings = Bindings::__from_html(&[("onclick", "pick({ id: 1 })"), ("title", "\"x\"")]);
-    assert_eq!(
-        list(|list| list.spread(&bindings)),
-        " pp-onclick=\"{pick({ id: 1 })}\" title=\"{&quot;x&quot;}\""
-    );
-    assert_eq!(bindings.iter().count(), 2);
-    assert!(Bindings::default().is_empty());
-}
-
-/// A handler goes back as JavaScript and every other binding as an
-/// expression in braces — the forms an element writes. A value binding
-/// without them would be the static text of its own source.
-#[test]
-fn a_value_binding_is_written_back_in_braces() {
-    let bindings = Bindings::__from_html(&[
-        ("class", "active ? classes.on : classes.off"),
-        ("on-select", "pick"),
-        ("onclick", "save()"),
-    ]);
-    assert_eq!(
-        list(|list| list.spread(&bindings)),
-        " class=\"{active ? classes.on : classes.off}\" on-select=\"{pick}\" pp-onclick=\"{save()}\""
-    );
-}
-
 /// A data spread cannot write a native handler: the runtime would run the
-/// string as JavaScript. A caller's handler travels as `Bindings`.
+/// string as JavaScript. A handler is written as a client binding.
 #[test]
 #[cfg(debug_assertions)]
 #[should_panic(expected = "run it as JavaScript")]
@@ -591,7 +455,7 @@ fn only_keeps_the_named_entries_as_they_were() {
 
 #[test]
 #[cfg(debug_assertions)]
-#[should_panic(expected = "compiler-owned event metadata")]
+#[should_panic(expected = "the runtime's name for a compiled handler")]
 fn inert_event_metadata_cannot_be_supplied_as_attribute_data() {
     let _ = list(|list| list.set("pp-onclick", "pick()"));
 }
@@ -600,178 +464,4 @@ fn inert_event_metadata_cannot_be_supplied_as_attribute_data() {
 #[cfg(not(debug_assertions))]
 fn inert_event_metadata_from_attribute_data_is_dropped_in_release() {
     assert_eq!(list(|list| list.set("pp-onclick", "pick()")), "");
-}
-
-// ------------------------------------------------- a script's own elements
-
-/// Below the root of a block that has a script, an element reads that
-/// block's names. A caller's value binding spread there would read names the
-/// block does not have, so it is refused.
-#[test]
-#[cfg(debug_assertions)]
-#[should_panic(expected = "below the root")]
-fn a_spread_cannot_bring_a_callers_value_below_a_scripted_root() {
-    let _ = list(|list| {
-        list.own_scope();
-        list.spread(&Bindings::__from_html(&[("value", "query")]));
-    });
-}
-
-#[test]
-#[cfg(not(debug_assertions))]
-fn a_callers_value_is_dropped_below_a_scripted_root_in_release() {
-    let out = list(|list| {
-        list.own_scope();
-        list.spread(&Bindings::__from_html(&[("value", "query")]));
-    });
-    assert_eq!(out, "");
-}
-
-/// A caller's handler keeps the caller's scope wherever it lands, and data
-/// is data: both still arrive.
-#[test]
-fn a_scripted_blocks_element_still_takes_handlers_and_data() {
-    let out = list(|list| {
-        list.own_scope();
-        list.spread(&Attrs::new().set("class", "wide"));
-        list.spread(&Bindings::__from_html(&[("oninput", "setQuery(event)")]));
-    });
-    assert_eq!(out, " class=\"wide\" pp-oninput=\"{setQuery(event)}\"");
-}
-
-// ------------------------------------------------- a value carried as a prop
-
-const CARRIED: Bindings = Bindings::__from_html(&[
-    ("value", "query"),
-    ("oninput", "setQuery(event)"),
-    ("on-change", "setQuery"),
-    ("aria-label", "\"Search \" + scope"),
-    ("key", "row.id"),
-])
-.__carrying(&[
-    ("pp-prop-value", "query", "pp.props.value"),
-    (
-        "pp-prop-oninput",
-        "(event) => { setQuery(event) }",
-        "pp.props.oninput?.(event)",
-    ),
-    ("pp-prop-on-change", "setQuery", ""),
-    (
-        "pp-prop-aria-label",
-        "\"Search \" + scope",
-        "pp.props.ariaLabel",
-    ),
-    ("", "", ""),
-]);
-
-/// The root's half: each binding as a prop, the caller's expression under
-/// its carrying attribute, and nothing else a spread holds.
-#[test]
-fn a_root_carries_a_callers_bindings_as_props() {
-    let out = list(|list| {
-        list.carry(&CARRIED);
-        list.carry(&Attrs::new().set("class", "wide"));
-    });
-    assert_eq!(
-        out,
-        " pp-prop-value=\"{query}\" pp-prop-oninput=\"{(event) =&gt; { setQuery(event) }}\" pp-prop-on-change=\"{setQuery}\" pp-prop-aria-label=\"{&quot;Search &quot; + scope}\" key=\"{row.id}\""
-    );
-}
-
-/// The inner element's half: a read of each prop under the binding's own
-/// name, a call of the handler it was handed, and no callback prop or row
-/// key, which are the component's to use.
-#[test]
-fn an_element_below_a_scripted_root_reads_the_props() {
-    let out = list(|list| {
-        list.reads_props();
-        list.spread(&Attrs::new().set("class", "wide"));
-        list.spread(&CARRIED);
-    });
-    assert_eq!(
-        out,
-        " class=\"wide\" value=\"{pp.props.value}\" pp-oninput=\"{pp.props.oninput?.(event)}\" aria-label=\"{pp.props.ariaLabel}\""
-    );
-}
-
-/// On the root of a block that has a scope of its own, a caller's handler
-/// is the prop it is everywhere else: the root carries the function and runs
-/// a call of it that the block owns. A value and a callback are written as
-/// they are, for the runtime to evaluate in the caller's scope and hand over.
-#[test]
-fn a_scoped_root_takes_a_callers_handler_as_a_prop() {
-    let out = list(|list| {
-        list.props_root();
-        list.spread(&CARRIED);
-    });
-    assert_eq!(
-        out,
-        " value=\"{query}\" pp-prop-oninput=\"{(event) =&gt; { setQuery(event) }}\" pp-oninput=\"{pp.props.oninput?.(event)}\" on-change=\"{setQuery}\" aria-label=\"{&quot;Search &quot; + scope}\" key=\"{row.id}\""
-    );
-}
-
-/// The root's own handler and a caller's are last-wins, as every spread is,
-/// and the caller's stays a prop the block's handler can call.
-#[test]
-fn a_scoped_roots_own_handler_and_a_callers_are_last_wins() {
-    let own_last = list(|list| {
-        list.props_root();
-        list.spread(&CARRIED);
-        list.set_source("oninput", "{counted(event)}");
-    });
-    assert!(
-        own_last.contains(" pp-oninput=\"{counted(event)}\""),
-        "{own_last}"
-    );
-    assert!(own_last.contains(" pp-prop-oninput="), "{own_last}");
-
-    let caller_last = list(|list| {
-        list.props_root();
-        list.set_source("oninput", "{counted(event)}");
-        list.spread(&CARRIED);
-    });
-    assert!(
-        caller_last.contains(" pp-oninput=\"{pp.props.oninput?.(event)}\""),
-        "{caller_last}"
-    );
-    assert!(!caller_last.contains("counted"), "{caller_last}");
-}
-
-/// A handler the block writes after the spread replaces the call of the
-/// caller's, as a later prop replaces a spread one in React.
-#[test]
-fn a_handler_written_after_the_spread_is_the_blocks_own() {
-    let out = list(|list| {
-        list.reads_props();
-        list.spread(&CARRIED);
-        list.set_source("oninput", "{counted()}");
-    });
-    assert_eq!(
-        out,
-        " value=\"{pp.props.value}\" pp-oninput=\"{counted()}\" aria-label=\"{pp.props.ariaLabel}\""
-    );
-}
-
-/// A carried prop is a write like any other, and the last one counts: it
-/// replaces the attribute written before the spread, and an attribute
-/// written after the spread replaces it.
-#[test]
-fn a_carried_prop_and_an_attribute_of_its_name_are_last_wins() {
-    let before = list(|list| {
-        list.reads_props();
-        list.set("value", "typed");
-        list.spread(&CARRIED);
-    });
-    assert!(
-        before.starts_with(" value=\"{pp.props.value}\""),
-        "{before}"
-    );
-
-    let after = list(|list| {
-        list.reads_props();
-        list.spread(&CARRIED);
-        list.set("value", "typed");
-    });
-    assert!(after.starts_with(" value=\"typed\""), "{after}");
-    assert!(!after.contains("pp.props.value"), "{after}");
 }

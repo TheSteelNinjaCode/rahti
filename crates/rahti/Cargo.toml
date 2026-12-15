@@ -151,3 +151,7 @@ serde = { version = "1", features = ["derive"] }
 tokio = { version = "1.53.1", features = ["macros", "rt-multi-thread", "time"] }
 tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.7", features = ["catch-panic"] }
+
+[target.'cfg(windows)'.dependencies]
+# Resolve development allocation stacks outside the allocator.
+backtrace = "0.3.77"

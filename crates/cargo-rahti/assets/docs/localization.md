@@ -1,8 +1,9 @@
 # Localization
 
-Rahti localizes server-rendered application content with build-validated Fluent
-catalogs. Localization is optional: a project with no `i18n` object has no
-catalog scan, generated localization layer, or request locale.
+Rahti localizes the application content its route files and components work
+out on the server with build-validated Fluent catalogs. Localization is
+optional: a project with no `i18n` object has no catalog scan, generated
+localization layer, or request locale.
 
 ## Configuration
 
@@ -135,8 +136,8 @@ that calls them before `routes::router()`.
 Lookup checks the active locale, its configured fallback chain, and finally
 the default locale. A missing message returns its key. A message that fails
 to format, such as one missing an argument, is treated as missing. Translation results are
-ordinary strings: `@{t("key")}` is escaped by `html!` like every other
-runtime value. A catalog is never trusted raw HTML.
+ordinary strings: `let title = t("key");` read as `{pp.props.title}` is
+escaped by `html!` like every other runtime value. A catalog is never trusted raw HTML.
 
 The active request locale is task-local, not process-global. Concurrent
 requests cannot change one another's language. Framework rendering outside a
@@ -150,20 +151,26 @@ Set the document language and direction in the root layout:
 ```rust
 pub fn layout(children: Html) -> Html {
     let locale = rahti::i18n::locale();
+    let lang = locale.as_str();
+    let dir = locale.direction();
 
     html! {
         <!DOCTYPE html>
-        <html lang=@{locale.as_str()} dir=@{locale.direction()}>
+        <html lang={pp.props.lang} dir={pp.props.dir}>
             <head></head>
-            <body>@{children}</body>
+            <body>{pp.props.children}</body>
         </html>
     }
 }
 ```
 
 Use the real scaffold root-layout shape; the abbreviated example only shows
-the locale attributes. Common right-to-left language subtags return `rtl`;
-the rest return `ltr`.
+the locale attributes. `rahti::i18n::locale()` returns a `CurrentLocale`, the
+request's canonical locale: `as_str()` is its tag and `direction()` its
+writing direction. Common right-to-left language subtags (`ar`, `ckb`, `dv`,
+`fa`, `he`, `ku`, `ps`, `ur`) return `rtl`; the rest return `ltr`.
+`rahti::i18n::direction_for("fa-IR")` gives the same answer for any tag, such
+as one a page offers a link to.
 
 The localization layer is the outermost layer of each route group: it
 surrounds the auth guard, the application request pipeline, metadata and
@@ -185,10 +192,11 @@ an unprefixed route serves is left as written. Keep `next=` pointing at
 the concrete localized URL.
 
 A page RPC posts to the page's current URL, so it inherits the same locale and
-may translate its response. Components rendered by the server use the same
-request context. Browser-only PulsePoint expressions receive no translation
-catalog automatically; seed the particular translated strings they need from
-Rust.
+may translate its response. Server components, and the values a route file
+or a client component works out on the server, use the same request
+context. Client code in the browser receives no translation catalog; hand it
+the translated strings it needs from Rust, bound in a `let` and read as
+`pp.props.name`, or as props.
 
 Locale-prefixed URLs naturally partition page-cache keys because the complete
 URI is part of the key. Every request on a route without a root locale

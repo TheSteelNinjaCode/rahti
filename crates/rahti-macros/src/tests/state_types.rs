@@ -185,7 +185,7 @@ fn markup_that_sets_or_writes_a_state_counts_too() {
     );
     assert_eq!(reason(&findings, "domains"), "given something else");
 
-    let findings = found("<Picker onpick={setDomains} />", LOAD);
+    let findings = found("<Picker on_pick={setDomains} />", LOAD);
     assert_eq!(reason(&findings, "domains"), "setter handed to other code");
 
     let findings = found(
@@ -281,10 +281,12 @@ fn a_loop_variable_hides_a_state_of_the_same_name() {
     assert_eq!(reads(&findings), ["binding domains.map open"]);
 }
 
+/// Children between a component's tags are written in this file and read
+/// its states.
 #[test]
-fn fragment_children_of_a_component_read_another_scope() {
-    let findings = found("<Card><>{domains.anything}</></Card>", LOAD);
-    assert!(reads(&findings).is_empty());
+fn children_between_component_tags_read_this_files_states() {
+    let findings = found("<Card><p>{domains[0].nmae}</p></Card>", LOAD);
+    assert_eq!(reads(&findings), ["binding domains[].nmae missing"]);
     let findings = found("<Card><p>{domains[0].nmae}</p></Card>", LOAD);
     assert_eq!(reads(&findings), ["binding domains[].nmae missing"]);
 }
@@ -464,8 +466,7 @@ fn a_field_the_block_assigns_anywhere_is_never_refused() {
 #[test]
 fn names_that_are_not_the_blocks_state_are_left_alone() {
     // A loop variable that hides the state, a callback's parameter of the
-    // same name, a row of something that is not state, and the fragment
-    // children of a component, which read that component's scope.
+    // same name, and a row of something that is not state.
     assert_eq!(
         refused(
             "<template pp-for=\"domains in groups\">
@@ -474,8 +475,7 @@ fn names_that_are_not_the_blocks_state_are_left_alone() {
             <p>{groups.map((domains) => domains.anything)}</p>
             <template pp-for=\"row in pp.props.rows\">
                 <li key={row.id}>{row.anything}</li>
-            </template>
-            <Card><>{domains.anything}</></Card>",
+            </template>",
             LOAD
         ),
         None

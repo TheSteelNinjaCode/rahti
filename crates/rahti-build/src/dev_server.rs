@@ -310,10 +310,8 @@ pub fn browser_report(root: &Path, boot: Option<&str>) -> Value {
             continue;
         };
         let kind = entry.get("kind").and_then(Value::as_str).unwrap_or("");
-        if !matches!(
-            kind,
-            "browser" | "render" | "carried" | "redirect" | "patch"
-        ) || boot.is_some_and(|boot| entry.get("boot").and_then(Value::as_str) != Some(boot))
+        if !matches!(kind, "browser" | "carried" | "redirect" | "patch")
+            || boot.is_some_and(|boot| entry.get("boot").and_then(Value::as_str) != Some(boot))
         {
             continue;
         }
@@ -728,7 +726,7 @@ fn manifest_pages(root: &Path) -> Option<Vec<String>> {
 
 /// The page of `pages` the router serves `path` with: the most specific
 /// pattern it fits.
-fn best_page<'a>(pages: &'a [String], path: &str) -> Option<&'a str> {
+pub(crate) fn best_page<'a>(pages: &'a [String], path: &str) -> Option<&'a str> {
     let rank = |pattern: &str| -> Vec<u8> {
         pattern
             .split('/')

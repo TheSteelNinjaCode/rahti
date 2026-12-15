@@ -3,14 +3,14 @@
 use super::*;
 use axum::response::IntoResponse;
 
-/// What `@{value}` writes in element position.
+/// What `{pp.props.value}` writes in element position.
 fn text(value: &impl Render) -> String {
     let mut out = String::new();
     value.render_into(&mut out);
     out
 }
 
-/// What `@{value}` writes inside a quoted attribute.
+/// What `{pp.props.value}` writes inside a quoted attribute.
 fn attr(value: &impl Render) -> String {
     let mut out = String::new();
     value.render_attr_into(&mut out);
@@ -93,8 +93,8 @@ fn empty_is_the_children_a_caller_has_none_of() {
 }
 
 // ----------------------------------------------------------- script source
-// `@{…}` inside a `<script>` writes JS source, so its tests check that source
-// rather than escaped HTML. See `RenderJs` and `Json` in `html.rs`.
+// `pp.props` in a route file's JavaScript reads JS source, so its tests check that source
+// rather than escaped HTML. See `RenderJs` in `html.rs`.
 
 fn js(value: &impl RenderJs) -> String {
     let mut out = String::new();
@@ -143,7 +143,7 @@ fn an_option_interpolates_as_null_or_its_value() {
     assert_eq!(js(&None::<u32>), "null");
 }
 
-/// A reference is its target, so `@{&value}` is the borrowed-prop form.
+/// A reference is its target, so a borrowed value is written as its value is.
 #[test]
 fn a_reference_renders_js_as_its_target() {
     let owned = String::from("Ada");
@@ -163,7 +163,7 @@ fn a_struct_interpolates_as_json() {
         name: "Ada",
         admin: true,
     };
-    assert_eq!(js(&Json(&user)), "{\"name\":\"Ada\",\"admin\":true}");
+    assert_eq!(js(&user), "{\"name\":\"Ada\",\"admin\":true}");
 }
 
 /// `</script>` carries its payload through the body, rewritten so the HTML
@@ -194,7 +194,7 @@ fn a_json_string_field_is_neutralised_too() {
     let carrier = Carrier {
         note: "</script>".into(),
     };
-    let rendered = js(&Json(&carrier));
+    let rendered = js(&carrier);
     assert!(!rendered.contains("</script>"));
 }
 
@@ -202,7 +202,7 @@ fn a_json_string_field_is_neutralised_too() {
 /// number or an unencrypted struct does not pay for the rewrite.
 #[test]
 fn a_script_value_without_a_lt_passes_through() {
-    assert_eq!(js(&Json(&42u32)), "42");
+    assert_eq!(js(&42u32), "42");
 }
 
 /// A list is several blocks, because each `html!` renders one parent
@@ -232,7 +232,7 @@ fn concat_leaves_its_pieces_alone() {
     assert_eq!(Html::concat(parts).as_str(), "a &amp; b<b>c</b>");
 }
 
-/// This is what makes `@{children}` and nested components compose: an `Html`
+/// This is what makes `{pp.props.children}` and nested components compose: an `Html`
 /// has been escaped already, so escaping it again would show its own tags.
 #[test]
 fn html_passes_through_unescaped() {
@@ -249,7 +249,7 @@ fn strings_render_either_way_round() {
     assert_eq!(attr(&String::from("\"")), "&quot;");
 }
 
-/// `@{&value}` is what interpolating a borrowed prop looks like.
+/// A borrowed value renders as the value it borrows.
 #[test]
 fn a_reference_renders_as_its_target() {
     let owned = String::from("<b>");
@@ -339,12 +339,6 @@ fn trusted_markup_keeps_its_bindings() {
     );
 }
 
-fn deferred(markup: &str) -> String {
-    let mut out = String::new();
-    render_deferred_children(&Html::from_raw(markup.into()), &mut out);
-    out
-}
-
 fn guarded(markup: &str) -> String {
     let mut out = String::from(markup);
     guard_binding_dollar(&mut out);
@@ -395,140 +389,6 @@ fn nothing_else_beside_a_binding_changes() {
     ] {
         assert_eq!(guarded(markup), markup);
     }
-}
-
-/// Inside the root layout's deferred template a single-layer reference is
-/// raised one layer, so the browser's parse leaves `&#123;` for the runtime
-/// to render as a brace.
-#[test]
-fn deferred_children_raise_every_single_layer_brace_reference() {
-    assert_eq!(
-        deferred("<p>&#123;x&#125;</p>"),
-        "<p>&amp;#123;x&amp;#125;</p>"
-    );
-    assert_eq!(
-        deferred("<i title=\"&#X7B;&lbrace;&RBRACE;&#x7d;\"></i>"),
-        "<i title=\"&amp;#X7B;&amp;lbrace;&amp;RBRACE;&amp;#x7d;\"></i>"
-    );
-}
-
-/// What `html!` already doubled, other references, and live bindings pass
-/// through unchanged.
-#[test]
-fn deferred_children_leave_everything_else_alone() {
-    let markup = "<p>&amp;#123;a&amp;#125; &amp; &lt;b&gt; &#160; {count} &#1234;</p>";
-    assert_eq!(deferred(markup), markup);
-}
-
-/// Script and style bodies are raw text the browser never decodes, so a
-/// reference there is source and stays as written.
-#[test]
-fn deferred_children_skip_raw_text_elements() {
-    let markup = "<script>const s = \"&#123;\";</script><STYLE>a::after{content:\"&#125;\"}</STYLE><p>&#123;</p>";
-    assert_eq!(
-        deferred(markup),
-        "<script>const s = \"&#123;\";</script><STYLE>a::after{content:\"&#125;\"}</STYLE><p>&amp;#123;</p>"
-    );
-    assert_eq!(
-        deferred("<scripted>&#123;</scripted>"),
-        "<scripted>&amp;#123;</scripted>"
-    );
-    assert_eq!(deferred("<script>&#123;"), "<script>&#123;");
-}
-
-/// Tags are read only as far as a reference makes it necessary, and in
-/// order: a reference between two scripts is outside both, and one in the
-/// second script is inside it.
-#[test]
-fn deferred_children_tell_a_reference_between_scripts_from_one_inside() {
-    let markup = "<script>a</script><b>&#123;</b><span>x</span><script>\"&#125;\"</script>&rbrace;";
-    assert_eq!(
-        deferred(markup),
-        "<script>a</script><b>&amp;#123;</b><span>x</span><script>\"&#125;\"</script>&amp;rbrace;"
-    );
-    // A `<script` inside a script's own text opens nothing.
-    assert_eq!(
-        deferred("<script>'<script>'</script>&#123;<style>&#123;</style>"),
-        "<script>'<script>'</script>&amp;#123;<style>&#123;</style>"
-    );
-}
-
-fn document_children(markup: &str) -> String {
-    let mut out = String::new();
-    render_document_children(&Html::from_raw(markup.into()), "layout_x", &mut out);
-    out
-}
-
-/// Children with no client code are served live, inside the layout-invisible
-/// element the runtime would have made of the template, so the page shows
-/// without JavaScript. The element is marked `pp-static`, so the runtime keeps
-/// it as served. A `<style>` body's braces are CSS.
-#[test]
-fn static_document_children_are_served_live() {
-    for markup in [
-        "<main pp-component=\"page_x\"><h1>Docs</h1><p>a &amp; b &lt;c&gt;</p></main>",
-        "<main><style>p{color:red}</style><p>styled</p></main>",
-        "<ul><!--pp:list_x--><li>a</li><!--/pp--></ul>",
-        "",
-    ] {
-        assert_eq!(document_children(markup), live(markup), "{markup}");
-    }
-}
-
-fn live(markup: &str) -> String {
-    format!(
-        "<pp-fragment style=\"display:contents\" pp-component=\"layout_x\" pp-static>{markup}</pp-fragment>"
-    )
-}
-
-/// A brace reference is text, not client code: a value's brace, or one an
-/// author wrote. Served live, each is one layer for the browser to decode —
-/// an authored one, which `html!` sends doubled, comes down a layer — and the
-/// page shows a brace. Inside `<style>` and `<script>` nothing is decoded, so
-/// nothing changes.
-#[test]
-fn brace_references_are_served_live_as_text() {
-    for (markup, served) in [
-        ("<p>&#123;data&#125;</p>", "<p>&#123;data&#125;</p>"),
-        (
-            "<p title=\"&#123;x&#125;\">&amp;#123;authored&amp;#125;</p>",
-            "<p title=\"&#123;x&#125;\">&#123;authored&#125;</p>",
-        ),
-        ("<p>&LBrace;</p>", "<p>&LBrace;</p>"),
-        ("<p>&amp;#x7B; &AMP;lbrace;</p>", "<p>&#x7B; &lbrace;</p>"),
-        (
-            "<p>a &amp; b &amp;amp; c</p>",
-            "<p>a &amp; b &amp;amp; c</p>",
-        ),
-        (
-            "<style>p::after{content:\"&amp;#123;\"}</style><p>&amp;#125;</p>",
-            "<style>p::after{content:\"&amp;#123;\"}</style><p>&#125;</p>",
-        ),
-    ] {
-        assert_eq!(document_children(markup), live(served), "{markup}");
-    }
-}
-
-/// Anything the runtime evaluates or mounts keeps the deferred template, and
-/// is raised one layer inside it as before: a binding, a script, a loop or
-/// owned children.
-#[test]
-fn document_children_with_client_code_stay_deferred() {
-    for markup in [
-        "<p>{count}</p>",
-        "<button onclick=\"{save()}\">s</button>",
-        "<main><script pp-script=\"s1\"></script></main>",
-        "<ul><template pp-for=\"r in rows\"><li>x</li></template></ul>",
-        "<div><TEMPLATE pp-owner=\"page_x\">x</TEMPLATE></div>",
-        "<p>{count} &#123;data&#125;</p>",
-    ] {
-        let mut deferred_form = String::from("<template pp-component=\"layout_x\">");
-        deferred_form.push_str(&deferred(markup));
-        deferred_form.push_str("</template>");
-        assert_eq!(document_children(markup), deferred_form, "{markup}");
-    }
-    // A closing brace on its own opens nothing.
-    assert!(document_children("<p>a } b</p>").starts_with("<pp-fragment"));
 }
 
 /// Integers write their own digits, the sign and both ends of the range

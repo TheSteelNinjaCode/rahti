@@ -615,9 +615,10 @@ fn matches_route(pattern: &str, path: &str) -> bool {
     at == paths.len()
 }
 
-/// Whether a page calls the server from the browser: in its markup (a
-/// handler), or in a component script it names, whose code is in the client
-/// registry rather than the page.
+/// Whether a page calls the server from the browser: in a template its
+/// description holds (a handler), or in a script one of them names, whose
+/// code is in the client registry rather than the page. A template is a JSON
+/// string there, so a `pp-script` key is written between escaped quotes.
 fn uses_runtime_backend(html: &str) -> bool {
     let calls_server = |code: &str| {
         ["pp.rpc(", "pp.socket(", "/__pulsepoint/ws"]
@@ -625,12 +626,18 @@ fn uses_runtime_backend(html: &str) -> bool {
             .any(|needle| code.contains(needle))
     };
     calls_server(html)
-        || html
-            .split("pp-script=\"")
-            .skip(1)
-            .filter_map(|rest| rest.split('"').next())
+        || script_keys(html)
             .filter_map(crate::client::script)
             .any(calls_server)
+}
+
+/// Each `pp-script` key a document names, in markup or in a template its
+/// description holds as a JSON string.
+fn script_keys(html: &str) -> impl Iterator<Item = &str> {
+    html.split("pp-script=").skip(1).filter_map(|rest| {
+        let rest = rest.strip_prefix('\\').unwrap_or(rest);
+        rest.strip_prefix('"')?.split(['"', '\\']).next()
+    })
 }
 
 #[cfg(test)]

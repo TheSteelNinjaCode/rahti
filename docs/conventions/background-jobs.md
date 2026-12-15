@@ -131,7 +131,8 @@ It writes the row directly, so the queue's capacity bound does not apply to
 it.
 
 `rahti::jobs::queue()?.submit_now(job).await` hands the same value to a memory
-queue.
+queue without waiting, and `submit(job).await` waits for capacity there as
+`enqueue` does; on a store both write it at once.
 
 - **Only a store keeps a waiting job across a restart.** A memory queue holds
   it in the process and drops it at shutdown, counted as abandoned, rather
@@ -357,7 +358,7 @@ one value can back a queue and still be read by the code that started it.
 | returns `Ok(())` | succeeded |
 | returns `Err(JobError::retry(message))` | retried with capped exponential backoff |
 | returns `rahti::Error` | retried |
-| returns `Err(JobError::discard(message))` | discarded at once |
+| returns `Err(JobError::discard(message))` | discarded at once; `error.is_retryable()` tells the two apart |
 | panics | contained, then retried |
 | exceeds its timeout | dropped, then retried; its blocking work runs on (see "What a Timeout Stops") |
 | uses every attempt | failed |
@@ -411,7 +412,7 @@ fn search(game: i64, running: &AtomicBool) -> rahti::Result<Move> {
 ```
 
 `rahti::jobs::context()` returns an `Option`: inside a handler it is `Some`,
-with the job id, stable name, one-based attempt, and the request id that
+with the job id (a `JobId`, its text `id.as_str()`), stable name, one-based attempt, and the request id that
 enqueued it, and anywhere else it is `None`. Background tasks do not
 inherit the request's authentication session or authorization decision.
 Authorize the write before enqueueing, and re-check mutable business rules in
@@ -445,6 +446,8 @@ policy, source location, and the exact call that enqueues it.
 scheduled (memory jobs waiting for their time), active, succeeded, failed, retried, timed-out, panicking, and abandoned work. They reset
 on restart and carry no user-controlled labels. `queue.status().await` adds
 stored counts and recent failures, and never carries a payload.
+`rahti::jobs::status().await` reads the installed queue's status, `None` when
+none is running.
 
 Production JSONL events and development diagnostics use the `jobs` target. They
 include job id, registered name, attempt, duration, and originating request id.
@@ -464,7 +467,10 @@ collector; Rahti does not publish a metrics route.
 `Jobs::new().handler("name", closure).start()` registers a closure and returns
 the `JobQueue` it runs on, for a handler that captures state. The closure takes
 one deserialized payload and returns `Result<(), JobError>`; work reaches it
-through `queue.enqueue("name", payload).await`. Its name is a string, so
+through `queue.enqueue("name", payload).await`, `queue.try_enqueue("name",
+payload).await`, which never waits and returns `EnqueueError::Full` at
+capacity, or `queue.try_enqueue_unique("key", "name", payload).await`, which
+answers `Ok(None)` as `enqueue_unique` does. Its name is a string, so
 nothing checks a call at compile time, and it appears in no manifest. Prefer
 `#[job]`.
 

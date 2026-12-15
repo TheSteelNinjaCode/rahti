@@ -149,7 +149,7 @@ pub const ENTRIES: &[Entry] = &[
         meaning: "The template is not well-formed markup: a tag that is never closed, a \
                   closing tag with no opening one, an attribute with no value. `html!` reads \
                   HTML written as Rust tokens: text is a quoted string, a literal attribute \
-                  is quoted, a client binding is `{…}` and a server value is `@{…}`.",
+                  is quoted, a client binding is `{…}` and a server value is `{pp.props.…}`.",
         wrong: "html! {\n    <section class=card>\n        <p>Hello\n    </section>\n}",
         right: "html! {\n    <section class=\"card\">\n        <p>\"Hello\"</p>\n    </section>\n}",
         document: RENDER,
@@ -170,16 +170,17 @@ pub const ENTRIES: &[Entry] = &[
         meaning: "A root layout writes its document element literally: a doctype, then \
                   `<html>`. A component cannot stand where `<html>` goes; components go \
                   inside it.",
-        wrong: "html! {\n    <!DOCTYPE html>\n    <Document>@{children}</Document>\n}",
-        right: "html! {\n    <!DOCTYPE html>\n    <html lang=\"en\">\n        <body>@{children}</body>\n    </html>\n}",
+        wrong: "html! {\n    <!DOCTYPE html>\n    <Document>{pp.props.children}</Document>\n}",
+        right: "html! {\n    <!DOCTYPE html>\n    <html lang=\"en\">\n        <body>{pp.props.children}</body>\n    </html>\n}",
         document: RENDER,
         section: "Roots, Raw-Text Elements, and Attributes",
     },
     Entry {
         code: "RAHTI_FRAGMENT",
-        meaning: "`<>…</>` is a block's root, for a block that renders several siblings. \
-                  Inside an element siblings need no wrapper, so a fragment there is \
-                  refused. A literal less-than sign in text is `&lt;`.",
+        meaning: "`<>…</>` is a block's root, for a block that renders several siblings, or \
+                  the children between a component's tags. Inside an element siblings need \
+                  no wrapper, so a fragment there is refused. A literal less-than sign in \
+                  text is `&lt;`.",
         wrong: "html! {\n    <ul>\n        <>\n            <li>\"One\"</li>\n            <li>\"Two\"</li>\n        </>\n    </ul>\n}",
         right: "html! {\n    <ul>\n        <li>\"One\"</li>\n        <li>\"Two\"</li>\n    </ul>\n}",
         document: RENDER,
@@ -206,33 +207,12 @@ pub const ENTRIES: &[Entry] = &[
         section: "Scripts",
     },
     Entry {
-        code: "RAHTI_SCRIPT_VALUE",
-        meaning: "`@{expr}` in a `<script>` is a server value standing where a JavaScript \
-                  value does. It holds one Rust expression and is closed. A literal `@{` is \
-                  written `@@{`.",
-        wrong: "<script>r##\"\n    const rows = @{};\n\"##</script>",
-        right: "<script>r##\"\n    const rows = @{Json(&rows)};\n\"##</script>",
-        document: PP,
-        section: "Server Values and Client Code",
-    },
-    Entry {
         code: "RAHTI_SECOND_SCRIPT",
         meaning: "A block has one scope and carries one `<script>`. Merge two scripts into \
                   one, or move the second with the markup it serves into a `#[component]` \
                   of its own.",
         wrong: "<section>\n    <script>r##\"const [a, setA] = pp.state(0);\"##</script>\n    <script>r##\"const [b, setB] = pp.state(0);\"##</script>\n</section>",
         right: "<section>\n    <script>r##\"\n        const [a, setA] = pp.state(0);\n        const [b, setB] = pp.state(0);\n    \"##</script>\n</section>",
-        document: RENDER,
-        section: "One Script, Inside Its Block",
-    },
-    Entry {
-        code: "RAHTI_LOOSE_CHILD_SCRIPT",
-        meaning: "Children written between a component's tags that carry a `<script>` are \
-                  a block of their own: one parent element with the `<script>` inside it. A \
-                  `<script>` beside that element would land in the component's own boundary \
-                  and replace the component's script.",
-        wrong: "<Shell>\n    <p>{count}</p>\n    <script>r##\"const [count] = pp.state(0);\"##</script>\n</Shell>",
-        right: "<Shell>\n    <div>\n        <p>{count}</p>\n        <script>r##\"const [count] = pp.state(0);\"##</script>\n    </div>\n</Shell>",
         document: RENDER,
         section: "One Script, Inside Its Block",
     },
@@ -281,21 +261,236 @@ window.format = {
     },
     Entry {
         code: "RAHTI_SLOT",
-        meaning: "Children are an explicit `children: Html` argument, placed with \
-                  `@{children}` where they render. There is no `<slot />`.",
+        meaning: "Every component takes its children as an explicit `children: Html` \
+                  parameter, placed with `{pp.props.children}`. A client component's is sent to the \
+                  browser as a `<slot>`, which `html!` writes; an authored `<slot>` is \
+                  refused.",
         wrong: "#[component]\npub fn Card() -> Html {\n    html! { <section class=\"card\"><slot /></section> }\n}",
-        right: "#[component]\npub fn Card(children: Html) -> Html {\n    html! { <section class=\"card\">@{children}</section> }\n}",
+        right: "#[component]\npub fn Card(children: Html) -> Html {\n    html! { <section class=\"card\">{pp.props.children}</section> }\n}",
         document: RENDER,
         section: "Children",
     },
     Entry {
+        code: "RAHTI_SERVER_VALUE_IN_CLIENT",
+        meaning: "A client component's markup is sent once and rendered in the browser, \
+                  and what differs per tag arrives as a prop: `{pp.props.param}` reads a \
+                  parameter or a `let` of the function's body, each handed on the tag. A \
+                  data `<script>` holding a Rust value, and a spread of server \
+                  attributes, cannot be handed that way: take the value as a parameter \
+                  and read it as `pp.props.name`.",
+        wrong: "#[component]\npub fn Badge(label: &str) -> Html {\n    html! {\n        <span>\n            <script type=\"application/json\">{pp.props.label}</script>\n        </span>\n    }\n}",
+        right: "#[component]\npub fn Badge(label: &str) -> Html {\n    html! {\n        <span>\n            {pp.props.label}\n            <script>r##\"const text = pp.props.label;\"##</script>\n        </span>\n    }\n}",
+        document: RENDER,
+        section: "Server and Client Components",
+    },
+    Entry {
+        code: "RAHTI_SCRIPT_IN_SERVER_MARKUP",
+        meaning: "A `<script>` belongs to a file: a route file's template, or a client \
+                  component. Markup that renders wherever it is placed, a component with \
+                  no client code or a helper's `html!`, has no scope of its own to hold one.",
+        wrong: "fn counter() -> Html {\n    html! {\n        <div>\n            <script>r##\"const [n] = pp.state(0);\"##</script>\n        </div>\n    }\n}",
+        right: "#[component]\npub fn Counter() -> Html {\n    html! {\n        <div>\n            <script>r##\"const [n] = pp.state(0);\"##</script>\n        </div>\n    }\n}\n\n// where it goes:\n<Counter />",
+        document: RENDER,
+        section: "Server and Client Components",
+    },
+    Entry {
+        code: "RAHTI_RUST_IN_BINDING",
+        meaning: "`{…}` holds JavaScript, and reads a Rust value as `pp.props.name`, sent to \
+                  the browser as data. A Rust call, a macro, a `::` path, a borrow or a `?` \
+                  cannot run there: the browser has the value, never the code. Work it out \
+                  in a `let` above the template and read the `let`.",
+        wrong: "<h1>{t(\"title\")}</h1>\n<p>{format!(\"{} items\", rows.len())}</p>",
+        right: "let title = t(\"title\");\nlet count = format!(\"{} items\", rows.len());\nhtml! {\n    <h1>{pp.props.title}</h1>\n    <p>{pp.props.count}</p>\n}",
+        document: PP,
+        section: "Server Values and Client Code",
+    },
+    Entry {
+        code: "RAHTI_PROPS_LENGTH",
+        meaning: "`{pp.props.rows.length}` alone in a route file or server markup is a Rust \
+                  value, the field `rows.length`, which a `Vec`, a slice or a string does not \
+                  have. Count it in Rust above the template and read the count by its name.",
+        wrong: "<p>{pp.props.rows.length}\" rows\"</p>",
+        right: "let count = rows.len();\n<p>{pp.props.count}\" rows\"</p>",
+        document: PP,
+        section: "Server Values and Client Code",
+    },
+    Entry {
+        code: "RAHTI_RUST_READ_PLACE",
+        meaning: "A Rust value read inside JavaScript (`{pp.props.rows.length > 0}`, \
+                  `{pp.props.label + count}`) reaches the browser through the template's \
+                  `<script>`. A template with no script is given one at the end of its root \
+                  element; a root that is a component tag has no place for it.",
+        wrong: "<Shell>\n    <p>{pp.props.rows.length + \" rows\"}</p>\n</Shell>",
+        right: "<main>\n    <Shell>\n        <p>{pp.props.rows.length + \" rows\"}</p>\n    </Shell>\n</main>",
+        document: PP,
+        section: "Server Values and Client Code",
+    },
+    Entry {
+        code: "RAHTI_ROUTE_PROPS_WHOLE",
+        meaning: "A route file's `pp.props` holds the Rust values its code names, each sent \
+                  once, cut down to the fields read. Code that reads the whole `pp.props` \
+                  names none of them, so it is refused: read each value by its name.",
+        wrong: "<script>r##\"\n    const { rows, title } = pp.props;\n\"##</script>",
+        right: "<script>r##\"\n    const rows = pp.props.rows;\n    const title = pp.props.title;\n\"##</script>",
+        document: PP,
+        section: "Server Values and Client Code",
+    },
+    Entry {
+        code: "RAHTI_DATA_SCRIPT",
+        meaning: "A data `<script>`, one whose `type` is not JavaScript, holds text written \
+                  as `r##\"…\"##`, or exactly one Rust value, `{pp.props.data}`, which the \
+                  server writes as JSON. It takes no JavaScript binding: a value worked out \
+                  from an expression is bound above the template with a `let`.",
+        wrong: "<script type=\"application/ld+json\">{JSON.stringify(data)}</script>",
+        right: "let data = serde_json::json!({ \"@type\": \"Article\" });\nhtml! {\n    <main>\n        <script type=\"application/ld+json\">{pp.props.data}</script>\n    </main>\n}",
+        document: PP,
+        section: "Server Values and Client Code",
+    },
+    Entry {
+        code: "RAHTI_SCRIPT_PLACE",
+        meaning: "A file has one `<script>`, inside its root. Children written between a \
+                  component's tags and a loop's rows read the script of the file that \
+                  writes them, so a `<script>` among them is refused. Markup that needs a \
+                  scope of its own is a client component.",
+        wrong: "<Shell>\n    <p>{count}</p>\n    <script>r##\"const [count] = pp.state(0);\"##</script>\n</Shell>",
+        right: "<main>\n    <Shell>\n        <p>{count}</p>\n    </Shell>\n    <script>r##\"const [count] = pp.state(0);\"##</script>\n</main>",
+        document: RENDER,
+        section: "One Script, Inside Its Block",
+    },
+    Entry {
+        code: "RAHTI_SCRIPT_ATTRIBUTES",
+        meaning: "A `<script>` in a template is the file's own, written bare, or a data \
+                  block whose `type` the browser never runs. Code the browser loads, a \
+                  module or a `src`, is imported by `public/js/app.js`; the root layout's \
+                  `<head>` is served as written and loads the entry module there.",
+        wrong: "<script src=\"/js/chart.js\"></script>",
+        right: "<script type=\"application/json\">r##\"{\"rows\": 3}\"##</script>",
+        document: PP,
+        section: "Role in Rahti",
+    },
+    Entry {
+        code: "RAHTI_HANDLER_ON_COMPONENT",
+        meaning: "Everything on a component's tag is a prop, so a native handler there \
+                  handles nothing. A component tells its writer through a callback: a \
+                  `rahti::client::Callback<T>` parameter, `T` being what it is called with, \
+                  written by its Rust name on the tag and called as `pp.props.onName?.(…)` in \
+                  the component's script.",
+        wrong: "<Picker onclick={choose()} />",
+        right: "<Picker on_pick={(value) => choose(value)} />\n\n// Picker:\npub fn Picker(on_pick: Callback<u32>) -> Html\n// its script:\npp.props.onPick?.(value);",
+        document: PP,
+        section: "Callback props",
+    },
+    Entry {
+        code: "RAHTI_CLIENT_CODE_ON_SERVER_COMPONENT",
+        meaning: "A server component renders on the server and has no scope of its own, so \
+                  its tag takes no `{…}`, `{...object}`, `key` or `pp-ref`: the compiler reports the tag \
+                  as failing `rahti::client::TakesClientCode`. Write the code in the markup it \
+                  places, which reads its writer's scope, or give the component a `<script>`.",
+        wrong: "<Card title={count + \" items\"} />",
+        right: "let heading = format!(\"{} items\", rows.len());\n<Card title={pp.props.heading} />",
+        document: RENDER,
+        section: "Server and Client Components",
+    },
+    Entry {
+        code: "RAHTI_MOVED_TAG",
+        meaning: "The browser's parser moves a custom element out of a `<select>`, an \
+                  `<optgroup>` and a `<colgroup>`, and a `loading.rs` runs nothing, so a \
+                  component placed there must render on the server: a client component \
+                  fails `rahti::client::RendersOnServer`. Write the options or columns \
+                  themselves.",
+        wrong: "<select>\n    <Choice value=\"a\" />\n</select>",
+        right: "<select>\n    <template pp-for=\"choice in choices\">\n        <option key={choice.id} value={choice.id}>{choice.label}</option>\n    </template>\n</select>",
+        document: PP,
+        section: "Lists",
+    },
+    Entry {
+        code: "RAHTI_DYNAMIC_IS",
+        meaning: "`<x-dynamic>` renders the client component its `is` prop names, so it \
+                  takes one.",
+        wrong: "<x-dynamic />",
+        right: "<x-dynamic is={tab === \"list\" ? \"x-list\" : \"x-grid\"} />",
+        document: RENDER,
+        section: "Server and Client Components",
+    },
+    Entry {
+        code: "RAHTI_TAG_TWO_COMPONENTS",
+        meaning: "A client component's tag is its function's name, `Row` is `<x-row>`, and \
+                  the browser defines one element per tag. Two client components of one \
+                  name that reach the same page, from a layout and its page or through a \
+                  component either writes, would both render as the first. Said in \
+                  development, in `.rahti/dev.log`, when such a page is served.",
+        wrong: "// src/components/row.rs\n#[component]\npub fn Row(label: &str) -> Html { … }\n\n// src/components/admin/row.rs, written on the same page\n#[component]\npub fn Row(label: &str) -> Html { … }",
+        right: "// src/components/admin/row.rs\n#[component]\npub fn AdminRow(label: &str) -> Html { … }   // `<x-admin-row>`",
+        document: RENDER,
+        section: "Server and Client Components",
+    },
+    Entry {
+        code: "RAHTI_DOTTED_TAG",
+        meaning: "The only tag with a `.` in its name is a context provider, \
+                  `<Theme.Provider>`, written with its case. Every component, server or \
+                  client, is written by its PascalCase function name.",
+        wrong: "<Theme.Value value={theme}>…</Theme.Value>",
+        right: "<Theme.Provider value={theme}>…</Theme.Provider>",
+        document: PP,
+        section: "Context",
+    },
+    Entry {
+        code: "RAHTI_CLIENT_TEMPLATES",
+        meaning: "A client component is one template, sent to the browser once and \
+                  rendered there. A function that returns one `html!` or another by a \
+                  Rust condition has no one template to send: the browser chooses, with \
+                  `hidden={…}` or a `<template pp-for>`.",
+        wrong: "if open { html! { <div>…</div> } } else { html! { <p>…</p> } }",
+        right: "html! { <div><p hidden={!open}>…</p></div> }",
+        document: PP,
+        section: "Server and Client Components",
+    },
+    Entry {
+        code: "RAHTI_CLIENT_COMPONENT_NAME",
+        meaning: "A component is written by its function's name, `<DialogContent />`, server \
+                  or client alike; `<x-dialog-content>` is the tag `html!` writes for a \
+                  client one, and is not authored. A client component's name is ASCII \
+                  words, so that tag names it back.",
+        wrong: "<x-dialog-content open={shown} />\n\npub fn Größe() -> Html",
+        right: "<DialogContent open={shown} />\n\npub fn Size() -> Html",
+        document: RENDER,
+        section: "Components",
+    },
+    Entry {
+        code: "RAHTI_CLIENT_PROP_TYPE",
+        meaning: "A client component's parameters are its props, sent to the browser on its \
+                  tag: each is a type that serializes (`&str`, a number, a `bool`, a slice, \
+                  an `Option`, a `Serialize` struct), a `rahti::client::Prop<T>` or a \
+                  `rahti::client::Callback<T>`. Markup is `children: Html`, placed with \
+                  `{pp.props.children}`. A set of attributes, `Attrs`, is a server \
+                  component's: a client component takes the writer's JavaScript object as \
+                  a `Prop` of a map and spreads it.",
+        wrong: "pub fn Badge(icon: Html) -> Html\npub fn Chip(attrs: Attrs) -> Html",
+        right: "pub fn Badge(label: &str, children: Html) -> Html\n\
+                pub fn Chip(rest: Prop<BTreeMap<String, serde_json::Value>>) -> Html\n\n\
+                // in Chip:\n\
+                <span {...pp.props.rest}>\"…\"</span>",
+        document: RENDER,
+        section: "Server and Client Components",
+    },
+    Entry {
+        code: "RAHTI_LOADING_CODE",
+        meaning: "A `loading.rs` is shown as written while its page is on its way: HTML \
+                  and styles, and nothing to run. A binding, a handler, a `<script>` or a \
+                  client component's tag is refused there.",
+        wrong: "pub fn loading() -> Html {\n    html! { <p>{message}</p> }\n}",
+        right: "pub fn loading() -> Html {\n    html! { <p class=\"loading\">\"Loading…\"</p> }\n}",
+        document: "routing.md",
+        section: "Loading Regions",
+    },
+    Entry {
         code: "RAHTI_SPREAD_SYNTAX",
-        meaning: "An element takes two spreads, and each has one spelling. A set of \
-                  attributes computed in Rust is `@{..attrs}`: two dots, inside the server \
-                  dialect. A JavaScript object from the block's script is `{...object}`: \
-                  three dots, no `@`, once per element.",
-        wrong: "<div @{...attrs}></div>\n<div {object}></div>",
-        right: "<div @{..attrs}></div>\n<div {...object}></div>",
+        meaning: "An element takes one spread, written where an attribute name goes: \
+                  `{...pp.props.attrs}` spreads a set of attributes worked out in Rust, \
+                  and `{...object}` a JavaScript object from the block's script. Braces \
+                  where a name goes are a spread, so they hold three dots.",
+        wrong: "<div {object}></div>\n<div {...pp.props.attrs} {...object}></div>",
+        right: "<div {...object}></div>\n<div {...pp.props.attrs}></div>",
         document: RENDER,
         section: "Spreading Attributes",
     },
@@ -315,53 +510,58 @@ total!({sum(1, 2)})",
     },
     Entry {
         code: "RAHTI_SPREAD_ON_COMPONENT",
-        meaning: "A spread goes onto an element. A component's props are its parameters, \
-                  so they are named. To forward attributes through a component, give it an \
-                  `attrs: Attrs` prop and spread that onto the element it renders. A client \
-                  object is passed whole as one named prop, and the component spreads it.",
-        wrong: "<Card @{..attrs} />\n<Card {...rest} />",
-        right: "<Card attrs=@{attrs} />\n<Card rest={rest} />\n\n// in Card:\n<section @{..attrs}><div {...pp.props.rest}>@{children}</div></section>",
+        meaning: "A component's props are Rust parameters, and a set of attributes computed \
+                  in Rust, `{...pp.props.attrs}`, cannot say which of them it fills, so it \
+                  goes on no component's tag. Give the component an `attrs: Attrs` prop, \
+                  pass it by name, and spread it inside onto the element it renders. A \
+                  JavaScript object, `{...rest}`, does spread on a client component's tag: \
+                  every key is a prop it may leave out.",
+        wrong: "<Card {...pp.props.attrs} />",
+        right: "#[component]\n\
+                fn Card(attrs: Attrs, children: Html) -> Html {\n    \
+                html! { <section {...pp.props.attrs}>{pp.props.children}</section> }\n\
+                }\n\
+                <Card attrs={pp.props.attrs}>\"…\"</Card>",
         document: RENDER,
         section: "Spreading Attributes",
     },
     Entry {
         code: "RAHTI_COMPONENT_ATTRIBUTE",
-        meaning: "A literal or `@{…}` value on a component tag fills a parameter of the \
-                  Rust function, so its name has to be one. An HTML attribute such as \
-                  `data-id` or `aria-label` is not a parameter: pass it as a client binding, \
-                  or through the component's `attrs` prop.",
-        wrong: "<Card data-id=\"7\" />",
-        right: "<Card attrs=@{Attrs::new().set(\"data-id\", \"7\")} />",
+        meaning: "A prop on a component's tag is named as Rust names the parameter it fills, \
+                  or as the browser reads a `{…}` prop: `aria_label={label}` is read as \
+                  `pp.props.ariaLabel`. An HTML spelling such as `data-id` is refused; pass \
+                  a set of attributes through an `attrs` prop.",
+        wrong: "<Card data-id=\"7\" />\n<Card aria-label={label} />",
+        right: "let attrs = Attrs::new().set(\"data-id\", \"7\");\n<Card attrs={pp.props.attrs} />\n<Card aria_label={label} />",
         document: RENDER,
         section: "Spreading Attributes",
     },
     Entry {
         code: "RAHTI_RAW_PROP_NAME",
-        meaning: "A tag writes a prop as HTML writes it, also when the name is a Rust \
-                  keyword. The raw identifier belongs only in the component's declaration \
-                  and body.",
+        meaning: "A tag writes a prop's name bare, also when it is a Rust keyword. The raw \
+                  identifier belongs only in the component's declaration and body.",
         wrong: "<Input r#type=\"number\" />",
         right: "<Input type=\"number\" />\n\n// the declaration keeps it:\npub fn Input(r#type: &str) -> Html { … }",
         document: RENDER,
         section: "Components",
     },
     Entry {
-        code: "RAHTI_ROOT_BINDING",
-        meaning: "A component's root attributes are evaluated in the caller's scope, so a \
-                  `{…}` binding on the component's own root cannot read the component's \
-                  state or `pp.props`. Bind an element inside the root. Handlers and \
-                  `pp-ref` are the exception.",
-        wrong: "#[component]\npub fn Panel() -> Html {\n    html! {\n        <section hidden={!open}>\n            <script>r##\"const [open] = pp.state(true);\"##</script>\n        </section>\n    }\n}",
-        right: "#[component]\npub fn Panel() -> Html {\n    html! {\n        <section>\n            <div hidden={!open}>\"…\"</div>\n            <script>r##\"const [open] = pp.state(true);\"##</script>\n        </section>\n    }\n}",
-        document: PP,
-        section: "Component Boundaries",
+        code: "RAHTI_UNBRACED_LITERAL",
+        meaning: "A component's tag writes values as TSX does: text quoted, everything else \
+                  in braces. A braced number or `bool` fills a Rust parameter, `count: u32`, \
+                  and a `Prop<u32>` alike, since the literal means the same in Rust and in \
+                  JavaScript. A float parameter takes a float literal, `{1.0}`.",
+        wrong: "<Pager count=3 wide=false offset=-1 />",
+        right: "<Pager count={3} wide={false} offset={-1} />",
+        document: RENDER,
+        section: "Components",
     },
     // ------------------------------------------------------- not JSX
     Entry {
         code: "RAHTI_JSX_ATTRIBUTE",
         meaning: "Markup is HTML, not JSX. Attribute names are HTML's: `class`, `for`, and \
-                  lowercase event names. On a component tag a callback prop is kebab-case, \
-                  `on-row-pick={…}`, read as `pp.props.onRowPick`.",
+                  lowercase event names. On a component tag a callback is named as its \
+                  parameter is, `on_row_pick={…}`, read as `pp.props.onRowPick`.",
         wrong: "<button className=\"primary\" onClick={save()}>\"Save\"</button>",
         right: "<button class=\"primary\" onclick={save()}>\"Save\"</button>",
         document: PP,
@@ -373,15 +573,15 @@ total!({sum(1, 2)})",
                   escaped. Trusted markup is rendered on the server with `Html::from_raw`, \
                   which never carries request data.",
         wrong: "<div dangerouslySetInnerHTML={body}></div>",
-        right: "<div>@{Html::from_raw(trusted_markup)}</div>",
+        right: "let body = Html::from_raw(trusted_markup);\n<div>{pp.props.body}</div>",
         document: RENDER,
         section: "Escaping and Trusted Markup",
     },
     Entry {
         code: "RAHTI_UNKNOWN_DIRECTIVE",
         meaning: "PulsePoint's directive list is closed, and it has no `pp-if`, `pp-show`, \
-                  `pp-else`, `pp-model`, `pp-bind`, `pp-class`, `pp-style`, `pp-spread`, \
-                  `pp-text`, `pp-html`, `pp-on`, `pp-key` or `pp-context`. A condition is \
+                  `pp-else`, `pp-model`, `pp-bind`, `pp-class`, `pp-text`, `pp-html`, `pp-on` \
+                  or `pp-key`. A condition is \
                   `hidden={…}`, a field is `value={…}` with `oninput`, a class is \
                   `class={…}`, a style is `style={…}`, and an object is spread as \
                   `{...object}`.",
@@ -389,6 +589,40 @@ total!({sum(1, 2)})",
         right: "<p hidden={!open}>\"Details\"</p>\n<input value={name} oninput={setName(event.currentTarget.value)} />",
         document: PP,
         section: "Complete Directive and API Surface",
+    },
+    Entry {
+        code: "RAHTI_RUNTIME_ATTRIBUTE",
+        meaning: "A template writes two `pp-` attributes, `pp-for` on a `<template>` and \
+                  `pp-ref`; every other `pp-` name, and any name holding `__pp_`, is the \
+                  runtime's.",
+        wrong: "<div pp-owner=\"card\"></div>",
+        right: "<div pp-ref={card}></div>",
+        document: PP,
+        section: "Runtime-managed — never author",
+    },
+    Entry {
+        code: "RAHTI_BOUND_SELECTED",
+        meaning: "`selected` on an `<option>` is HTML's default selection, which the \
+                  select's value replaces as soon as it is set. Bind the value on the \
+                  `<select>`.",
+        wrong: "<option value=\"a\" selected={choice === \"a\"}>\"A\"</option>",
+        right: "<select value={choice}>\n    <option value=\"a\">\"A\"</option>\n</select>",
+        document: PP,
+        section: "Form Controls",
+    },
+    Entry {
+        code: "RAHTI_UNKNOWN_HOOK",
+        meaning: "A script's `pp` holds ten hooks (`state`, `memo`, `effect`, \
+                  `layoutEffect`, `ref`, `imperativeHandle`, `context`, `errorBoundary`, \
+                  `id`, `props`) and four utilities (`createContext`, `redirect`, `rpc`, \
+                  `socket`). A web API is used directly. A callback is a plain function, \
+                  reducer-style updates are `pp.state` with a function, and a modal or a \
+                  menu is a native `<dialog>` or popover; the refusal says what `pp` \
+                  offers for a React hook's work.",
+        wrong: "pp.fetch(\"/data\");\nconst save = pp.callback(() => send(), []);",
+        right: "fetch(\"/data\");\nfunction save() {\n    send();\n}",
+        document: "pulsepoint-hooks.md",
+        section: "Hooks",
     },
     Entry {
         code: "RAHTI_OWNED_ATTRIBUTE",
@@ -447,36 +681,17 @@ total!({sum(1, 2)})",
         wrong: "<p>\"Hi {name}\"</p>\n<li class=\"row {state}\"></li>",
         right: "<p>\"Hi \"{name}</p>\n<li class={\"row \" + state}></li>",
         document: PP,
-        section: "Value Rendering",
+        section: "Server Values and Client Code",
     },
     // ------------------------------------------- server and client values
     Entry {
-        code: "RAHTI_SERVER_HANDLER",
-        meaning: "`onclick=@{…}` would make a server value a JavaScript handler. The \
-                  browser decodes HTML escaping before the handler runs, so the value could \
-                  end its string and execute. A handler is a client binding; hand the \
-                  value to the script as data and name it in the binding.",
-        wrong: "<button onclick=@{format!(\"pick('{id}')\")}>\"Pick\"</button>",
-        right: "<button onclick={pick(id)}>\"Pick\"</button>\n<script>r##\"\n    const id = @{Json(&id)};\n    /** @param {string} id */\n    function pick(id) { … }\n\"##</script>",
-        document: PP,
-        section: "Server Values and Client Code",
-    },
-    Entry {
-        code: "RAHTI_SERVER_VALUE_IN_BINDING",
-        meaning: "A `{…}` binding is browser JavaScript, copied through as written, so \
-                  `@{…}` inside it is not interpolated. Hand the value to the script as \
-                  data and write its name in the binding.",
-        wrong: "<p hidden={@{count} == 0}>\"Some\"</p>",
-        right: "<p hidden={count == 0}>\"Some\"</p>\n<script>r##\"\n    const count = @{Json(&count)};\n\"##</script>",
-        document: PP,
-        section: "Server Values and Client Code",
-    },
-    Entry {
         code: "RAHTI_SERVER_VALUE_IN_TEXT",
-        meaning: "`@{…}` inside a quoted attribute value is text, never interpolated. A \
-                  server value is the whole value, unquoted; build mixed text in Rust.",
-        wrong: "<a title=\"Open @{name}\">\"Open\"</a>",
-        right: "<a title=@{format!(\"Open {name}\")}>\"Open\"</a>",
+        meaning: "`{pp.props.…}` inside a quoted attribute value is text, never interpolated. A \
+                  Rust value is the whole value, unquoted, `title={pp.props.title}`; \
+                  build text that mixes with literal words in a `let` above the \
+                  template.",
+        wrong: "<a title=\"Open {pp.props.name}\">\"Open\"</a>",
+        right: "let title = format!(\"Open {name}\");\n<a title={pp.props.title}>\"Open\"</a>",
         document: RENDER,
         section: "Whether an Attribute Is Written",
     },
@@ -497,103 +712,108 @@ total!({sum(1, 2)})",
                   wait, so `await` at its top level is refused. Put the call in an async \
                   function and call that from an effect.",
         wrong: "<script>r##\"\n    const [rows, setRows] = pp.state([]);\n    setRows(await pp.rpc(\"rows\", {}));\n\"##</script>",
-        right: "<script>r##\"\n    const [rows, setRows] = pp.state(@{Json(&rows)});\n\n    async function load() {\n        setRows(await pp.rpc(\"rows\", {}));\n    }\n    pp.effect(() => { load(); }, []);\n\"##</script>",
+        right: "<script>r##\"\n    const [rows, setRows] = pp.state(pp.props.rows);\n\n    async function load() {\n        setRows(await pp.rpc(\"rows\", {}));\n    }\n    pp.effect(() => { load(); }, []);\n\"##</script>",
         document: PP,
         section: "Authoring Model",
     },
     Entry {
         code: "RAHTI_UNKNOWN_NAME",
-        meaning: "Client code reads a name nothing gives it. A binding or handler reads \
-                  what its block's own `<script>` declares at the top level, the rows of an \
-                  enclosing `pp-for`, `pp`, a handler's `event`, and the window. A value \
-                  from the block around it arrives as a prop; a global another script \
-                  published is read as `window.name`.",
+        meaning: "Client code reads a name nothing gives it. A file's markup, the children \
+                  it writes between a component's tags included, reads what the file's \
+                  `<script>` declares at the top level, the rows of an enclosing `pp-for`, \
+                  `pp`, a handler's `event`, and \
+                  the window. A Rust value is read as `pp.props.name`, and a `pp.props` name \
+                  a route file binds nowhere in Rust is refused as the misspelling it is. A \
+                  global another script published is read as `window.name`.",
         wrong: "<p>{total}</p>\n<script>r##\"\n    const [count, setCount] = pp.state(0);\n\"##</script>",
         right: "<p>{total}</p>\n<script>r##\"\n    const [count, setCount] = pp.state(0);\n    const total = count * 2;\n\"##</script>",
         document: PP,
         section: "Names a Block Can Read",
     },
-    Entry {
-        code: "RAHTI_UNSCOPED_BINDING",
-        meaning: "A binding was rendered in a block whose `<script>` does not declare the \
-                  name it reads, so it throws a ReferenceError on the page. A template with \
-                  no `<script>` renders in the scope of whichever block places it. Built on \
-                  its own, in a `let` or a function, and handed to a component that has a \
-                  `<script>`, between its tags or as a prop, it reads that component's \
-                  scope, not the block that wrote it. Children rooted in `<>…</>` between a \
-                  component's tags read that component's scope too, and are reported the \
-                  same way, and so is a template that no block with a `<script>` places at \
-                  all, every block from it to the page's root being script-less. `html!` \
-                  compiles such a template; in \
-                  development Rahti follows it and reports the name while the page is \
-                  rendered, in `.rahti/dev.log` for the route, with the `file.rs:line` of \
-                  the binding and the block that rendered it. Write the markup between the \
-                  component's tags, where it reads the writer's state, or pass the value as \
-                  a prop and read `pp.props.name`. `pp.props`, loop rows, a handler's event \
-                  and the window are the same in every scope and are never reported.",
-        wrong: "let shaped = html! { <p>\"tick \"{tick}</p> };\n\
-                html! {\n    \
-                    <main>\n        \
-                        <Frame>@{shaped}</Frame>\n        \
-                        <script>r##\"const [tick, setTick] = pp.state(0);\"##</script>\n    \
-                    </main>\n\
-                }",
-        right: "html! {\n    \
-                    <main>\n        \
-                        <Frame>\n            \
-                            <p>\"tick \"{tick}</p>\n        \
-                        </Frame>\n        \
-                        <script>r##\"const [tick, setTick] = pp.state(0);\"##</script>\n    \
-                    </main>\n\
-                }",
-        document: PP,
-        section: "Names a Block Can Read",
-    },
     // --------------------------------------------------------------- props
     Entry {
-        code: "RAHTI_PROP_NOT_READ",
-        meaning: "A component is passed a `{…}` prop that it never reads as \
-                  `pp.props.name`. A misspelt prop would otherwise be an attribute nothing \
-                  uses. Pass a name the component reads, or an HTML attribute name or \
-                  `data-…` for the root element itself.",
-        wrong: "<Dialog curent={id} />",
-        right: "<Dialog current={id} />",
-        document: PP,
-        section: "Prop names are checked",
-    },
-    Entry {
-        code: "RAHTI_PROP_NEVER_GIVEN",
-        meaning: "A component reads `pp.props.name`, and its root element can never be \
-                  given that prop: the root takes no spread and is not written with the \
-                  attribute. Write the value on the root, or take `bindings: Bindings` and \
-                  spread it for the caller to pass.",
-        wrong: "#[component]\npub fn Badge() -> Html {\n    html! {\n        <span>\n            <b>{pp.props.label}</b>\n        </span>\n    }\n}",
-        right: "#[component]\npub fn Badge(bindings: Bindings) -> Html {\n    html! {\n        <span @{..bindings}>\n            <b>{pp.props.label}</b>\n        </span>\n    }\n}",
-        document: PP,
-        section: "Prop names are checked",
-    },
-    Entry {
         code: "RAHTI_PROP_CALLED",
-        meaning: "A `{…}` prop on a component tag is a call that can never give a function: \
-                  a setter of the block's `pp.state`, or, in a callback prop (`on-…`), a \
-                  function of the script that returns no value. A prop is evaluated as the \
-                  tag renders, so the call runs then, once. Pass the function, or an arrow \
-                  that calls it later.",
-        wrong: "<Dialog on-close={setOpen(false)} />",
-        right: "<Dialog on-close={() => setOpen(false)} />",
+        meaning: "A `{…}` prop on a client component's tag is a call that can never give a \
+                  function: a setter of the file's `pp.state`, or, in a callback \
+                  (`on_…`), a function of the script that returns no value. A prop is \
+                  evaluated as the tag renders, so the call runs then, once. Pass the \
+                  function, or an arrow that calls it later.",
+        wrong: "<Dialog on_close={setOpen(false)} />",
+        right: "<Dialog on_close={() => setOpen(false)} />",
         document: PP,
         section: "A callback prop is a function",
     },
     Entry {
+        code: "RAHTI_CALLBACK_AS_VALUE",
+        meaning: "A client component writes a `Callback<T>` parameter alone in its markup, \
+                  in text or as an attribute no event names. A callback is a function the \
+                  component calls, and a function is no text or attribute a page can show. \
+                  Call it from a handler with what the writer is told, and show a value \
+                  where one is shown.",
+        wrong: "#[component]\nfn Pick(on_pick: Callback<u32>) -> Html {\n    html! { <p>{pp.props.onPick}</p> }\n}",
+        right: "#[component]\nfn Pick(on_pick: Callback<u32>) -> Html {\n    html! { <button onclick={pp.props.onPick(1)}>\"Pick\"</button> }\n}",
+        document: PP,
+        section: "A callback prop is a function",
+    },
+    Entry {
+        code: "RAHTI_UNRENDERABLE",
+        meaning: "The template holds markup the browser runtime cannot render, so the whole \
+                  block would stay unrendered and only the browser console would say why. \
+                  Four shapes: a `<frame>` (write an `<iframe>`); a `<template pp-for>` \
+                  carrying another attribute (put it on the element the loop repeats); a \
+                  binding inside a `<template>` that is no loop (an inert template is never \
+                  read); and text beside the elements of a provider at the top of a loop \
+                  row (put the text in an element).",
+        wrong: "<ul>\n    <template pp-for=\"row in rows\" class=\"row\">\n        <li key={row.id}>{row.name}</li>\n    </template>\n</ul>",
+        right: "<ul>\n    <template pp-for=\"row in rows\">\n        <li key={row.id} class=\"row\">{row.name}</li>\n    </template>\n</ul>",
+        document: PP,
+        section: "Markup the Renderer Cannot Write",
+    },
+    Entry {
         code: "RAHTI_PROP_MISSING",
-        meaning: "A tag leaves out a prop the component's `Props` type requires, or \
-                  passes it as a Rust value. Only a `{…}` binding reaches `pp.props`; a \
-                  quoted or `@{…}` value fills a parameter of the Rust function. A prop a \
-                  caller may leave out is declared with `?` in the `@typedef`.",
-        wrong: "<Picker value={chosen} />\n\n// Picker's script:\n/** @typedef {{ value: string, update: (v: string) => void }} Props */",
-        right: "<Picker value={chosen} update={setChosen} />",
+        meaning: "A component's tag leaves out a prop its signature requires: a `Prop<T>` or \
+                  a `Callback<T>` that is not in an `Option`. Pass it on the tag, or declare \
+                  it `Option<…>` when a tag may leave it out.",
+        wrong: "<Counted on_input={setWord} />\n\n// Counted:\nfn Counted(value: Prop<String>, on_input: Callback<String>) -> Html",
+        right: "<Counted value={word} on_input={setWord} />",
         document: PP,
         section: "Typed props",
+    },
+    Entry {
+        code: "RAHTI_PROP_UNDECLARED",
+        meaning: "A client component reads `pp.props.name`, and none of its parameters \
+                  declares that prop. Every prop a component reads is a parameter, so its \
+                  tag is checked against the signature: a `Prop<T>` for a value the writer \
+                  works out in the browser, a `Callback<T>` for a function the component \
+                  calls, an `Option` around either when a tag may leave it out, or a Rust \
+                  type for a value the server knows.",
+        wrong: "#[component]\nfn Counted(on_input: Callback<String>) -> Html {\n    html! { <input value={pp.props.value} /> }\n}",
+        right: "#[component]\nfn Counted(value: Prop<String>, on_input: Callback<String>) -> Html {\n    html! { <input value={pp.props.value} /> }\n}",
+        document: PP,
+        section: "Typed props",
+    },
+    Entry {
+        code: "RAHTI_PROPS_TYPEDEF",
+        meaning: "A client component's script declares a JSDoc type named `Props`. A \
+                  component's props are its parameters, and `pp.props` is typed from its \
+                  signature, so every tag is checked by rustc and the script check alike. \
+                  Declare each prop as a parameter and delete the `@typedef`.",
+        wrong: "#[component]\nfn Picker(on_update: Callback<String>) -> Html\n// its script:\n/** @typedef {{ value: string, onlineNow?: boolean }} Props */",
+        right: "#[component]\nfn Picker(\n    value: Prop<String>,\n    online_now: Option<Prop<bool>>,\n    on_update: Callback<String>,\n) -> Html",
+        document: PP,
+        section: "Typed props",
+    },
+    Entry {
+        code: "RAHTI_BINDING_ON_SERVER_COMPONENT",
+        meaning: "A server component declares a `Prop<T>` or a `Callback<T>`, which the \
+                  browser fills, and nothing in the browser reads it: a server component \
+                  has no `<script>` and reads no `pp.props`. Read the prop as \
+                  `pp.props.name`, which makes it a client component, or take a value the \
+                  server knows.",
+        wrong: "#[component]\npub fn Badge(label: Prop<String>) -> Html {\n    html! { <span>\"…\"</span> }\n}",
+        right: "#[component]\npub fn Badge(label: &str) -> Html {\n    html! { <span>{pp.props.label}</span> }\n}",
+        document: RENDER,
+        section: "Server and Client Components",
     },
     // ----------------------------------------------------------------- rpc
     Entry {
@@ -692,17 +912,17 @@ total!({sum(1, 2)})",
                   starts from, is that shape, and a field it does not have is refused in \
                   the script, in bindings and in `pp-for` rows. To keep other fields in \
                   the state, give it a value built in the script.",
-        wrong: "const [rows, setRows] = pp.state(@{Json(&rows)});\n…\n<li key={row.id}>{row.nmae}</li>",
+        wrong: "const [rows, setRows] = pp.state(pp.props.rows);\n…\n<li key={row.id}>{row.nmae}</li>",
         right: "<li key={row.id}>{row.name}</li>",
         document: RPC,
         section: "State Reads",
     },
     Entry {
         code: "RAHTI_SERVER_VALUE_FIELD",
-        meaning: "A field is read off a server value, `const rows = @{Json(&rows)}`, that \
-                  its Rust struct does not have. The fields are the JSON Serde writes. Add \
-                  the field to the struct, or read one it has.",
-        wrong: "const user = @{Json(&user)};   // struct User { id, name }\nconsole.log(user.email);",
+        meaning: "A field is read off a Rust value, `const rows = pp.props.rows`, that \
+                  its Rust struct does not have. The fields are the JSON Serde writes. \
+                  Add the field to the struct, or read one it has.",
+        wrong: "const user = pp.props.user;   // struct User { id, name }\nconsole.log(user.email);",
         right: "#[derive(serde::Serialize)]\npub struct User { pub id: i64, pub name: String, pub email: String }",
         document: RPC,
         section: "Server Value Reads",
@@ -724,7 +944,7 @@ total!({sum(1, 2)})",
                   and ends with the markup it renders. Props are its named parameters; it \
                   takes no `self` and no attribute arguments.",
         wrong: "#[component]\nfn card(title: &str) {\n    println!(\"{title}\");\n}",
-        right: "#[component]\npub fn Card(title: &str, children: Html) -> Html {\n    html! {\n        <section class=\"card\">\n            <h2>@{title}</h2>\n            @{children}\n        </section>\n    }\n}",
+        right: "#[component]\npub fn Card(title: &str, children: Html) -> Html {\n    html! {\n        <section class=\"card\">\n            <h2>{pp.props.title}</h2>\n            {pp.props.children}\n        </section>\n    }\n}",
         document: RENDER,
         section: "Components",
     },
@@ -764,31 +984,33 @@ total!({sum(1, 2)})",
     // ------------------------------------------------------------- traits
     Entry {
         code: "RAHTI_RENDER",
-        meaning: "`@{value}` in markup renders a value as escaped text, so the value has \
-                  to be something Rahti can render: a string, a number, a `bool`, `Html`, \
-                  an `Option` of those. Turn anything else into a string first, or render \
-                  a list with `Html::concat`.",
-        wrong: "<p>@{user}</p>          // struct User",
-        right: "<p>@{user.name}</p>\n<ul>@{Html::concat(rows.iter().map(|row| html! { <li>@{&row.name}</li> }))}</ul>",
+        meaning: "`{pp.props.value}` alone in markup renders a value as escaped text, so \
+                  the value has to be something Rahti can render: a string, a number, a \
+                  `bool`, `Html`, an `Option` of those. Turn anything else into a string \
+                  first, or render a list with `Html::concat` in a `let` above the \
+                  template.",
+        wrong: "<p>{pp.props.user}</p>          // struct User",
+        right: "<p>{pp.props.user.name}</p>\n\nlet items = Html::concat(rows.iter().map(|row| html! { <li>{pp.props.row.name}</li> }));\n<ul>{pp.props.items}</ul>",
         document: RENDER,
-        section: "What `@{…}` Accepts",
+        section: "What `{pp.props.…}` Accepts",
     },
     Entry {
         code: "RAHTI_RENDER_JS",
-        meaning: "`@{value}` in a `<script>` stands where a JavaScript value does, so it \
-                  is written as JSON. A struct or a list is wrapped as `Json(&value)` and \
-                  derives `Serialize`.",
-        wrong: "const rows = @{rows};      // Vec<Row>",
-        right: "const rows = @{Json(&rows)};\n\n#[derive(serde::Serialize)]\npub struct Row { pub id: i64, pub name: String }",
+        meaning: "`pp.props.value` in a route file's `<script>` stands where a \
+                  JavaScript value does, so it is sent as JSON: any value whose type \
+                  implements `serde::Serialize`, written as it is. A struct of the \
+                  application derives `Serialize`.",
+        wrong: "const rows = pp.props.rows;      // Vec<Row>, and Row derives nothing",
+        right: "const rows = pp.props.rows;\n\n#[derive(serde::Serialize)]\npub struct Row { pub id: i64, pub name: String }",
         document: RENDER,
-        section: "What `@{…}` Accepts",
+        section: "What `{pp.props.…}` Accepts",
     },
     Entry {
         code: "RAHTI_SPREAD",
-        meaning: "`@{..value}` spreads a set of attributes onto an element, so the value \
-                  is an `Attrs` or a `Bindings`. A single attribute is written by name.",
-        wrong: "<div @{..class_name}></div>     // a String",
-        right: "<div class=@{class_name}></div>\n<div @{..attrs}></div>          // attrs: Attrs",
+        meaning: "`{...pp.props.value}` spreads a set of attributes onto an element, so the value \
+                  is an `Attrs`, or pairs of names and values. A single attribute is written by name.",
+        wrong: "<div {...pp.props.className}></div>     // a String",
+        right: "<div class={pp.props.className}></div>\n<div {...pp.props.attrs}></div>          // attrs: Attrs",
         document: RENDER,
         section: "Spreading Attributes",
     },

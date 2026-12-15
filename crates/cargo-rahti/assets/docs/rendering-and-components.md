@@ -4,8 +4,8 @@
 
 Format with `cargo rahti fmt`, which formats Rust and authored markup, and
 verify with `cargo rahti fmt --check`. Use four-space nesting, separate lines for
-nested elements, and wrapped long attribute lists. Keep client `{…}` and
-server `@{…}` contents intact; a long expression may exceed the line width.
+nested elements, and wrapped long attribute lists. Keep `{…}` contents intact; a long expression
+may exceed the line width.
 Keep visible spaces inside quoted text. See "Formatting authored markup" in
 `configuration-and-tooling.md` for the scope and preservation rules.
 
@@ -15,28 +15,32 @@ or `<style>` body is a string — one raw string literal.
 ```rust
 html! {
     <section class="card">
-        <h1>@{server_title}</h1>
+        <h1>{pp.props.serverTitle}</h1>
         <p>"Don't worry — text is a quoted string."</p>
         <button onclick={setCount(count + 1)} hidden={done}>"Clicked "{count}" times"</button>
         <script>r##"
             // Plain JavaScript: 'single quotes', `templates` and "#fff" all work.
-            const [count, setCount] = pp.state(@{initial_count});
+            const [count, setCount] = pp.state(pp.props.initialCount);
             const done = false;
         "##</script>
     </section>
 }
 ```
 
-The markup is tokens, so Rust tooling reads it: rust-analyzer completes,
-renames and jumps to definition inside `@{…}`, a Rust error is reported on the
-exact token, and `html!` works inside `macro_rules!` like any other macro.
-JavaScript and CSS go in a raw string, where nothing is lexed as Rust. Two
-dialects stand out from the HTML:
+The markup is tokens, so Rust tooling reads it: a Rust error is reported on
+the exact token, and `html!` works inside `macro_rules!` like any other macro.
+JavaScript and CSS go in a raw string, where nothing is lexed as Rust. One
+brace stands out from the HTML, and what it holds says who evaluates it:
 
 | Syntax | Owner | Evaluation time |
 | --- | --- | --- |
-| `@{rust_expression}` | Rust/Rahti | server render |
+| `{pp.props.name}`, alone | Rust/Rahti: the value `name` binds | server render |
 | `{javascript_expression}` | PulsePoint | browser render |
+
+`pp.props.serverTitle` is the Rust `server_title`: the first name is the
+binding's, in camelCase, and what follows it is the value's fields. A route
+file's JavaScript reads the same names, `pp.props.initialCount`, as JSON the
+server sends (see "Server Values and Client Code" in `pulsepoint.md`).
 
 - **Text** is a quoted string, `<p>"Hello"</p>`, written to the page as it is
   — apostrophes, `#` and any punctuation included. Write every piece of text
@@ -48,7 +52,7 @@ dialects stand out from the HTML:
   as `&#123;`/`&#125;`.
 - **Attributes** are written as in HTML. A literal value is a quoted string,
   `class="card"`; a PulsePoint binding is a braced expression, `hidden={!open}`;
-  a server value is `@{…}`, `href=@{url}`. A handler is a binding,
+  a Rust value is `{pp.props.name}`, `href={pp.props.url}`. A handler is a binding,
   `onclick={save()}` — a quoted handler is a compile error naming that form.
 - **A binding is JavaScript the Rust lexer reads as tokens**, then copies
   through exactly as written. Use double-quoted strings inside one, `"a"`; a
@@ -62,22 +66,20 @@ dialects stand out from the HTML:
   the browser exactly as written — quotes, `"#fff"`, `querySelector("#id")`,
   template literals and comments included. Two `#`s is the one spelling:
   `html!` refuses `r"…"` and `r#"…"#` with that form. Only a body that itself
-  contains `"##` takes a third, `r###"…"###`. `@{expr}` inside a script
-  renders a Rust value as JavaScript (see "Escaping and Trusted Markup"); write
-  `@@{` for a literal `@{`. A body written as tokens is a compile error.
+  contains `"##` takes a third, `r###"…"###`. A route file's script reads a
+  Rust value as `pp.props.name` (see "Escaping and Trusted Markup"). A body
+  written as tokens is a compile error.
 - **Comments** are Rust comments, `// …`, and are not sent to the browser.
-- **A template nested in `@{…}`** is another `html!`:
-  `@{Html::concat(items.iter().map(|i| html! { <li>@{i}</li> }))}`. Written
-  in a block's own markup it is part of that block: a `{…}` binding or
-  handler in it reads that block's scope and is checked against its script.
-  Prefer a component, or build a list with no client code in Rust above the
-  template. A template built above the template, or in a function, reads
-  the scope of the block that renders it; see "Names a Block Can Read" in
-  `pulsepoint.md`.
+- **A template built in Rust** is another `html!`, bound above the template
+  and placed by its name:
+  `let items = Html::concat(rows.iter().map(|row| html! { <li>{pp.props.row}</li> }));`
+  and `<ul>{pp.props.items}</ul>`. It lands in the template that places it
+  and reads that file's scope; see "Names a Block Can Read" in
+  `pulsepoint.md`. Prefer a component, or a list with no client code.
 - **A `macro_rules!` variable** substitutes wherever the markup is tokens: a
   tag name (`<$tag>`), an attribute value (`title=$label`), text (`$text`),
-  inside `@{…}`, and inside a `{…}` binding, where the rest of the binding
-  stays as written:
+  a Rust value (`{pp.props.$value}`, the value the macro is handed), and
+  inside a `{…}` binding, where the rest of the binding stays as written:
 
   ```rust
   macro_rules! dot {
@@ -90,31 +92,32 @@ dialects stand out from the HTML:
   ```
 
   The `html!` a macro writes is a template built on its own, whatever
-  template the macro is called in: `points` is read in the block that
-  renders the circle.
+  template the macro is called in: `points` is read in the file whose
+  template the circle lands in.
 
   Nothing is substituted inside a string, which is Rust's rule for every
   macro: a `<script>` or `<style>` body, quoted text, and a quoted attribute
   value keep `$i` as those two characters. To pass a value into a script,
-  bind it in the macro above the template, `let index = $i;`, and write the
-  server value in the script, `const index = @{index};`. A repetition `$(…)*`
+  bind it in the macro above the template, `let index = $i;`, and read it in
+  the script, `const index = pp.props.index;`. A repetition `$(…)*`
   inside a `{…}` binding is refused (`RAHTI_MACRO_VARIABLE`); pass the whole
   binding, braces included, as one `tt` variable — `cx=$cx`, called as
   `dot!({points[0]?.x})`. Prefer a component with typed props to a macro
   whenever the variable is a value and not a piece of syntax.
 
-Compute values in plain Rust above the template and interpolate names
-(`@{title}`, not `@{user.profile().display_name()}`): the template stays
-readable, and every error — `html!`'s own or rustc's — is reported on the
-token that caused it.
+Compute values in plain Rust above the template and read them by name:
+`let title = user.profile().display_name();` and `{pp.props.title}`. A call,
+a macro or any other expression is never written in the braces, which hold a
+name and its fields: the template stays readable, and every error —
+`html!`'s own or rustc's — is reported on the token that caused it.
 
-The two dialects also print differently. `@{…}` renders a Rust value through
+The two print differently. `{pp.props.name}` renders a Rust value through
 `Render`, so `false` renders `false`. `Render` is implemented for `Html`,
 `&str`, `String`, `char`, `bool`, the integer and float types, a reference to
 any of them, and an `Option` of any of them. Any other type — a `Uuid`, a
-date, a `Cow<str>` — is an unsatisfied `Render` bound at the `@{…}`:
-interpolate `@{value.to_string()}`, or format the value in Rust above the
-template. `{…}` serializes its result the way
+date, a `Cow<str>` — is an unsatisfied `Render` bound at the value:
+bind `let text = value.to_string();` above the template, or format the value
+there another way. A JavaScript `{…}` serializes its result the way
 React serializes a JSX child, so a `bool` or an `Option::None` seeded into the
 browser renders as *nothing at all* — a correct value with no visible output.
 The complete table, including the attribute rules, is under "Value Rendering"
@@ -129,15 +132,16 @@ precede the document root. Void elements are self-closing in authored markup.
 Attribute forms:
 
 ```rust
-<a href=@{url}>@{label}</a>
+<a href={pp.props.url}>{pp.props.label}</a>
 <input value={name} oninput={setName(target.value)} />
 ```
 
-A PulsePoint binding is a braced expression; a server value is `@{…}`.
-Rahti quotes dynamic attributes in emitted HTML, and client
-expressions remain present for PulsePoint. A bare `true`, `false` or
+A PulsePoint binding is a braced expression; a Rust value is
+`{pp.props.name}`. Rahti quotes dynamic attributes in emitted HTML, and
+client expressions remain present for PulsePoint. A bare `true`, `false` or
 negative number is not an attribute value — `disabled=true` is a compile
-error: write `disabled=@{true}`, or the bare attribute `disabled`.
+error: write the bare attribute `disabled`, or bind the value in a `let` and
+write `disabled={pp.props.locked}`.
 
 An attribute name is written as it appears in markup: letters, digits, `-`,
 and `:` for a namespace prefix — `data-user-id`, `aria-label`, `xlink:href`,
@@ -145,7 +149,8 @@ and `:` for a namespace prefix — `data-user-id`, `aria-label`, `xlink:href`,
 
 ### Whether an Attribute Is Written
 
-An `@{…}` value decides whether its attribute appears at all.
+A Rust value, `name={pp.props.value}`, decides whether its attribute
+appears at all.
 
 | Value | Renders |
 | --- | --- |
@@ -157,14 +162,15 @@ An `@{…}` value decides whether its attribute appears at all.
 | `true` / `false` anywhere else | `name="true"` / `name="false"` |
 
 ```rust
-<a href=@{maybe_url}>"Profile"</a>       // no href when None
-<input disabled=@{is_locked} />          // no disabled when false
-<span aria-hidden=@{decorative}>"…"</span> // aria-hidden="false" when false
+<a href={pp.props.maybeUrl}>"Profile"</a>          // no href when None
+<input disabled={pp.props.isLocked} />             // no disabled when false
+<span aria-hidden={pp.props.decorative}>"…"</span> // aria-hidden="false" when false
 ```
 
 A *boolean attribute* is one HTML reads by presence, and which one that is
 depends on the name — decided at compile time, not by the value's type. The
-list is the HTML specification's: `allowfullscreen`, `async`, `autofocus`,
+list is the HTML specification's, with `download` and `hidden`, which are
+written the same way: `allowfullscreen`, `async`, `autofocus`,
 `autoplay`, `checked`, `controls`, `default`, `defer`, `disabled`, `download`,
 `formnovalidate`, `hidden`, `inert`, `ismap`, `itemscope`, `loop`, `multiple`,
 `muted`, `nomodule`, `novalidate`, `open`, `playsinline`, `readonly`,
@@ -182,13 +188,13 @@ are written exactly as typed.
 
 ### Spreading Attributes
 
-`@{..expr}` writes a set of attributes computed in Rust:
+`{...pp.props.name}` writes a set of attributes computed in Rust:
 
 ```rust
 let extra = Attrs::new().set("id", "avatar").unset("stroke-width");
 
 html! {
-    <svg class="size-4" stroke-width="2" @{..extra}>"…"</svg>
+    <svg class="size-4" stroke-width="2" {...pp.props.extra}>"…"</svg>
 }
 ```
 
@@ -196,92 +202,78 @@ html! {
 <svg class="size-4" id="avatar">…</svg>
 ```
 
-Two dots, and inside `@{…}` — the server dialect, spreading a Rust value
-when the page is rendered. Three dots without the `@`, `{...object}`, are the
-client spread: PulsePoint spreads a JavaScript object from the block's script
-in the browser, and follows it as state changes (see "Template syntax" in
-`pulsepoint.md`). The two never trade places: `@{...attrs}` is refused, and
-`{...object}` reads only names the block's script declares.
+In a route file or a server component, a spread of `pp.props.name` and
+nothing else is the server spread: the Rust value, spread when the page is
+rendered. Any other `{...object}` is the client spread: PulsePoint spreads a
+JavaScript object from the block's script in the browser, and follows it as
+state changes (see "Template syntax" in `pulsepoint.md`). The client spread
+reads only names the block's script declares (`RAHTI_UNKNOWN_NAME`); braces
+without the three dots, or a second spread on one element, are refused
+(`RAHTI_SPREAD_SYNTAX`). In a
+client component, `{...pp.props.rest}` is the client spread of the object its
+tag is given.
 
 An attribute written later replaces one written earlier, in place, so where
 the spread sits is what it means: after the attributes it overrides them,
 before them it supplies defaults. `Attrs::unset` removes an attribute
 outright, which no value can express.
 
-`@{..expr}` takes anything implementing `Attributes`: `Attrs`, pairs in an
-array, slice, `Vec` or map, and an `Option` of any of them — so a spread that
-is sometimes nothing is `@{..maybe}` rather than a branch around the tag. A
+The server spread takes anything implementing `Attributes`: `Attrs`, pairs
+in an array, slice, `Vec` or map, and an `Option` of any of them, so a spread
+that is sometimes nothing is `{...pp.props.maybe}` rather than a branch
+around the tag. A
 `HashMap` spreads in sorted order, because markup that changes between two
 runs of the same code cannot be reviewed.
 
 Names are validated and values escaped, the same as everywhere else, braces
 included: a spread value is data and never opens a client expression. A name
-markup cannot carry is dropped and reported through `debug_assert!` —
+markup cannot carry is dropped and reported through `debug_assert!`:
 development says so, and a release build serves the page without that one
-attribute. `pp-component` is the client runtime's and a spread never writes
-it. A native handler name is refused the same way: a spread never writes
-`onclick`, or any other `on…`, from a string value, because the runtime
-would run it as JavaScript — a caller's handler travels in `bindings`. A
-handler that `@{..bindings}` brings onto a root element that writes an
-`on…={…}` of its own is dropped too; see "Events" in `pulsepoint.md`.
+attribute. A native handler name is refused the same way: a spread never
+writes `onclick`, or any other `on…`, from a string value, because the
+runtime would run it as JavaScript. A handler is client code, written as a
+binding in `html!`.
 
-A spread is for elements. A component takes typed props, so a component that
-forwards attributes declares one — `attrs: Attrs` — and the caller passes it
-by name; an unknown prop stays a compile error rather than becoming an HTML
-attribute nobody meant to write.
+A client component's tag takes a JavaScript object's spread, as JSX does:
+`<Card {...rest} title="Hi" />` hands the component every key of `rest` as
+a prop. The rules:
 
-### Client Props: `bindings: Bindings`
+- each key fills a prop the component declares, and its type is checked
+  against the declaration by `cargo rahti check`: `{ count: "two" }` for
+  `count: Option<Prop<u32>>` is a type error at the spread;
+- a spread fills only a prop a tag may leave out, an `Option<Prop<T>>`, an
+  `Option<Callback<T>>` or a Rust value with a default. A prop the tag must
+  pass is written by name (`RAHTI_PROP_MISSING`), since the compiler cannot
+  see the object's keys;
+- a prop written by name wins over the same key, wherever it is written, and
+  a tag the server renders writes every Rust parameter by name, so there a
+  spread fills only `Prop` and `Callback` parameters;
+- `key` and `children` are the tag's own and are never spread, and a tag
+  spreads one object: join two in the script, `const props = { ...a, ...b };`.
 
-A `{…}` written on a component tag is a client expression, so the component
-function receives its source rather than a value. All of a tag's `{…}` props
-arrive in one parameter, `bindings: Bindings`; spreading it puts them on the
-element the component renders, where the runtime evaluates them in the
-caller's scope:
+A server component renders on the server, where no JavaScript object
+exists, so its tag takes no spread (`RAHTI_CLIENT_CODE_ON_SERVER_COMPONENT`).
+A set of attributes computed in Rust cannot say which parameters it fills,
+so `{...pp.props.attrs}` goes on no component's tag
+(`RAHTI_SPREAD_ON_COMPONENT`). A server component that forwards attributes
+declares `attrs: Attrs`, the caller passes `attrs={pp.props.attrs}`, and the
+component spreads it on the element it renders, `<section
+{...pp.props.attrs}>`. A client component holds no Rust set of attributes:
+its template is sent to the browser once, and a Rust set of attributes
+differs per tag, so `attrs: Attrs` on one is refused
+(`RAHTI_CLIENT_PROP_TYPE`).
 
-```rust
-use crate::rahti::{Bindings, Html, component, html};
+A prop on a component's tag is named as Rust names the parameter it fills,
+or as the browser reads a `{…}` prop: `aria_label={label}` is read as
+`pp.props.ariaLabel`. An HTML spelling such as `data-id` or `aria-label` is
+refused on a tag (`RAHTI_COMPONENT_ATTRIBUTE`); the component writes the
+attribute on its element, `aria-label={pp.props.ariaLabel}`, or takes a set
+through an `attrs` prop.
 
-#[component]
-pub fn Button(bindings: Bindings, children: Html) -> Html {
-    html! { <button class="btn" @{..bindings}>@{children}</button> }
-}
-
-// <Button onclick={save()} title={label}>"Save"</Button>
-// renders <button class="btn" pp-onclick="{save()}" title="{label}">Save</button>
-```
-
-Client binding names may contain hyphens or namespace separators, just as
-HTML attributes do: `<Button aria-pressed={selected} data-state={state}
-pp-ref={button}>"Select"</Button>`. These names are entries in `Bindings`,
-not Rust parameter names. A static or server-interpolated attribute still
-uses the component's explicit `attrs` prop; ordinary typed props remain
-Rust identifiers. A `{…}` prop whose name is a Rust keyword is the entry
-under its HTML name: `<Label for={fieldId} />` arrives as the `for` binding.
-Unsupported directives are refused on component tags too.
-
-Each binding keeps its authored expression. A native handler (`onclick`)
-travels in inert compiler-owned `pp-on*` metadata, which PulsePoint removes
-when it installs the registered event listener. Everything else — a value, `on-select`, a
-`pp-ref` — as an expression in braces.
-
-A handler on a tag is a prop of the component, as a value is. `Button`
-above has no script and no binding of its own, so it has no scope and
-renders in its caller's: the handler is written on the `<button>` as the
-caller's own. A component with a `<script>` is handed the handler as the
-function `pp.props.onclick`, and the element it spreads `bindings` on, its
-root included, is given a call of it, `pp.props.onclick?.(event)`. Either
-way a click runs what the caller wrote, with the caller's names; see
-"Events" in `pulsepoint.md`. Only `html!` builds a `Bindings`,
-from the source written at the tag, so its expressions stay live. A tag that
-writes a `{…}` prop on a component without a `bindings` parameter is a
-compile error naming the field.
-
-Every other spread value is data, braces escaped. Client code is written in
-`html!` and nowhere else: that is where it is compiled into the application,
-and the browser runtime runs nothing that was not, so a binding a component
-assembled from a Rust string would never run. A component passes a caller's
-bindings on by spreading `bindings`, and combines attribute sets with `merge`
-and `only`:
+Client code is written in `html!` and nowhere else: that is where it is
+compiled into the application, and the browser runtime runs nothing that was
+not, so a binding a component assembled from a Rust string would never run.
+Combine attribute sets with `merge` and `only`:
 
 ```rust
 let attrs = Attrs::new().set("title", "{not code}"); // data: braces escaped
@@ -290,12 +282,11 @@ let aria = caller.only(|name| name.starts_with("aria-"));
 ```
 
 `attrs.get("class")` and `attrs.names()` read what a caller's set carries
-before a component adds to it; `bindings.is_empty()` and `bindings.iter()`
-do the same for a tag's client props.
+before a component adds to it.
 
 `<script>` and `<style>` bodies are raw text. Browser JavaScript/CSS braces
-remain literal. `@{...}` is supported inside `<script>`; it is not lifted
-inside `<style>`.
+remain literal. A route file's `<script>` reads Rust values as `pp.props`;
+a `<style>` reads none.
 
 ### Class composition and Tailwind conflicts
 
@@ -304,7 +295,7 @@ merge the Tailwind utilities inside a `class` value. A Rust helper that
 joins class strings also does not resolve CSS conflicts. In Tailwind
 projects, use the existing browser `twMerge` in a compiled binding or script;
 do not add a Rust merger or construct a binding by formatting a Rust string.
-Pass server class data through `@{...}` in the script and bind an element
+Read server class data as `pp.props.name` in the script and bind an element
 inside that script's root. For the complete example, helper availability,
 and CSS-engine rules, read "Tailwind class merging: agent contract" in
 `configuration-and-tooling.md`.
@@ -320,7 +311,7 @@ html! {
         <p>{greeting}</p>
         <script>r##"
             // Comments stay.
-            const name = @{Json(&user.name)};
+            const name = pp.props.user.name;
             const [greeting, setGreeting] = pp.state(`Hello, ${name}!`);
             const color = "#4f46e5";
         "##</script>
@@ -328,50 +319,67 @@ html! {
 }
 ```
 
-A bare `<script>` is the component's script. `html!` compiles it when the
-application is built, and the page carries only an empty element naming it,
+A bare `<script>` is its file's script: a route file's, or a client
+component's. `html!` compiles it when the application is built, and the
+template carries only an empty element naming it,
 `<script pp-script="…" pp-data='[…]'></script>`; the browser runtime runs the
 compiled function from the client registry. JavaScript that is not valid is a
 compile error on the template.
 
-Each `@{expr}` is a server value. Its value is written as JSON into the
-element's `pp-data`, and the compiled script reads it where the `@{…}` stood,
-so an `@{…}` goes where a JavaScript value goes — `const name =
-@{Json(&user.name)};`, `pp.state(@{count})` — never inside a string literal or
-as part of a name. Write `@@{` for a literal `@{`. A `<script>` with
-attributes — `type="application/json"`, `src` — is not a component script and
-is written as it stands, its `@{…}` rendered in place. Keep large modules in
-`public/js/` and load them with `import()`.
+In a route file's script, and in its bindings and handlers, `pp.props.name`
+reads the Rust value `name`. Each value read is written once as JSON into
+the element's `pp-data`, cut down to the fields the file reads, and the
+compiled script reads it from there, so `pp.props.name` goes where a
+JavaScript value goes — `const name = pp.props.user.name;`,
+`pp.state(pp.props.count)`. A client component's script reads its props the
+same way, from its tag (see "Server and Client Components").
 
-### What `@{…}` Accepts
+A data block, `<script type="application/json">` or
+`<script type="application/ld+json">`, is not a component script. It holds
+either text, `r##"…"##`, written as it stands, or exactly one Rust value,
+`{pp.props.data}`, written as JSON; any other binding in it is refused
+(`RAHTI_DATA_SCRIPT`). Code the browser loads is imported by
+`public/js/app.js`; keep large modules in `public/js/` and load them with
+`import()`.
 
-A value of a type `@{…}` cannot write is a compile error that names the form
-to write, and ends with the `cargo rahti explain` command for it.
+### What `{pp.props.…}` Accepts
+
+A value of a type its place cannot write is a compile error that names the
+form to write, and ends with the `cargo rahti explain` command for it.
 
 | Place | Accepts | Anything else |
 | --- | --- | --- |
-| Markup and attribute values, `<p>@{value}</p>`, `title=@{value}` | a string, a number, a `bool`, a `char`, `Html`, an `Option` of one | `@{value.to_string()}`, a field of it, or `Html::concat(…)` for a list (`RAHTI_RENDER`) |
-| A `<script>`, `const row = @{value};` | a string, a number, a `bool`, a `char`, an `Option` of one | `@{Json(&value)}`, whose type derives `serde::Serialize` (`RAHTI_RENDER_JS`) |
-| A spread, `<div @{..value}>` | `Attrs`, `Bindings`, an array, slice, `Vec` or map of `(name, value)` string pairs, an `Option` of one | name the attribute: `title=@{value}` (`RAHTI_SPREAD`) |
+| Markup and attribute values, `<p>{pp.props.value}</p>`, `title={pp.props.value}` | a string, a number, a `bool`, a `char`, `Html`, an `Option` of one | a field of it, a `let` holding `value.to_string()`, or `Html::concat(…)` in a `let` for a list (`RAHTI_RENDER`) |
+| JavaScript in a route file, `const row = pp.props.value;`, and a data block's `{pp.props.value}` | any value whose type implements `serde::Serialize`: a string, a number, a `bool`, a `char`, a struct, a `Vec`, a map, an `Option` of one | derive `serde::Serialize` on the type (`RAHTI_RENDER_JS`) |
+| A spread, `<div {...pp.props.value}>` | `Attrs`, an array, slice, `Vec` or map of `(name, value)` string pairs, an `Option` of one | name the attribute: `title={pp.props.value}` (`RAHTI_SPREAD`) |
 
 ```rust
-#[derive(serde::Serialize)]
 pub struct Row {
     pub name: String,
 }
 
-// error: `Row` cannot be written into a `<script>` with `@{…}`
-//        wrap it as `Json(&value)`
-const row = @{row};
+// error: `Row` cannot be sent to the browser as `pp.props.row`
+//        add `#[derive(serde::Serialize)]` to `Row`
+const row = pp.props.row;
 
-// compiles
-const row = @{Json(&row)};
+// compiles once the struct derives it
+#[derive(serde::Serialize)]
+pub struct Row {
+    pub name: String,
+}
+const row = pp.props.row;
 ```
 
-rustc underlines the value the error is about: the expression between the
-braces in markup, in an attribute and in a spread. A value in a `<script>`
-is inside one string, so its error is reported at the line that script's
-`r##"` opens on, and names the type that was written.
+`<p>{pp.props.name}</p>`, `title={pp.props.name}`,
+`<Badge text={pp.props.name} />` and `const rows = pp.props.rows;` all read
+the same Rust value, worked out once on the server. What sits between the
+braces is only ever a name and its fields; anything else in a `{…}` is
+JavaScript, evaluated in the browser.
+
+rustc underlines the value the error is about in markup, in an attribute
+and in a spread. A value read in a `<script>` is inside one string, so its
+error is reported at the line that script's `r##"` opens on, and names the
+type that was written.
 
 ## Escaping and Trusted Markup
 
@@ -379,9 +387,9 @@ Rust strings and values are escaped in text and attribute position. Attributes
 also escape quotes. Braces are escaped too, as `&#123;` and `&#125;`, so a
 stored value such as `{fetch('//evil/' + document.cookie)}` shows as text and
 never even looks like a binding. The escaping is what protects it: the browser
-runtime never compiles page text, but a live `{…}` it finds is still looked up
-— a bare name reads the block's state, and the exact source of a compiled
-binding runs that binding.
+runtime never compiles template text, but a live `{…}` it finds is still
+looked up: a bare name reads the scope's state, and the exact source of a
+compiled binding runs that binding.
 
 - `Html::escape(text)` creates safe text markup.
 - `Html::from_raw(raw)` trusts the caller completely; use only with sanitized
@@ -392,10 +400,10 @@ binding runs that binding.
 - `Html::concat(iter)` joins several `Html` fragments in order.
 - `Option<T: Render>` renders its value or nothing.
 
-The values of a component script's `@{…}` arrive as JSON: integers, floats and
+The values a route file's JavaScript reads as `pp.props` arrive as JSON: integers, floats and
 booleans as numbers and booleans, strings and `char`s as JSON strings,
-`Option::None` and a non-finite float as `null`, and `Json(&serializable_value)`
-as objects and arrays. In a typed `<script>` the same text is written in
+`Option::None` and a non-finite float as `null`, and structs, maps and lists
+as objects and arrays. In a data block the same text is written in
 place, with `<` neutralized so a value cannot close the script.
 
 A `{…}` inside quoted text or a quoted attribute value is a compile error when
@@ -408,19 +416,17 @@ character reference such as `"&#123;user&#125;"`; the macro protects it so the
 browser runtime does not treat it as a binding.
 
 A dollar sign before a binding is a dollar sign and a binding: `"$"{price}`
-renders `$10.00`, as does a value ending in `$`, as in `@{symbol}{price}`, and
+renders `$10.00`, as does a value ending in `$`, as in `{pp.props.symbol}{price}`, and
 a reference such as `"&#36;"{price}`. PulsePoint keeps a `${…}` it reads in a
 loop row as literal text, so `html!` writes the sign as a binding of its own,
 `{"$"}{price}`, which compiles into the client registry like any other. To show
 the placeholder itself, write `"$&#123;price&#125;"`.
 
-A page that shows a brace as text is served inside the root layout's deferred
-`<template pp-component>` (see "Layouts" in `routing.md`), and the browser
-decodes one layer of character references as it parses that template. Rahti
-therefore writes such a page one encoding layer higher (`&amp;#123;`),
-skipping `<script>` and `<style>` bodies, so a value's `&#123;` still reaches
-the runtime as a reference. Markup outside `@{children}`, such as `<head>`, is
-parsed once and shows `&#123;` as a brace directly.
+A template reaches the browser as text inside the page's description, which
+the runtime reads with its own scanner rather than the HTML parser, so a
+value's braces are escaped one layer, `&#123;`, and a brace reference
+written in the markup is shown as a brace. `<head>` is served as written and
+parsed once, and shows `&#123;` as a brace too.
 
 ## Components
 
@@ -436,15 +442,15 @@ use crate::rahti::{Html, component, html};
 pub fn Card(title: &str, children: Html) -> Html {
     html! {
         <section>
-            <h2>@{title}</h2>
-            @{children}
+            <h2>{pp.props.title}</h2>
+            {pp.props.children}
         </section>
     }
 }
 ```
 
-Call it as a tag. A tag name starting with a capital letter is a component —
-no HTML tag starts uppercase — and its attributes name the function's
+Call it as a tag. A tag name starting with a capital letter is a component
+(no HTML tag starts uppercase) and its attributes name the function's
 parameters:
 
 ```rust
@@ -453,26 +459,44 @@ parameters:
 </Card>
 ```
 
-A prop value is a Rust expression: a literal as written (`title="Profile"`,
-`count=3`), or `@{expr}` for anything computed. A bare prop is the boolean
-shorthand — `<Card wide>` passes `wide: true`. A client `{…}` on a component
-tag is not a typed prop: it arrives in the component's `bindings: Bindings`
-parameter (see "Client Props"), and is a compile error — no field
-`bindings` — on a component that declares none. A value written without
-`@{…}` is one literal token, a string or an unsigned number: `wide=false`
-and `offset=-3` are compile errors, written `wide=@{false}` and
-`offset=@{-3}`.
+Every component is written this way, by its function's name, whether it
+renders on the server or in the browser (see "Server and Client Components"
+below). The tag resolves to the PascalCase item in scope, so the file's own
+`use` is what a tag names: `use rahti_ui::Button;` makes `<Button>` that
+component, and an aliased import (`use lib::Button as Installed;` →
+`<Installed … />`) carries it along. A tag no item answers is rustc's
+"cannot find type" at the tag.
 
-A tag passes a value the way the call would: a `&str` parameter takes
-`@{&title}` where `title` is a `String`, and a `&[T]` parameter takes
-`@{&rows}` where `rows` is a `Vec<T>` or an array. A value of another type is
-reported at that value.
+A tag writes its values as TSX does: text quoted, everything else in
+braces. Text is `title="Profile"`. A number or a `bool` is a braced
+literal, `count={3}`, `offset={-3}`, `ratio={1.5}`, `open={false}`, and a
+bare prop is the shorthand for `{true}`: `<Card wide>` passes `wide: true`.
+A literal means the same in Rust and in JavaScript, so it fills a Rust
+parameter (`count: u32`) and a `Prop<u32>` alike; a float parameter takes a
+float literal, `{1.0}`. An unbraced `count=3` or `open=false` is refused
+(`RAHTI_UNBRACED_LITERAL`), and so is a number the browser would read
+otherwise, `{0xff}`, `{3u8}` or `{1e3}`. `{pp.props.name}` passes a value
+bound above the template. Any other `{…}` on a tag is client code handed
+to a client component; see "Server and Client Components".
 
-A prop is written on the tag as HTML writes it, also when its name is a Rust
-keyword: `<Input type="number" />`, `<Label for="email" />`. The raw
-identifier belongs only in the component's declaration and body —
-`r#type: &str` and `@{r#type}` — and never on the tag, where `html!`
-refuses `r#type="number"` with the HTML spelling to write:
+A tag passes the value as it is bound, the way the call would: a `&str`
+parameter takes a `&str`, so an owned `String` is borrowed above the
+template, `let title = owned.as_str();`, and a `&[T]` parameter takes
+`let rows = list.as_slice();`. A value of another type is reported at that
+value: `count={pp.props.row}` for `count: u32` is `mismatched types`,
+underlined at the value.
+
+A tag takes its props by value, as a call takes its arguments. A value the
+template reads once is moved into its tag; one it reads again, at a second
+tag or in its markup, is handed to each tag as a clone, so
+`<Card item={pp.props.item} />` may be written twice with one `item`. Its
+type is then `Clone`, as a struct a template reads is.
+
+A prop is written on the tag by its parameter's name, also when that name is
+a Rust keyword: `<Input type="number" />`, `<Label for="email" />`. The raw
+identifier belongs only in the component's declaration and body,
+`r#type: &str`, and never on the tag, where `html!` refuses
+`r#type="number"` (`RAHTI_RAW_PROP_NAME`):
 
 ```rust
 use crate::rahti::{Html, component, html};
@@ -480,7 +504,7 @@ use crate::rahti::{Html, component, html};
 #[component]
 pub fn Input(r#type: &str, name: &str) -> Html {
     html! {
-        <input type=@{r#type} name=@{name} />
+        <input type={pp.props.type} name={pp.props.name} />
     }
 }
 ```
@@ -490,205 +514,305 @@ pub fn Input(r#type: &str, name: &str) -> Html {
 ```
 
 The tag form is compile-time sugar over the function call. `Card` is still an
-ordinary function, and the call form is what expression contexts use — a
-loop, a condition, a `map`:
+ordinary function, and the call form is what expression contexts use: a
+loop, a condition, a `map`, bound above the template and placed by name:
 
 ```rust
-@{Html::concat(users.iter().map(|user| Card(user, Html::empty())))}
+let cards = Html::concat(users.iter().map(|user| Card(&user.name, Html::empty())));
+html! { <div>{pp.props.cards}</div> }
 ```
 
-A prop's value is held to the parameter's type where it is written, and
-passed as a call would pass it: `title=@{&title}` with `title: String` is the
-`&str` the parameter takes, and `count=@{row}` for `count: u32` is
-`mismatched types`, underlined at `{row}`.
-
-An omitted prop takes its type's `Default` — `""`, `false`, `0`, `None`,
-`Html::empty()` — so a forgotten prop compiles and renders that default; a
-prop whose type has no `Default` is an unsatisfied trait bound at the tag.
-That bound covers every prop of the component, passed or omitted: a
-component with a parameter such as `&User`, `&Vec<T>` or `impl Fn` cannot be
-called as a tag. Declare the prop as an `Option` — `user: Option<&User>`,
-passed as `user=@{Some(&user)}` — or call the component with the call form.
+An omitted prop takes its type's `Default` (`""`, `false`, `0`, `None`,
+`Html::empty()`), so a forgotten prop compiles and renders that default.
+Every parameter's type therefore has a `Default`, passed or omitted, and
+`#[component]` checks each one at its type: a parameter whose type has none
+is `Default` not implemented, "required by a bound in
+`a_tag_may_leave_out_this_prop_so_its_type_has_a_default`", at that
+parameter. Derive `Default` on a struct a component takes. A parameter such
+as `&User`, `&Vec<T>` or `impl Fn` has none: declare it as an `Option`
+(`user: Option<&User>`, passed as `user={pp.props.user}` from
+`let user = Some(&account);`), or call the component with the call form.
 The other prop mistakes fail with rustc's ordinary struct-literal errors: an
-unknown one is "no field named", a doubled one is "specified more than once". Behind the tag, `#[component]` generates a hidden
-props struct sharing the function's name; the one `use` that imports the
-component imports both, and an aliased import
-(`use lib::Button as Installed;` → `<Installed … />`) carries the pair along.
+unknown one is "no field named", a doubled one is "specified more than
+once". Behind the tag, `#[component]` generates a hidden props struct
+sharing the function's name; the one `use` that imports the component
+imports both.
 
-Rules:
+Rules (`RAHTI_COMPONENT_FORM`):
 
-- use `#[component]` with no arguments;
-- name the function in PascalCase — the capital is what makes a tag resolve
+- use `#[component]` with no arguments, on a free function;
+- name the function in PascalCase: the capital is what makes a tag resolve
   to it;
-- return `Html`;
-- end branches/returns in the `html!` value being returned;
-- take props as normal typed Rust arguments;
-- keep one root — a literal element, a single component tag (see
-  Composition below), or a `<>…</>` fragment (see Fragments below);
-- write client `{…}` bindings inside the root, not on it: root attributes
-  are evaluated in the caller's scope, so `html!` refuses a component's own
-  `{…}` on its root (handlers and `pp-ref` excepted — see "Events" in
-  `pulsepoint.md`);
-- do not manually stamp `pp-component` unless implementing a deliberate
-  framework boundary.
+- return `Html`, and end every branch in the `html!` value being returned;
+- take props as normal typed Rust arguments, and children as
+  `children: Html`;
+- keep one root: a literal element, or for a server component also a single
+  component tag (see "Composition") or a `<>…</>` fragment (see
+  "Fragments").
 
-The attribute stamps a stable component identifier derived from function name
-and source location. That boundary gives each rendered instance its own
-PulsePoint state.
+## Server and Client Components
 
-A component with nothing for the browser to run needs no boundary and is
-served as plain markup, with no `pp-component` on its root: no `<script>`,
-no `{…}` binding, handler or `pp-*` directive anywhere in its template, no
-`bindings` forwarded, and no markup handed to it. A badge that writes its
-`text: &str` into a `<span>` is such a component, and a hundred of them in a
-list cost a hundred spans and nothing else. Markup handed in decides at
-render time: a component that places `@{children}` or any other `Html`
-value is named when that value is not empty, because what it was handed may
-carry client code that reads the boundary. Nothing is written differently
-for either case, and a component gains its boundary the moment its template
-gains client code.
+A component is one of two kinds, decided by what its template holds:
 
-A `page.rs`, `layout.rs`, `error.rs` or `not-found.rs` under `app/` is named
-the same way, from its path, and by the same rule: a block in such a file
-with no client code — the page itself, or a row a helper in the file builds
-with `html!` — is plain markup, named only when markup it places carries
-client code. A `loading.rs` is static markup shipped in every document and
-is not stamped. The one
-block shaped differently is a document — a root layout, whose single parent
-element is `<html>`. Stamping that element would make the whole document a
-component, so `html!` writes the name on a boundary around its
-`@{children}` instead: the page as it is when it carries no client code,
-readable without JavaScript, and a `<template pp-component="...">` when it
-does. See "Layouts" in `routing.md`.
+| Kind | Its template | Where it renders | Its tag |
+| --- | --- | --- | --- |
+| server component | no `<script>`, no JavaScript reading `pp.props`, no `Prop` or `Callback` its markup reads | on the server, into the markup of the template that places it | Rust props only |
+| client component | a `<script>`, JavaScript reading `pp.props`, or a `Prop` or `Callback` its markup reads | in the browser, from one definition | Rust props, `{…}` client props, callbacks, `key`, `pp-ref` |
+
+Both are written the same way and called the same way, `<Card … />`. Both
+read a Rust value as `{pp.props.name}`: a server component renders it from
+what its function binds — a parameter, a `let`, a pattern's name — and a
+client component reads it from its tag. A component becomes a client
+component the moment its template gains a `<script>` or JavaScript that
+reads `pp.props` (`{pp.props.rows.length}`, a handler), and nothing else is
+written differently.
+
+### Server components
+
+A server component runs in Rust when its tag is rendered: any Rust works in
+it, a `match`, a loop, a formatted date. Its markup lands in the template of
+the file that places it, so a `{…}` binding in it reads that file's scope,
+as if it had been written there. A badge that writes its `text: &str` into
+a `<span>` is a server component, and a hundred of them in a list cost a
+hundred spans and nothing else.
+
+A server component has no scope of its own, so its tag takes no `{…}`, no
+`key` and no `pp-ref` (`RAHTI_CLIENT_CODE_ON_SERVER_COMPONENT`; the compiler
+reports the tag as failing `rahti::client::TakesClientCode`). Pass a Rust
+value as `{pp.props.value}`, write the binding in the markup it places, or
+give the component a `<script>`:
+
+```rust
+<Card title={heading} />             // refused: Card has no scope to evaluate it in
+<Card title={pp.props.heading} />    // a Rust value
+```
+
+A name a server component reads as `{pp.props.name}` that its function never
+binds is refused at the read (`RAHTI_PROP_UNDECLARED`), and a `Prop` its
+markup never reads is refused on the parameter
+(`RAHTI_BINDING_ON_SERVER_COMPONENT`).
+
+A server component's markup holds no `<script>`
+(`RAHTI_SCRIPT_IN_SERVER_MARKUP`): it renders inside whichever file places
+it, and a `<script>` belongs to a file. The same holds for a helper's
+`html!`, built in a `let` or a function.
+
+### Client components
+
+A client component is sent to the browser once, as its definition, and the
+runtime renders every instance of it there. `html!` writes the definition
+and, wherever the component is placed, its tag: `x-` and the function's name
+in kebab case, so `DialogContent` is `<x-dialog-content>`. That tag is what
+the inspector, a component's scoped `<style>` and a runtime message show; it
+is never authored (`RAHTI_CLIENT_COMPONENT_NAME`), and a client component's
+name is ASCII words so the tag names it back. Its definition key is its file
+and function, `src/components/ui/dialog.rs#DialogContent`, and a runtime
+message names it as `<x-dialog-content> (src/components/ui/dialog.rs#DialogContent)`.
+
+```rust
+use crate::rahti::client::Callback;
+use crate::rahti::{Html, component, html};
+
+#[component]
+pub fn Counter(label: &str, start: i32, on_change: Callback<i32>) -> Html {
+    html! {
+        <div class="counter">
+            <span>{pp.props.label}": "{count}</span>
+            <button type="button" onclick={bump()}>"+"</button>
+            <script>r##"
+                const [count, setCount] = pp.state(pp.props.start);
+
+                function bump() {
+                    setCount(count + 1);
+                    pp.props.onChange(count + 1);
+                }
+            "##</script>
+        </div>
+    }
+}
+```
+
+```rust
+<Counter label="Visits" start={3} on_change={(n) => setTotal(n)} />
+// renders <x-counter label="Visits" start="{3}"> and the callback
+```
+
+Its parameters are its props, every one of them, as a React component's
+props type is: the signature is the whole contract, and the compiler holds
+each tag to it.
+
+- **A parameter's type says how a tag passes it**:
+
+  | Parameter | Passed on the tag | Read in the component |
+  | --- | --- | --- |
+  | `label: &str`, `start: i32`, a `Serialize` struct | `label="Visits"`, `start={3}`, `label={pp.props.name}` | `{pp.props.label}`, `pp.props.label` |
+  | `value: rahti::client::Prop<String>` | `value={email}`, worked out in the writer's scope | `pp.props.value` |
+  | `on_change: rahti::client::Callback<i32>` | `on_change={(n) => setTotal(n)}`, `on_change={setTotal}` | `pp.props.onChange(n)` |
+  | `children: Html` | the markup between the tags | `{pp.props.children}` |
+
+  A value the server knows serializes (`&str`, a number, a `bool`, a slice
+  or `Vec`, an `Option`, a `Serialize` struct); anything else is refused
+  (`RAHTI_CLIENT_PROP_TYPE`). A string is the attribute's text; anything
+  else is written as a JSON binding, `start="{3}"`, which the runtime reads
+  as that value and runs nothing to read. Markup is not a prop: take it as
+  `children: Html`.
+- **A `Prop` or a `Callback` is one its tag has to pass**: leaving it out
+  stops the build at the tag (`RAHTI_PROP_MISSING`). In an `Option`,
+  `value: Option<Prop<String>>` or `on_close: Option<Callback>`, a tag may
+  leave it out, and the component reads it as possibly missing,
+  `pp.props.value ?? ""`, `pp.props.onClose?.()`. A value the server knows
+  may be left out and is then its type's default.
+- **A tag passes nothing else**: a name no parameter has is a compile
+  error at the tag, `` struct `Counter` has no field named `titel` ``, and a
+  `{…}` handed to a value the server knows is refused, ``this tag hands it a
+  `{…}` binding``: declare it `Prop<T>`.
+- **The component reads nothing else**: a `pp.props.name` no parameter
+  declares is refused in the component (`RAHTI_PROP_UNDECLARED`).
+- **A parameter is sent under its browser name**: `user_name` is the
+  attribute `user-name`, read as `pp.props.userName`.
+- **In its markup, `{pp.props.param}` reads a parameter**, as a server
+  component's would, and the browser reads it from the tag. A `let` of the
+  function's body read the same way is worked out on the server for each tag
+  and handed on the tag as a prop of its own name:
+  `let initials = initials(user_name);` and `{pp.props.initials}` run
+  `initials` in Rust where the tag renders. A field is read where its
+  value is: `{pp.props.card.title}` of a `card: Prop<Card>` is read in the
+  browser, and of a `card: Card` the server knows it is the Rust field,
+  worked out per tag, so a misspelled field there stops the build.
+- **Its script reads `pp.props.name`**, and it holds no data block with a
+  Rust value and no spread of server attributes
+  (`RAHTI_SERVER_VALUE_IN_CLIENT`): the script is sent as written, once.
+- **`pp.props` is typed from the parameters, and from nothing else**:
+  `start: i32` is a `number`, `label: &str` a `string`, `value:
+  Prop<String>` a `string`, `on_change: Callback<i32>` a function of one
+  `number`, and a name no parameter declares is a type error. A script that
+  declares its own `@typedef … Props` is refused (`RAHTI_PROPS_TYPEDEF`);
+  see "Typed props" in `pulsepoint.md`.
+- **A `Prop` or `Callback` makes a client component**: its markup reads it,
+  `{pp.props.value}` or `onclick={pp.props.onPick(id)}`, in the browser. A
+  component that declares one and reads none has no browser scope to read it
+  in (`RAHTI_BINDING_ON_SERVER_COMPONENT`).
+
+A client component is one template:
+
+- **One element is its root.** Its tag renders it, and its script goes
+  inside it. A `<>…</>` root is refused; wrap the siblings in one element (a
+  `<td>`, a `<tr>`, a `<g>` where the parent needs one).
+- **One `html!`.** A function that returns one template or another by a
+  Rust condition has no one template to send (`RAHTI_CLIENT_TEMPLATES`): the
+  browser chooses, with `hidden={…}` or a `<template pp-for>`.
+- **Its own `<style>`** is adopted once and scoped to its tag
+  (`@scope (x-counter) { … }`), so `.label` in it styles only this
+  component. Scoping needs a browser with `@scope`; see `stability.md`.
+- **Its markup places client components only.** A server component renders
+  on the server, and a client component's markup is rendered in the browser:
+  place the server component in the page, layout or server component that
+  places this one, and hand what it renders over as children. A client
+  component whose markup reads a `let` of its body, worked out per tag,
+  cannot be placed inside another client component's markup either, because
+  there the browser renders its tag; read a parameter as
+  `{pp.props.name}`, or work the value out in its script.
+
+A client component tag is a custom element, and the browser's parser moves a
+custom element out of a `<select>`, an `<optgroup>` and a `<colgroup>`, so
+only a server component is placed there, and only a server component in a
+`loading.rs`, which runs nothing (`RAHTI_MOVED_TAG`). Write the `<option>`s
+or `<col>`s themselves, repeated with a `<template pp-for>`.
+
+`<x-dynamic is={…}>` renders the client component its `is` prop names, a
+tag chosen by a client value, `is={tab === "list" ? "x-list" : "x-grid"}`
+(`RAHTI_DYNAMIC_IS`). It is the one `x-` tag that is authored. A component
+chosen by a server value is a Rust `match`.
+
+A tag is one component in a page. Two client components of one name are
+both `<x-row>`, and where both reach one page, from a layout and its page or
+through a component either writes, the browser renders the first for both;
+the server says so in development (`RAHTI_TAG_TWO_COMPONENTS`). Rename one
+of the functions: `AdminRow` is `<x-admin-row>`.
+
+### What a client component's tag carries
+
+| Written on the tag | What it is | Read in the component |
+| --- | --- | --- |
+| `title="Hi"`, `count={3}`, `title={pp.props.name}` | a Rust prop, checked against the parameter; a braced literal fills a `Prop<T>` too | `{pp.props.title}`, `pp.props.title` |
+| `value={email}`, `aria_label={label}` | a client prop, for a `Prop<T>` parameter, evaluated in the writer's scope; a server value reaches one through the writer's script, `const email = pp.props.email;` then `value={email}`, since `value={pp.props.email}` is the Rust value, `mismatched types` for a `Prop<T>` | `pp.props.value`, `pp.props.ariaLabel` |
+| `on_pick={(id) => choose(id)}`, `on_change={setEmail}` | a callback, for a `Callback<T>` parameter | `pp.props.onPick(id)` |
+| `{...rest}` | every key of the writer's object, each a prop the tag may leave out, checked against its declared type; a prop written by name wins | `pp.props.title` for a `title` key |
+| `key={row.id}` | the instance's identity in a list | not a prop |
+| `pp-ref={dialog}` | the writer's ref, bound to the component's root element | not a prop |
+| children between the tags | the writer's markup, placed at `{pp.props.children}` | not a prop |
+
+Everything on the tag but `key` and `pp-ref` is a prop, and the element
+carries none of them: a parameter may be named `title`, `tabindex` or
+`hidden` without giving the component a tooltip, a tab stop or hiding it,
+and an `id` or a `class` written there reaches the element only where the
+component writes it. A native handler on the tag handles nothing, so `onclick={…}` there is
+refused (`RAHTI_HANDLER_ON_COMPONENT`); a component tells its writer through
+a callback, see "Callback props" in `pulsepoint.md`. A prop no parameter
+takes is a compile error at the tag.
 
 ## Composition
 
-A block — a page, or another component — may render a component tag as its
-whole output:
+A server component may render a component tag as its whole output:
 
 ```rust
 #[component]
 pub fn Spotlight(children: Html) -> Html {
     html! {
-        <Card title="Spotlight">@{children}</Card>
+        <Card title="Spotlight">{pp.props.children}</Card>
     }
 }
 ```
 
-A block rooted in a component tag owns no element of its own, so it takes no
-`pp-component` marker and adds no reactive scope: it dissolves into the
-component it renders, exactly as a React wrapper that returns another
-component contributes no DOM. The browser runtime reads one identity per
-element, and that element is the inner component's. Consequences:
+The wrapper renders on the server into what it places, so it adds no element
+and no scope: exactly as a React wrapper that returns another component
+contributes no DOM. A route file may be rooted in a component tag too; a
+root layout keeps its literal `<html>` root, with components inside it.
 
-- a wrapper that only forwards props and children needs no element around
-  the inner tag;
-- a component that carries its own `<script>` keeps an element root — or a
-  fragment root, which is one — since a dissolved wrapper has no block for
-  the script to live in;
-- a page rooted in a component tag ships no page marker; the children the
-  page writes between the tags are still the page's own fragments, named by
-  the file as always;
-- a root layout keeps its literal `<html>` root — a document's doctype and
-  document element are written in the layout, with components inside them.
+A client component's root is an element, because the runtime renders it as
+its tag. A wrapper around a client component that adds nothing of its own is
+a server component; one that adds state wraps the inner tag in its own
+element.
 
 ## Fragments
 
-A block that renders siblings may root itself in `<>…</>`:
+A server component that renders siblings may root itself in `<>…</>`:
 
 ```rust
 #[component]
 pub fn Pair(label: &str, children: Html) -> Html {
     html! {
         <>
-            <dt>@{label}</dt>
-            <dd>@{children}</dd>
+            <dt>{pp.props.label}</dt>
+            <dd>{pp.props.children}</dd>
         </>
     }
 }
 ```
 
-The fragment ships as a comment pair carrying the block's name:
+The siblings land in the markup of the template that places them, as
+written, with nothing around them: a `<dl>` holds the `<dt>` and `<dd>`
+directly, and rows a fragment writes are their `<tbody>`'s own.
 
-```html
-<!--pp:pair_3f2a91c8--><dt>Role</dt><dd>Engineer</dd><!--/pp-->
-```
+Rules:
 
-Comments are legal in every content context, so the served markup stays
-valid wherever the fragment lands — `<tbody>`, `<ul>`, `<select>` included —
-and a page served without its deferred template (see "Layouts" in
-`routing.md`) renders the siblings bare, exactly as written.
-At hydration the browser runtime turns the pair into a live wrapper that
-carries the name: that is where the block's `<script>` lives and where its
-re-renders happen, so a fragment-rooted component keeps its own state like
-any other. The wrapper is a layout-invisible element — the siblings take
-part in the parent's flex, grid, or flow as direct items, and cells in a
-`<tr>` stay in the table's columns — and inside `<svg>` it is a `<g>`.
-
-A block with no client code — no binding, handler, `pp-for` or `<script>`,
-its children included — has no scope to own, so its fragment ships unnamed:
-
-```html
-<!--pp:--><option value="s">Small</option><option value="l">Large</option><!--/pp-->
-```
-
-The runtime renders an unnamed fragment's siblings as written, in the
-enclosing scope: it drops the markers and adds no wrapper, so static rows
-are their `<tbody>`'s own (`table.rows`, `tbody > tr` and the accessibility
-tree see them) and static items are their list's.
-
-A fragment of cells or rows is a component in its own right:
-
-```rust
-#[component]
-pub fn Cells(label: &str) -> Html {
-    html! {
-        <>
-            <td>@{label}": "{count}</td>
-            <td>
-                <button type="button" onclick={setCount(count + 1)}>"+"</button>
-            </td>
-            <script>r##"
-                const [count, setCount] = pp.state(0);
-            "##</script>
-        </>
-    }
-}
-
-// <table><tbody><tr><Cells label="Visits" /></tr></tbody></table>
-```
-
-Rules and consequences:
-
-- a fragment is a *root* — of an `html!` block, or of the children between a
-  component's tags. Inside an element, siblings need no wrapper and the form
-  is refused;
-- fragment-rooted children of a component tag are a single named block, so
-  bindings and a script inside them share one scope — the multi-root escape
-  from the reactive boundary rule's unstamped shapes;
-- under `<select>`, `<optgroup>` and `<colgroup>` no wrapper element can
-  live, so a fragment there is grouping only. A static one (`<option>`s from
-  a component) is unnamed and renders as written. One with client code is
-  refused at hydration with `[PP-ERROR] Fragment component "…" was not
-  mounted`, and its `<script>` is dropped; give it a single root element or
-  move its state into the component that renders the `<select>`;
-- write the `<tbody>` around a fragment of rows: the browser's parser puts
-  rows written straight into a `<table>` under a `<tbody>` it adds, which
-  splits the fragment's markers, and a named fragment split that way is
-  refused the same way;
-- after hydration the wrapper is an element in the DOM, so a CSS child
-  selector (`.parent > *`, `tr > td`) sees it rather than the siblings.
-  Prefer class selectors inside fragments;
-- a root layout still writes `<html>` literally — a fragment is not a
-  document.
+- a fragment is a *root*: of a server component's `html!`, or of the
+  children between a component's tags. Inside an element siblings need no
+  wrapper, and the form is refused (`RAHTI_FRAGMENT`);
+- a route file's template and a client component are one element each
+  (`RAHTI_ONE_ROOT`): the runtime mounts a route file whole, and renders a
+  client component as its tag;
+- a root layout writes `<html>` literally: a fragment is not a document.
 
 ## Children
 
 Children are not implicit in the function: declare `children: Html`, then
-write `@{children}` where they render — it is the only form that places
-them; `html!` refuses `<slot />` (`RAHTI_SLOT`) and names this one. At the call site they are what sits between the tags —
-markup, text, other component tags, `@{…}` values, or several
-siblings, joined in order:
+write `{pp.props.children}` where they render. It is the only form that places
+them, in a server component and a client component alike; in a client
+component `html!` writes it as the `<slot>` the browser places them at, and
+an authored `<slot>` is refused (`RAHTI_SLOT`). At the call site they are
+what sits between the tags: markup, text, other component tags, Rust
+values, or several siblings, joined in order:
 
 ```rust
 <Card title="Profile">
@@ -697,131 +821,45 @@ siblings, joined in order:
 </Card>
 ```
 
-An empty tag pair — `<Card title="…"></Card>` — passes `Html::empty()`. A
+An empty tag pair, `<Card title="…"></Card>`, passes `Html::empty()`. A
 self-closing tag passes no `children` argument at all: it is the form for a
 component that declares none, and a component that does declare one receives
 `Html::empty()`.
 
-Children built in Rust are handed in with `@{…}`, or passed positionally
-through the call form. They are markup the component places in its own
-scope: a `{…}` binding or handler in them reads the writer's state only
-where the component has no scope of its own. Handed to a component with a
-`<script>`, a name of the writer's is a `ReferenceError` on the page, which
-Rahti reports in development as the page is rendered
-(`RAHTI_UNSCOPED_BINDING`). Children that read the writer's state are
-written as markup between the tags; see "Names a Block Can Read" in
-`pulsepoint.md`. For repeated children:
+Children are written by the file that writes them and read its scope, the
+way React children close over the component that rendered them. A page's
+`<Card><b>{count}</b></Card>` keeps `{count}` the page's, updated when the
+page's state changes, whatever `Card` is and however many components the
+children are handed through. That holds when the receiving component places
+`{pp.props.children}` inside its own `pp-for` (the children render once per row) and
+when the tag sits in a page's `pp-for`, with the children reading the loop
+variable. Siblings written between the tags, with or without a `<>…</>`
+around them, read the writer too.
+
+Children never carry a `<script>` of their own (`RAHTI_SCRIPT_PLACE`): they
+read the writer's. Markup that needs a scope of its own is a client
+component, placed among them as a tag.
+
+Children built in Rust are bound in a `let` and placed by name, or passed
+positionally through the call form; they are markup in the writer's template
+like any other:
 
 ```rust
 let rows = Html::concat(items.iter().map(|item| html! {
-    <li>@{item}</li>
+    <li>{pp.props.item}</li>
 }));
 ```
 
 ```rust
 <Card title="Rows">
-    <ul>@{rows}</ul>
+    <ul>{pp.props.rows}</ul>
 </Card>
 ```
 
-A component that takes `children` and passes them on writes `@{children}`
-between the next component's tags, alone or beside markup of its own:
+A component that takes `children` and passes them on writes `{pp.props.children}`
+between the next component's tags, alone or beside markup of its own.
 
-```rust
-#[component]
-pub fn Section(title: &str, children: Html) -> Html {
-    html! {
-        <section>
-            <Panel title=@{title}>
-                <h3>{heading}</h3>
-                @{children}
-            </Panel>
-            <script>r##"const heading = "Totals";"##</script>
-        </section>
-    }
-}
-```
-
-The children keep the block that wrote them as their owner at every level:
-`{heading}` reads `Section`'s scope, and a page's
-`<Section title="…"><b>{count}</b></Section>` keeps `{count}` the page's,
-updated when the page's state changes. That holds when the receiving
-component renders `@{children}` inside its own `pp-for` (the children render
-once per row) and when the passing component sits in a page's `pp-for`, with
-the children reading the loop variable. Children written inside children that
-carry a `<script>` of their own were written by that block: in
-`<Card><div><Dialog>{summary}</Dialog><script>…</script></div></Card>`,
-`{summary}` reads the state the `<div>`'s script declares.
-
-## Reactive Boundary Rule
-
-Each stamped `html!`/component block is a PulsePoint scope — and children
-written between component tags read the scope of the block that wrote them,
-the way React children close over the component that rendered them. Which
-serialization the children take is decided per child block:
-
-- **Children carrying a client `{…}` binding** — in text, as an element
-  attribute value, or as a prop on a component tag — and no `<script>` of
-  their own ship as `<template pp-owner="…">…</template>` inside the
-  component's boundary. The runtime renders the template in the owner's
-  scope and re-renders it whenever the owner's state changes, so
-  `<Badge>{count}</Badge>` follows the page's `count`, and so does
-  `<Card><Input value={query} /></Card>`: the inner component writes the
-  prop on its root, which is evaluated in the owner's scope. Owned content
-  is inert markup until hydration.
-- **Children carrying their own `<script>`** are a self-contained block: a
-  single root is stamped `pp-component` — the same block a separate
-  `html! { … }` child argument is — and its bindings resolve against state
-  it declares itself, never the caller's. The script goes inside that root;
-  see "One Script, Inside Its Block" below.
-- **Static children** are served inline and are not named, in a page as in
-  a component. On a page with no client code at all they are visible
-  without JavaScript; see "Layouts" in `routing.md`.
-
-Two shapes read the scope of the component that places them instead:
-children rooted in `<>…</>` keep the fragment's own-block stamping even when
-they carry bindings, and `Html` built in Rust and handed over as `@{expr}` is
-a value the writing template cannot see into. Both render inside the boundary
-of the component that places them, read its scope rather than the caller's,
-and re-render with its state. Handed on between another component's tags,
-they travel unwrapped, so the component that finally places them is the last
-one in the chain:
-
-```rust
-// Panel hands its children to PanelBody, which places them.
-<Panel>
-    <>
-        <dt>"Open"</dt>
-        <dd>{open}</dd> // PanelBody's `open`, not Panel's or the page's
-    </>
-</Panel>
-```
-
-To read the writer's state through a handoff, write the children with a
-binding and no fragment: those ship wrapped for their owner and keep it at
-every level.
-
-`Html` built in Rust reads the scope of the block that renders it. What
-every scope has is the same wherever it lands: `pp.props.…` of the component
-that places it, loop rows of its own template, a handler's event, window
-names. Any other name a template with no `<script>` reads, built on its own
-in a `let` or a function, is that block's: the writer's while the writer's
-block renders it, directly or through components with no scope of their
-own, and a component's once it is handed to one that has a `<script>`. In
-development Rahti follows the value and reports a name the rendering block
-does not declare (`RAHTI_UNSCOPED_BINDING`, in `.rahti/dev.log` for the
-route, with the `file.rs:line` of the binding); see "Names a Block Can Read"
-in `pulsepoint.md` for what is and is not reported.
-Written inside a server value of a block's own markup,
-`@{if admin { html! { … } } else { Html::empty() }}`, a template is part of
-that block and reads its scope; inside a server value between a component's
-tags it is handed to that component like any other `Html`.
-
-State, functions, and the script that declares them still belong together: a
-reusable interactive child should be its own `#[component]` or carry its own
-script inside its own root.
-
-### Write It Once
+## Write It Once
 
 Markup, bindings and script functions are written once; a copy is a
 duplicate to remove, not a second implementation to keep in step. When the
@@ -830,9 +868,9 @@ to appear in a second place, stop and give it one home:
 
 | What is about to be copied | Where it goes |
 | --- | --- |
-| An element with its handlers, the state they change, the functions they call | a `#[component]`; see "Wrapping a Native Input" |
+| An element with its handlers, the state they change, the functions they call | a client `#[component]`; see "Wrapping a Native Input" |
 | A function that renders nothing: a formatter, a slice of a list, a date helper | a module under `public/js/`; see "Shared Client Helpers" in `pulsepoint.md` |
-| Markup with no client code | a `#[component]` with typed props |
+| Markup with no client code | a server `#[component]` with typed props |
 
 `cargo rahti check` compares the functions every template script declares
 and fails on one written in more than one script, as
@@ -893,28 +931,25 @@ component tag used in two places is never a copy.
 `cargo rahti generate component <Name>` starts a component that already
 passes the check; `--field` starts one that wraps a native input.
 
-### One Script, Inside Its Block
+## One Script, Inside Its Block
 
-A block has one scope, so it carries one `<script>` — a bare one, compiled
-into the client registry; a `<script type="…">` data block or a
-`<script src="…">` is not a component script and is not counted. The runtime
-reads the first component script it meets inside a boundary and nothing else.
-`html!` refuses the two shapes where that first script would be the wrong
+A file has one scope, so it carries one `<script>`, a bare one compiled into
+the client registry, inside its root. The files that have one are a route
+file (`page.rs`, `layout.rs`, `error.rs`, `not-found.rs`) and a client
+component. A `<script type="application/json">` data block is not a
+component script and is not counted; a `<script type="module" src="…">` is
+written only in the root layout's `<head>`, which is served as written.
+`html!` refuses the shapes where a script would have no scope or the wrong
 one:
 
-- **A second script in one block** — `RAHTI_SECOND_SCRIPT`. Merge the two,
-  or give the second its own block: a `#[component]` whose root element
-  holds it.
-- **A script loose in a component's children** — `RAHTI_LOOSE_CHILD_SCRIPT`.
-  Children with a script render one parent element (or a `<>…</>`
-  fragment), and the script goes inside it. A page whose root is a layout
-  component is the usual place this comes up:
+- **A second script in one block**: `RAHTI_SECOND_SCRIPT`. Merge the two,
+  or give the second, with the markup it serves, a `#[component]` of its own.
+- **A script among a component's children, or in a loop's rows**:
+  `RAHTI_SCRIPT_PLACE`. Children read the script of the file that writes
+  them, so the script goes inside the file's root:
 
 ```rust
-// Refused: the `<script>` sits beside the `<div>`, so the children have two
-// roots and no element of their own to belong to. In `<AppShell>`'s
-// boundary the runtime would take it for AppShell's script, and the
-// shell's own state — its menu, its handlers — would be gone.
+// Refused: the `<script>` sits between AppShell's tags.
 html! {
     <AppShell active="inbox">
         <div class="flex flex-col">…</div>
@@ -922,67 +957,66 @@ html! {
     </AppShell>
 }
 
-// The page's block is the `<div>`, and its script is inside it.
+// The page's root is the `<main>`, and its script is inside it.
 html! {
-    <AppShell active="inbox">
-        <div class="flex flex-col">
-            …
-            <script>r##"const [rows, setRows] = pp.state([]);"##</script>
-        </div>
-    </AppShell>
+    <main>
+        <AppShell active="inbox">
+            <div class="flex flex-col">…</div>
+        </AppShell>
+        <script>r##"const [rows, setRows] = pp.state([]);"##</script>
+    </main>
 }
 ```
 
-The same holds when the `<script>` is the only child: it has no element to
-belong to, and `html!` refuses it.
+- **A script in markup that has no file of its own**, a server component or
+  a helper's `html!`: `RAHTI_SCRIPT_IN_SERVER_MARKUP`.
 
 ## Which Scope Evaluates an Expression
 
-A client `{…}` is evaluated in one block's scope: the names that block's
-`<script>` declares, and that block's `pp.props`. Where the expression is
-written decides which block that is.
+A client `{…}` is evaluated in one scope: the names a script declares at its
+top level, with that file's loop rows, and, in a client component, its
+`pp.props`. Where the expression is written decides which.
 
-| Where the `{…}` is written | Scope that evaluates it | `pp.props` it reads |
-| --- | --- | --- |
-| A value on a component's own root element | refused at compile time; it would be the caller's | — |
-| A handler or `pp-ref` on a component's own root | the component | the component's |
-| An element below the root, in a component with a `<script>` | the component | the component's |
-| An element below the root, in a component without a `<script>` and without a spread below the root | the component, which declares nothing | the component's |
-| A `{…}` prop on a component tag, spread on that component's root with `@{..bindings}` | the caller | the caller's |
-| A handler on a component tag, spread on the root of a component with a `<script>` | the caller: it is the function `pp.props.onclick`, and the root is given a call of it that the component owns | the caller's |
-| A `{…}` prop on a component tag, spread **below** the root of a component without a `<script>` | the caller | the caller's |
-| A `{…}` prop on a component tag, value or handler, spread **below** the root of a component with a `<script>`, as `@{..bindings}` | the caller: it is a prop, and the element is given `pp.props.name` | the caller's |
-| The same spread written as anything but a plain name (`@{..pick(bindings)}`), or in a block whose root is not an element | a value is refused at render: it would be the component's, where the caller's names do not exist | — |
-| Children written between component tags, without a `<script>` of their own | the block that wrote them | the writer's |
-| Children that carry their own `<script>` | the children's own block | none |
-| Children rooted in `<>…</>`, and `Html` built in Rust | the component that places them with `@{children}`. A name that component does not declare is reported in development as the page is rendered (`RAHTI_UNSCOPED_BINDING`) | that component's |
-| A template with no `<script>`, written inside a server value of a block's own markup (`@{if … { html! { … } } …}`) | the block it is written in | that block's |
-| A template with no `<script>` built on its own: in a `let`, in a function, or as the markup of a page or layout | the block that renders it: the writer's, or the component it was handed to when that component has a `<script>`. A name that block does not declare is reported in development as the page is rendered (`RAHTI_UNSCOPED_BINDING`), and so is every name it reads when no block with a `<script>` places it at all | that block's |
+| Where the `{…}` is written | Scope that evaluates it |
+| --- | --- |
+| A route file's template, its own markup | the route file's script |
+| A server component's markup, or `Html` built in a `let` or a function | the template it lands in: the route file or client component that places it |
+| A client component's markup, its root included | the component's script and `pp.props` |
+| A `{…}` prop or callback on a client component's tag | the writer's, and the component is handed the result as a prop |
+| Children written between a component's tags | the writer's |
 
-An expression is evaluated by the block that wrote it, as in React: what a
-caller writes on a component's tag is evaluated in the caller's scope, and
-the component is handed the result as a prop. A component never receives
-its caller's names. The two refusals are the two places where an expression
-would otherwise read the wrong block.
+An expression is evaluated by the file that wrote it, as in React: what a
+writer puts on a component's tag is evaluated in the writer's scope, and the
+component is handed the result. A component never receives its writer's
+names, and a writer never reads a component's. A name the evaluating scope
+does not declare is refused at build time (`RAHTI_UNKNOWN_NAME`); see "Names
+a Block Can Read" in `pulsepoint.md`.
 
 ## Wrapping a Native Input
 
 When the same input, label and handlers are about to be written a second
-time, they become one `#[component]`. The component keeps the native
+time, they become one client `#[component]`. The component keeps the native
 `<input>`, adds a label and behaviour of its own, and the caller drives it
-with ordinary `{…}` props:
+with props:
 
 ```rust
-use crate::rahti::{Bindings, Html, component, html};
+use crate::rahti::client::{Callback, Prop};
+use crate::rahti::{Html, component, html};
 
 #[component]
-pub fn DateField(label: &str, name: &str, bindings: Bindings) -> Html {
+pub fn DateField(
+    label: &str,
+    name: &str,
+    value: Option<Prop<String>>,
+    max: Option<Prop<String>>,
+    on_change: Callback<String>,
+) -> Html {
     html! {
-        <label class="field" @{..bindings}>
-            @{label}
+        <label class="field">
+            {pp.props.label}
             <input
                 type="date"
-                name=@{name}
+                name={pp.props.name}
                 value={pp.props.value ?? ""}
                 max={pp.props.max ?? ""}
                 onchange={changed(event)}
@@ -990,11 +1024,12 @@ pub fn DateField(label: &str, name: &str, bindings: Bindings) -> Html {
             />
             <small hidden={!touched}>"Pick a day"</small>
             <script>r##"
-                /** @typedef {{ value?: string, max?: string, onChange?: (value: string) => void }} Props */
                 const [touched, setTouched] = pp.state(false);
 
+                /** @param {Event} event */
                 function changed(event) {
-                    pp.props.onChange?.(event.currentTarget.value);
+                    const input = /** @type {HTMLInputElement} */ (event.currentTarget);
+                    pp.props.onChange(input.value);
                 }
             "##</script>
         </label>
@@ -1005,8 +1040,8 @@ pub fn DateField(label: &str, name: &str, bindings: Bindings) -> Html {
 ```rust
 html! {
     <form>
-        <DateField label="From" name="from" value={from} max={to} on-change={setFrom} />
-        <DateField label="To" name="to" value={to} on-change={setTo} />
+        <DateField label="From" name="from" value={from} max={to} on_change={setFrom} />
+        <DateField label="To" name="to" value={to} on_change={setTo} />
         <script>r##"
             const [from, setFrom] = pp.state("");
             const [to, setTo] = pp.state("");
@@ -1017,51 +1052,59 @@ html! {
 
 How each part travels:
 
-- **Text the server knows** — `label`, `name`, `required` — is a Rust
-  parameter, written with `@{…}`. A `bool` parameter on `required=@{required}`
-  writes the attribute or leaves it out.
-- **A value from the caller's state** — `value={from}`, `max={to}` — arrives
-  in `bindings`, is spread on the root, and is read below it as
+- **Text the server knows** (`label`, `name`) is a Rust parameter, read as
+  `{pp.props.label}` in the markup and passed as a literal or
+  `{pp.props.name}` on the tag.
+- **A value from the caller's state** (`value={from}`, `max={to}`) is a
+  `Prop<String>` parameter, evaluated in the caller's scope and read as
   `pp.props.value`. The inner `<input value={pp.props.value ?? ""}>` follows
-  the caller's state on every render.
-- **A change going back** is a callback prop, written in kebab-case and
-  starting `on-`: `on-change={setFrom}` is `pp.props.onChange`, and the
-  component calls it from its own handler. It is given a function — a name,
-  or `on-close={() => setOpen(false)}` — never a call: `setOpen(false)`
-  there runs as the tag renders (`RAHTI_PROP_CALLED`). `onchange={…}` on the tag is a
-  prop too, the function `pp.props.onchange`: the root, where `bindings` is
-  spread, calls it for whatever bubbles to it. Name a callback `on-change`
-  when the component decides when to call it and with what, and write the
-  native name when it is the element's own event passed through.
-- **The component's own behaviour** — `touched`, `changed` — lives in its
-  script and is written on the inner elements. Each instance has its own
-  state.
-- **Declare `Props`** so `pp.props` is typed and every tag is checked: a
-  misspelled prop is `RAHTI_PROP_NOT_READ`, a missing required one
-  `RAHTI_PROP_MISSING`.
+  the caller's state on every render. It is an `Option`, so the second tag
+  leaves `max` out.
+- **A change going back** is a callback: the parameter
+  `on_change: Callback<String>`, written `on_change={setFrom}` at the tag and
+  called as `pp.props.onChange(value)`. Every tag passes it; one a tag may
+  leave out is `Option<Callback<String>>`, called as
+  `pp.props.onChange?.(value)`. It is given a function, a name or
+  `on_close={() => setOpen(false)}`, never a call: `setOpen(false)` there
+  runs as the tag renders (`RAHTI_PROP_CALLED`). The script check holds each
+  call to the parameter's `T`.
+- **The component's own behaviour** (`touched`, `changed`) lives in its
+  script and is written on its elements. Each instance has its own state.
+- **Every tag is checked**: a misspelled prop is a compile error at the
+  tag, a missing `Prop` or `Callback` is `RAHTI_PROP_MISSING`, and a value
+  of the wrong type is a script-check error at the tag.
+
+`cargo rahti generate component DateField --field` writes this shape.
 
 ### Passing everything to the input
 
-A wrapper that adds nothing to what the caller says about the input spreads
-`bindings` on the `<input>` itself, beside state and handlers of its own:
+A wrapper that adds nothing to what the caller says about the input writes
+each prop on the `<input>` itself, beside state and handlers of its own:
 
 ```rust
 #[component]
-pub fn DateInput(name: &str, required: bool, bindings: Bindings) -> Html {
+pub fn DateInput(
+    name: &str,
+    required: Option<Prop<bool>>,
+    value: Option<Prop<String>>,
+    max: Option<Prop<String>>,
+    on_change: Callback<String>,
+) -> Html {
     html! {
         <span class="date-input">
             <input
                 type="date"
-                name=@{name}
-                required=@{required}
-                @{..bindings}
-                onclick={toggle(event)}
+                name={pp.props.name}
+                required={pp.props.required ?? false}
+                value={pp.props.value}
+                max={pp.props.max}
+                onchange={pp.props.onChange(event.currentTarget.value)}
+                onclick={toggle()}
             />
             <script>r##"
                 const open = pp.ref(false);
 
-                /** @param {MouseEvent} event */
-                function toggle(event) {
+                function toggle() {
                     open.current = !open.current;
                 }
             "##</script>
@@ -1071,63 +1114,31 @@ pub fn DateInput(name: &str, required: bool, bindings: Bindings) -> Html {
 ```
 
 ```rust
-<DateInput name="from" value={from} onchange={setFrom(event.currentTarget.value)} />
+<DateInput name="from" value={from} max={today} on_change={setFrom} />
 ```
 
-`from` and `setFrom` are the caller's, and the caller's scope evaluates
-them. The component is handed the results as props, the way a React
-component is: `value` is `pp.props.value`, and the handler is the function
-`pp.props.onchange`. The spread gives the input a read of each prop, so
-what renders is the input the component would have written by hand:
+`from`, `today` and `setFrom` are the caller's, and the caller's scope
+evaluates them; the component is handed the results, the way a React
+component is. The input follows the caller's state, and a change calls the
+caller's function with the caller's names. A function the component
+declares under the same name is never the one called. A component that also
+acts on the event writes its own handler and calls the callback from it:
 
 ```rust
-<input
-    value={pp.props.value}
-    onchange={pp.props.onchange?.(event)}
-    onclick={toggle(event)}
-/>
-```
-
-The input follows the caller's state, and its change calls the caller's
-handler with the caller's names. A function the component declares under
-the same name is never the one called. A component that wants to act on
-the same event writes its own handler after the spread and calls the
-caller's from it:
-
-```rust
-<input @{..bindings} onchange={changed(event)} />
+<input value={pp.props.value} onchange={changed(event)} />
 // in the script:
-// function changed(event) { setTouched(true); pp.props.onchange?.(event); }
+// function changed(event) { setTouched(true); pp.props.onChange(event.currentTarget.value); }
 ```
 
-Everything on the tag is a prop of the component, so its script reads any
-of them too: `pp.props.value`, a callback `on-change={…}` as
-`pp.props.onChange`. A callback prop is the component's to call and is not
-written on the element.
+A `value` the caller leaves out is `undefined`, and an `<input
+value={undefined}>` is not controlled, as in React: it shows what the user
+types, and follows the prop again once the caller passes one. Write
+`value={pp.props.value ?? ""}` for a field that is always the caller's.
 
-The props travel on the component's root as `pp-prop-*` attributes, which
-`html!` writes and the runtime takes off the root when the page mounts; a
-component in a `pp-for` row may keep a string, number or boolean prop under
-that inert name. Write none of that by hand.
-
-A prop and an attribute of the same name on the input are last-wins, as
-every spread is: `<input type="text" @{..bindings} />` lets a caller's
-`type={kind}` replace `text`, and `<input @{..bindings} type="text" />` does
-not.
-
-Two things are needed, and the render refuses a value spread without them,
-naming this section:
-
-- the spread is a plain name, `@{..bindings}`, which the root can read too;
-- the block's root is an element. Children that carry their own `<script>`
-  and a `<>…</>` root have no root to carry a prop.
-
-A caller's `pp-ref={…}` is not a prop: spread `bindings` on the root to
-bind the caller's ref to it. A component with no script and no state of its
-own — a styled `<input>` and nothing else — spreads `bindings` wherever it
-likes; it renders in its caller's scope.
-
-`cargo rahti generate component DateField --field` writes this shape.
+A caller's `pp-ref={…}` on the tag binds the component's root element. To
+hand a whole object of attributes, declare it as one prop,
+`rest: Prop<BTreeMap<String, crate::rahti::serde_json::Value>>`, pass it
+`rest={rest}`, and spread it on the input, `<input {...pp.props.rest} />`.
 
 ## Component Modules
 

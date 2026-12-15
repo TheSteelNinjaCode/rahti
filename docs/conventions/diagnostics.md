@@ -59,7 +59,7 @@ is false, each with a `code` and a `message`:
 | `build` | The source does not compile. `build.output` is what the compiler said, as `cargo rahti restart` or `cargo rahti dev` last reported it to the running server. |
 | `stale` | A source file changed after the server booted, and the server does not run it as it reads now. A template edit `cargo rahti dev` applied without a build is not stale once it has compiled; `patchedFiles` lists those files. |
 | `scripts` | The script type-check found an error. |
-| `browser` | A page loaded under this boot reported an error: a `console.error`, an uncaught exception, a rejected promise, or a resource that failed to load. Every `[PP-ERROR]` the runtime logs is such a `console.error`: it logs one when the page shows something other than what was written (a ref that stayed `null`, a value it could not render, a dropped render). A `console.warn`, a `[PP-WARN]` included, is counted and fails nothing. An error Rahti found while it rendered a page under this boot counts the same, whether or not a browser loaded the page; see "Render Record". |
+| `browser` | A page loaded under this boot reported an error: a `console.error`, an uncaught exception, a rejected promise, or a resource that failed to load. Every `[PP-ERROR]` the runtime logs is such a `console.error`: it logs one when the page shows something other than what was written (a ref that stayed `null`, a value it could not render, a dropped render). A `console.warn`, a `[PP-WARN]` included, is counted and fails nothing. |
 | `unresolved` | A route reported an error before the last restart and has not been loaded under this boot. |
 | `jobs` | The durable job store failed. |
 
@@ -116,8 +116,8 @@ Load every route a change can reach before reading `ok` as "it works".
 
 An error does not go away because the page was not opened again:
 
-- under the boot that recorded it, a browser error, or one found while a
-  page was rendered, stays counted until the server restarts. Fix the cause, run `cargo rahti restart`, and load the
+- under the boot that recorded it, a browser error stays counted until the
+  server restarts. Fix the cause, run `cargo rahti restart`, and load the
   route again;
 - across a restart, the new server carries each route's errors forward. The
   route is listed under `browser.unresolved` and fails `status` as
@@ -175,18 +175,19 @@ In `--json` each entry of `browser.problems` has:
 
 - `level`, and `message`: what the record said ahead of its stack;
 - `count`: how many records said it, and `routes`: where;
-- `components`: the boundaries that reported it. One failure in several
-  instances of a block, which the runtime numbers (`page_1_1`,
-  `page_1_2`), is one problem quoting the latest message; these name each
-  instance, and `status` prints them as `reported by …` when there are
-  more than one;
+- `components`: the components that reported it, each by its key: a
+  route file's path (`src/app/teams/page.rs`) or a client component's
+  `file#Function` (`src/components/card.rs#Card`). One failure reported by
+  several components is one problem quoting the latest message; these name
+  each, and `status` prints them as `reported by …` when there are more
+  than one;
 - `at`: the `file.rs:line` places the failing code was written (see "Where
   the Failing Code Was Written"), and `expression`, its source;
 - `atAmbiguous`: `true` when there is more than one place and nothing says
   which ran; `atOthers`: how many more places there are;
-- `blockAt`: for a problem with no `at`, the `file.rs:line` the block the
-  runtime named starts writing client code on: its `<script>`, or without
-  one its first binding. A report of duplicate keys has an `at` instead:
+- `blockAt`: for a problem with no `at`, the `file.rs:line` the component
+  the runtime named starts writing client code on: its `<script>`, or
+  without one its first binding. A report of duplicate keys has an `at` instead:
   the `key={…}` the block's rows are written with;
 - `calledFrom`: the places of the binding or handler that called into the
   script line `at` names;
@@ -339,10 +340,10 @@ are `scripts.status`, `scripts.serverValues.open` and so on; none of them is
 at the top level of the report. An error found in a
 template carries `checked`, the file under `.rahti/check/` the compiler read;
 `templateScripts` counts the scripts that were written, and `serverValues`
-counts their `@{…}` values as `typed` or `open`: an open one is `any` to the
+counts the `pp.props` values they read as `typed` or `open`: an open one is `any` to the
 check, so nothing made from it was checked (see "Typed server values" in
 `pulsepoint.md`). `serverValues.openValues` lists each open value: `file`,
-`line` and `column` of its `@{…}`, the `expression`, the `name` it reads and
+`line` and `column` of its `pp.props` read, the `expression`, the `name` it reads and
 the `boundLine` that name is bound on (each `null` when there is none), and
 the `reason` it is open, which says what to write. A result with open values
 prints both counts under `Scripts:` and one line per open value:
@@ -350,7 +351,7 @@ prints both counts under `Scripts:` and one line per open value:
 ```text
 Scripts: type-check clean
   31 template script(s); server values: 7 typed, 1 open (unchecked):
-    src/app/news/page.rs:40:30 @{Json(&rows)} is open: `rows` is bound on line 12 from a method call, which states no type: write `let rows: Type = …;`
+    src/app/news/page.rs:40:30 pp.props.rows is open: `rows` is bound on line 12 from a method call, which states no type: write `let rows: Type = …;`
 ```
 
 `cargo rahti check` reports each as `note[server-value-open]`; a note never
@@ -395,11 +396,6 @@ Rahti also records framework-handled backend failures:
   authorization policies that failed closed, page-cache failures, and
   background job and schedule failures.
 
-And it records what it finds wrong with a page while it renders it: a
-binding of a template built on its own, rendered in a block whose `<script>`
-does not declare the name it reads (`RAHTI_UNSCOPED_BINDING`). See "Render
-Record".
-
 Arbitrary application `println!`, `eprintln!`, or third-party Rust logging is
 not intercepted. Those remain terminal output. Production request records,
 correlation ids, health probes, process metrics, and application events use the
@@ -410,7 +406,7 @@ separate contract in `production-observability.md`.
 Example:
 
 ```json
-{"kind":"browser","receivedAtMs":1785300000000,"boot":"...","level":"error","message":"[PP-ERROR] Handler failed: save() ...","stack":"Error: console.error\n ...","url":"http://127.0.0.1:3000/dashboard","component":"page_7db1cef0 (section)","expression":"save()","at":["src/app/dashboard/page.rs:31"],"file":"src/app/dashboard/page.rs","timestamp":"2026-07-29T12:00:00.000Z"}
+{"kind":"browser","receivedAtMs":1785300000000,"boot":"...","level":"error","message":"[PP-ERROR] Handler failed: save() ...","stack":"Error: console.error\n ...","url":"http://127.0.0.1:3000/dashboard","component":"src/app/dashboard/page.rs","expression":"save()","at":["src/app/dashboard/page.rs:31"],"file":"src/app/dashboard/page.rs","timestamp":"2026-07-29T12:00:00.000Z"}
 ```
 
 Fields:
@@ -442,32 +438,32 @@ Fields:
 - `source`, `line`, `column`: the browser-reported source location, present
   on an `uncaught` record; a `resource-error` carries `source` alone, and a
   console record (`warn`, `error`) carries none of them;
-- `component`: the boundary the runtime named for the failure, when its
-  report carries one, and `block`: that boundary's id as the server wrote
-  it, when the page gave it another. Children with a `<script>` of their
-  own between a component's tags are a block of their own, written as the
-  block that wrote them followed by `_c` and the line of the component tag
-  (`page_1a2b3c4d_c42`);
-- `focused`: the `pp-component` boundary that held the focused element when
-  the record was captured, absent when nothing inside a boundary had focus.
-  It says where the user was, not where the failure is;
+- `component`: the component the runtime named for the failure, when its
+  report carries one, by its key: a route file's path
+  (`src/app/dashboard/page.rs`) or a client component's `file#Function`
+  (`src/components/card.rs#Card`). A runtime message names a client
+  component by its tag followed by that key, `<x-card>
+  (src/components/card.rs#Card)`, and the record's `component` is read from
+  the message when the report carries no field of its own. `block` is the
+  same key when the runtime reported it apart;
+- `focused`: the tag of the client component that held the focused element
+  when the record was captured, `<x-card>`, absent when nothing inside one
+  had focus. It says where the user was, not where the failure is;
 - `expression`: the source of the binding or handler that failed, as it is
   written in the template, when the record says which;
 - `at`: the places that code was written, each `file.rs:line`, at most five,
   in file and line order, with `atOthers` counting the rest, and
   `atAmbiguous: true` when there is more than one;
 - `blockAt`: on a record with a `component` and no `at`, the `file.rs:line`
-  that block starts writing client code on: its `<script>`, or without one
-  its first binding. Children between a component's tags that carry their
-  own `<script>` are a block of their own, so a page's report starts at the
-  page's script and theirs at theirs. `Duplicate key values detected` names
-  no code, and its `at` is each `key={…}` that block writes, with
-  `atAmbiguous` when it has more than one list;
+  that component starts writing client code on: its `<script>`, or without
+  one its first binding. `Duplicate key values detected` names no code, and
+  its `at` is each `key={…}` that component writes, with `atAmbiguous` when
+  it has more than one list;
 - `calledFrom`: the places of the binding or handler that called into the
   script line `at` names;
 - `file`: an application file (`src/app/page.rs`): the file of the `at`
-  places when they share one, otherwise the file of `component`, otherwise
-  the file of a `/_rahti/client.js` frame. A record whose places are in several files
+  places when they share one, otherwise the file of `component`'s key (the
+  part before `#`), otherwise the file of a `/_rahti/client.js` frame. A record whose places are in several files
   names no file;
 - `timestamp`: browser capture time.
 
@@ -479,31 +475,31 @@ its code is given `at` from that record, by the first of these that it has:
 
 1. a stack frame in the client registry, `…/_rahti/client.js:373:6`. Every
    binding and handler is a function there, so a failure inside one names
-   it, and a frame inside a component's `<script>` names the line of the
-   script it is on;
+   it, and a frame inside a `<script>` names the line of the script it is
+   on: a runtime error thrown in a client component's script is reported at
+   that component's `file.rs:line`;
 2. the `expression` the runtime reported;
 3. the source the runtime quotes in its message, as in
    `[PP-ERROR] Template Expression Failed: "team.name" …`.
 
 ```json
-{"kind":"browser","level":"error","message":"[PP-ERROR] Template Expression Failed: \"team.name\" TypeError: …","expression":"team.name","at":["src/app/teams/page.rs:42"],"file":"src/app/teams/page.rs","url":"http://127.0.0.1:3000/teams","component":"page_33bf1147"}
+{"kind":"browser","level":"error","message":"[PP-ERROR] Template Expression Failed: \"team.name\" TypeError: …","expression":"team.name","at":["src/app/teams/page.rs:42"],"file":"src/app/teams/page.rs","url":"http://127.0.0.1:3000/teams","component":"src/app/teams/page.rs"}
 ```
 
 Open `at` first. The same source written in several templates
 (`{open}`, `{item.name}`) has several places, and one of them ran. They are
 narrowed by each of these that leaves any:
 
-1. the block the runtime named for the failure, which `html!` recorded with
-   each place, so two blocks of one file that wrote the same source are told
-   apart. The runtime names the block that wrote the code: for a binding in
-   children between a component's tags, the page that wrote them;
-2. when no place is that block's, the code was handed to it: written in one
-   block and run in another, as fragment-rooted (`<>…</>`) children and a
-   template built in a `let` are. Then the place the page's render handed to
-   that block answers, then the files of the route the page was on — its
-   `page.rs` and the layouts around it — then the files the block is written
-   in;
-3. when places are that block's, the files it is written in, then the
+1. the component the runtime named for the failure, which `html!` recorded
+   with each place, so two components of one file that wrote the same
+   source are told apart. Code runs in the scope of the file that wrote it:
+   a binding in children between a component's tags is its writer's;
+2. when no place is that component's, the code was written in one file and
+   placed by another, as the markup of a server component and a template
+   built in a `let` are: both land in their writer's template. Then the
+   files of the route the page was on — its `page.rs` and the layouts around
+   it — answer, then the file of the component's key;
+3. when places are that component's, the files it is written in, then the
    route's.
 
 A template edit `cargo rahti restart` or `cargo rahti dev` applied without a
@@ -515,13 +511,13 @@ answer. A frame inside a script
 gives the line that threw as `at`, and the binding or handler that called
 the script as `calledFrom`. A script's place is its
 `<script>` line plus the frame's line inside the script, which is exact for
-a script whose `@{…}` values each sit on one line.
+a script whose `pp.props` reads each sit on one line.
 
 A record has no `at` when nothing identifies its code: a `console.error` the
 application wrote itself, a failure inside a library, or a runtime message
 about something other than one binding. Read its `stack`: a frame in
-`/_rahti/client.js` is named after the component boundary its script runs
-in, `at page_33bf1147 (…/_rahti/client.js:12:5)`. The PulsePoint bundle
+`/_rahti/client.js` gives the registry line, which the server maps to the
+Rust line. The PulsePoint bundle
 ships minified and without a source map, so a frame inside it gives a
 bundle line and column and nothing more readable.
 
@@ -545,27 +541,6 @@ A route that loaded under the earlier boot and reported nothing is not
 carried, a route that is carried and still not loaded is carried again, and
 a route that is no longer a page is dropped. `status` reports carried routes
 as `browser.unresolved`; see "What the Verdict Covers".
-
-## Render Record
-
-An error Rahti finds while it renders a page, in a build with debug
-assertions, is written as the page is rendered. No browser has to load it:
-
-```json
-{"kind":"render","receivedAtMs":1785300000000,"boot":"...","level":"error","url":"/orders","at":["src/app/orders/page.rs:12"],"file":"src/app/orders/page.rs","expression":"tick","message":"rahti[RAHTI_UNSCOPED_BINDING]: `tick`, read at src/app/orders/page.rs:12, is not declared by the block that renders it: `frame_3b91f0ae`, written at src/components/frame.rs:9.
-  …
-  run: cargo rahti explain RAHTI_UNSCOPED_BINDING"}
-```
-
-`url` is the path of the request that rendered the page, `at` the
-`file.rs:line` the binding is written at, and `expression` the name it
-reads. The message names the block that rendered it and the forms to write.
-Each place is written once per route for the life of the server. `status`,
-`check` and MCP `browser_status` count it as an error of that route beside
-what pages report, list it under `browser.problems` with its `at`, and a
-restart carries it like a browser error. The one such error is
-`RAHTI_UNSCOPED_BINDING`; "Names a Block Can Read" in `pulsepoint.md` says
-what is and is not reported.
 
 ## Redirect Record
 
@@ -642,13 +617,14 @@ network failure can lose its final batch.
    count, its routes and the `file.rs:line` it was written at. Open that
    line.
 4. For a problem with no `at`, read its whole record in `.rahti/dev.log`:
-   `stack` first, where a `/_rahti/client.js` frame names the component
-   boundary the code ran in, and `source`/line/column on an `uncaught`
-   record. `blockAt` is where the block it names starts.
+   `stack` first, then `component`, the key of the component the code ran
+   in, and `source`/line/column on an `uncaught` record. `blockAt` is where
+   the component it names starts.
 5. A message from the runtime itself names the condition it detected and the
-   component it detected it in — read it against that block's markup and
-   script.
-6. Fix the smallest owning block, run `cargo rahti restart`, and load the
+   component it detected it in, as `<x-card>
+   (src/components/card.rs#Card)`: open the file before the `#` and read
+   the message against that component's markup and script.
+6. Fix the smallest owning component, run `cargo rahti restart`, and load the
    route again in a page that is shown.
 7. Run `cargo rahti status`: the route is listed as loaded under the new
    boot with no error, and it is no longer under `unresolved`.

@@ -1,6 +1,10 @@
 use super::*;
 use serde_json::json;
 
+fn render(contracts: &Value, types: &Value, sockets: &[Rpc], tailwind: bool) -> String {
+    generate(contracts, types, sockets, tailwind).0
+}
+
 fn socket(name: &str, file: &str) -> Rpc {
     Rpc {
         name: name.to_string(),
@@ -83,6 +87,77 @@ fn an_rpc_response_is_named_by_the_rpc() {
 /// A socket's frames are typed from its body: what it reads with
 /// `recv::<T>()` is what the browser sends, and what it writes is what the
 /// browser receives.
+#[test]
+fn typed_socket_echo_requires_an_unambiguous_binding() {
+    let tree = crate::tree::Tree::new("client-types-echo");
+    tree.file("lib.rs", "");
+    tree.file(
+        "app/page.rs",
+        r#"
+        #[socket]
+        pub async fn delegated(mut socket: Socket) {
+            socket.recv::<u32>().await;
+            register(socket.typed_sender::<String>());
+        }
+        #[socket]
+        pub async fn burst(mut socket: Socket) -> Result<()> {
+            while let Some(seq) = socket.recv::<u32>().await? {
+                for _ in 0..8 {
+                    if !socket.send(&seq).await { break; }
+                }
+            }
+            Ok(())
+        }
+        #[socket]
+        pub async fn shadow(mut socket: Socket) -> Result<()> {
+            while let Some(seq) = socket.recv::<u32>().await? {
+                for seq in strings(seq) { socket.send(&seq).await; }
+            }
+            Ok(())
+        }
+        #[socket]
+        pub async fn other(sock: Socket) -> Result<()> {
+            if let Some(seq) = source.recv::<u32>().await? { sock.send(&seq).await; }
+            Ok(())
+        }
+    "#,
+    );
+    let file = tree
+        .path()
+        .join("app/page.rs")
+        .to_string_lossy()
+        .replace('\\', "/");
+    let (out, meta) = generate(
+        &json!([]),
+        &json!({}),
+        &[
+            socket("burst", &file),
+            socket("delegated", &file),
+            socket("shadow", &file),
+            socket("other", &file),
+        ],
+        false,
+    );
+    assert_eq!(meta["delegated"]["receive"], "string");
+    assert_eq!(meta["delegated"]["contractComplete"], true);
+    assert_eq!(meta["burst"]["receive"], "number");
+    assert_eq!(meta["burst"]["contractComplete"], true);
+    assert_eq!(meta["shadow"]["contractComplete"], false);
+    assert!(!meta["shadow"]["gaps"].as_array().unwrap().is_empty());
+    assert!(
+        out.contains("burst: { args: {}; send: number; receive: number }"),
+        "{out}"
+    );
+    assert!(
+        out.contains("shadow: { args: {}; send: number; receive: any }"),
+        "{out}"
+    );
+    assert!(
+        out.contains("other: { args: {}; send: any; receive: any }"),
+        "{out}"
+    );
+}
+
 #[test]
 fn a_sockets_frames_are_typed_from_its_body() {
     let tree = crate::tree::Tree::new("client-types-frames");
@@ -254,4 +329,46 @@ fn a_socket_declares_its_arguments_and_joins_the_application_wide_map() {
         .and_then(|rest| rest.strip_suffix(" {"))
         .unwrap();
     assert!(out.contains(&format!("  type Sockets = {namespace}.Sockets;\n")));
+}
+
+#[test]
+fn typed_event_is_separate_from_the_awaited_response() {
+    let out = render(
+        &json!([{"file":"page.rs","name":"count","parameters":[],
+        "response":{"transport":"stream","typescript":null,"chunk":{"typescript":"number"}}}]),
+        &json!({}),
+        &[],
+        false,
+    );
+    assert!(out.contains("response: void; chunk: number"));
+    assert!(out.contains("type Chunk<Name"));
+}
+
+#[test]
+fn direct_socket_helpers_are_traced_and_unknown_handoffs_stay_open() {
+    let parsed = syn::parse_file(
+        r#"
+        #[socket] async fn relay(mut socket:Socket){ self::handle(1,&mut socket).await; }
+        async fn handle(id:u32,conn:&mut Socket) {
+            conn.recv::<String>().await;
+            write(conn).await;
+        }
+        async fn write(conn:&Socket) { conn.send(&"hello").await; }
+        #[socket] async fn unknown(socket:Socket) {
+            socket.send(&"hello").await;
+            external(socket);
+        }
+    "#,
+    )
+    .unwrap();
+    let mut functions = vec![];
+    socket_functions(&parsed.items, &mut functions);
+    let mut helpers = vec![];
+    let f = frames(functions[0].0, &parsed.items, &mut helpers);
+    assert_eq!(helpers.len(), 2);
+    assert_eq!(helpers[1]["name"], "write");
+    assert_eq!(f.read.unwrap().len(), 1);
+    assert_eq!(f.written.unwrap().len(), 1);
+    let other = frames(functions[1].0, &parsed.items, &mut vec![]);
+    assert!(other.read.is_none() && other.written.is_none());
 }

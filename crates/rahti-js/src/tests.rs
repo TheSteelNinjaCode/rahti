@@ -1126,3 +1126,206 @@ fn a_script_that_awaits_inside_a_function_compiles() {
         TOP_LEVEL_AWAIT
     );
 }
+
+// ----- the names `pp` holds ------------------------------------------------
+
+#[test]
+fn a_react_hook_name_is_answered_with_what_pp_offers() {
+    let found = hooks::unknown_hooks(
+        Code::Script,
+        "const save = pp.callback(() => send(), []);\nconst [s, d] = pp.reducer(r, 0);",
+    );
+    let names: Vec<&str> = found.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(names, ["callback", "reducer"]);
+    let script = "const save = pp.callback(() => send(), []);";
+    assert_eq!(&script[found[0].1.clone()], "callback");
+
+    let msg = hooks::refusal("callback", "");
+    assert!(msg.contains("RAHTI_UNKNOWN_HOOK"), "{msg}");
+    assert!(msg.contains("a plain function"), "{msg}");
+    let msg = hooks::refusal("portal", "");
+    assert!(msg.contains("<dialog>"), "{msg}");
+    // In a script written as one literal the message says the line.
+    let msg = hooks::refusal("event", " (line 16)");
+    assert!(
+        msg.contains("`pp.event` (line 16) is none of them"),
+        "{msg}"
+    );
+}
+
+#[test]
+fn a_name_pp_does_not_hold_is_refused() {
+    let found = hooks::unknown_hooks(Code::Handler, "pp.fetch(\"/data\")");
+    assert_eq!(found[0].0, "fetch");
+    let msg = hooks::refusal("fetch", "");
+    assert!(msg.contains("RAHTI_UNKNOWN_HOOK"), "{msg}");
+    assert!(msg.contains("`imperativeHandle`"), "{msg}");
+}
+
+/// What the list must not catch: every hook and utility, a `pp` that is some
+/// other object's member, and reads off what a hook returns.
+#[test]
+fn the_hooks_and_utilities_are_accepted() {
+    let script = "const [n, setN] = pp.state(0);
+const total = pp.memo(() => n * 2, [n]);
+pp.effect(() => {}, []);
+pp.layoutEffect(() => {}, []);
+const box = pp.ref(null);
+pp.imperativeHandle(box, () => ({}), []);
+const Theme = pp.createContext(\"light\");
+const theme = pp.context(Theme);
+const boundary = pp.errorBoundary();
+const id = pp.id();
+const label = pp.props.label;
+async function go() { await pp.rpc(\"save\", {}); pp.redirect(\"/\"); pp.socket(\"live\"); }
+const other = window.pp.anything + box.current.pp.whatever;";
+    assert!(hooks::unknown_hooks(Code::Script, script).is_empty());
+    assert!(hooks::unknown_hooks(Code::Expression, "pp.props.label").is_empty());
+}
+
+// ----- observing only props ----------------------------------------------
+
+/// A script that reads nothing of `pp` but `pp.props` needs no hooks; the
+/// runtime decides the same thing the same way, so the two must agree.
+#[test]
+fn a_script_that_reads_only_props_is_found() {
+    for script in [
+        "const label = pp.props.label;",
+        "const items = pp . props.items.map((item) => item.name);",
+        "const total = count + 1;",
+    ] {
+        assert!(observes_only_props(script), "{script}");
+    }
+    for script in [
+        "const [n] = pp.state(0);",
+        "const label = pp.props.label + pp.id();",
+        "const p = pp;",
+        "const me = this;",
+        "function f() { return arguments[0]; }",
+        "const label = pp.props.\\u0061;",
+        "const x = pp.propsOf;",
+        // `$` is no word character to the runtime's `\b`, so `$pp` names
+        // `pp` as far as it can tell.
+        "const a = $pp + 1;",
+    ] {
+        assert!(!observes_only_props(script), "{script}");
+    }
+}
+
+// ----- names a file's markup reads ------------------------------------------
+
+fn unknown_in(src: &str) -> Vec<String> {
+    let parsed = template::parse(src.parse().unwrap())
+        .ok()
+        .expect("the template parses");
+    scope::unknown_under(&parsed.client_code, Some("tailwind"))
+        .into_iter()
+        .map(|found| found.name)
+        .collect()
+}
+
+/// Markup reads its file's script, the children it writes between a
+/// component's tags included.
+#[test]
+fn markup_and_the_children_it_writes_read_the_files_script() {
+    assert!(unknown_in(
+        r###"<main><p>{count}</p><Shell on_close={() => setCount(0)}><b>{count}</b></Shell><Card><i onclick={setCount(1)}>"x"</i></Card><script>r##"const [count, setCount] = pp.state(0);"##</script></main>"###
+    )
+    .is_empty());
+    assert_eq!(
+        unknown_in(
+            r###"<main><Shell><b>{cuont}</b></Shell><script>r##"const [count] = pp.state(0);"##</script></main>"###
+        ),
+        ["cuont"]
+    );
+}
+
+/// A loop's rows reach what is written inside it, and nothing outside.
+#[test]
+fn loop_rows_are_read_inside_their_template() {
+    assert!(unknown_in(
+        r###"<main><template pp-for="(row, i) in rows"><p key={row.id}>{i}</p></template><script>r##"const rows = [];"##</script></main>"###
+    )
+    .is_empty());
+    assert_eq!(
+        unknown_in(
+            r###"<main><template pp-for="row in rows"><p key={row.id}>{row.name}</p></template><p>{row}</p><script>r##"const rows = [];"##</script></main>"###
+        ),
+        ["row"]
+    );
+}
+
+/// Markup with no script reads nothing of its own: every name but `pp`, a
+/// handler's event and a global is unknown.
+#[test]
+fn markup_without_a_script_reads_only_what_every_scope_has() {
+    assert!(unknown_in(
+        r#"<div><p>{pp.props.label}</p><button onclick={console.log(event.target)}>"x"</button></div>"#
+    )
+    .is_empty());
+    assert_eq!(unknown_in(r#"<div><p>{label}</p></div>"#), ["label"]);
+}
+
+/// A client component's parameters give its script a `Props` type: the JSON
+/// each Rust type serializes to, named as the script reads it.
+#[test]
+fn a_client_components_parameters_are_its_props_type() {
+    assert_eq!(
+        typescript_props(&[
+            ("start", "i64"),
+            ("user_name", "String"),
+            ("open", "bool"),
+            ("tags", "Vec < String >"),
+            ("note", "Option<String>"),
+        ]),
+        "{ start: number; userName: string; open: boolean; tags: string[]; note?: string | null }"
+    );
+    assert_eq!(
+        typescript_props(&[
+            ("rows", "std::vec::Vec<Vec<f64>>"),
+            ("pair", "(u8, String)"),
+            ("counts", "BTreeMap<String, Option<u32>>"),
+            ("grid", "[i32; 3]"),
+            ("maybe", "Vec<Option<bool>>"),
+            ("boxed", "Box<str>"),
+            ("r#type", "String"),
+        ]),
+        "{ rows: number[][]; pair: [number, string]; counts: Record<string, number | null>; \
+         grid: number[]; maybe: (boolean | null)[]; boxed: string; type: string }"
+    );
+    assert_eq!(typescript_props(&[]), "{}");
+}
+
+/// A type this cannot follow, a struct of the application's, is left
+/// `unknown` rather than guessed.
+#[test]
+fn a_props_type_it_cannot_follow_is_unknown() {
+    assert_eq!(
+        typescript_props(&[("user", "User"), ("rows", "Vec<crate::Row>")]),
+        "{ user: unknown; rows: unknown[] }"
+    );
+}
+
+/// Where a byte of a script's code is in its file: after `r##"` on the
+/// literal's first line, from the line's start on every other.
+#[test]
+fn a_place_in_a_literal_is_its_line_and_column_in_the_file() {
+    use std::str::FromStr;
+    let file = "fn page() {\n    html! { <script>r##\"pp.a;\n        pp.b;\"##</script> }\n}\n";
+    fn find(stream: proc_macro2::TokenStream) -> Option<proc_macro2::Span> {
+        stream.into_iter().find_map(|tree| match tree {
+            proc_macro2::TokenTree::Literal(literal) => Some(literal.span()),
+            proc_macro2::TokenTree::Group(group) => find(group.stream()),
+            _ => None,
+        })
+    }
+    let literal = find(proc_macro2::TokenStream::from_str(file).unwrap()).unwrap();
+    let source = "pp.a;\n        pp.b;";
+    let first = source.find("pp.a").unwrap();
+    let second = source.find("pp.b").unwrap();
+    let at = |at| place_in_literal(Some("src/app/page.rs"), literal, source, at);
+    // `    html! { <script>r##"` is 24 characters: the code starts at 25.
+    assert_eq!(at(first), " (at src/app/page.rs:2:25)");
+    assert_eq!(at(second), " (at src/app/page.rs:3:9)");
+    assert_eq!(place_in_literal(None, literal, source, second), " (line 3)");
+}

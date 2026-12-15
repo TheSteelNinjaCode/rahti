@@ -219,7 +219,6 @@ fn page(file: &str, rpcs: &[&str]) -> Entry {
         dirs: Vec::new(),
         urls: Vec::new(),
         module: "p_test".to_string(),
-        component: None,
         methods: Vec::new(),
         rpcs: rpcs.iter().map(|r| (*r).to_string()).collect(),
         auth_rpcs: Vec::new(),
@@ -423,4 +422,53 @@ fn two_pages_may_share_a_name() {
         ],
     );
     assert!(refusals.is_empty(), "{refusals:?}");
+}
+
+/// A component with a `<script>` or a `pp.props` read is a client
+/// component; one that only renders markup is a server component; a plain
+/// function is neither.
+#[test]
+fn a_files_components_are_read_with_their_kind() {
+    let dir = std::env::temp_dir().join(format!("rahti-declared-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("dialog.rs");
+    fs::write(
+        &file,
+        r####"use rahti::{Html, component, html};
+
+#[component]
+pub fn DialogContent(children: Html) -> Html {
+    html! { <div>{pp.props.children}<script>r##"const [open, setOpen] = pp.state(false);"##</script></div> }
+}
+
+#[component]
+pub fn DialogTitle() -> Html {
+    html! { <h2>{pp.props.text ?? ""}</h2> }
+}
+
+#[component]
+pub fn Sizes(children: Html) -> Html {
+    html! { <ul class="sizes">{pp.props.children}</ul> }
+}
+
+pub fn helper() -> Html {
+    html! { <p><script>r##"const a = 1;"##</script></p> }
+}
+"####,
+    )
+    .unwrap();
+    let file = file.to_string_lossy().to_string();
+    let found: Vec<(String, bool)> = declared(&file)
+        .into_iter()
+        .map(|component| (component.name, component.client))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            ("DialogContent".to_string(), true),
+            ("DialogTitle".to_string(), true),
+            ("Sizes".to_string(), false),
+        ]
+    );
+    let _ = fs::remove_dir_all(&dir);
 }

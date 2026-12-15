@@ -270,29 +270,41 @@ fn a_loading_region_without_its_function_is_refused() {
 
 // ------------------------------------------------------------------ loading
 
-/// The browser walks a real path up one literal segment at a time, so
-/// `/customers/{id}` is a string it never looks for. A region written there
-/// would ship and never match.
+/// The runtime matches a region's folder against the path being opened,
+/// `[id]` taking any one segment, so a region may sit under a dynamic
+/// segment or a catch-all.
 #[test]
-#[should_panic(expected = "matched by literal path")]
-fn a_loading_region_under_a_dynamic_segment_is_refused() {
+fn a_loading_region_under_a_dynamic_segment_is_kept() {
     let tree = Tree::new("dynloading");
     tree.page("customers/[id]/page.rs")
-        .loading("customers/[id]/loading.rs");
-    scan(tree.path());
+        .loading("customers/[id]/loading.rs")
+        .page("posts/[...id]/page.rs")
+        .loading("posts/[...id]/loading.rs");
+    let scanned = walk_tree(&tree);
+    assert_eq!(
+        scanned.entry("customers/[id]/loading.rs").kind,
+        Kind::Loading
+    );
+    assert_eq!(
+        scanned.entry("posts/[...id]/loading.rs").kind,
+        Kind::Loading
+    );
 }
 
+/// An optional catch-all answers for its parent path too, so a region on it
+/// and one on the parent cover `/docs` alike.
 #[test]
-#[should_panic(expected = "matched by literal path")]
-fn a_loading_region_under_a_catch_all_is_refused() {
-    let tree = Tree::new("catchloading");
-    tree.page("posts/[...id]/page.rs")
-        .loading("posts/[...id]/loading.rs");
+#[should_panic(expected = "two `loading.rs` files cover the same path `/docs`")]
+fn a_region_on_an_optional_catch_all_and_its_parent_are_refused() {
+    let tree = Tree::new("optloading");
+    tree.page("docs/[[...slug]]/page.rs")
+        .loading("docs/[[...slug]]/loading.rs")
+        .loading("docs/loading.rs");
     scan(tree.path());
 }
 
 /// A group contributes no URL segment, so a region inside one covers the
-/// group's parent path — which is a literal path the browser can be on.
+/// group's parent path.
 #[test]
 fn a_loading_region_inside_a_route_group_is_kept() {
     let tree = Tree::new("grouploading");
@@ -303,63 +315,6 @@ fn a_loading_region_inside_a_route_group_is_kept() {
 }
 
 // --------------------------------------------------------------- components
-
-#[test]
-fn every_file_that_renders_markup_is_named() {
-    let tree = Tree::new("named");
-    tree.page("customers/[id]/page.rs")
-        .layout("layout.rs")
-        .file("api/route.rs", "pub async fn get() {}");
-
-    let scanned = walk_tree(&tree);
-    assert_eq!(
-        scanned.entry("customers/[id]/page.rs").component.as_deref(),
-        Some(route::component_id(Kind::Page, "customers/[id]/page.rs").as_str())
-    );
-    assert_eq!(
-        scanned.entry("layout.rs").component.as_deref(),
-        Some(route::component_id(Kind::Layout, "layout.rs").as_str())
-    );
-    // A `route.rs` answers with JSON or a redirect — there is no markup to name.
-    assert_eq!(scanned.entry("api/route.rs").component, None);
-}
-
-/// `html!` skips its own injection when the author wrote a name, so the
-/// manifest has to report that name rather than the one it would have
-/// derived — otherwise it describes markup that never ships.
-#[test]
-fn a_hand_written_name_is_what_gets_reported() {
-    let tree = Tree::new("declared");
-    tree.file(
-        "layout.rs",
-        "pub fn layout(children: Html) -> Html { html! {r##\"<template pp-component=\"rahti_main\">@{children}</template>\"##} }",
-    )
-    .page("page.rs");
-
-    assert_eq!(
-        walk_tree(&tree).entry("layout.rs").component.as_deref(),
-        Some("rahti_main")
-    );
-}
-
-/// A comment about the attribute is prose. The macro reads tokens and never
-/// sees it; reading it here would report a name no markup carries — and a
-/// layout's doc comment is exactly where the attribute gets explained.
-#[test]
-fn a_name_in_a_comment_is_not_a_declaration() {
-    let tree = Tree::new("commented");
-    tree.file(
-        "layout.rs",
-        "/// Rahti injects `<template pp-component=\"…\">` around `@{children}`.\n\
-         pub fn layout(children: Html) -> Html { html! {r##\"<html><body>@{children}</body></html>\"##} }",
-    )
-    .page("page.rs");
-
-    assert_eq!(
-        walk_tree(&tree).entry("layout.rs").component.as_deref(),
-        Some(route::component_id(Kind::Layout, "layout.rs").as_str())
-    );
-}
 
 // ----------------------------------------------------------------- watching
 
@@ -404,25 +359,6 @@ fn a_segment_cannot_be_both_ui_and_an_api() {
 fn two_files_cannot_answer_one_url() {
     let tree = Tree::new("dupurl");
     tree.page("page.rs").page("(marketing)/page.rs");
-    scan(tree.path());
-}
-
-/// The macro derives a name from the source path with no view of the file's
-/// siblings, so a clash can only be caught here.
-#[test]
-#[should_panic(expected = "would render `pp-component=")]
-fn two_files_cannot_render_one_name() {
-    let tree = Tree::new("dupname");
-    tree.file(
-        "a/layout.rs",
-        "pub fn layout(children: Html) -> Html { html! {r##\"<div pp-component=\"same\">@{children}</div>\"##} }",
-    )
-    .file(
-        "b/layout.rs",
-        "pub fn layout(children: Html) -> Html { html! {r##\"<div pp-component=\"same\">@{children}</div>\"##} }",
-    )
-    .page("a/page.rs")
-    .page("b/page.rs");
     scan(tree.path());
 }
 
@@ -761,17 +697,18 @@ fn top_level_group_layouts_are_roots_of_their_own() {
 }
 
 /// A root layout that renders its children some other way than
-/// `@{children}` anchors no `<template pp-component>`, so the document ships
-/// without its reactive boundary and nothing looks wrong. Only the build
-/// knows the layout is a root, so only the build can refuse it.
+/// `{pp.props.children}` gives the route no place to mount, so the page shows
+/// nothing below the layout. Only the build knows the layout is a root, so
+/// only the build can refuse it.
 #[test]
-#[should_panic(expected = "root layout with no `@{children}`")]
+#[should_panic(expected = "root layout with no `{pp.props.children}`")]
 fn a_root_layout_without_children_is_refused() {
     let tree = Tree::new("root-nochildren");
     tree.page("page.rs").file(
         "layout.rs",
         "pub fn layout(children: Html) -> Html {\n\
-         \x20   html! {r##\"<html><body>@{Html::concat([children])}</body></html>\"##}\n\
+         \x20   let page = Html::concat([children]);\n\
+         \x20   html! {r##\"<html><body>{pp.props.page}</body></html>\"##}\n\
          }\n",
     );
     scan(tree.path());
@@ -783,24 +720,25 @@ fn a_root_layout_placing_its_children_is_kept() {
     tree.page("page.rs").file(
         "layout.rs",
         "pub fn layout(children: Html) -> Html {\n\
-         \x20   html! {r##\"<html><body>@{children}</body></html>\"##}\n\
+         \x20   html! {r##\"<html><body>{pp.props.children}</body></html>\"##}\n\
          }\n",
     );
 
     assert!(walk_tree(&tree).entry("layout.rs").root);
 }
 
-/// A `@{children}` named in a comment is prose, not markup — it satisfies
-/// nothing.
+/// A `{pp.props.children}` named in a comment is prose, not markup — it
+/// satisfies nothing.
 #[test]
-#[should_panic(expected = "root layout with no `@{children}`")]
+#[should_panic(expected = "root layout with no `{pp.props.children}`")]
 fn children_in_a_comment_do_not_count() {
     let tree = Tree::new("root-comment-children");
     tree.page("page.rs").file(
         "layout.rs",
-        "// The page renders at `@{children}` below.\n\
+        "// The page renders at `{pp.props.children}` below.\n\
          pub fn layout(children: Html) -> Html {\n\
-         \x20   html! {r##\"<html><body>@{Html::concat([children])}</body></html>\"##}\n\
+         \x20   let page = Html::concat([children]);\n\
+         \x20   html! {r##\"<html><body>{pp.props.page}</body></html>\"##}\n\
          }\n",
     );
     scan(tree.path());

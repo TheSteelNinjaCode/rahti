@@ -6,6 +6,7 @@
 //!
 //! Each command reads its own arguments and reports unsupported options.
 
+mod agent;
 mod baseline;
 mod changes;
 mod check;
@@ -112,6 +113,12 @@ const COMMANDS: &[(&str, Command)] = &[
     ("stop", |args| finish(dev_server::run_stop(args))),
     ("status", |args| finish(dev_server::run_status(args))),
     ("check", |args| finish(check::run(args))),
+    ("stress", |args| finish(visit::probe::run("stress", args))),
+    ("profile", |args| finish(visit::probe::run("profile", args))),
+    ("test", |args| finish(visit::probe::run("test", args))),
+    ("context", |args| finish(agent::query("context", args))),
+    ("inspect", |args| finish(agent::query("inspect", args))),
+    ("diagnose", |args| finish(agent::query("diagnose", args))),
     ("docs", |args| finish(docs(args))),
     ("explain", |args| finish(explain(args))),
     ("clean", |args| finish(clean::run(args))),
@@ -282,6 +289,12 @@ USAGE:
     cargo rahti stop [--timeout <seconds>]
     cargo rahti status [--json] [--visit [path...] [--sign-in <path> <rpc> <json>]...]
     cargo rahti check [--json]
+    cargo rahti stress <rpc|socket> <name> [--share] [--repro] [--server] [--path /] [--args <json>] [--clients N] [--count N] [--frame <json>] [--replies N] [--expect <json>] [--trace] [--timeout-ms N]
+    cargo rahti profile <path> [--share] [--repro] [--trace] [--server] [--steps <json>] [--cycles N] [--timeout-ms N]
+    cargo rahti test --journeys <file.json> [--trace] [--share] [--repro] [--minimize]
+    cargo rahti context <path> | brief <path> | exercise | history [--project <dir>] [--json]
+    cargo rahti inspect <file|component|rpc|socket|job> <name> [--project <dir>] [--json]
+    cargo rahti diagnose [--project <dir>] [--json]
     cargo rahti docs [words...] [--in <document>] [--json]
     cargo rahti explain [code] [--json]
     cargo rahti clean [--dry-run] [--older-than <days>] [--all]
@@ -392,6 +405,24 @@ CHECK:
                          `problems`, each with `step`, `severity`, `file`,
                          `line`, `column`, `code`, `message` and `next`.
 
+STRESS, PROFILE, TEST:
+    Run against a current local dev server with disposable test data. Actions
+    and calls have real side effects. A fresh browser runs each case.
+    Stress defaults to one client, one call or frame and one reply per frame.
+    Socket runs need --frame. --expect compares every reply to one JSON value.
+    --trace reports per-client progress and timing without bodies.
+    Profile samples heap and DOM after GC before and after each cycle and
+    records PulsePoint render statistics. Steps are an array of click actions
+    and selector/text assertions. Journeys are an array of path/steps objects.
+    Results are JSON. A failed assertion or timeout exits nonzero.
+
+CONTEXT, INSPECT, DIAGNOSE:
+    Read the last cargo check manifest. Context joins one URL to its layouts,
+    components, script bindings, contracts and browser evidence. Inspect
+    returns every declaration matching the name. Diagnose reports contract
+    gaps and runtime coverage. The default is indented JSON, --json is compact.
+    Use --project to query another project without changing directories.
+
 DOCS:
     Prints one section of docs/conventions/ instead of a whole document. The
     words are matched against section headings first, then searched for in
@@ -493,7 +524,6 @@ UPGRADE:
     Ends with the changes to act on between the project's version and this
     one: each release that changed what a construct means, the file:line of
     every use in the project, what to write, and the section that teaches it.
-    docs/conventions/changelog.md lists every release.
 
 NATIVE:
     Optional Windows and Android packaging, in a separate tool so that a web

@@ -486,7 +486,10 @@ fn return_shape(rest: &[TokenTree], name: &Ident) -> Result<Shape, Error> {
 
     Ok(Shape {
         fallible,
-        streaming: head_ident(&value).as_deref() == Some("RpcStream"),
+        streaming: matches!(
+            head_ident(&value).as_deref(),
+            Some("RpcStream" | "TypedRpcStream")
+        ),
     })
 }
 

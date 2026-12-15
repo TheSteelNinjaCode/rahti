@@ -306,6 +306,7 @@ async fn status(headers: HeaderMap) -> Response {
         "patched": crate::hot::patched(false),
         "restored": crate::hot::patched(true),
         "jobs": crate::jobs::status().await,
+        "allocations": crate::memory::sample(),
     }))
     .into_response()
 }
@@ -722,12 +723,11 @@ fn browser_entries(body: &[u8]) -> Result<Vec<Value>, &'static str> {
             }
         }
 
-        if let Some(file) = source_file(&entry, written()) {
+        if let Some(file) = source_file(&entry) {
             entry.insert("file".into(), Value::String(file));
         }
-        let handed = crate::unscoped::handed();
         crate::client::Origins::with_current(|origins| {
-            locate(&mut entry, origins, written(), &handed);
+            locate(&mut entry, origins, written());
         });
 
         entry
@@ -741,35 +741,18 @@ fn browser_entries(body: &[u8]) -> Result<Vec<Value>, &'static str> {
     Ok(entries)
 }
 
-/// The application file a browser diagnostic came from, when it names a
-/// component the build manifest knows — so whoever reads `.rahti/dev.log`
-/// (very often a coding agent) opens the right file without decoding hashed
-/// boundary names.
-///
-/// A component is named by the record's `component` field
-/// (`page_33bf1147`), or by a stack frame in the client registry —
-/// `at page_33bf1147 (…/_rahti/client.js:12:5)` — whose function `html!`
-/// names after the component's boundary.
-fn source_file(entry: &Map<String, Value>, written: &Written) -> Option<String> {
-    if written.components.is_empty() {
-        return None;
-    }
-    let named = entry
-        .get("component")
-        .and_then(Value::as_str)
-        .and_then(|component| component.split_whitespace().next())
-        .and_then(|id| written.file_of(id));
-    if let Some(file) = named {
-        return Some(file.to_string());
-    }
-    ["stack", "message", "source"]
-        .iter()
-        .filter_map(|field| entry.get(*field).and_then(Value::as_str))
-        .flat_map(str::lines)
-        .filter(|line| line.contains(crate::client::PATH))
-        .filter_map(|line| line.trim().strip_prefix("at "))
-        .filter_map(|frame| frame.split(" (").next())
-        .find_map(|id| written.file_of(id).map(str::to_string))
+/// The application file a browser diagnostic came from, when it names the
+/// component that failed: the file its description key starts with, so
+/// whoever reads `.rahti/dev.log` (very often a coding agent) opens the
+/// right file.
+fn source_file(entry: &Map<String, Value>) -> Option<String> {
+    reported_component(entry).map(|key| key_file(&key).to_string())
+}
+
+/// The file a description key names: a route file's path, or the part of a
+/// client component's `file#Function` before the `#`.
+fn key_file(key: &str) -> &str {
+    key.split('#').next().unwrap_or(key)
 }
 
 /// Name the Rust lines the failing client code of a browser diagnostic was
@@ -808,12 +791,7 @@ fn source_file(entry: &Map<String, Value>, written: &Written) -> Option<String> 
 /// A frame inside a script names the line that threw. When the runtime also
 /// reported the binding or handler that called into the script, its places
 /// are `calledFrom`.
-fn locate(
-    entry: &mut Map<String, Value>,
-    origins: &crate::client::Origins,
-    written: &Written,
-    handed: &[crate::unscoped::Handed],
-) {
+fn locate(entry: &mut Map<String, Value>, origins: &crate::client::Origins, written: &Written) {
     let text = |field: &str| entry.get(field).and_then(Value::as_str).unwrap_or("");
     let framed = [text("message"), text("stack")]
         .iter()
@@ -850,34 +828,21 @@ fn locate(
         .flat_map(|id| origins.files_of_component(id))
         .map(str::to_string)
         .collect();
-    if let Some(file) = component.as_deref().and_then(|id| written.file_of(id))
+    if let Some(file) = component.as_deref().map(key_file)
         && !component_files.iter().any(|known| known == file)
     {
         component_files.push(file.to_string());
     }
     let route_files = written.files_of_route(route_of(text("url")));
-    let handed_to = |place: &crate::client::Place| {
-        component.as_deref().is_some_and(|id| {
-            handed.iter().any(|handed| {
-                (handed.block == id || crate::client::is_instance_of(id, handed.block))
-                    && handed.file == place.file
-                    && handed.line as usize == place.line
-            })
-        })
-    };
     for places in [&mut places, &mut called_from] {
-        let own = component.as_deref().is_some_and(|id| {
-            narrow(places, |place| place.component == id)
-                || narrow(places, |place| {
-                    crate::client::is_instance_of(id, place.component)
-                })
-        });
+        let own = component
+            .as_deref()
+            .is_some_and(|id| narrow(places, |place| crate::client::names(id, place.component)));
         if own {
             if !narrow(places, |place| within(&component_files, place)) {
                 narrow(places, |place| within(route_files, place));
             }
-        } else if !narrow(places, handed_to) && !narrow(places, |place| within(route_files, place))
-        {
+        } else if !narrow(places, |place| within(route_files, place)) {
             narrow(places, |place| within(&component_files, place));
         }
     }
@@ -1007,43 +972,49 @@ fn quoted_source(message: &str, origins: &crate::client::Origins) -> Option<Stri
     None
 }
 
-/// The component boundary the runtime named for a failure: the record's
-/// `block`, the id the server wrote; else its `component`, the id the page
-/// gave that boundary; else the `component "…"` its message carries.
+/// The component the runtime named for a failure, by the key its route's
+/// description gave it: a route file's path, or a client component's
+/// `file#Function`. The runtime writes it after the tag, `<x-card>
+/// (src/components/card.rs#Card)`, in its message; a record's `component`
+/// or `block` field may carry the key as well.
 fn reported_component(entry: &Map<String, Value>) -> Option<String> {
     let text = |field: &str| entry.get(field).and_then(Value::as_str).unwrap_or("");
-    let named = match (text("block"), text("component")) {
-        ("", "") => text("message")
-            .split_once("component \"")?
-            .1
-            .split('"')
-            .next()?,
-        ("", named) | (named, _) => named,
-    };
-    named.split_whitespace().next().map(str::to_string)
+    ["message", "component", "block"]
+        .iter()
+        .find_map(|field| named_key(text(field)))
 }
 
-/// What the build manifest says was written where: the file of each route,
-/// layout, error boundary and loading region by its boundary id, and the
-/// files a page URL is rendered from.
+/// The first description key `text` names: one in parentheses after a tag,
+/// or `text` itself when it is one.
+fn named_key(text: &str) -> Option<String> {
+    let is_key = |key: &str| {
+        !key.is_empty()
+            && !key.contains(char::is_whitespace)
+            && key
+                .split('#')
+                .next()
+                .is_some_and(|file| file.ends_with(".rs"))
+    };
+    for (at, _) in text.match_indices("> (") {
+        if let Some(key) = text[at + 3..].split(')').next()
+            && is_key(key)
+        {
+            return Some(key.to_string());
+        }
+    }
+    let text = text.trim();
+    is_key(text).then(|| text.to_string())
+}
+
+/// What the build manifest says was written where: the files a page URL is
+/// rendered from.
 #[derive(Debug, Default)]
 struct Written {
-    components: std::collections::HashMap<String, String>,
     /// Each page's URL pattern, with its `page.rs` and then its layouts.
     routes: Vec<(String, Vec<String>)>,
 }
 
 impl Written {
-    /// The file whose block renders as the boundary a page called `id`.
-    fn file_of(&self, id: &str) -> Option<&str> {
-        self.components
-            .iter()
-            .find(|(component, _)| {
-                crate::client::is_instance_of(crate::client::writer_of(id), component)
-            })
-            .map(|(_, file)| file.as_str())
-    }
-
     /// The files the page at `path` is rendered from: the route with the
     /// most literal segments wins, as the router decides.
     fn files_of_route(&self, path: &str) -> &[String] {
@@ -1058,18 +1029,6 @@ impl Written {
 
 /// The build manifest in `.rahti/manifest.json`, read once. Empty when
 /// there is none (a test, a binary run outside its project).
-/// The block a convention file's templates are written under, as the
-/// manifest names it: `page_1a2b3c4d` for a `page.rs`. `None` for any other
-/// file, and when there is no manifest.
-pub(crate) fn convention_block(file: &str) -> Option<&'static str> {
-    let file = file.replace('\\', "/");
-    written()
-        .components
-        .iter()
-        .find(|(_, written)| written.replace('\\', "/") == file)
-        .map(|(id, _)| id.as_str())
-}
-
 fn written() -> &'static Written {
     static WRITTEN: OnceLock<Written> = OnceLock::new();
     WRITTEN.get_or_init(|| {
@@ -1079,8 +1038,8 @@ fn written() -> &'static Written {
     })
 }
 
-/// The `component` → `file` pairs of every route, layout, error boundary and
-/// loading region in a build manifest, and the files of each page.
+/// The files of each page in a build manifest: its `page.rs`, then the
+/// layouts that wrap it.
 fn written_from_manifest(json: &str) -> Written {
     let mut written = Written::default();
     let Ok(manifest) = serde_json::from_str::<Value>(json) else {
@@ -1093,18 +1052,6 @@ fn written_from_manifest(json: &str) -> Written {
             .into_iter()
             .flatten()
     };
-    for section in ["routes", "layouts", "errors", "loading"] {
-        for item in items(section) {
-            if let (Some(component), Some(file)) = (
-                item.get("component").and_then(Value::as_str),
-                item.get("file").and_then(Value::as_str),
-            ) {
-                written
-                    .components
-                    .insert(component.to_string(), file.to_string());
-            }
-        }
-    }
     for route in items("routes") {
         let (Some("page"), Some(url), Some(file)) = (
             route.get("kind").and_then(Value::as_str),
@@ -1213,69 +1160,6 @@ pub(crate) fn record_redirect(path: &str, to: &str) {
     }));
 }
 
-/// What [`record_unscoped`] has reported in this process, once each.
-#[cfg(debug_assertions)]
-static UNSCOPED: Mutex<Vec<crate::testing::RenderError>> = Mutex::new(Vec::new());
-
-/// The most distinct render errors a process keeps for a test to read.
-#[cfg(debug_assertions)]
-const MAX_RENDER_ERRORS: usize = 1024;
-
-/// Report a binding that was rendered in a block whose script does not
-/// declare the name it reads, once per route and place.
-///
-/// The page still renders: the binding throws in the browser. Written here,
-/// as the page is rendered, the error reaches `.rahti/dev.log` without a
-/// browser having to load the route, as a `render` record
-/// `cargo rahti status` reads beside what pages report.
-#[cfg(debug_assertions)]
-pub(crate) fn record_unscoped(
-    binding: &crate::unscoped::Binding,
-    placer: Option<&crate::unscoped::Placer>,
-) {
-    if !enabled() {
-        return;
-    }
-    let error = crate::testing::RenderError {
-        route: crate::auth::request_path().unwrap_or_default(),
-        at: format!("{}:{}", binding.file, binding.line),
-        message: crate::unscoped::message(binding, placer),
-    };
-    {
-        let Ok(mut reported) = UNSCOPED.lock() else {
-            return;
-        };
-        if reported.contains(&error) || reported.len() >= MAX_RENDER_ERRORS {
-            return;
-        }
-        reported.push(error.clone());
-    }
-    eprintln!("{}", error.message);
-    append_diagnostic(json!({
-        "kind": "render",
-        "receivedAtMs": now_millis(),
-        "boot": boot_id(),
-        "level": "error",
-        "url": error.route,
-        "at": [error.at],
-        "file": binding.file,
-        "expression": binding.name,
-        "message": limit(&error.message, MAX_LOG_FIELD),
-    }));
-}
-
-/// Every render error this process has reported.
-pub(crate) fn render_errors() -> Vec<crate::testing::RenderError> {
-    #[cfg(debug_assertions)]
-    let errors = UNSCOPED
-        .lock()
-        .map(|reported| reported.clone())
-        .unwrap_or_default();
-    #[cfg(not(debug_assertions))]
-    let errors = Vec::new();
-    errors
-}
-
 fn init_diagnostics() {
     if cfg!(test) {
         return;
@@ -1374,13 +1258,13 @@ fn carry_over(earlier: &str, pages: Option<&[String]>, boot: &str) -> Vec<Value>
             continue;
         }
         let records = match (kind, level) {
-            ("browser" | "render", _) if !served => continue,
+            ("browser", _) if !served => continue,
             ("browser", "load") => {
                 loaded.insert(route);
                 continue;
             }
             ("browser", "frame" | "left" | "warn" | "native") => continue,
-            ("browser" | "render", _) => {
+            ("browser", _) => {
                 let from = entry.remove("boot").unwrap_or(Value::Null);
                 entry.insert("fromBoot".into(), from);
                 entry.insert("kind".into(), json!("carried"));

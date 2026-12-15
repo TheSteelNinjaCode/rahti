@@ -69,11 +69,14 @@
 //! between, the session belongs to the task, so a page or an rpc reads it by
 //! calling a function rather than by taking an argument:
 //!
-//! ```ignore
+//! ```
+//! # use rahti::rpc;
+//! # #[derive(serde::Serialize, serde::Deserialize)]
+//! # pub struct Account { id: i32, name: String }
 //! #[rpc(auth)]                       // 401 unless signed in
 //! pub async fn rename(name: String) -> rahti::Result<Account> {
 //!     let account: Account = rahti::auth::user().unwrap();
-//!     …
+//!     Ok(Account { name, ..account })
 //! }
 //! ```
 //!
@@ -663,12 +666,6 @@ pub(crate) async fn scope_session<F: std::future::Future>(
     CONTEXT.scope(context, fut).await
 }
 
-/// The path of the request being served, for a development diagnostic.
-#[cfg(debug_assertions)]
-pub(crate) fn request_path() -> Option<String> {
-    with_context(|ctx| ctx.path.clone())
-}
-
 /// The current session, or `None` for an anonymous request.
 pub fn session() -> Option<Session> {
     with_context(|ctx| ctx.session.lock().ok().and_then(|s| s.clone())).flatten()
@@ -681,11 +678,14 @@ pub fn is_authenticated() -> bool {
 
 /// The signed-in user, as the type the application signed in.
 ///
-/// ```ignore
+/// ```
+/// # use serde::{Deserialize, Serialize};
 /// #[derive(Serialize, Deserialize)]
 /// struct Account { id: i32, email: String }
 ///
-/// if let Some(account) = rahti::auth::user::<Account>() { … }
+/// if let Some(account) = rahti::auth::user::<Account>() {
+///     println!("signed in as {}", account.email);
+/// }
 /// ```
 ///
 /// `None` covers both "nobody is signed in" and "the payload is not that

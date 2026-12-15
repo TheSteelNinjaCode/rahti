@@ -35,19 +35,13 @@ pub struct Shapes {
     named: Vec<(String, String)>,
     /// Every field name of every object these shapes declare.
     fields: std::sync::OnceLock<std::collections::BTreeSet<String>>,
-    /// Each component the file can call, and the props it reads: `None`
-    /// when it may read any.
-    components: HashMap<String, Option<std::collections::BTreeSet<String>>>,
-    /// Each component the file can call whose `Props` type the build could
-    /// read, with the props a caller has to pass it.
-    required: HashMap<String, Vec<String>>,
     /// The file these shapes are of.
     file: String,
     /// Every rpc of the application, with the file that declares it: the
     /// build's `P\t*\trpc\tfile` lines, which every file's shapes keep.
     owners: Vec<(String, String)>,
     /// Each server value whose struct the file declares private, as the
-    /// line its script starts on, which `@{…}` of the script, and the struct.
+    /// line its script starts on, which server value of the script, and the struct.
     private: Vec<(usize, usize, String)>,
 }
 
@@ -89,23 +83,6 @@ impl Shapes {
                         && let Ok(index) = index.parse()
                     {
                         shapes.private.push((line, index, name.to_string()));
-                    }
-                }
-                "C" => {
-                    // `read;required`, the second part only when the build
-                    // could say what the component requires.
-                    let (read, required) = match body.split_once(';') {
-                        Some((read, required)) => (read, Some(required)),
-                        None => (body, None),
-                    };
-                    let props = (read.trim() != "*")
-                        .then(|| read.split_whitespace().map(String::from).collect());
-                    shapes.components.insert(name.to_string(), props);
-                    if let Some(required) = required {
-                        shapes.required.insert(
-                            name.to_string(),
-                            required.split_whitespace().map(String::from).collect(),
-                        );
                     }
                 }
                 "T" => {
@@ -173,13 +150,7 @@ impl Shapes {
         Some(shapes)
     }
 
-    /// The props the component a tag names reads, when the build found the
-    /// component and every way it reads a prop.
-    pub fn props_read(&self, component: &str) -> Option<&std::collections::BTreeSet<String>> {
-        self.components.get(component)?.as_ref()
-    }
-
-    /// The private struct the `index`th `@{…}` value of the script starting
+    /// The private struct the `index`th server value of the script starting
     /// on `line` is, when the build found one: its reads go unchecked.
     pub fn private_struct(&self, line: usize, index: usize) -> Option<&str> {
         self.private
@@ -198,12 +169,6 @@ impl Shapes {
             .map(|(_, file)| file.as_str())
             .collect();
         (!files.is_empty() && !files.contains(&self.file.as_str())).then_some(files)
-    }
-
-    /// The props a tag of this component has to pass as `{…}` bindings, when
-    /// the build could read its `Props` type and every way a prop reaches it.
-    pub fn props_required(&self, component: &str) -> Option<&[String]> {
-        self.required.get(component).map(Vec::as_slice)
     }
 
     /// Whether any struct has a shape here.

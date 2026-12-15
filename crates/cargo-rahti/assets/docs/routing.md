@@ -11,7 +11,7 @@ see `configuration-and-tooling.md`.
 
 | File | Required export | Behavior |
 | --- | --- | --- |
-| `page.rs` | `pub async fn page(...)` | Server-rendered page |
+| `page.rs` | `pub async fn page(...)` | The page, its template written per request |
 | `layout.rs` | `pub fn layout(children: Html) -> Html` | Wraps descendant pages |
 | `error.rs` | `pub fn error(error: ErrorInfo) -> Html` | Nearest descendant failure boundary |
 | `loading.rs` | `pub fn loading() -> Html` | Markup shown while a navigation is in flight |
@@ -25,7 +25,9 @@ each against the file that declares it, so the error names that file and
 never asks for an edit to the generated router.
 
 A function that is missing, private, or `async` where the router does not
-await it (or the reverse) stops the build before the compiler runs:
+await it (or the reverse) stops the build before the compiler runs, with
+`RAHTI_PAGE_FORM` for a `page` and `RAHTI_CONVENTION_FUNCTION` for `layout`,
+`error`, `loading` (called) or `not_found` (awaited):
 
 ```text
 rahti[RAHTI_PAGE_FORM]: src/app/notes/page.rs declares `fn page() -> Html`, which the generated router cannot call: it is private, and the generated router is another module.
@@ -34,7 +36,9 @@ rahti[RAHTI_PAGE_FORM]: src/app/notes/page.rs declares `fn page() -> Html`, whic
 
 A `page` or a `route.rs` method whose parameters or return type the router
 cannot serve is a compile error on the line of `src/routes.rs` that names
-the file:
+the file, with the note `cargo rahti explain RAHTI_PAGE_FORM` or, for a
+`route.rs` method (`get`, `post`, `put`, `patch`, `delete`),
+`RAHTI_ROUTE_FORM`:
 
 ```text
 error[E0277]: this `page` function cannot serve its route
@@ -178,7 +182,7 @@ the parameter as `Option<Path<String>>`, which is `None` on the base URL:
 ```rust
 pub async fn page(slug: Option<Path<String>>) -> Html {
     let slug = slug.map(|Path(slug)| slug).unwrap_or_default();
-    html! { <p>@{slug}</p> }
+    html! { <p>{pp.props.slug}</p> }
 }
 ```
 
@@ -208,7 +212,8 @@ pub async fn page(
     RawQuery(raw): RawQuery,
 ) -> Html {
     // `params` is the typed view, `pairs` every pair, `raw` the unparsed text.
-    html! { <p>@{format!("{:?}", params.id)}</p> }
+    let id = format!("{:?}", params.id);
+    html! { <p>{pp.props.id}</p> }
 }
 ```
 
@@ -253,7 +258,7 @@ pub async fn page(Query(params): Query<Params>) -> Result {
         Error::new(StatusCode::BAD_REQUEST, format!("`{}` is not an id", params.id))
     })?;
 
-    Ok(html! { <p>@{id}</p> })
+    Ok(html! { <p>{pp.props.id}</p> })
 }
 ```
 
@@ -263,7 +268,7 @@ The same applies to a `route.rs` endpoint, which takes `Query` the same way.
 
 Layouts inherit by directory ancestry, including route groups. The descendant
 page renders first, then its result climbs from the deepest layout to the root.
-`@{children}` places the `children: Html`.
+`{pp.props.children}` places the `children: Html`.
 
 Only responses marked as Rahti page bodies are wrapped. JSON, redirects,
 static assets, API routes, and RPC responses remain untouched. A response is
@@ -280,63 +285,47 @@ request state inside them through `rahti::auth::session()` or
 A page body larger than 8 MiB is not wrapped: the response is a 500 that
 says the body is too large for its layout.
 
-The root layout owns the complete HTML document, stylesheet, runtime entry,
-and the hydration cloak. Place the page with `@{children}`:
+Every layout places its page with `{pp.props.children}`, once. A layout is not
+given its page as markup: Rust renders it with the place its page goes, and
+the template below it — the next layout or the page — travels beside it as
+the next file of the route. The runtime mounts the route in the browser,
+each file's template where the one above it wrote `{pp.props.children}`:
+
+```rust
+// src/app/dashboard/layout.rs
+pub fn layout(children: Html) -> Html {
+    html! {
+        <div class="dashboard">
+            <header>"Dashboard"</header>
+            <main>{pp.props.children}</main>
+        </div>
+    }
+}
+```
+
+Each route file — every layout, the page, an `error.rs` page — runs per
+request on the server, so it reads anything Rust can, and the Rust values
+its template reads are worked out for that request. In the browser a layout the next
+page shares, rendered to the same markup, stays mounted with its state,
+and the page remounts (see `pulsepoint-navigation.md`). A layout that marks
+the current link reads `location` in its script rather than writing it
+from Rust, so its markup is the same on every page.
+
+The root layout owns the complete HTML document: `<!DOCTYPE html>`,
+`<html>`, its `<head>` with the stylesheet and the runtime entry, and
+`<body>`. Place the page with `{pp.props.children}`:
 
 ```rust
 <body>
-    @{children}
+    {pp.props.children}
 </body>
 ```
 
-Rahti supplies the reactive boundary itself. A block whose single parent
-element is `<html>` is a document, and `html!` does not stamp `pp-component`
-on the document element — that would make PulsePoint treat the whole document,
-`<head>` included, as a component to re-render. It writes the marker around
-`@{children}` instead, in one of two forms decided as each page renders.
-
-A page with client code — a `<script>`, a `{…}` binding or handler, a
-`pp-for` loop, or children another block owns — is served inside a deferred
-template, so the browser never meets a
-`{…}` in a URL, an SVG attribute or a table before PulsePoint renders it:
-
-```html
-<body><template pp-component="layout_74cbcab0"><!-- the page --></template></body>
-```
-
-A page with none of these is served as it is, inside the same layout-invisible
-element PulsePoint makes of that template, and reads without JavaScript —
-for a crawler, a reader that runs no script, and the first paint:
-
-```html
-<body><pp-fragment style="display:contents" pp-component="layout_74cbcab0" pp-static><!-- the page --></pp-fragment></body>
-```
-
-`pp-static` tells PulsePoint the page holds no client code: it keeps the
-markup as served and never compiles it.
-
-The hydration cloak on `<body>` is lifted for a browser that runs no script by
-a `<noscript>` style Rahti adds to every document's `<head>`. Braces inside a
-`<style>` body are CSS and leave a page static. A brace a page shows as text —
-a value's, or one written `"&#123;"` — leaves it static too, so text a user
-wrote never decides whether a public page reads without JavaScript.
-
-The name is the one derived from the layout's path, the same name the manifest
-reports and the `X-PP-Root-Layout` header sends. Nothing is written by hand and
-nothing has to be kept in step.
-
-The injection anchors on `@{children}` and on nothing else. A root layout
-that renders its children any other way — through a helper, or
-`@{Html::concat([children])}` — would serve the same markup with no boundary
-in it: the page renders, and client navigation breaks with nothing looking
-wrong. So the build refuses a root layout whose `html!` contains no
-`@{children}`: `app/layout.rs`, a layout declaring `ROOT_LAYOUT`, and the
-outermost layout above any page when there is no `app/layout.rs`.
-
-A layout that needs the boundary somewhere else — around its own reactive
-chrome rather than only the page — writes a `pp-component` itself. That is the
-ordinary override: an author-written marker anywhere in the block turns the
-injection off, and the build then reports the written name.
+The build refuses a root layout whose `html!` has no `{pp.props.children}` —
+`app/layout.rs`, a layout declaring `ROOT_LAYOUT`, and the outermost layout
+above any page when there is no `app/layout.rs` — because a page rendered
+any other way, through a helper or a `let` that wraps `children`, has no
+place to mount and shows nothing below the layout.
 
 ## Root Layouts
 
@@ -344,7 +333,40 @@ The outermost layout applying to a page is its *root layout*: the one that
 renders `<!DOCTYPE html>`, `<html>`, `<head>`, and `<body>`. With only
 `src/app/layout.rs` present, every page shares it.
 
-An application may have more than one. Two shapes are supported:
+Its document is served in two parts:
+
+- `<head>` is served as the root layout wrote it, with the resolved
+  metadata tags (see `metadata-and-seo.md`) and the module preloads Rahti
+  adds. The open and close of `<body>`, its attributes included, are served
+  as written too.
+- What `<body>` holds is the route's description, one
+  `<script type="application/json" pp-app>`: each route file's template,
+  root layout first and the page last, the definitions of the client
+  components they place, and the application's loading markup. What the
+  root layout wrote inside `<body>` is the first template of that
+  description, not served markup.
+
+```html
+<!DOCTYPE html>
+<html lang="en">
+    <head>
+        <meta charset="UTF-8" />
+        <title>Reports | Acme</title>
+        <link href="…" rel="stylesheet" />
+        <script type="module" src="…"></script>
+    </head>
+    <body class="app"><script type="application/json" pp-app>{"components":{…},"route":[{"component":"src/app/layout.rs"},{"component":"src/app/reports/page.rs"}]}</script></body>
+</html>
+```
+
+The runtime that `public/js/main.js` mounts reads the description and
+renders the route into `<body>`. Nothing in the body is visible without
+JavaScript. The runtime keeps `<body>` hidden while it mounts, and the
+page's stylesheet holds `:not(:defined) { visibility: hidden; }` so a
+component the runtime has not yet defined never shows unrendered.
+
+An application may have more than one root layout. Two shapes are
+supported:
 
 1. No `src/app/layout.rs`, and a `layout.rs` in each top-level route group.
    The outermost layout of each group is that group's root. This is the
@@ -359,7 +381,7 @@ An application may have more than one. Two shapes are supported:
        html! {
            <!DOCTYPE html>
            <html lang="en">
-               <body>@{children}</body>
+               <body>{pp.props.children}</body>
            </html>
        }
    }
@@ -372,28 +394,20 @@ An application may have more than one. Two shapes are supported:
 The marker must be written on a line of its own, exactly as above; the build
 text-scans for it. A layout that declares it must render a complete document.
 
-`@{children}` may be written between a component's tags, for a provider
+`{pp.props.children}` may be written between a component's tags, for a provider
 that wraps every page:
 
 ```rust,ignore
-<body><Toasts>@{children}</Toasts></body>
+<body><Toasts>{pp.props.children}</Toasts></body>
 ```
 
-The boundary is then wherever that component places its children, and the
-page's values are escaped for it exactly as they are when `@{children}` is
-written directly.
+The page is then mounted wherever that component places its children.
 
-Each root layout has an identity — the `pp-component` name the build derives
-from its path, or the one written by hand in its markup. Besides the boundary
-around `@{children}`, Rahti sends it two ways on every page that layout wraps:
-
-- the `X-PP-Root-Layout` response header;
-- `<meta name="pp-root-layout" content="...">`, injected into the `<head>`.
-
-This is what makes cross-shell navigation a full browser load rather than a
-body swap; see `pulsepoint-navigation.md`. A root layout that writes the meta tag itself
-keeps its own value, and is then responsible for keeping it in step with the
-header.
+Two root layouts are two documents. The runtime tells them apart by the
+first route file of the next page's description: a navigation into a page
+whose root layout differs from the one on screen is a full browser load,
+which brings that document's own `<head>` with it; see "Crossing Root
+Layouts" in `pulsepoint-navigation.md`. Nothing is written by hand for it.
 
 The manifest reports `"root": true` for every layout that owns a document.
 
@@ -401,8 +415,7 @@ Constraints:
 
 - Once an application has more than one root layout, every page needs one. A
   page outside them all is a build error: it would have no document of its
-  own, and navigating to it would swap its markup into whichever shell was on
-  screen. An application with a single root layout is not held to this — a
+  own. An application with a single root layout is not held to this — a
   page deliberately left outside it is a fragment.
 - The root `not-found.rs` is rendered with the layouts at the app root. If
   there is no `src/app/layout.rs`, it renders unwrapped, and exporting
@@ -425,6 +438,13 @@ always wraps it, even when that layout sits below the boundary. RPC failures do
 not pass through page error boundaries; they remain JSON errors for
 `pp.rpc(...)`.
 
+An error page is a route file like the page it replaces: the route the
+description lists is the layouts above the boundary, then `error.rs`. In
+development a 5xx error page is the exception. It is served as a plain
+body — each layout's template with the next placed at its `{pp.props.children}`,
+and no description — so it stays on screen even when the runtime is what
+failed. Its client code does not run.
+
 A page response with a 5xx status that did not come from `Error` is rendered
 by the boundary too, with the status text as its message. A 4xx response
 built without `Error` passes through unchanged.
@@ -444,39 +464,18 @@ in `error-handling.md`.
 
 ## Loading Regions
 
-A page is rendered on the server and arrives complete, so there is nothing to
-suspend on. The wait a `loading.rs` covers is the *navigation*: the moment
-between a link being clicked and the response coming back. It is therefore a
-browser concern, and the server's whole job is to put the markup somewhere the
-runtime can reach.
+A `loading.rs` is what the reader sees while a navigation's next page is on
+its way: the moment between a link being clicked and the response coming
+back. That wait belongs to the browser, so the server's whole job is to hand
+the runtime the markup.
 
-`loading()` takes no arguments and no request. Rahti renders every one of them
-once at startup and writes the results into every document it serves, inside a
-hidden container the runtime knows the id of. Nothing is rendered per request,
-and a page never waits on a loading region.
-
-Two pieces are needed:
+`pub fn loading() -> Html` takes no arguments and no request. Rahti renders every one of them once, when the router is
+built, and lists each in every route's description with the folder path it
+sits at. Nothing is rendered per request, and a page never waits on a
+loading region.
 
 ```rust
-// src/app/dashboard/layout.rs — the region a loading file replaces. The
-// marker wraps only the content pane, so the header stays on screen while
-// the swap is in flight.
-pub fn layout(children: Html) -> Html {
-    html! {
-        <div>
-            <header>"Dashboard"</header>
-            <main>
-                <div pp-loading-content="true">
-                    @{children}
-                </div>
-            </main>
-        </div>
-    }
-}
-```
-
-```rust
-// src/app/dashboard/loading.rs — what shows there while the fetch is out.
+// src/app/dashboard/loading.rs
 use crate::rahti::{Html, html};
 
 pub fn loading() -> Html {
@@ -486,73 +485,44 @@ pub fn loading() -> Html {
 }
 ```
 
-The runtime swaps the **first** `pp-loading-content="true"` element in the
-document, so write the marker in the deepest layout that wraps exactly what
-the swap should replace. In a root layout it replaces the whole page; in a
-section layout it replaces only that layout's content pane, which is how a
-dashboard keeps its chrome during the wait. That firstness is also a trap: a
-root layout that writes the marker around its whole `@{children}` is earlier in
-document order and takes the swap away from every layout below it, so leave
-the root layout unmarked when any section scopes its own. Without any marker
-the runtime falls back to swapping the whole `<body>`.
+A loading region is static markup, shown as written: HTML and styles, with
+nothing to run. A `{…}` binding, a handler, a `<script>` or a client
+component's tag in it is refused (`RAHTI_LOADING_CODE`); a server component
+may be placed in it. Nothing is marked in a layout for it either.
+
+The runtime shows it inside the route, where the page is: the layouts around
+the page stay on screen, and the region takes the page's place until the
+response replaces it. A response that arrives first means it is never
+shown. A dashboard layout therefore keeps its header and sidebar on screen
+for the wait without writing anything for it.
 
 ### Which Region Shows
 
-The browser chooses. At the start of a navigation it takes the path in the
-address bar and walks it up one segment at a time, taking the first region it
-finds — so `/reports/monthly` tries `/reports/monthly`, then `/reports`, then
-`/`.
+The deepest folder whose path covers the path being opened wins. A link to
+`/reports/monthly` shows `src/app/reports/loading.rs` when there is one, and
+`src/app/loading.rs` otherwise. The path is the one being opened: for a
+link, a `pp.redirect` and Back or Forward alike, the target decides, never
+the page being left.
 
-For a link or `pp.redirect`, the path in the address bar at that moment is the
-page being **left**, not the one being loaded: history is updated after the
-response arrives. Back and Forward are the exception — the browser moves the
-address before the navigation starts, so the region is chosen from the entry
-being returned to. A link from
-`/` to `/reports` therefore shows `src/app/loading.rs`, and a link from
-`/reports` to anywhere shows `src/app/reports/loading.rs`. In practice this
-means a region belongs to the section a reader is navigating *within*, and a
-root `src/app/loading.rs` is what covers arrivals from elsewhere.
+A region covers every URL below it, including dynamic segments below its
+folder: `src/app/customers/loading.rs` covers `/customers/42`. A region may
+sit under a dynamic segment too: `src/app/customers/[id]/loading.rs` covers
+`/customers/42` and everything below it, `[id]` taking any one segment, and
+wins over `src/app/customers/loading.rs` there because it is deeper. Of two
+regions as deep, the one with more static segments wins:
+`customers/new/loading.rs` over `customers/[id]/loading.rs` for
+`/customers/new`. A catch-all, `[...id]`, covers one segment or more, and
+an optional one, `[[...slug]]`, its parent path as well. Exactly one region
+is shown, and layouts have no say in which.
 
-A region covers every URL below it, including URLs that do not exist yet and
-dynamic segments below a static ancestor. There is no chain and no nesting:
-exactly one region is used, and layouts have no say in which.
+Route groups contribute no URL segment, so `(marketing)/loading.rs` covers
+`/`. Two `loading.rs` files that cover the same path — that one beside
+`src/app/loading.rs`, or `docs/[[...slug]]/loading.rs` beside
+`docs/loading.rs` — are a build error.
 
-Because the walk is over literal path segments, a `loading.rs` under a dynamic
-segment is a build error — `/customers/{id}` is a string no browser is ever
-on, so the file would ship and never once match. Put it on a static ancestor,
-which covers the dynamic children anyway. Route groups are fine: they
-contribute no URL segment, so `(marketing)/loading.rs` covers `/`. Two
-`loading.rs` files that cover the same path — that one beside
-`src/app/loading.rs` — are a build error.
-
-### Transition Timing
-
-The request for the next page starts when the navigation does. Beside it, the
-runtime fades the content region out over `fadeOut`, swaps the loading markup
-in, and fades it back over `fadeIn`. Both default to 250ms. When the response
-arrives the transition stops wherever it is and the page is swapped at full
-opacity, so a response faster than `fadeOut` never shows the loading markup.
-To change the times, put `pp-loading-transition` on an element inside the
-loading markup, holding JSON with `fadeIn` and `fadeOut` — a number of
-milliseconds, or a string with a `ms`, `s` or `m` suffix.
-
-JSON is braces, and braces in an authored attribute are a PulsePoint
-expression, so send it as a server value:
-
-```rust
-const TRANSITION: &str = r#"{"fadeIn":"120ms","fadeOut":"120ms"}"#;
-
-pub fn loading() -> Html {
-    html! {
-        <div pp-loading-transition=@{TRANSITION}>"Loading…"</div>
-    }
-}
-```
-
-An app with no `loading.rs` writes no container. A navigation then leaves the
-current page on screen, unchanged, until the response arrives and replaces the
-body. The same holds when no loading region covers the path the region is
-chosen from.
+An app with no `loading.rs` lists none. A navigation then leaves the
+current page on screen, unchanged, until the response arrives. The same
+holds when no loading region covers the path being opened.
 
 ## Not Found and Static Fallback
 

@@ -374,3 +374,19 @@ fn the_summary_lists_the_first_pages_and_every_skip() {
     );
     assert!(said.lines().count() < 80, "{}", said.lines().count());
 }
+
+/// A description holds each template as a JSON string, so a script's key
+/// is between escaped quotes there, and between plain ones in markup.
+#[test]
+fn a_script_key_is_read_from_a_description_and_from_markup() {
+    let description = r#"<script type="application/json" pp-app>{"components":{"src/app/page.rs":{"template":"<div><script pp-script=\"s1a\"></script></div>"}}}</script>"#;
+    assert_eq!(script_keys(description).collect::<Vec<_>>(), ["s1a"]);
+    assert_eq!(
+        script_keys(r#"<script pp-script="s2b"></script>"#).collect::<Vec<_>>(),
+        ["s2b"]
+    );
+    assert!(uses_runtime_backend(
+        r#"{"template":"<button pp-onclick=\"{pp.rpc(\"save\")}\"></button>"}"#
+    ));
+    assert!(!uses_runtime_backend(description));
+}

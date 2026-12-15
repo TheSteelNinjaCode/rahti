@@ -106,56 +106,26 @@ fn the_name_does_not_depend_on_how_the_path_was_written() {
 
 // ------------------------------------------------------------- components
 
-/// A component is named after its function, since one file may hold several.
+/// A client component's definition is keyed by its file and function, since
+/// one file may hold several.
 #[test]
-fn two_components_in_one_file_get_different_names() {
-    let card = function_identifier("src/components/user_card.rs", "UserCard");
-    let badge = function_identifier("src/components/user_card.rs", "Badge");
-    assert_ne!(card, badge);
-    assert!(card.starts_with("user_card_"), "{card}");
-    assert!(badge.starts_with("badge_"), "{badge}");
-}
-
-/// The hash covers the path too, so the same function name in two files does
-/// not collide.
-#[test]
-fn the_same_name_in_two_files_does_not_collide() {
+fn a_definition_is_keyed_by_file_and_function() {
+    assert_eq!(
+        definition_key("src/components/ui/dialog.rs", "DialogContent"),
+        "src/components/ui/dialog.rs#DialogContent"
+    );
     assert_ne!(
-        function_identifier("src/components/a.rs", "Card"),
-        function_identifier("src/components/b.rs", "Card"),
+        definition_key("src/components/ui/dialog.rs", "Dialog"),
+        definition_key("src/components/ui/dialog.rs", "DialogContent")
     );
 }
 
 #[test]
-fn a_component_name_does_not_depend_on_the_absolute_path() {
-    let here = function_identifier("src/components/user_card.rs", "UserCard");
+fn a_definition_key_uses_forward_slashes() {
     assert_eq!(
-        function_identifier("C:/work/proj/src/components/user_card.rs", "UserCard"),
-        here
+        definition_key(r"src\components\card.rs", "Card"),
+        "src/components/card.rs#Card"
     );
-    assert_eq!(
-        function_identifier(r"D:\other\src\components\user_card.rs", "UserCard"),
-        here
-    );
-}
-
-#[test]
-fn a_component_name_is_always_a_javascript_identifier() {
-    for name in ["UserCard", "Button", "HTMLBadge", "X", "Ünicode", "Class"] {
-        let id = function_identifier("src/components/x.rs", name);
-        assert!(is_valid_js_identifier(&id), "{name} -> {id}");
-    }
-}
-
-#[test]
-fn snake_case_breaks_words_the_way_a_reader_would() {
-    assert_eq!(snake_case("UserCard"), "user_card");
-    assert_eq!(snake_case("Button"), "button");
-    // The last capital of a run starts the next word.
-    assert_eq!(snake_case("HTMLBadge"), "html_badge");
-    assert_eq!(snake_case("A"), "a");
-    assert_eq!(snake_case("Card2Row"), "card2_row");
-    assert_eq!(snake_case("Already_Split"), "already_split");
 }
 
 // ------------------------------------------------------------ identifiers

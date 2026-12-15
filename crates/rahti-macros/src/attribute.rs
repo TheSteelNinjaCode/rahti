@@ -1,33 +1,44 @@
 //! The `#[component]` attribute.
 //!
-//! A component is an ordinary function that returns [`Html`]. The attribute
-//! adds the two things a plain function cannot do for itself:
+//! A component is an ordinary function that returns [`Html`]. What the
+//! attribute makes of it depends on the markup it returns.
 //!
-//! - it names the block, stamping `pp-component="user_card_3b91f0ae"` on the
-//!   element the function returns, so the client runtime can find it in the
-//!   DOM the same way it finds a page or a layout;
-//! - it holds the author to React's rule, which `html!` already enforces —
-//!   one parent element out, props in.
+//! A **server component** renders where its tag stands, per request:
+//! `<UserCard name="Ada">` calls the function through a named-props
+//! companion struct the attribute generates beside it.
 //!
 //! ```ignore
 //! #[component]
 //! pub fn UserCard(name: &str, children: Html) -> Html {
 //!     html! {
 //!         <article class="user-card">
-//!             <h2>@{name}</h2>
-//!             @{children}
+//!             <h2>{pp.props.name}</h2>
+//!             {pp.props.children}
 //!         </article>
 //!     }
 //! }
 //! ```
 //!
-//! Naming happens by rewriting the markup rather than by wrapping the return
-//! value: `html!` folds static markup into one `push_str`, so an attribute
-//! written at compile time costs nothing at runtime, while patching the
-//! string afterwards would mean re-scanning every response.
+//! A **client component** is one whose markup has a `<script>` or reads
+//! `pp.props`. Its template is sent once, as written, as the definition a
+//! page carries when it writes `<x-counter>`; the browser renders it. Its
+//! parameters are its props, owned and serializable, and calling the
+//! function renders its tag.
+//!
+//! ```ignore
+//! #[component]
+//! pub fn Counter(start: i64) -> Html {
+//!     html! {
+//!         <div>
+//!             <button onclick={setCount(count + 1)}>{count}</button>
+//!             <script>r##"const [count, setCount] = pp.state(pp.props.start);"##</script>
+//!         </div>
+//!     }
+//! }
+//! ```
 
 use proc_macro2::{Delimiter, Group, Spacing, Span, TokenStream, TokenTree};
-use quote::quote;
+use quote::{quote, quote_spanned};
 
 use crate::component;
 use crate::parse::Error;
@@ -41,8 +52,8 @@ pub fn expand(attr: TokenStream, item: TokenStream, file: &str) -> Result<TokenS
         return Err(Error {
             span: tt.span(),
             msg: "rahti: `#[component]` takes no arguments.\n  \
-                  The name comes from the function. To pin it yourself, write \
-                  `pp-component=\"…\"` on the element the function returns."
+                  The component is named by its function: `Card` is `<Card>`, or `<x-card>` \
+                  for a client component."
                 .into(),
         });
     }
@@ -64,8 +75,79 @@ pub fn expand(attr: TokenStream, item: TokenStream, file: &str) -> Result<TokenS
         unreachable!("selected by delimiter above");
     };
 
-    let id = component::function_identifier(file, &name);
-    let stamped = stamp_body(body.stream(), &id, &name, body.span())?;
+    let key = component::definition_key(file, &name);
+    let mut returned = Vec::new();
+    let mut statements = TokenStream::new();
+    let stamped = stamp_body(
+        body.stream(),
+        &key,
+        &name,
+        body.span(),
+        &mut returned,
+        &mut statements,
+    )?;
+
+    let fn_idx = toks[..body_index]
+        .iter()
+        .position(|tt| matches!(tt, TokenTree::Ident(id) if id == "fn"))
+        .expect("checked by `function_name`");
+    let typed = typed_parameters(&toks[..body_index], fn_idx, &name)?;
+    // A template with a `<script>`, or one whose JavaScript reads `pp.props`,
+    // is a client component's: sent once as written and rendered in the
+    // browser. So is one that takes a `Prop` or a `Callback` and reads it,
+    // which only the browser fills.
+    let fills_in_browser = typed
+        .iter()
+        .find(|(_, ty)| rahti_js::binding_param(&ty.to_string()).is_some());
+    let reads_props = returned
+        .iter()
+        .any(|(_, markup)| rahti_js::template::mentions_props(markup.stream()));
+    let client = (fills_in_browser.is_some() && reads_props)
+        || returned.iter().any(|(_, markup)| {
+            rahti_js::template::parse(markup.stream())
+                .is_ok_and(|parsed| parsed.has_script || parsed.reads_props)
+        });
+    if client {
+        return client_component(&toks[..body_index], &name, &key, &returned, &statements);
+    }
+
+    // A `Prop` or a `Callback` nothing reads: a server component runs nothing
+    // in the browser to fill it. The component is still expanded, so its tags
+    // resolve and this is the one error reported.
+    let mut refused = TokenStream::new();
+    if let Some((param, ty)) = fills_in_browser {
+        let err = Error {
+            span: param.span(),
+            msg: crate::authoring::binding_on_server_component(
+                &name,
+                &param.to_string(),
+                &ty.to_string(),
+            ),
+        };
+        refused = to_compile_error_item(&err, rahti_js::explain::default::COMPONENT);
+    }
+
+    // Its `pp.props` holds what the function binds: a name it reads that the
+    // function never writes is refused as the component's, not as a Rust
+    // value nothing binds.
+    let names: Vec<String> = typed.iter().map(|(param, _)| param.to_string()).collect();
+    let lets = rahti_js::template::names_outside_markup(body.stream());
+    let own = |list: &[String]| -> TokenStream {
+        list.iter()
+            .map(|own| TokenTree::Ident(ident_of(own, body.span())))
+            .collect()
+    };
+    let (params, own_lets) = (own(&names), own(&lets));
+    for (_, markup) in returned.iter().filter(|_| refused.is_empty()) {
+        let mut headed = quote! { @component #key [#params] [#own_lets] };
+        headed.extend(markup.stream());
+        if let Err(err) = rahti_js::template::parse(headed)
+            && err.msg.starts_with("rahti[RAHTI_PROP_UNDECLARED]")
+        {
+            refused = to_compile_error_item(&err, rahti_js::explain::default::COMPONENT);
+            break;
+        }
+    }
 
     let mut rebuilt = Group::new(Delimiter::Brace, stamped);
     rebuilt.set_span(body.span());
@@ -73,15 +155,401 @@ pub fn expand(attr: TokenStream, item: TokenStream, file: &str) -> Result<TokenS
     let signature: TokenStream = toks[..body_index].iter().cloned().collect();
     let companion = companion(&toks[..body_index], &name)?;
     let body = TokenTree::Group(rebuilt);
+    let ident = proc_macro2::Ident::new(&name, toks[fn_idx + 1].span());
+    let types: Vec<proc_macro2::Ident> = (0..parameters(&toks[..body_index], fn_idx, &name)?.len())
+        .map(|i| quote::format_ident!("__RahtiP{i}"))
+        .collect();
 
     // Components are PascalCase by convention, which is exactly what rustc
     // lints against. The convention is the point, so silence it here rather
     // than making every component file carry an `#[allow]`.
     Ok(quote! {
+        #refused
         #[allow(non_snake_case)]
         #signature
         #body
         #companion
+        #[doc(hidden)]
+        impl<#(#types,)*> ::rahti::client::RendersOnServer for #ident<#(#types,)*> {}
+    })
+}
+
+/// A client component: its definition, its named-props companion, and its
+/// function, which renders its tag.
+///
+/// The template is the definition, sent once, so it is expanded beside the
+/// function rather than in it, with the parameters' names in its header:
+/// `{pp.props.userName}` in it reads the prop `userName`. Every parameter but
+/// `children` is a prop, and the function renders `<x-card user-name="…">`
+/// from them, with each other `{pp.props.…}` of the markup worked out here and
+/// handed as a prop of its own. The companion is the server component's, so
+/// `<Card user_name="…">` is called, and checked, the same way.
+fn client_component(
+    signature: &[TokenTree],
+    name: &str,
+    key: &str,
+    returned: &[(TokenStream, Group)],
+    statements: &TokenStream,
+) -> Result<TokenStream, Error> {
+    let fn_idx = signature
+        .iter()
+        .position(|tt| matches!(tt, TokenTree::Ident(id) if id == "fn"))
+        .expect("checked by `function_name`");
+    let name_span = signature[fn_idx + 1].span();
+    let [(path, markup)] = returned else {
+        return Err(Error {
+            span: returned
+                .get(1)
+                .map_or(name_span, |(_, markup)| markup.span()),
+            msg: crate::authoring::client_templates(name),
+        });
+    };
+    let tag = rahti_js::template::component_tag(name);
+    if rahti_js::template::tag_component(&tag).as_deref() != Some(name) {
+        return Err(Error {
+            span: name_span,
+            msg: crate::authoring::client_component_name(name),
+        });
+    }
+    let ident = proc_macro2::Ident::new(name, name_span);
+    let params = typed_parameters(signature, fn_idx, name)?;
+    let names: Vec<String> = params
+        .iter()
+        .map(|(param, _)| param.to_string())
+        .filter(|param| param != "children")
+        .collect();
+    // The parameters only the browser holds: a field of one is read there.
+    let browser: Vec<String> = params
+        .iter()
+        .filter(|(_, ty)| rahti_js::binding_param(&ty.to_string()).is_some())
+        .map(|(param, _)| param.to_string())
+        .collect();
+    // Of those, the functions: a handler calls one, and nothing shows one.
+    let callbacks: Vec<String> = params
+        .iter()
+        .filter(|(_, ty)| {
+            rahti_js::binding_param(&ty.to_string()).is_some_and(|param| param.callback)
+        })
+        .map(|(param, _)| param.to_string())
+        .collect();
+    // The body's own `let`s, worked out per tag above the tag it renders:
+    // one the markup or the script reads is a prop of its own name.
+    let lets: Vec<String> = body_lets(statements)
+        .into_iter()
+        .filter(|name| !names.contains(name) && name != "children")
+        .collect();
+
+    // What the markup asks of the function. Markup that does not parse is
+    // reported by its own `html!`.
+    let mut values = rahti_js::template::ClientValues::default();
+    let mut refused = TokenStream::new();
+    // Read with the header its definition is written with, so what its
+    // JavaScript reads of the function is known.
+    let headed = {
+        let own = |list: &[String]| -> TokenStream {
+            list.iter()
+                .map(|own| TokenTree::Ident(ident_of(own, name_span)))
+                .collect()
+        };
+        let (params, own_lets, browser) = (own(&names), own(&lets), own(&browser));
+        let mut headed = quote! { @component #key [#params] [#own_lets] [#browser] @client };
+        headed.extend(markup.stream());
+        headed
+    };
+    let parsed = rahti_js::template::parse(headed);
+    // A `{pp.props.name}` no parameter or `let` holds is the component's
+    // mistake, and refused as its own.
+    if let Err(err) = &parsed
+        && err.msg.starts_with("rahti[RAHTI_PROP_UNDECLARED]")
+    {
+        refused = to_compile_error_item(err, rahti_js::explain::default::COMPONENT);
+    }
+    if let Ok(mut parsed) = parsed {
+        // Reported beside the whole expansion, so the template is still
+        // the client component's and this is the one error.
+        let readable: Vec<String> = names.iter().chain(&lets).cloned().collect();
+        if let Err(err) = check_reads(&parsed.client_code, name, &readable) {
+            refused = to_compile_error_item(&err, rahti_js::explain::default::COMPONENT);
+        }
+        if let Some(err) = rahti_js::template::callback_as_value(&parsed.ops, &callbacks) {
+            refused = to_compile_error_item(&err, rahti_js::explain::default::COMPONENT);
+        }
+        // Its props are typed by its signature, never by its script.
+        if let Some((script, at)) = parsed.client_code.iter().find_map(|code| {
+            (code.kind == rahti_js::template::ClientKind::Script)
+                .then(|| rahti_js::props_typedef_at(&code.source))
+                .flatten()
+                .map(|at| (code, at))
+        }) {
+            let place = crate::rpc_calls::Locator::new(script).line_at(at);
+            let err = Error {
+                span: script.span,
+                msg: crate::authoring::props_typedef(name, &place),
+            };
+            refused.extend(to_compile_error_item(
+                &err,
+                rahti_js::explain::default::COMPONENT,
+            ));
+        }
+        let mut code = Vec::new();
+        values =
+            rahti_js::template::into_client(&mut parsed.ops, &names, &lets, &browser, &mut code);
+        // A `let` the script reads as `pp.props.name` and the markup does
+        // not is handed all the same.
+        for source in &parsed.client_code {
+            let kind = match source.kind {
+                rahti_js::template::ClientKind::Expression => rahti_js::Code::Expression,
+                rahti_js::template::ClientKind::Handler => rahti_js::Code::Handler,
+                rahti_js::template::ClientKind::Script => rahti_js::Code::Script,
+            };
+            for (prop, _) in rahti_js::prop_reads(kind, &source.source).names {
+                let Some(own) = lets.iter().find(|own| {
+                    rahti_js::template::prop_name(&rahti_js::template::parameter_attribute(own))
+                        == prop
+                }) else {
+                    continue;
+                };
+                let Some(attribute) = rahti_js::template::derived_attribute(own, &lets) else {
+                    continue;
+                };
+                if !values
+                    .computed
+                    .iter()
+                    .any(|(written, _)| *written == attribute)
+                {
+                    let ident = ident_of(own, name_span);
+                    values.computed.push((attribute, quote! { #ident }));
+                }
+            }
+        }
+    }
+
+    let mut checks = TokenStream::new();
+    let mut props = Vec::new();
+    let mut children = quote! { ::rahti::Html::empty() };
+    for (param, ty) in &params {
+        if param == "children" {
+            children = quote! { children };
+            continue;
+        }
+        let attribute = rahti_js::template::parameter_attribute(&param.to_string());
+        // An `Option<Prop<T>>` a tag left out writes nothing, where an
+        // `Option` of a value writes `null`.
+        let optional = rahti_js::binding_param(&ty.to_string()).is_some_and(|b| b.optional);
+        if optional {
+            let inner = option_inner(ty);
+            checks.extend(quote_spanned! {span_of_tokens(ty)=> __rahti_prop::<#inner>(); });
+            props.push(quote! { (#attribute, ::rahti::client::optional_prop(&#param)) });
+        } else {
+            // The call is the check: a type that is no prop is reported once,
+            // at the parameter's type.
+            let at = span_of_tokens(ty);
+            let mut value = param.clone();
+            value.set_span(at);
+            props.push(
+                quote_spanned! {at=> (#attribute, ::rahti::client::ToProp::to_prop(&#value)) },
+            );
+        }
+    }
+    for (attribute, expr) in &values.computed {
+        let at = expr
+            .clone()
+            .into_iter()
+            .next()
+            .map_or(name_span, |tt| tt.span());
+        props.push(quote_spanned! {at=>
+            (#attribute, ::rahti::client::ToProp::to_prop(&(#expr)))
+        });
+    }
+
+    // A component this markup places is rendered by the browser, so its
+    // function never runs: its tag is checked here, against its
+    // parameters, as a call that is never made.
+    let mut placed = TokenStream::new();
+    for call in &values.nested {
+        let callee = &call.name;
+        let at = Span::call_site().located_at(callee.span());
+        let mut fields = TokenStream::new();
+        let mut passed = Vec::new();
+        for (prop, value) in &call.props {
+            passed.push(prop.to_string().trim_start_matches("r#").to_string());
+            fields.extend(quote! { #prop: #value, });
+        }
+        // The browser fills each binding; here it is checked to fill a
+        // `Prop` or a `Callback`, with code that never runs.
+        for binding in &call.bindings {
+            passed.push(binding.to_string().trim_start_matches("r#").to_string());
+            fields.extend(quote! { #binding: ::rahti::client::FromBinding::__binding(""), });
+        }
+        if call.children {
+            passed.push("children".to_string());
+            fields.extend(quote! { children: ::rahti::Html::empty(), });
+        }
+        placed.extend(crate::required_check(callee, &passed));
+        placed.extend(quote_spanned! {at=>
+            ::rahti::client::nests::<#callee>();
+            #[allow(clippy::needless_update)]
+            let _ = #callee::__rahti_call(
+                #callee,
+                #callee {
+                    #fields
+                    ..::core::default::Default::default()
+                },
+            );
+        });
+    }
+    let placed = if placed.is_empty() {
+        TokenStream::new()
+    } else {
+        quote! { let _ = || { #placed }; }
+    };
+
+    let mut header = quote! { @component #key };
+    let list: TokenStream = names
+        .iter()
+        .map(|param| {
+            TokenTree::Ident(proc_macro2::Ident::new(
+                param.trim_start_matches("r#"),
+                name_span,
+            ))
+        })
+        .collect();
+    header.extend([TokenTree::Group(Group::new(Delimiter::Bracket, list))]);
+    let own: TokenStream = lets
+        .iter()
+        .map(|own| TokenTree::Ident(ident_of(own, name_span)))
+        .collect();
+    header.extend([TokenTree::Group(Group::new(Delimiter::Bracket, own))]);
+    let only_browser: TokenStream = browser
+        .iter()
+        .map(|param| TokenTree::Ident(ident_of(param, name_span)))
+        .collect();
+    header.extend([TokenTree::Group(Group::new(
+        Delimiter::Bracket,
+        only_browser,
+    ))]);
+    header.extend(quote! { @client });
+    header.extend(markup.stream());
+    let mut definition = Group::new(Delimiter::Brace, header);
+    definition.set_span(markup.span());
+
+    let types: Vec<proc_macro2::Ident> = (0..params.len())
+        .map(|i| quote::format_ident!("__RahtiP{i}"))
+        .collect();
+    let nests = if values.computed.is_empty() {
+        quote! {
+            #[doc(hidden)]
+            impl<#(#types,)*> ::rahti::client::Nests for #ident<#(#types,)*> {}
+        }
+    } else {
+        TokenStream::new()
+    };
+    let companion = companion(signature, name)?;
+    let signature: TokenStream = signature.iter().cloned().collect();
+    Ok(quote! {
+        #refused
+        #[allow(non_snake_case)]
+        #signature {
+            #statements
+            #placed
+            ::rahti::client::render_tag(
+                #tag,
+                ::rahti::client::definition_of::<#ident>,
+                &[#(#props),*],
+                #children,
+            )
+        }
+        #companion
+        #[doc(hidden)]
+        impl<#(#types,)*> ::rahti::client::ClientComponent for #ident<#(#types,)*> {
+            fn definition() -> &'static ::rahti::client::Definition {
+                #path! #definition
+            }
+        }
+        #[doc(hidden)]
+        impl<#(#types,)*> ::rahti::client::TakesClientCode for #ident<#(#types,)*> {}
+        #nests
+        // Every prop is sent to the browser, so each is one it can read.
+        const _: () = {
+            const fn __rahti_prop<T: ::rahti::client::ToProp + ?Sized>() {}
+            #checks
+        };
+    })
+}
+
+fn span_of_tokens(ty: &TokenStream) -> Span {
+    ty.clone()
+        .into_iter()
+        .next()
+        .map_or_else(Span::call_site, |tt| tt.span())
+}
+
+/// `T` of `Option<T>`: the tokens between its first `<` and its last `>`.
+fn option_inner(ty: &TokenStream) -> TokenStream {
+    let toks: Vec<TokenTree> = ty.clone().into_iter().collect();
+    let is = |tt: &TokenTree, c: char| matches!(tt, TokenTree::Punct(p) if p.as_char() == c);
+    let open = toks.iter().position(|tt| is(tt, '<'));
+    let close = toks.iter().rposition(|tt| is(tt, '>'));
+    match (open, close) {
+        (Some(open), Some(close)) if open < close => {
+            toks[open + 1..close].iter().cloned().collect()
+        }
+        _ => ty.clone(),
+    }
+}
+
+/// Refuse the first `pp.props.name` the component's code reads that none
+/// of its parameters declares. `params` is each parameter but `children`.
+/// `pp.props` used whole is the script check's to type.
+fn check_reads(
+    code: &[rahti_js::template::ClientSource],
+    name: &str,
+    params: &[String],
+) -> Result<(), Error> {
+    use rahti_js::template::ClientKind;
+    let declared: Vec<String> = params
+        .iter()
+        .map(|param| rahti_js::template::prop_name(&rahti_js::template::parameter_attribute(param)))
+        .collect();
+    for source in code {
+        let kind = match source.kind {
+            ClientKind::Expression => rahti_js::Code::Expression,
+            ClientKind::Handler => rahti_js::Code::Handler,
+            ClientKind::Script => rahti_js::Code::Script,
+        };
+        let reads = rahti_js::prop_reads(kind, &source.source);
+        let Some((prop, at)) = reads
+            .names
+            .iter()
+            .find(|(prop, _)| !declared.contains(prop))
+        else {
+            continue;
+        };
+        // In a binding, the name's own token; a script is one literal.
+        let span = source
+            .tokens
+            .as_ref()
+            .and_then(|tokens| token_named(tokens.clone(), prop))
+            .unwrap_or(source.span);
+        return Err(Error {
+            span,
+            msg: crate::authoring::prop_undeclared(
+                name,
+                prop,
+                params,
+                &crate::rpc_calls::Locator::new(source).line_at(at.start),
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// The span of the first identifier `name` in `tokens`, groups included.
+fn token_named(tokens: TokenStream, name: &str) -> Option<Span> {
+    tokens.into_iter().find_map(|tt| match tt {
+        TokenTree::Ident(id) if id == name => Some(id.span()),
+        TokenTree::Group(group) => token_named(group.stream(), name),
+        _ => None,
     })
 }
 
@@ -124,15 +592,57 @@ fn companion(signature: &[TokenTree], name: &str) -> Result<TokenStream, Error> 
     let ident = proc_macro2::Ident::new(name, name_span);
 
     let vis = visibility(&signature[..fn_idx]);
-    let params = parameters(signature, fn_idx, name)?;
+    let typed = typed_parameters(signature, fn_idx, name)?;
+    let params: Vec<proc_macro2::Ident> = typed.iter().map(|(param, _)| param.clone()).collect();
     let types: Vec<proc_macro2::Ident> = (0..params.len())
         .map(|i| quote::format_ident!("__RahtiP{i}"))
         .collect();
+    // Each prop a tag has to pass, with the refusal one that leaves it out
+    // gets: a `Prop` or a `Callback` outside an `Option`.
+    let required: Vec<TokenStream> = typed
+        .iter()
+        .filter(|(_, ty)| {
+            rahti_js::binding_param(&ty.to_string()).is_some_and(|binding| !binding.optional)
+        })
+        .map(|(param, ty)| {
+            let param = param.to_string();
+            let refusal = crate::authoring::prop_required(name, &param, &ty.to_string());
+            let param = param.trim_start_matches("r#");
+            quote! { (#param, #refusal) }
+        })
+        .collect();
+
+    // Every prop a tag may leave out takes its type's default: checked here,
+    // at each parameter's type, rather than at a tag that may never omit it.
+    // A borrowed or `impl` parameter has none and is the call form's, and a
+    // generic one is named only inside the function: each is reported at a
+    // tag that leaves it out, never here.
+    let generic =
+        matches!(signature.get(fn_idx + 2), Some(TokenTree::Punct(p)) if p.as_char() == '<');
+    let defaults = typed
+        .iter()
+        .filter(|_| !generic)
+        .filter(|(_, ty)| {
+            !matches!(ty.clone().into_iter().next(), Some(TokenTree::Punct(p)) if p.as_char() == '&')
+                && !matches!(ty.clone().into_iter().next(), Some(TokenTree::Ident(word)) if word == "impl")
+        })
+        .map(|(_, ty)| {
+        let at = ty
+            .clone()
+            .into_iter()
+            .next()
+            .map_or(name_span, |first| first.span());
+        quote_spanned! {at=>
+            ::rahti::client::a_tag_may_leave_out_this_prop_so_its_type_has_a_default::<#ty>();
+        }
+    });
 
     Ok(quote! {
         #[doc(hidden)]
+        const _: () = { #(#defaults)* };
+        #[doc(hidden)]
         #[allow(non_snake_case, non_camel_case_types, dead_code)]
-        #vis struct #ident<#(#types,)*> {
+        #vis struct #ident<#(#types = (),)*> {
             #(pub #params: #types,)*
         }
         #[doc(hidden)]
@@ -157,6 +667,10 @@ fn companion(signature: &[TokenTree], name: &str) -> Result<TokenStream, Error> 
             ) -> ::rahti::Html {
                 __rahti_component(#(__rahti_props.#params),*)
             }
+        }
+        #[doc(hidden)]
+        impl<#(#types,)*> ::rahti::client::Required for #ident<#(#types,)*> {
+            const PROPS: &'static [(&'static str, &'static str)] = &[#(#required),*];
         }
     })
 }
@@ -188,6 +702,18 @@ fn parameters(
     fn_idx: usize,
     name: &str,
 ) -> Result<Vec<proc_macro2::Ident>, Error> {
+    Ok(typed_parameters(signature, fn_idx, name)?
+        .into_iter()
+        .map(|(param, _)| param)
+        .collect())
+}
+
+/// The parameters in declaration order, each with its type.
+fn typed_parameters(
+    signature: &[TokenTree],
+    fn_idx: usize,
+    name: &str,
+) -> Result<Vec<(proc_macro2::Ident, TokenStream)>, Error> {
     // The parameter list is the first parenthesised group after the name
     // that sits outside the generic angle brackets. Angles arrive as bare
     // puncts, so they are counted by hand; the `>` of an `->` arrow inside a
@@ -267,8 +793,11 @@ fn parameters(
             TokenTree::Ident(id) if *id != "mut" => Some(id.clone()),
             _ => None,
         });
+        let ty: TokenStream = colon
+            .map(|colon| piece[colon + 1..].iter().cloned().collect())
+            .unwrap_or_default();
         match ident {
-            Some(id) => params.push(id),
+            Some(id) => params.push((id, ty)),
             None => {
                 return Err(Error {
                     span: piece[0].span(),
@@ -283,35 +812,38 @@ fn parameters(
     Ok(params)
 }
 
-/// Put the component's name into the markup it returns.
+/// Write `@component "key"` in front of the markup the function returns,
+/// and collect that markup.
 ///
-/// Only the tail expression is stamped — the value the function hands back.
-/// An `html!` bound to a `let` on the way there is a fragment this component
-/// assembles, not the component itself, and stamping it too would put the
-/// same name on two elements for the client runtime to trip over.
+/// Only the tail expression is the component's, the value the function
+/// hands back. An `html!` bound to a `let` on the way there is markup this
+/// component assembles, not the component itself.
 ///
-/// Branches all count: `if cond { html! { … } } else { html! { … } }` returns
-/// one element either way, so both are the component's root.
-fn stamp_body(body: TokenStream, id: &str, name: &str, span: Span) -> Result<TokenStream, Error> {
+/// Branches all count: `if cond { html! { … } } else { html! { … } }`
+/// returns one or the other, so both are the component's.
+fn stamp_body(
+    body: TokenStream,
+    key: &str,
+    name: &str,
+    span: Span,
+    returned: &mut Vec<(TokenStream, Group)>,
+    statements: &mut TokenStream,
+) -> Result<TokenStream, Error> {
     let toks: Vec<TokenTree> = body.into_iter().collect();
     let tail = toks
         .iter()
         .rposition(|tt| matches!(tt, TokenTree::Punct(p) if p.as_char() == ';'))
         .map_or(0, |i| i + 1);
 
-    // What the function builds before its markup is written in the
-    // component without being its root.
-    let head = within(toks[..tail].iter().cloned().collect(), id);
-    let mut found = 0usize;
     let stamped = stamp(
         toks[tail..].iter().cloned().collect(),
-        id,
+        key,
         Rule::Every,
-        &mut found,
+        returned,
     );
-
-    if found > 0 {
-        let mut out = head;
+    if !returned.is_empty() {
+        let mut out: TokenStream = toks[..tail].iter().cloned().collect();
+        *statements = out.clone();
         out.extend(stamped);
         return Ok(out);
     }
@@ -319,8 +851,8 @@ fn stamp_body(body: TokenStream, id: &str, name: &str, span: Span) -> Result<Tok
     // No markup in the tail: the function ends in `return html! { … };`, or
     // it does not build markup at all.
     let all: TokenStream = toks.iter().cloned().collect();
-    let stamped = stamp(all, id, Rule::AfterReturn, &mut found);
-    if found > 0 {
+    let stamped = stamp(all, key, Rule::AfterReturn, returned);
+    if !returned.is_empty() {
         return Ok(stamped);
     }
 
@@ -330,52 +862,57 @@ fn stamp_body(body: TokenStream, id: &str, name: &str, span: Span) -> Result<Tok
             "rahti: `{name}` is a `#[component]`, so it has to end with the markup it \
              renders.\n  Finish it with an `html!` block — the way a React component ends \
              in its `return`.\n  Building the markup into a `let` first hides it from the \
-             attribute, which then has nothing to name."
+             attribute, which then has nothing to read."
         ),
     })
 }
 
-/// Which `html!` invocations to stamp.
+/// The identifier a parameter or `let` is written as, `r#type` raw.
+fn ident_of(name: &str, span: Span) -> proc_macro2::Ident {
+    match name.strip_prefix("r#") {
+        Some(raw) => proc_macro2::Ident::new_raw(raw, span),
+        None => proc_macro2::Ident::new(name, span),
+    }
+}
+
+/// The names a function body's own statements bind with a plain `let`:
+/// `let initials = …;`, `let mut count: i32 = …;`. A pattern, and a `let`
+/// inside a block, bind nothing a tag hands on.
+fn body_lets(statements: &TokenStream) -> Vec<String> {
+    let toks: Vec<TokenTree> = statements.clone().into_iter().collect();
+    let mut found = Vec::new();
+    let mut starts = true;
+    for (at, tt) in toks.iter().enumerate() {
+        if starts && matches!(tt, TokenTree::Ident(id) if id == "let") {
+            let mut next = at + 1;
+            if matches!(toks.get(next), Some(TokenTree::Ident(id)) if id == "mut") {
+                next += 1;
+            }
+            if let Some(TokenTree::Ident(own)) = toks.get(next)
+                && matches!(toks.get(next + 1), Some(TokenTree::Punct(p)) if matches!(p.as_char(), ':' | '=' | ';'))
+            {
+                let own = own.to_string();
+                if !found.contains(&own) {
+                    found.push(own);
+                }
+            }
+        }
+        starts = match tt {
+            TokenTree::Punct(p) => p.as_char() == ';',
+            TokenTree::Group(g) => g.delimiter() == Delimiter::Brace,
+            _ => false,
+        };
+    }
+    found
+}
+
+/// Which `html!` invocations are the function's own markup.
 #[derive(Clone, Copy)]
 enum Rule {
     /// Every one in this run of tokens.
     Every,
     /// Only those written directly after `return`.
     AfterReturn,
-}
-
-/// Rewrite every `html! { … }` into `html! { @within "id" … }`: a template
-/// the component builds on its own, whose owned children are the
-/// component's. A template written inline in another is told by that one.
-fn within(stream: TokenStream, id: &str) -> TokenStream {
-    let toks: Vec<TokenTree> = stream.into_iter().collect();
-    let mut out = TokenStream::new();
-    let mut i = 0;
-    while i < toks.len() {
-        if is_html_call(&toks, i) {
-            let TokenTree::Group(markup) = &toks[i + 2] else {
-                unreachable!("checked by is_html_call");
-            };
-            out.extend(toks[i..i + 2].iter().cloned());
-            out.extend([TokenTree::Group(directive(
-                markup,
-                crate::parse::WITHIN_DIRECTIVE,
-                id,
-            ))]);
-            i += 3;
-            continue;
-        }
-        match &toks[i] {
-            TokenTree::Group(g) => {
-                let mut rebuilt = Group::new(g.delimiter(), within(g.stream(), id));
-                rebuilt.set_span(g.span());
-                out.extend([TokenTree::Group(rebuilt)]);
-            }
-            tt => out.extend([tt.clone()]),
-        }
-        i += 1;
-    }
-    out
 }
 
 /// Whether the tokens at `i` are `html ! { … }`.
@@ -385,74 +922,74 @@ fn is_html_call(toks: &[TokenTree], i: usize) -> bool {
         && matches!(toks.get(i + 2), Some(TokenTree::Group(_)))
 }
 
-/// Rewrite `html! { … }` into `html! { @component "id" … }`, and under
-/// [`Rule::AfterReturn`] every other one into `html! { @within "id" … }`.
-fn stamp(stream: TokenStream, id: &str, rule: Rule, found: &mut usize) -> TokenStream {
+/// Rewrite `html! { … }` into `html! { @component "key" … }`, every one
+/// under [`Rule::Every`] and those after `return` under [`Rule::AfterReturn`].
+fn stamp(
+    stream: TokenStream,
+    key: &str,
+    rule: Rule,
+    found: &mut Vec<(TokenStream, Group)>,
+) -> TokenStream {
     let toks: Vec<TokenTree> = stream.into_iter().collect();
     let mut out = TokenStream::new();
     let mut i = 0;
     let mut returning = false;
 
     while i < toks.len() {
-        let is_html_call = is_html_call(&toks, i);
-
-        let take = is_html_call
+        let take = is_html_call(&toks, i)
             && match rule {
                 Rule::Every => true,
                 Rule::AfterReturn => returning,
             };
-
         if take {
             let TokenTree::Group(markup) = &toks[i + 2] else {
-                unreachable!("checked above");
+                unreachable!("checked by is_html_call");
             };
-            *found += 1;
+            found.push((macro_path(&toks, i), markup.clone()));
             out.extend(toks[i..i + 2].iter().cloned());
-            out.extend([TokenTree::Group(directive(markup, "component", id))]);
-            // Deliberately not recursing into the block we just named: an
-            // `html!` interpolated inside it renders below this root, and the
-            // root already carries the name.
+            out.extend([TokenTree::Group(directive(markup, key))]);
+            // An `html!` interpolated inside the markup renders where its
+            // value is placed, and is not the component's own.
             i += 3;
             returning = false;
             continue;
         }
-        // Not the markup the function returns: a template built on its own.
-        if is_html_call {
-            let TokenTree::Group(markup) = &toks[i + 2] else {
-                unreachable!("checked above");
-            };
-            out.extend(toks[i..i + 2].iter().cloned());
-            out.extend([TokenTree::Group(directive(
-                markup,
-                crate::parse::WITHIN_DIRECTIVE,
-                id,
-            ))]);
-            i += 3;
-            returning = false;
-            continue;
-        }
-
         match &toks[i] {
             TokenTree::Group(g) => {
-                let inner = stamp(g.stream(), id, rule, found);
+                let inner = stamp(g.stream(), key, rule, found);
                 let mut rebuilt = Group::new(g.delimiter(), inner);
                 rebuilt.set_span(g.span());
                 out.extend([TokenTree::Group(rebuilt)]);
             }
             tt => out.extend([tt.clone()]),
         }
-
         returning = matches!(&toks[i], TokenTree::Ident(ident) if ident == "return");
         i += 1;
     }
     out
 }
 
-/// A copy of the markup group with `@component "id"` or `@within "id"`
-/// written in front.
-fn directive(markup: &Group, directive: &str, id: &str) -> Group {
-    let directive = proc_macro2::Ident::new(directive, Span::call_site());
-    let mut stream = quote! { @#directive #id };
+/// The path the author wrote the `html!` at `i` by, `html` or
+/// `crate::rahti::html`, so a client component's definition expands through
+/// the same import the file uses.
+fn macro_path(toks: &[TokenTree], i: usize) -> TokenStream {
+    let mut start = i;
+    while start >= 2
+        && matches!(&toks[start - 1], TokenTree::Punct(p) if p.as_char() == ':')
+        && matches!(&toks[start - 2], TokenTree::Punct(p) if p.as_char() == ':')
+    {
+        start -= 2;
+        match start.checked_sub(1).map(|at| &toks[at]) {
+            Some(TokenTree::Ident(ident)) if ident != "return" => start -= 1,
+            _ => break,
+        }
+    }
+    toks[start..=i].iter().cloned().collect()
+}
+
+/// A copy of the markup group with `@component "key"` written in front.
+fn directive(markup: &Group, key: &str) -> Group {
+    let mut stream = quote! { @component #key };
     stream.extend(markup.stream());
     let mut group = Group::new(markup.delimiter(), stream);
     group.set_span(markup.span());
@@ -502,7 +1039,7 @@ fn check_pascal_case(name: &str, toks: &[TokenTree]) -> Result<(), Error> {
     })
 }
 
-/// A component that returns anything else has nothing to stamp, and the
+/// A component that returns anything else has no markup to render, and the
 /// error rustc would give for it points into expanded code.
 fn check_returns_html(toks: &[TokenTree], name: &str) -> Result<(), Error> {
     let arrow = toks.windows(2).any(|pair| {

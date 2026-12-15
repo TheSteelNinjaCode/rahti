@@ -1,7 +1,7 @@
 # Native Web APIs
 
 A component's `<script>` is plain browser JavaScript. `html!` wraps it,
-unchanged apart from its `@{…}` values, in a function in `/_rahti/client.js`
+unchanged, in a function in `/_rahti/client.js`
 that runs in the page's own global scope. It is not a sandbox: `window`,
 `document`, and `navigator` are the objects every other script on the page
 sees, and DevTools show the script inside that function. Every web
@@ -30,7 +30,7 @@ The parts divide the work:
 
 | Job | Use |
 | --- | --- |
-| Data from the server | `#[rpc]` + `pp.rpc`, `RpcStream`, `#[socket]` + `pp.socket`, or `@{Json(&value)}` for the first render |
+| Data from the server | `#[rpc]` + `pp.rpc`, `RpcStream`, `#[socket]` + `pp.socket`, or `pp.props.value` for the first render |
 | Values the markup shows | `pp.state` — a change re-renders the owning component and updates only the DOM nodes that differ |
 | Handles to browser objects | `pp.ref` — devices, buffers, contexts, workers, audio graphs, streams; a ref change never re-renders |
 | Acquire, feed, release | `pp.effect` — create on mount, push new state in when it changes, dispose in the cleanup |
@@ -40,7 +40,7 @@ A WebGPU chart fed by an rpc. The server renders the first series into the
 page, and each click asks for a new one:
 
 ```rust
-use crate::rahti::{Html, Json, html, rpc};
+use crate::rahti::{Html, html, rpc};
 
 fn series(points: u32, phase: f32) -> Vec<f32> {
     (0..points.clamp(8, 512))
@@ -63,7 +63,7 @@ pub async fn page() -> Html {
             <script>r##"
                 const canvas = pp.ref(null);
                 const gpu = pp.ref(null);                // device, pipeline, buffers: never state
-                const [series, setSeries] = pp.state(@{Json(&initial)});
+                const [series, setSeries] = pp.state(pp.props.initial);
                 const [ready, setReady] = pp.state(false);
                 const gpuSupported = !!navigator.gpu;
 
@@ -147,7 +147,8 @@ admits only its own worker scripts, published once from a module the root
 layout loads before `/js/main.js`:
 
 ```javascript
-// public/js/workers.js — <script type="module" src=@{rahti::asset("/js/workers.js")}></script>
+// public/js/workers.js — loaded with <script type="module" src={pp.props.workers}></script>,
+// where `let workers = rahti::asset("/js/workers.js");`
 const policy = globalThis.trustedTypes?.createPolicy("workers", {
     createScriptURL(url) {
         const parsed = new URL(url, location.origin);
@@ -235,16 +236,132 @@ Preservation lasts while the element is retained. Removing it, changing its
 key, or navigating away disposes the component, so destroy the widget, stop
 frame loops, disconnect observers and release GPU resources in the cleanup.
 
-A callback the integration keeps — a frame tick, a library's `onChange`, a
-socket's `onMessage` — is wrapped in `pp.event(…)` so it reads current state
-and props (see `pulsepoint-hooks.md`). Positions, frame times and engine
-handles live in refs; only labels and meaningful UI changes go in state.
+A function the integration keeps — a frame tick, a library's `onChange`, a
+socket's `onMessage` — is a plain function, handed over in a `pp.effect`
+whose dependencies are the state and props it reads, and taken back in that
+effect's cleanup. When one of them changes, the cleanup removes the old
+function and the effect hands over a new one that reads the new values.
+Keep the expensive setup — loading the library, creating the renderer — in
+its own `[]` effect, so a change re-subscribes the function and never
+rebuilds the widget:
+
+```javascript
+const host = pp.ref(null);
+const editor = pp.ref(null);
+const [ready, setReady] = pp.state(false);
+const [text, setText] = pp.state("");
+
+// Create once; destroy on unmount.
+pp.effect(() => {
+    let cancelled = false;
+    import('/js/vendor/editor.js').then(({ Editor }) => {
+        if (cancelled) return;
+        editor.current = new Editor(host.current);
+        setReady(true);
+    });
+    return () => { cancelled = true; editor.current?.destroy(); editor.current = null; };
+}, []);
+
+// Hand the library a listener that reads this render's `pp.props`.
+pp.effect(() => {
+    const e = editor.current;
+    if (!ready || !e) return;
+    /** @param {string} value */
+    const changed = (value) => {
+        setText(value);
+        pp.props.onChange(value);
+    };
+    e.on('change', changed);
+    return () => e.off('change', changed);
+}, [ready, pp.props.onChange]);
+```
+
+Positions, frame times and engine handles live in refs; only labels and
+meaningful UI changes go in state.
+
+### Offering Methods to Other Code
+
+A component that owns a widget offers its one-time commands — download,
+zoom, play — with `pp.imperativeHandle` (see "Imperative Handles" in
+`pulsepoint-hooks.md`). Each method is on the ref its caller passes and on
+the component's own element, so plain JavaScript and another library can
+call it too: `document.querySelector("x-chart").download()`.
+
+```rust
+use crate::rahti::client::Prop;
+use crate::rahti::serde_json::Value;
+
+#[component]
+pub fn Chart(handle: Option<Prop<Value>>) -> Html {
+    html! {
+        <div class="chart">
+            <div pp-ref={host}></div>
+            <script>r##"
+                const host = pp.ref(null);
+                const chart = pp.ref(null);
+                pp.effect(() => {
+                    // Create the chart into host.current here; destroy it in the cleanup.
+                }, []);
+                pp.imperativeHandle(pp.props.handle, () => ({
+                    download: () => chart.current?.exportPng(),
+                }), []);
+            "##</script>
+        </div>
+    }
+}
+```
+
+A method named like a member the element already has (`focus`, `click`,
+`remove`) stays on the ref only and is reported with `[PP-ERROR]`; name it
+for what it does.
+
+### Another Library's Custom Element
+
+A hyphenated tag that is not a component — `<star-rating>`,
+`<model-viewer>` — is another library's custom element, written as HTML.
+Load its definition with `import()` in an effect, or with a
+`<script type="module">` in the root layout's `<head>`. Its own prefix is
+never `x-`, which names client components.
+
+```rust
+html! {
+    <section>
+        <star-rating value={stars} max={5} onrating-change={setStars(event.detail.value)}></star-rating>
+        <p>{stars}" of 5"</p>
+        <script>r##"
+            const [stars, setStars] = pp.state(3);
+            pp.effect(() => {
+                import('/js/vendor/star-rating.js');
+            }, []);
+        "##</script>
+    </section>
+}
+```
+
+- A `{…}` binding on it is written as the library expects: a name the
+  element defines is its property (`selected-item={item}` sets
+  `selectedItem`), an object or a function is always a property, and any
+  other value is the attribute, left out for `null`, `undefined` and
+  `false`. A value is written again only when it changed.
+- A name that is an `HTMLElement` property or a handler cannot carry a
+  value; the runtime refuses it with `[PP-ERROR] <…> cannot be given "…" as
+  a value`. Write it as a quoted attribute, or use a name of the element's
+  own API.
+- An element whose definition loads after the render is given the latest
+  values when it upgrades.
+- Its events are `on…` handlers, as on any element: `onchange={…}`, and
+  `onrating-change={…}` for a `rating-change` event, hyphens included. The
+  event's name is lowercase letters, digits and hyphens; an event named with
+  a capital is listened for in `pp.effect` on a `pp-ref`, and removed in the
+  cleanup.
 
 ### A Three.js Lifecycle
 
 The vendored module sits at `public/js/vendor/three/three.module.js`. The
 template renders an empty canvas inside a sized wrapper and a Pause button
-beside it; the renderer owns the drawing-buffer size:
+beside it; the renderer owns the drawing-buffer size. One effect builds the
+scene once; a second runs the frame loop, and its dependencies are what the
+loop reads:
 
 ```rust
 html! {
@@ -255,19 +372,13 @@ html! {
         <script>r##"
             const canvas = pp.ref(null);
             const engine = pp.ref(null);
+            const [ready, setReady] = pp.state(false);
             const [paused, setPaused] = pp.state(false);
             const [error, setError] = pp.state('');
 
-            const draw = pp.event((time) => {
-                const e = engine.current;
-                if (!e) return;
-                if (!paused) e.mesh.rotation.y = time / 1000;
-                e.renderer.render(e.scene, e.camera);
-            });
-
+            // Build the scene once; release it on unmount.
             pp.effect(() => {
                 let cancelled = false;
-                let frame = 0;
                 /** @type {ResizeObserver | null} */
                 let observer = null;
                 let dispose = () => {};
@@ -295,30 +406,39 @@ html! {
                             camera.updateProjectionMatrix();
                         });
                         observer.observe(canvas.current.parentElement);
-                        frame = requestAnimationFrame(function tick(time) {
-                            draw(time);
-                            frame = requestAnimationFrame(tick);
-                        });
+                        setReady(true);
                     } catch (failure) {
                         if (!cancelled) setError(failure.message ?? 'The renderer is unavailable');
                     }
                 })();
                 return () => {
                     cancelled = true;
-                    cancelAnimationFrame(frame);
                     observer?.disconnect();
                     dispose();
                     engine.current = null;
                 };
-            }, [draw]);
+            }, []);
+
+            // The frame loop reads `paused`: a change stops this loop and starts one that reads the new value.
+            pp.effect(() => {
+                const e = engine.current;
+                if (!ready || !e) return;
+                let frame = requestAnimationFrame(function tick(time) {
+                    if (!paused) e.mesh.rotation.y = time / 1000;
+                    e.renderer.render(e.scene, e.camera);
+                    frame = requestAnimationFrame(tick);
+                });
+                return () => cancelAnimationFrame(frame);
+            }, [ready, paused]);
         "##</script>
     </section>
 }
 ```
 
 The wrapper has a defined size, the canvas fills it through classes, and the
-renderer sets only the drawing buffer. Dispose of textures, controls and
-every other resource the scene owns in the same cleanup.
+renderer sets only the drawing buffer. Pausing restarts the frame loop and
+never the scene. Dispose of textures, controls and every other resource the
+scene owns in the first effect's cleanup.
 
 ## Native Pickers and Controls
 
@@ -384,11 +504,13 @@ pub fn DayInput() -> Html {
             <script>r##"
                 const [day, setDay] = pp.state("");
                 const wasOpen = pp.ref(false);
+                /** @param {PointerEvent & { currentTarget: HTMLInputElement }} event */
                 function hovered(event) {
                     if (event.buttons === 0) {
                         wasOpen.current = event.currentTarget.matches(":open");
                     }
                 }
+                /** @param {MouseEvent} event */
                 function pressed(event) {
                     if (!wasOpen.current) return;
                     event.preventDefault();
@@ -501,6 +623,15 @@ the ownership contract where a person would notice it breaking:
 - Feed the API from a second effect whose dependencies are the state it reads.
   That effect is the bridge from server data to the GPU, worker, or audio
   graph.
+- A function handed to a library, a frame loop, an observer or a socket is a
+  plain function, handed over in a `pp.effect` whose dependencies are what
+  it reads and taken back in the cleanup. PulsePoint has no hook that wraps
+  a function; a callback prop is already one stable function.
+- A library mounts into an empty `<div pp-ref={host}></div>`, and a widget
+  component's commands are methods it offers with `pp.imperativeHandle`.
+- Another library's custom element is written as HTML under its own
+  prefix: `{…}` values reach its properties, and an event with a hyphen in
+  its name is listened for in an effect.
 - Per-frame values live in refs and per-frame work runs on
   `requestAnimationFrame`. Never call a state setter every frame; set state
   only when something on screen changes.

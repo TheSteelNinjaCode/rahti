@@ -273,7 +273,7 @@ fn an_open_server_value_is_recorded_with_its_place_and_reason() {
     fs::create_dir_all(root.join("src/app")).unwrap();
     fs::write(
         root.join("src/app/page.rs"),
-        "pub fn page(session: Session, limit: u32) -> Html {\n    let rows = session.projects();\n    html! {\n        <div>\n            <script>r##\"\n                const limit = @{limit};\n                const rows = @{Json(&rows)};\n            \"##</script>\n        </div>\n    }\n}\n",
+        "pub fn page(session: Session, limit: u32) -> Html {\n    let rows = session.projects();\n    html! {\n        <div>\n            <script>r##\"\n                const limit = pp.props.limit;\n                const rows = pp.props.rows;\n            \"##</script>\n        </div>\n    }\n}\n",
     )
     .unwrap();
     fake_tsc(&root, "", 0);
@@ -288,7 +288,7 @@ fn an_open_server_value_is_recorded_with_its_place_and_reason() {
                 "file": "src/app/page.rs",
                 "line": 7,
                 "column": 30,
-                "expression": "Json(&rows)",
+                "expression": "pp.props.rows",
                 "name": "rows",
                 "boundLine": 2,
                 "reason": "`rows` is bound on line 2 from a method call, which states no type: \

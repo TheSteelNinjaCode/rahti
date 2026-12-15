@@ -1095,3 +1095,15 @@ async fn an_rpc_reads_its_requests_extensions_while_it_runs() {
     assert_eq!(read, (Some(Tenant("acme")), None));
     assert_eq!(rpc_extension::<Tenant>(), None);
 }
+
+#[tokio::test]
+async fn typed_channel_serializes_events_and_observes_disconnect() {
+    let (tx, stream) = TypedRpcStream::<u32>::channel(1);
+    assert!(tx.clone().send(&42).await);
+    drop(tx);
+    assert_eq!(chunks_of(stream.into()).await, ["42"]);
+    let (tx, stream) = TypedRpcStream::<u32>::channel(1);
+    drop(stream);
+    assert!(!tx.is_open());
+    assert!(!tx.send(&1).await);
+}

@@ -9,7 +9,7 @@ schema its `$schema` key names documents and validates its shape.
 {
   "$schema": "https://rahti.tsnc.tech/schema/1.json",
   "schema": 1,
-  "createdWith": "0.0.19",
+  "createdWith": "0.1.0",
   "app": {
     "dir": "src/app",
     "public": "public"
@@ -263,10 +263,12 @@ the root 404 runs only when neither claims a path.
 wherever a template links a file that ships with the application:
 
 ```rust
+let styles = rahti::asset("/css/styles.css");
+let main_js = rahti::asset("/js/main.js");
 html! {
     <head>
-        <link href=@{rahti::asset("/css/styles.css")} rel="stylesheet" />
-        <script type="module" src=@{rahti::asset("/js/main.js")}></script>
+        <link href={pp.props.styles} rel="stylesheet" />
+        <script type="module" src={pp.props.mainJs}></script>
     </head>
 }
 ```
@@ -316,15 +318,17 @@ and a reverse proxy in front of the application may leave compression off.
 
 - The encoding is Brotli or gzip, chosen from the request's
   `Accept-Encoding`. A request that names neither is answered uncompressed.
-- A response that is compressed as it is served is encoded at level 4.
-  Brotli's higher levels cost several times the CPU per response for a few
-  percent fewer bytes.
+- A body compressed whole as it is served is encoded at Brotli 3 or gzip
+  4; a streamed body at level 4 in either. Brotli 3 holds half the encoder
+  memory of Brotli 4 on every thread compressing, for a page about 9%
+  larger, and its higher levels cost several times the CPU per response for
+  a few percent fewer bytes.
 - A body that is whole in memory and at most 256 KB — a rendered page, an
   RPC answer — is compressed in one call and keeps a `Content-Length`. A
   larger body, or one whose length is not known in advance, is compressed as
   it streams and has none.
 - A public file is compressed once per process. Its first request is
-  answered at level 4 while the file is compressed again in the background
+  answered at those levels while the file is compressed again in the background
   at the highest level, Brotli 11 or gzip 9; every later request is answered
   from that copy in memory. A copy is kept for a file of up to 1 MB, 64 MB in
   all, under the file's `Last-Modified` or `ETag`, so a file that is replaced
@@ -358,9 +362,11 @@ The application entry `public/js/main.js`:
 4. imports `./app.js`, the application's own modules;
 5. calls `pp.mount()` after DOM readiness.
 
-Keep the registry import first after the runtime and publish the Tailwind
-helper before mounting. PulsePoint runs only registered code; mounting
-without the registry leaves bindings inert.
+That is all it does: it mounts. The runtime reads the page's description,
+defines each client component, and keeps `<head>` in step on a client
+navigation itself. Keep the registry import first after the runtime and
+publish the Tailwind helper before mounting. PulsePoint runs only registered
+code; mounting without the registry leaves bindings inert.
 
 `main.js` is the scaffold's and `public/js/app.js` is yours. Import a module
 of your own from `app.js`, never from `main.js`:
@@ -429,7 +435,7 @@ Class composition and conflict resolution are separate operations:
 
 - Rust may join base, variant, size, and caller class strings as data.
   A helper named `cn` does not imply that those strings have been merged.
-- `class="..."`, `class=@{classes}`, and `Attrs::set("class", classes)`
+- `class="..."`, `class={pp.props.classes}`, and `Attrs::set("class", classes)`
   write data. Neither Tailwind nor PulsePoint automatically calls `twMerge`
   on every class attribute. The last token in a static class list is not a
   general guarantee of CSS precedence.
@@ -438,34 +444,37 @@ Class composition and conflict resolution are separate operations:
 - `twMerge` does not generate CSS. Keep complete utility names in sources
   Tailwind scans; merging a runtime string cannot create a missing rule.
 
-Pass server class strings into the script as data, then merge in the browser:
+Hand the caller's classes to a client component as a prop, then merge in
+the browser:
 
 ```rust
-let base_classes = "rounded-md px-4 py-2";
-let caller_classes = "px-8";
-html! {
-    <section>
+use crate::rahti::{Html, component, html};
+
+/// `<PaddedButton extra="px-8" />`
+#[component]
+pub fn PaddedButton(extra: &str) -> Html {
+    html! {
         <button
-            class={twMerge(baseClasses + " " + callerClasses + (compact ? " px-2" : ""))}
+            class={twMerge("rounded-md px-4 py-2 " + pp.props.extra + (compact ? " px-2" : ""))}
             onclick={setCompact(!compact)}
         >
             "Toggle compact padding"
+            <script>r##"
+                const [compact, setCompact] = pp.state(false);
+            "##</script>
         </button>
-        <script>r##"
-            const baseClasses = @{base_classes};
-            const callerClasses = @{caller_classes};
-            const [compact, setCompact] = pp.state(false);
-        "##</script>
-    </section>
+    }
 }
 ```
 
-The initial merged padding is `px-8`; compact state replaces it with `px-2`
-while retaining `py-2`. The binding is inside the root that owns its script.
-Do not format `"{twMerge(...)}"` in Rust or place JavaScript in an `Attrs`
-value: strings remain data, and the browser never compiles them. Server
-`@{...}` interpolation belongs in the script as shown, not inside a client
-`{...}` expression. See `rendering-and-components.md` for `Bindings` forwarding.
+With `extra="px-8"` the initial merged padding is `px-8`; compact state
+replaces it with `px-2` while retaining `py-2`. The caller's string arrives as
+`pp.props.extra`, and the binding and the script are inside the one element
+root. Do not format `"{twMerge(...)}"` in Rust or place JavaScript in an
+`Attrs` value: strings remain data, and the browser never compiles them. A
+client component's Rust values reach it as parameters, read as
+`pp.props.name`. See "Client components" in
+`rendering-and-components.md`.
 
 The runtime is the shipped asset `public/js/pp-reactive-v2.min.js`, replaced
 by `cargo rahti upgrade` when the framework ships a new build. Never
@@ -502,6 +511,19 @@ the build prints the hash to pin.
 Tailwind scans this project's own sources. Class names are authored in
 `src/app/` and `src/components/`, which the build already watches, so a
 changed class rebuilds the stylesheet.
+
+The stylesheet `css.entry` names carries one rule every engine needs:
+
+```css
+:not(:defined) {
+  visibility: hidden;
+}
+```
+
+A client component is a custom element the runtime defines once its
+definition is read. Until then the element is undefined, and without the
+rule it shows unrendered for a frame. The scaffold writes it; keep it in the
+entry.
 
 ## Development Runtime
 
@@ -579,7 +601,7 @@ follows a value into its Rust type are the compiler's, and the compile that
 follows reports them.
 
 Everything Rust evaluates needs a build: code outside the templates, a
-`@{…}` value, a component tag or one of its props, a template added or
+Rust value a template reads as `pp.props`, a component tag or one of its props, a template added or
 removed. The line names the reason, `Building: src/app/page.rs: Rust outside
 the templates changed.`, with the line the edit changed when the reason is
 inside a template (`src/app/page.rs: line 14: a value or a component
@@ -617,6 +639,78 @@ The `.rahti` directory is gitignored by both the repository and new-project
 scaffold. It contains generated manifests, CSS scratch files, and the current
 development diagnostic log; none are application input or shipped assets.
 
+## Agent context
+
+Run `cargo check` after editing source to refresh the manifest. These queries
+read the last build. They never compile the application or drive a browser.
+Use `--json` for compact output, or omit it for indented JSON. Each accepts
+`--project <directory>`, which applies to that invocation only.
+
+```text
+cargo rahti context brief /orders/7 --json
+cargo rahti context /orders/7 --json
+cargo rahti inspect file src/app/orders/[id]/page.rs
+cargo rahti inspect component OrderCard
+cargo rahti inspect rpc save_order
+cargo rahti inspect socket updates
+cargo rahti inspect job send_receipt
+cargo rahti diagnose
+```
+
+Start with `brief` for owning files, symbol locations, auth flags,
+contract gaps, browser counts and server freshness. Use the full route
+for schemas, call sites and test references. `diagnose.suspectSites`
+ranks up to ten unambiguous browser source locations by distinct routes
+then report count. A recurring location can be a symptom.
+
+A route request joins a concrete path or a manifest pattern to its owning
+file, layouts, loading regions, error boundaries, component calls, RPC and
+socket contracts, script bindings and handler lines. It also returns
+convention topics, the server state and the current boot's browser evidence.
+A concrete path scopes visits to that URL. A pattern collects matching
+visits using the same static, dynamic and catch-all precedence as status.
+An empty visit list proves nothing. Open the real URL with
+`cargo rahti status --visit /orders/7`.
+
+The `calls` inventory records `kind` as `tag` for markup, `rustCall` for
+a direct component function call and `candidate` for a component used as a
+value. A `tag` entry lists the Rust props written on it as `props` and the
+`{…}` props of the writer's scope as `client`, including choices in a Rust `match`. It follows resolved imports,
+aliases and qualified component paths in Rust expressions and markup text
+interpolations. It includes helpers and conditional branches in those files.
+A candidate may name the enclosing local `initializer` or include the
+`invocationLine` of a computed callee. A reference cannot establish which
+branch ran. Opaque macros, callbacks
+supplied from elsewhere and constructed test URLs can escape inspection.
+Script bindings are declarations. The `readLines` map points from each
+binding to the markup and handler lines that directly reference it. A
+loop variable that shadows a script binding belongs to the loop. Runtime
+values and indirect reads inside functions are outside this map.
+`testReferences` lists matching literal paths in top-level tests in
+`src/tests.rs` and `src/tests/*.rs`. Read the named tests before deciding
+what is covered. The route policy is runtime information. Check the
+application policy separately from a callable's auth flag.
+
+Inspecting a file uses its project-relative manifest spelling and returns
+direct callers. A symbol query returns all matches, including same-named
+RPCs in different pages. A component has its `kind` (`client` or `server`),
+its `tag` (`x-card` for a client component), its `key`
+(`src/components/card.rs#Card`, the name a runtime message gives it), Rust
+parameters and RPC names for its file. Each parameter has its `name` as a
+tag writes it, its `prop` as `pp.props` reads it, its `kind` (`server` for a
+value the server knows, `prop` for a `Prop<T>`, `callback` for a
+`Callback<T>`, `children`), whether a tag has to pass it (`required`), its
+`rustType`, and for a `prop` or `callback` the `type` `T` it names. Socket `send` and `receive` describe the browser's directions.
+Use `socket.typed_sender::<T>()` to declare a delegated writer. For
+`TypedRpcStream<T>`, inspect `response.chunk` for the event schema.
+Read `types` for each named shape. When `contractComplete` is false, read
+`gaps` before writing a client. `diagnose` collects open contracts and
+unresolved tags alongside the status report. Inspect `server.ok` for the
+runtime verdict. The query itself succeeds when it could produce a report.
+
+For explicit exercises of a local application, see “Local browser exercises”
+in `testing.md`. They can change application data.
+
 ## Model Context Protocol
 
 `rahti-mcp` is the read-only MCP server for a Rahti project. Choose it when
@@ -652,9 +746,11 @@ references but never writes source or generated output.
 | --- | --- |
 | `project_summary` | the project and its authentication boundaries |
 | `list_routes` | generated page and API routes |
-| `list_components` | components and their component-owned RPCs |
+| `list_projects` | project aliases configured by the launcher |
+| `context` | a route or declaration by `target`, with optional `kind` and `project` |
+| `list_components` | one entry per function with its kind, tag and key, parameter types, client props, required props and file RPC names |
 | `list_rpcs` | each `#[rpc]` contract: parameters, payload and response shapes, source location, auth requirement, transport, checking limits |
-| `list_sockets` | each `#[socket]` and whether its handshake requires a session |
+| `list_sockets` | handshake auth and arguments, source, browser send and receive shapes, named types and unresolved directions |
 | `list_jobs` | each `#[job]`: parameters, retry policy, source location, and the call that enqueues it |
 | `list_database_artifacts` | the configured backend, model files and migration files |
 | `site_info` | the public service description from `/llms.txt` |
@@ -664,6 +760,22 @@ references but never writes source or generated output.
 | `browser_status` | the routes browsers loaded on the current server boot, with error and warning counts |
 | `explain` | what a `RAHTI_…` code from a compile error means: `meaning`, `wrong`, `right`, the `document` and `section` that teach it, and that section's text; with no `code`, every code |
 | `docs` | what `cargo rahti docs` answers: one section of the convention documents by `topic` (a heading) or `query` (words to find), optionally within one `document`; `nearest` sections when none holds every word; with no arguments, every document's headings |
+
+The stdio launcher accepts additional named projects. Configure every
+directory at startup, for example `rahti-mcp --project . --also shop=../shop`.
+Repeat `--also` for more projects. Use letters, digits, hyphens and underscores.
+The default alias is `main`. Only the `context` tool selects an alias per call.
+Other tools and resources stay on `main`. The HTTP server exposes only its
+own project. No tool accepts a directory to open.
+
+Call `context` with `{"project":"shop","target":"/orders/7"}`. The default
+kind is `route`. Use `brief` with a route target for a smaller index. Use `file`, `component`, `rpc`, `socket` or `job` for a named
+target, and `summary` or `diagnose` without a target. On local stdio
+use `{"kind":"exercise","project":"shop"}` without a target for the
+latest summary explicitly saved by `--share`. Use kind `history` for
+retained comparisons. Neither can run tests.
+See “Sharing results with local MCP” in `testing.md`. See “Agent context”
+above for the limits of the static information.
 
 Resources are `rahti://project/config`, `rahti://project/manifest`,
 `rahti://site/llms`, and `rahti://conventions/<name>` for each convention
@@ -763,7 +875,8 @@ contract is such a check. A failed check is never reused. A file in
 The server runs a copy of the built binary under `.rahti/dev-server/`, never
 the file in `target/`. Windows refuses to replace a running executable, and
 the copy is what lets this build, a plain `cargo build`, or `cargo test` run
-beside the server. `cargo dev` runs such a copy too. On Windows a server
+beside the server. Windows builds with a matching PDB also stage the
+symbols for allocation traces. `cargo dev` runs such a copy too. On Windows a server
 started with `cargo run` holds the file in `target/`; for that one restart
 the application's library is built first and the server is stopped before
 the executable is linked.
@@ -790,7 +903,7 @@ It runs six checks in order and prints one summary:
 | --- | --- | --- |
 | `fmt` | `cargo rahti fmt --check` | a file the formatter would change, Rust or markup |
 | `build` | `cargo check --all-targets` | an error, and any warning |
-| `tests` | `cargo test` | a failed test, and a binding a test rendered in a block that does not declare its name (`RAHTI_UNSCOPED_BINDING`), which throws in the browser; skipped when the build has errors. Says how many tests passed and how many are `#[ignore]`d; a documentation example fenced `ignore` is prose, not a test, and is not counted. Adds a `picker-untested` note for native-picker behaviour no test reads |
+| `tests` | `cargo test` | a failed test; skipped when the build has errors. Says how many tests passed and how many are `#[ignore]`d; a documentation example fenced `ignore` is prose, not a test, and is not counted. Adds a `picker-untested` note for native-picker behaviour no test reads |
 | `scripts` | the script type-check `status` runs | a type error in a template script or `public/js/` |
 | `reuse` | a comparison of the functions every template script declares, and of the markup blocks that hold handlers | a function or a block written in more than one place (`RAHTI_DUPLICATE_CLIENT_CODE`) |
 | `server` | the running server's status | an error a loaded page reported, a failed job store; skipped when no server is running. Says how many page routes were loaded |
@@ -812,8 +925,9 @@ FAILED: 1 problem(s). Fix them and run `cargo rahti check` again.
 Every problem is one record: where it is, a code, the message, and `next`,
 the command to run or the edit to make. The code is a `RAHTI_…` refusal, a
 rustc error code or lint name, a TypeScript `TS…` code, or the kind of
-problem (`fmt`, `test`, `stale`, `browser`, `unresolved`, `jobs`). The exit
-status is zero
+problem (`fmt`, `cargo`, `test`, `test-not-compiled`, `script`, `stale`,
+`browser`, `unresolved`, `jobs`, `db-backend`, `cache-never-applies`). The
+exit status is zero
 only when every check that ran passed; a skipped check is not a failure.
 
 A problem's severity is `error`, `warning` or `note`. An error and a
@@ -836,6 +950,11 @@ A note is also how the check says what it could not cover:
 - `no-frame`, under `server`: a route was loaded on a page that was not
   being painted, so its clean record proves less than it reads. See "A
   Hidden Page Runs No Animation Frames" in `diagnostics.md`.
+- `redirected`, under `server`: a page route answered with a redirect and
+  was never loaded, as a private page does without a session.
+- `server-value-open`, under `scripts`: a server value a script reads has no
+  type the check can hold it to. See "Typed server values" in
+  `pulsepoint.md`.
 - `picker-untested`, under `tests`: a template changes how a native picker
   opens or closes and no test reads a picker's state. See "Testing a Picker"
   in `pulsepoint-web-apis.md`.
@@ -865,7 +984,7 @@ standard output, with progress on standard error:
   "problemCount": 1,
   "noteCount": 0,
   "steps": [
-    { "name": "build", "status": "failed", "problems": 1, "notes": 0, "detail": "no errors, no warnings", "reason": null }
+    { "name": "build", "status": "failed", "problems": 1, "notes": 0, "detail": "", "reason": null }
   ],
   "problems": [
     {
@@ -928,10 +1047,10 @@ and the command to read the first:
 
 ```text
 no section holds every word; these are the nearest
-  docs/conventions/pulsepoint-hooks.md:313  Portals  (has: pp-ref, dialog)
   docs/conventions/pulsepoint-hooks.md:561  Refs  (has: pp-ref, autofocus)
+  docs/conventions/pulsepoint-hooks.md:537  Context  (has: provider)
 
-Read one: cargo rahti docs Portals --in pulsepoint-hooks
+Read one: cargo rahti docs Refs --in pulsepoint-hooks
 ```
 
 That is an answer, and the command exits zero; only a document `--in` does
@@ -987,7 +1106,7 @@ any case. `cargo rahti check` puts the same command in a problem's `next`,
 and the MCP `explain` tool returns the entry with the section's text.
 
 A type that cannot stand where it was written is reported by the compiler
-with a code too: a value `@{…}` cannot render (`RAHTI_RENDER`,
+with a code too: a value `pp.props` cannot write (`RAHTI_RENDER`,
 `RAHTI_RENDER_JS`, `RAHTI_SPREAD`), an `#[rpc]` parameter or return type
 (`RAHTI_RPC_PARAM`, `RAHTI_RPC_RETURN`), a job's (`RAHTI_JOB_ARGUMENT`,
 `RAHTI_JOB_RETURN`) and a socket's (`RAHTI_SOCKET_ARGUMENT`).
@@ -1115,7 +1234,7 @@ sweep, which is what an upgrade does; a restart inside that hour repeats the
 last measurement instead of walking the build directory again:
 
 ```text
-[rahti] Build output: 6.4 GiB after removing 2.1 GiB: 1.6 GiB in 148 build directories of replaced versions (rahti 0.0.106, rahti-macros 0.0.106, and 3 more) and 512.0 MiB in 64 build directories nothing had written for 3 days.
+[rahti] Build output: 6.4 GiB after removing 2.1 GiB: 1.6 GiB in 148 build directories of replaced versions (rahti 0.1.0, rahti-macros 0.1.0, and 3 more) and 512.0 MiB in 64 build directories nothing had written for 3 days.
 ```
 
 The sweep removes a build variant, `target/<profile>/build/<package>/<hash>/`,
@@ -1172,7 +1291,7 @@ a package you want to keep out of the build directory first.
 is there to remove, names the replaced versions, and gives the total:
 
 ```text
-[rahti] Build output: 11.8 GiB, 7.2 GiB of it in 311 build directories of replaced versions (rahti 0.0.106, serde 1.0.228, and 9 more), 1.1 GiB of it in 40 build directories nothing has written for 3 days.
+[rahti] Build output: 11.8 GiB, 7.2 GiB of it in 311 build directories of replaced versions (rahti 0.1.0, serde 1.0.228, and 9 more), 1.1 GiB of it in 40 build directories nothing has written for 3 days.
 [rahti] Dry run: nothing was removed. Run it again without `--dry-run` to remove 8.3 GiB.
 ```
 
@@ -1240,7 +1359,7 @@ or expressions stay inline. Opening tags longer than 100 bytes including
 indentation wrap their attributes onto separate lines. The width is a soft
 limit: quoted strings and expressions are never split to satisfy it.
 
-Client `{…}` bindings, server `@{…}` expressions and spreads, quoted text,
+`{…}` bindings and spreads, quoted text,
 attribute values, attribute order, and script/style raw-string contents are
 preserved. Existing multiline expressions remain multiline; the formatter
 does not introduce line breaks inside expressions. Keep visible spaces
@@ -1266,11 +1385,18 @@ cargo rahti new <name> [--tailwind] [--db [backend]] [--ws] [--mcp] [--a2a] [--l
 cargo rahti build --static [--out <directory>]
 cargo rahti upgrade [-n|--dry-run] [-f|--force [path...]] [--db [backend]] [--ws] [--mcp] [--a2a]
 cargo rahti fmt [--check] [path...]
+cargo rahti dev [--timeout <seconds>]
 cargo rahti restart [--build] [--timeout <seconds>]
 cargo rahti stop [--timeout <seconds>]
 cargo rahti status [--json] [--visit [path...] [--sign-in <path> <rpc> <json>]...]
 cargo rahti clean [-n|--dry-run] [--older-than <days>] [--all]
 cargo rahti check [--json]
+cargo rahti stress <rpc|socket> <name> [options]
+cargo rahti profile <path> [options]
+cargo rahti test --journeys <file.json> [--trace] [--share] [--repro] [--minimize]
+cargo rahti context <path> | brief <path> | exercise | history [--project <dir>] [--json]
+cargo rahti inspect <file|component|rpc|socket|job> <name> [--project <dir>] [--json]
+cargo rahti diagnose [--project <dir>] [--json]
 cargo rahti docs [words...] [--in <document>] [--json]
 cargo rahti explain [<CODE>] [--json]
 cargo rahti generate page <route> [--rpc <name>]
@@ -1284,8 +1410,9 @@ cargo rahti help | --help | -h
 cargo rahti --version | -V
 ```
 
-That is every command. `cargo rahti <command> --help` prints that command's
-part of the usage text. An option a command does not list is an error.
+That is every command; the options of `stress` and `profile` are in "Local
+browser exercises" in `testing.md`. `cargo rahti <command> --help` prints
+that command's part of the usage text. An option a command does not list is an error.
 `build` has one job, the static site, and is always written
 `cargo rahti build --static`; the server binary is cargo's own
 `cargo build --release`, and `cargo rahti build` alone says so.
@@ -1309,11 +1436,13 @@ and `_`, and does not start with a digit. `generate job` and
 `generate session-store` in `authentication.md`.
 
 `cargo rahti generate component <Name>` writes
-`src/components/<name>.rs` with a `#[component]` that takes typed props and
-children. With `--field` the component wraps a native `<input>` with its
-label and error, reads the caller's `value` and `error` as `{…}` props, and
-hands a change back through `on-change`; see "Wrapping a Native Input" in
-`rendering-and-components.md`. The build reports a component no template
+`src/components/<name>.rs` with a server `#[component]` that takes typed
+props and children. With `--field` it writes a client component that wraps a
+native `<input>` with its label and error: `label` and `name` are Rust
+parameters, `value` and `error` the caller's `{…}` props, each an
+`Option<Prop<String>>`, and `on_change: Callback<String>` the callback it
+calls with the input's text, `pp.props.onChange(event.currentTarget.value)`;
+see "Wrapping a Native Input" in `rendering-and-components.md`. The build reports a component no template
 renders as never used, so render it before running `cargo rahti check`.
 
 ```text
@@ -1323,7 +1452,9 @@ cargo rahti generate component DateField --field
 ```text
 wrote src/components/date_field.rs: `DateField`
 Import it with `use crate::components::date_field::DateField;` and render it:
-    <DateField label="Email" name="email" value={email} error={errors.email?.[0]} on-change={setEmail} />
+    <DateField label="Email" name="email" value={email} error={errors.email?.[0]} on_change={setEmail} />
+One field serves every input written this way. A second one left as generated is a copy `cargo rahti check` reports: give it what makes it its own, such as its input `type`.
+The build reports a component no template renders as never used, so render it, then run `cargo rahti check`.
 ```
 
 `cargo rahti generate page <route>` starts a page from code that already
@@ -1498,26 +1629,28 @@ the render contract and output safety rules.
   write, and the section that teaches it.
 
   ```text
-  Changes to act on since cargo-rahti 0.0.105:
+  Changes to act on since cargo-rahti 0.1.0:
 
-  0.0.108  `cargo rahti status` exits 1 when a page loaded under this boot reported an error …
-    Not in source: `cargo rahti status`, after the pages are loaded.
-    Now: A script that branches on the exit code reads it as the report's `ok`; …
-    Read: "What `status` Exits With" in docs/conventions/diagnostics.md
+  0.2.0  <what the release does>.
+    Used in: src/components/menu.rs:31
+             src/app/page.rs:12
+    Now: <what to write>
+    Read: "<section>" in docs/conventions/<document>
 
-  0.0.107  A `{…}` binding spread with `@{..bindings}` in a block that has a `<script>` is a prop of the component.
-    Used in: src/components/date_input.rs:27
-    Now: Nothing to edit where the element that spreads writes no handler of its own: …
-    Read: "Passing everything to the input" in docs/conventions/rendering-and-components.md
+  0.2.0  <what the release does>.
+    Not in source: <where the project meets it>.
+    Now: <what to check>
+    Read: "<section>" in docs/conventions/<document>
   ```
 
   Every entry says where the project meets it. `Used in:` lists the places
   to open and edit, found by the construct and not by the text around it;
   `Used in: no file of this project.` means the source was searched and
   holds none. `Not in source:` names where else the change shows: a
-  command's output, a file `upgrade` wrote, or the checks below. Rahti
-  keeps no replaced form working, so write only the form the section
-  teaches; `stability.md` says what an application builds on.
+  command's output, a file `upgrade` wrote, or the checks below. An entry
+  is a break the maintainers approved as an exception to the beta rule, so
+  most upgrades list none; write the form the section teaches.
+  `stability.md` says what an application builds on.
 - `upgrade` ends by checking the project it upgraded: the build with every
   target, formatting, script types, and client code written twice — the
   checks of `cargo rahti check` that need no server and run no test. Each
@@ -1594,7 +1727,7 @@ A build with no warnings is the finished state. When a warning names an item:
    #[component]
    #[expect(dead_code, reason = "rendered by the pricing page, added next")]
    pub fn PromoBanner(text: &str) -> Html {
-       html! { <p class="banner">@{text}</p> }
+       html! { <p class="banner">{pp.props.text}</p> }
    }
    ```
 
@@ -1629,9 +1762,15 @@ What the lint does not report, and why:
 - `src/models/mod.rs` - checked-in generated entity module declarations.
 - `src/migrations/mod.rs` - checked-in generated migration modules and the
   `Migrator`, ordered by filename.
-- `.rahti/manifest.json` - generated tooling description. Route entries keep
-  RPC names in `rpcs` and authenticated ones in `authRpcs`; component RPC and
-  socket entries carry an `auth` boolean. The `db` section names the backend,
+- `.rahti/manifest.json` - generated tooling description. Route, layout,
+  error and loading entries name their `file`; none names a component. Route
+  entries keep RPC names in `rpcs` and authenticated ones in `authRpcs`. Each
+  `components[]` entry is one component file: its `declares`, one
+  `{ name, kind, tag, key }` record per `#[component]` (`kind` is `client` or
+  `server`; `tag` is `x-card` for a client component and the function's
+  name for a server one; `key` is `src/components/card.rs#Card`), and its
+  `rpcs`. Component RPC and socket
+  entries carry an `auth` boolean. The `db` section names the backend,
   entities, and migrations.
   `rpcContractVersion` and `rpcContracts` describe scoped RPC declarations for
   agents, including parameter/response Rust spellings, the TypeScript shape
@@ -1646,6 +1785,8 @@ What the lint does not report, and why:
 - `.rahti/check/` and `.rahti/script-check.json` - written by
   `cargo rahti restart` and `status`: each template script as the type checker
   reads it, and the check's last result.
+- `.rahti/exercise.json` - bounded local browser exercise history.
+- `.rahti/exercise.lock` - serializes local summary writes.
 - `.rahti/dev-server.json` - written by the running development server.
 - `.rahti/dev-compiled.json` and `.rahti/dev-watch.json` - written by
   `cargo rahti restart` and `cargo rahti dev`: the source the running server

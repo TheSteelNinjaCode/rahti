@@ -38,7 +38,9 @@ database where it has one and from a copy embedded in the Rahti binary
 otherwise, so named zones resolve on Windows and in slim containers that ship
 no `/usr/share/zoneinfo`. `AppTime::named("Europe/Berlin")`
 resolves a name without reading the environment, which is how a test installs
-a zone; quotes around either value are ignored.
+a zone; quotes around either value are ignored. `rahti::time::APP_TIMEZONE_ENV`
+is the variable's name and `rahti::time::DEFAULT_APP_TIMEZONE` (`"UTC"`) the
+zone used without it.
 
 `APP_TIMEZONE` is application behavior rather than a credential. It stays in
 the environment so deployments can use different calendars without compiling
@@ -55,6 +57,15 @@ let local_date = rahti::time::today();
 let zone = rahti::time::timezone();
 
 assert_eq!(local_now.time_zone(), &zone);
+```
+
+These read the installed setting. `rahti::time::app_time()` returns it as an
+`AppTime`, whose methods are the same functions, and `name()` gives the zone's
+IANA name as the database spells it:
+
+```rust
+let app_time = rahti::time::app_time();
+let label = app_time.name(); // "America/New_York", or "UTC"
 ```
 
 The types are jiff's, re-exported from `rahti::time` so application code

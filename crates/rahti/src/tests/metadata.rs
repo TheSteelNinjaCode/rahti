@@ -52,13 +52,15 @@ fn metadata_is_escaped_and_uses_the_right_social_attributes() {
             .twitter("card", "summary_large_image"),
     );
 
-    assert!(html.contains("<title data-rahti-metadata=\"\">A &lt; B</title>"));
+    assert!(html.contains("<title>A &lt; B</title>"), "{html}");
     assert!(html.contains("content=\"A &quot;quote&quot;\""));
     assert!(html.contains("href=\"https://example.test/?a=1&amp;b=2\""));
     assert!(html.contains("content=\"noindex, nofollow\""));
     assert!(html.contains("property=\"og:title\" content=\"A &amp; B\""));
     assert!(html.contains("name=\"twitter:card\""));
-    assert!(html.contains("<template id=\"rahti-metadata\">"));
+    // The tags are the head's own, which a navigation syncs.
+    assert!(!html.contains("rahti-metadata"), "{html}");
+    assert!(html.contains("</head><body>x</body>"), "{html}");
 }
 
 #[tokio::test]

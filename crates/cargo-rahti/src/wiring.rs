@@ -404,7 +404,7 @@ fn is_dependency_table(table: &str) -> bool {
 }
 
 /// The version inside a dependency value, in either form the scaffold writes:
-/// a bare `"0.0.7"`, or the `version = "0.0.7"` of an inline table.
+/// a bare `"0.1.0"`, or the `version = "0.1.0"` of an inline table.
 fn pinned_version(value: &str) -> Option<String> {
     let rest = match value.strip_prefix('{') {
         Some(table) => table.split_once("version")?.1.split_once('=')?.1,

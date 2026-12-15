@@ -43,18 +43,15 @@
     }
   };
 
-  // The boundary that holds the focused element: where the user was, which
-  // is not where a failure is. Nothing when no boundary has focus.
+  // The component that holds the focused element, by its tag: where the
+  // user was, which is not where a failure is. Nothing outside every
+  // component.
   const focused = () => {
-    const active = document.activeElement;
-    const root = active?.closest?.("[pp-component]");
-    if (!root) return {};
-    const name = root.getAttribute("pp-component") || "";
-    const element = [
-      root.tagName.toLowerCase(),
-      root.id ? `#${root.id}` : "",
-    ].join("");
-    return { focused: name ? `${name} (${element})` : element };
+    for (let node = document.activeElement; node; node = node.parentElement) {
+      const tag = node.localName;
+      if (tag.startsWith("x-")) return { focused: `<${tag}>` };
+    }
+    return {};
   };
 
   // The runtime's own account of a failure. The last value it hands to the

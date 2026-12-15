@@ -498,9 +498,9 @@ pub fn test_database_dependencies(backend: Backend) -> Option<[(&'static str, St
 
 /// The same dependency, with `features = ["ws"]` folded in.
 ///
-/// `rahti` arrives as either a bare version — `"0.0.7"` — or an inline table
+/// `rahti` arrives as either a bare version — `"0.1.0"` — or an inline table
 /// with a path, and the feature list has to end up inside the table either
-/// way: `{ version = "0.0.7", features = ["ws"] }`. A table that already names
+/// way: `{ version = "0.1.0", features = ["ws"] }`. A table that already names
 /// features keeps them and gains one, because this also runs over a manifest
 /// somebody has been editing: `upgrade` adds the feature to a project that
 /// gained WebSockets after it was created.
@@ -1326,18 +1326,12 @@ pub fn metadata() -> Metadata {{
 
 /// The root layout: the document shell every page renders inside.
 ///
-/// `children` is the page — or the next layout down — already rendered.
-/// `@{{children}}` is where it lands.
-///
-/// `@{{children}}` is also where Rahti puts this layout's identity. `html!` names
-/// every convention file for the client runtime, and the single parent here is
-/// `<html>` — naming that would make the whole document a component to
-/// re-render, `<head>` and all. So a document is named around its children
-/// instead, by a name derived from this file's path: a page with no client
-/// code is served there as it is, readable without JavaScript, and any other
-/// inside a `<template pp-component="…">` the runtime renders. Nothing to
-/// write, and nothing to keep in step.
+/// `<head>` is served as written. The body is rendered in the browser: Rahti
+/// describes the route there (this layout, the layouts below it, the page)
+/// and the runtime mounts it, with the page where `{{pp.props.children}}` is.
 pub fn layout(children: Html) -> Html {{
+    let styles = rahti::asset("/css/styles.css");
+    let main_js = rahti::asset("/js/main.js");
     html! {{
         <!DOCTYPE html>
         <html lang="en">
@@ -1345,10 +1339,10 @@ pub fn layout(children: Html) -> Html {{
                 <meta charset="UTF-8" />
                 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
                 <link rel="icon" href="/favicon.ico" type="image/x-icon" />
-                <link href=@{{rahti::asset("/css/styles.css")}} rel="stylesheet" />
-                <script type="module" src=@{{rahti::asset("/js/main.js")}}></script>
+                <link href={{pp.props.styles}} rel="stylesheet" />
+                <script type="module" src={{pp.props.mainJs}}></script>
             </head>
-            <body>@{{children}}</body>
+            <body>{{pp.props.children}}</body>
         </html>
     }}
 }}
@@ -1456,11 +1450,14 @@ pub fn error_rs(tailwind: bool) -> String {
 /// `error.message()` is safe to show: in development it is the diagnostic,
 /// and in production an unexpected failure says only that one happened.
 pub fn error(error: ErrorInfo) -> Html {{
+    let code = error.code();
+    let reason = error.reason();
+    let message = error.message();
     html! {{
         <section class="{section}">
-            <h1 class="{heading}">@{{error.code()}}</h1>
-            <p class="{lede}">@{{error.reason()}}</p>
-            <p class="{lede}">@{{error.message()}}</p>
+            <h1 class="{heading}">{{pp.props.code}}</h1>
+            <p class="{lede}">{{pp.props.reason}}</p>
+            <p class="{lede}">{{pp.props.message}}</p>
             <a class="{button}" href="/">"Back home"</a>
         </section>
     }}
@@ -1815,21 +1812,6 @@ pub fn main_js(tailwind: bool) -> String {
 
     out.push_str(
         r#"
-// Same-root navigation replaces the body rather than the document. The
-// server carries the resolved managed head in a body template so every SEO
-// field follows the page, not only its title.
-function syncMetadata() {
-  const source = document.getElementById("rahti-metadata");
-  if (!(source instanceof HTMLTemplateElement)) return;
-
-  document.head
-    .querySelectorAll("[data-rahti-metadata]")
-    .forEach((element) => element.remove());
-  document.head.append(source.content.cloneNode(true));
-}
-
-document.addEventListener("pp:navigation:complete", syncMetadata);
-
 if (document.readyState !== "loading") {
   pp?.mount?.();
 } else {
@@ -1870,6 +1852,12 @@ body {
   color: var(--foreground);
   font-family: system-ui, sans-serif;
 }
+
+/* A component's tag is undefined until the runtime defines it; hide its
+ * unrendered markup until then, keeping the space it takes. */
+:not(:defined) {
+  visibility: hidden;
+}
 "#;
 
 /// The plain starter: ordinary CSS, and the classes `page.rs` actually uses.
@@ -1892,6 +1880,12 @@ pub const GLOBALS_PLAIN: &str = r#"/* Your stylesheet. `css.engine` is "plain", 
     --foreground: #ededed;
     --muted: #a1a1aa;
   }
+}
+
+/* A component's tag is undefined until the runtime defines it; hide its
+ * unrendered markup until then, keeping the space it takes. */
+:not(:defined) {
+  visibility: hidden;
 }
 
 body {
@@ -1944,7 +1938,7 @@ body {
 /// failure, in one file. It is the scaffold's own proof of what compiles and
 /// type-checks with no cast, so a test holds it formatted and a scaffold
 /// check holds it passing.
-pub const GUIDE_PAGE: &str = r####"use crate::rahti::{self, Html, Json, html, rpc};
+pub const GUIDE_PAGE: &str = r####"use crate::rahti::{self, Html, html, rpc};
 
 #[derive(serde::Serialize)]
 pub struct Note {
@@ -1969,7 +1963,7 @@ pub async fn page() -> Html {
                 </template>
             </ul>
             <script>r##"
-                const [notes, setNotes] = pp.state(@{Json(&notes)});
+                const [notes, setNotes] = pp.state(pp.props.notes);
                 const [saving, setSaving] = pp.state(false);
                 const [error, setError] = pp.state("");
 
@@ -2011,14 +2005,14 @@ pub fn agents_md(name: &str, db: bool, ws: bool, a2a: bool) -> String {
     let mut out = String::new();
     out.push_str(&format!("# {name} — Agent Guide\n\n"));
     out.push_str(
-        "This is a Rahti application: server-rendered Rust, file-system routing\n\
-         under `src/app/`, typed HTML through `html!`, and browser reactivity from\n\
-         the bundled PulsePoint runtime. It is not React, Leptos or htmx and cannot\n\
-         be guessed from them: look a rule up first, and let the tools say what is wrong.\n\n\
+        "This is a Rahti application: server-routed Rust, routes under `src/app/`,\n\
+         typed HTML through `html!`, pages the bundled PulsePoint runtime renders\n\
+         from a description the server writes. Not React, Leptos or htmx: look a\n\
+         rule up first, and let the tools say what is wrong.\n\n\
          ## The loop\n\n\
-         1. **Look it up.** `cargo rahti docs <words>` prints the one section of\n\
-         \x20  `docs/conventions/` that answers a question (`cargo rahti docs` alone\n\
-         \x20  lists every heading). With MCP on, the `docs` tool is the same.\n\
+         1. **Look it up.** `cargo rahti docs <words>` searches `docs/conventions/`.\n\
+         \x20  After `cargo check`, use `cargo rahti context /path` for contracts and browser evidence.\n\
+         \x20  Use `cargo rahti diagnose` for gaps and `cargo rahti docs local browser exercises` for tests.\n\
          2. **Edit**, then **`cargo rahti check`**: formatting (`cargo rahti fmt`\n\
          \x20  fixes it), the build (a warning fails), the tests, script types and\n\
          \x20  client code written twice, as one verdict. Each problem has a\n\
@@ -2042,9 +2036,9 @@ pub fn agents_md(name: &str, db: bool, ws: bool, a2a: bool) -> String {
     out.push_str(
         "```\n\n\
          ## The eleven rules broken most often\n\n\
-         1. `@{…}` is Rust, evaluated on the server. `{…}` is JavaScript, evaluated\n\
-         \x20  in the browser. Never put one where the other goes; a script reads\n\
-         \x20  server data as `const rows = @{Json(&rows)};`, never as formatted code.\n\
+         1. A Rust value is read as `pp.props.name`: `{pp.props.name}` alone in\n\
+         \x20  markup is written on the server, any other `{…}` is JavaScript that\n\
+         \x20  reads it as JSON. A value worked out in Rust is a `let` above the template.\n\
          2. Markup is HTML, not JSX: `class`, `onclick={save()}`, text in quotes\n\
          \x20  (`<p>\"Hello\"</p>`). A condition is `hidden={!open}` on the element; a\n\
          \x20  list is `<template pp-for=\"row in rows\">` with a `key` on the row.\n\
@@ -2054,10 +2048,10 @@ pub fn agents_md(name: &str, db: bool, ws: bool, a2a: bool) -> String {
          4. A block has one root and one `<script>`, written\n\
          \x20  `<script>r##\"…\"##</script>`. Client code reads only names its own\n\
          \x20  script declares, a `pp-for` row, `pp`, `event`, or `window.name`.\n\
-         5. Write client code once. Markup with its handlers, or a script function,\n\
-         \x20  needed in a second place becomes a `#[component]` (`--field` wraps an\n\
-         \x20  input) or, when it renders nothing, a module under `public/js/`. A copy\n\
-         \x20  fails `check`: `RAHTI_DUPLICATE_CLIENT_CODE`. See \"Write It Once\".\n\
+         5. Write client code once: needed twice, it becomes a `#[component]`, or a\n\
+         \x20  `public/js/` module when it renders nothing (`RAHTI_DUPLICATE_CLIENT_CODE`).\n\
+         \x20  One with a `<script>` or a `pp.props` read is a client component,\n\
+         \x20  written `<Name />` as any other: its parameters are props (`{pp.props.name}`, `pp.props.name`).\n\
          6. An `#[rpc]` lives in the file whose script calls it. Parameters are\n\
          \x20  owned (`String`, not `&str`); it returns `rahti::Result<T>`; a struct a\n\
          \x20  template reads is `pub` and derives `Serialize`.\n\
@@ -2105,7 +2099,7 @@ pub fn agents_md(name: &str, db: bool, ws: bool, a2a: bool) -> String {
          | `rahti.config.json`, CSS and `twMerge`, the CLI, formatting, build output | `configuration-and-tooling.md` |\n\
          | A Windows or Android package | `native-packaging.md` |\n\n\
          `cargo rahti upgrade` refreshes this file while it is unedited and ends with\n\
-         what changed for your code, by `file:line`; `stability.md` lists what may change.\n",
+         what changed for your code, by `file:line`; `stability.md` lists what holds to 1.0 and what may change.\n",
     );
     out
 }
@@ -2121,7 +2115,7 @@ pub fn agents_md(name: &str, db: bool, ws: bool, a2a: bool) -> String {
 /// in without leaving a gap in the list.
 ///
 /// Concatenated rather than formatted for the same reason `main_rs` is: the
-/// body is full of `@{…}` and `{…}` braces, and escaping every one to
+/// body is full of `{pp.props.…}` and `{…}` braces, and escaping every one to
 /// satisfy a placeholder makes a template nobody can read.
 pub fn rules_md(name: &str, db: bool, ws: bool, a2a: bool) -> String {
     let mut out = String::new();
@@ -2319,8 +2313,8 @@ pub fn rules_md(name: &str, db: bool, ws: bool, a2a: bool) -> String {
          `docs/conventions/pulsepoint.md` |\n",
     );
     out.push_str(
-        "| Every `pp.*` hook with an example: `pp.event`, effects, context, refs, \
-         portals, error boundaries, external stores | \
+        "| Every `pp.*` hook with an example: state, effects, context, refs, \
+         memos, error boundaries, imperative handles | \
          `docs/conventions/pulsepoint-hooks.md` |\n",
     );
     out.push_str(
@@ -2458,6 +2452,22 @@ pub fn rules_md(name: &str, db: bool, ws: bool, a2a: bool) -> String {
             .to_string(),
     );
     rules.push(
+        "`src/app/layout.rs` is the root layout and owns the document; any\n\
+         other layout that owns one declares `pub const ROOT_LAYOUT: bool =\n\
+         true;`. A root layout places the page with `{pp.props.children}`.\n\
+         Its `<head>` is served as written, and Rahti writes the body as the\n\
+         route's description. See \"Root Layouts\" in\n\
+         `docs/conventions/routing.md`."
+            .to_string(),
+    );
+    rules.push(
+        "A `loading.rs` takes no arguments and is static markup: no binding,\n\
+         no handler, no `<script>` and no client component. It is shown while\n\
+         a navigation waits, before any script could run. See \"Loading\n\
+         Regions\" in `docs/conventions/routing.md`."
+            .to_string(),
+    );
+    rules.push(
         "A template is markup written as Rust tokens, `html! { … }`, and only\n\
          a `<script>` or `<style>` body is a string, always written\n\
          `<script>r##\"…\"##</script>` — JavaScript and CSS exactly as\n\
@@ -2465,7 +2475,7 @@ pub fn rules_md(name: &str, db: bool, ws: bool, a2a: bool) -> String {
          Text is a quoted string, `<p>\"Hello\"</p>`; a literal attribute is\n\
          quoted, `class=\"card\"`; a binding is braced, `hidden={!open}`; a\n\
          handler is a binding, `onclick={save()}`; a server value is\n\
-         `href=@{url}`. A binding is JavaScript the Rust lexer must accept —\n\
+         `href={pp.props.url}`. A binding is JavaScript the Rust lexer must accept —\n\
          double-quoted strings, no template literals — so longer logic is a\n\
          named function in the script. Template literals belong in the\n\
          script, where they are preferred to `+` chains; in markup write\n\
@@ -2479,8 +2489,11 @@ pub fn rules_md(name: &str, db: bool, ws: bool, a2a: bool) -> String {
             .to_string(),
     );
     rules.push(
-        "Server values use `@{rust_expression}`. PulsePoint browser\n\
-         expressions use `{javascript_expression}`. Never interchange the two."
+        "A Rust value is read as `pp.props.name`, by the name it is bound to:\n\
+         `{pp.props.name}` alone in markup is written on the server and escaped,\n\
+         and in any other JavaScript it is the value as JSON. Every other `{…}`\n\
+         is JavaScript. A value worked out in Rust is a `let` above the template,\n\
+         read by its name."
             .to_string(),
     );
     rules.push(
@@ -2489,42 +2502,77 @@ pub fn rules_md(name: &str, db: bool, ws: bool, a2a: bool) -> String {
          expression; use `Html::from_raw` only for explicitly trusted markup,\n\
          whose braces are not escaped. Client code is written in `html!` and\n\
          nowhere else — it is compiled there into the client registry, and the\n\
-         runtime runs nothing else. A component forwards its tag's `{…}` props\n\
-         through a `bindings: Bindings` parameter; an `Attrs` value is always\n\
-         data, and `Attrs::merge` and `Attrs::only` compose sets."
+         runtime runs nothing else. An `Attrs` value is always data, spread onto\n\
+         an element with `{...pp.props.attrs}`; `Attrs::merge` and `Attrs::only` compose\n\
+         sets."
             .to_string(),
     );
     rules.push(
-        "Components are PascalCase functions marked `#[component]`, return\n\
-         `Html`, and take props as normal Rust arguments. In markup they are\n\
-         called as tags — `<Card title=\"…\">…</Card>` — and children are an\n\
-         explicit `Html` argument placed with `@{children}`. A prop is written\n\
-         on the tag as HTML writes it, also when its name is a Rust keyword —\n\
-         `<Input type=\"number\" />`, `<Label for=\"email\" />`; the raw\n\
-         identifier (`r#type: &str`, `@{r#type}`) belongs only in the\n\
-         component's declaration and body, never on the tag."
+        "A `{pp.props.…}` attribute value decides whether its attribute is\n\
+         written at all: `None` writes nothing, `Some(v)` writes `v`, and a\n\
+         `bool` on a boolean attribute (`disabled`, `hidden`, `checked`, …)\n\
+         writes the bare name or nothing. On any other attribute, `aria-*`\n\
+         included, a `bool` is written as the word `true` or `false`. The\n\
+         list of boolean attributes is in \"Whether an Attribute Is Written\"\n\
+         in `docs/conventions/rendering-and-components.md`; a literal is\n\
+         written exactly as typed."
             .to_string(),
     );
     rules.push(
-        "A reactive block and its `<script>` must be self-contained, and a\n\
-         block carries one `<script>`. Children written between component\n\
-         tags are the exception: a `{…}` binding there reads the writing\n\
-         block's state — `html!` ships such children as an owner-scoped\n\
-         `<template pp-owner=\"…\">`, the React children semantics.\n\
-         Fragment-rooted (`<>…</>`) and `@{expr}`-built children read the\n\
-         scope of the component that finally places them with\n\
-         `@{children}`, and follow its state. So write client code in the\n\
-         template of the block whose `<script>` declares its names, not in\n\
-         a `let` or a helper function above it: handed to a component with\n\
-         a `<script>`, such a template reads that component's scope, and\n\
-         `cargo rahti status` fails on the route\n\
-         (`RAHTI_UNSCOPED_BINDING`). Children that carry their own\n\
-         `<script>` are a block of their own: one parent element with the\n\
-         `<script>` inside it, as in\n\
-         `<Shell><div>…<script>r##\"…\"##</script></div></Shell>`. `html!`\n\
-         refuses a `<script>` beside that element\n\
-         (`RAHTI_LOOSE_CHILD_SCRIPT`) — it would replace `<Shell>`'s own\n\
-         script — and a second `<script>` in a block (`RAHTI_SECOND_SCRIPT`)."
+        "Components are PascalCase functions marked `#[component]` that return\n\
+         `Html`. A component with no client code is a server component: it runs\n\
+         in Rust, is written `<Card title={pp.props.name}>…</Card>`, takes its props as\n\
+         Rust arguments, and places its children, an explicit `children: Html`\n\
+         argument, with `{pp.props.children}`. A component with a `<script>`,\n\
+         JavaScript that reads `pp.props`, or a `Prop` or `Callback` it reads is a\n\
+         client component, written the same way,\n\
+         `<Card title={pp.props.name}>…</Card>`, and sent to the browser once as its\n\
+         definition. Its parameters are its props, every one it reads, and its\n\
+         tag is checked against them by the compiler. A value the server knows\n\
+         is a Rust type (`&str`, numbers, `bool`, `Serialize` structs), passed\n\
+         `title={pp.props.name}` and read as `{pp.props.title}` in its markup or\n\
+         `pp.props.title` in its script. A value the writer works out in the\n\
+         browser is a `rahti::client::Prop<T>`, passed `heading={heading}` and\n\
+         read as `pp.props.heading`. A function the component calls is a\n\
+         `rahti::client::Callback<T>`, passed `on_pick={(id) => choose(id)}` and\n\
+         called as `pp.props.onPick(id)`; `T` is what it is called with\n\
+         (`Callback` for nothing, a tuple for several). A `Prop` or a\n\
+         `Callback` is one its tag has to pass; in an `Option` a tag may leave\n\
+         it out, and it is read as possibly missing (`pp.props.onPick?.(id)`).\n\
+         `pp.props` is typed from the signature and from nothing else: no\n\
+         `@typedef` names `Props`, and `{pp.props.children}` places its\n\
+         children.\n\
+         A prop is named as its parameter is, also when that is a Rust keyword\n\
+         (`type=\"number\"`, `for=\"email\"`); the raw identifier (`r#type`)\n\
+         belongs only in the declaration and body."
+            .to_string(),
+    );
+    rules.push(
+        "Children are an explicit `children: Html` argument placed with\n\
+         `{pp.props.children}`, in either kind of component; `html!` writes\n\
+         the `<slot>` itself, and an authored `<slot>` is refused\n\
+         (`RAHTI_SLOT`). There are no named slots: pass data as props."
+            .to_string(),
+    );
+    rules.push(
+        "A template writes two `pp-` attributes: `pp-for` on a `<template>`\n\
+         and `pp-ref`. Every other `pp-` or `__pp_` name belongs to the runtime\n\
+         or the compiler, and so does every `x-` tag but\n\
+         `<x-dynamic is={tag}>`, which renders the client component a value\n\
+         names. A client component is written by its function's name,\n\
+         `<Card>`, never as the `x-card` the browser sees. See \"Runtime-managed\n\
+         — never author\" in `docs/conventions/pulsepoint.md`."
+            .to_string(),
+    );
+    rules.push(
+        "A file has one `<script>`, inside its root: a route file's template or\n\
+         a client component. Its client code reads only names that script\n\
+         declares, a `pp-for` row, `pp`, a handler's `event` and the window.\n\
+         Children written between a component's tags, and a loop's rows, read\n\
+         the script of the file that writes them, so a `<script>` among them is\n\
+         refused (`RAHTI_SCRIPT_PLACE`), and so is a second one\n\
+         (`RAHTI_SECOND_SCRIPT`). Markup that needs a scope of its own is a\n\
+         client component."
             .to_string(),
     );
     rules.push(
@@ -2544,16 +2592,14 @@ pub fn rules_md(name: &str, db: bool, ws: bool, a2a: bool) -> String {
             .to_string(),
     );
     rules.push(
-        "A component reads a caller's value as `pp.props.name` below its\n\
-         root: it spreads `bindings` on the root element and binds the inner\n\
-         element to `pp.props`, and hands a change back through a callback\n\
-         prop written `on-change={…}`. A wrapper that passes everything to\n\
-         its input writes `<input @{..bindings} />` below the root: each\n\
-         binding is then a prop the input reads, evaluated in the caller's\n\
-         scope. The spread is a plain name and the root an element, or the\n\
-         render refuses it. See \"Which Scope Evaluates an Expression\" and\n\
-         \"Wrapping a Native Input\" in\n\
-         `docs/conventions/rendering-and-components.md`."
+        "A component that wraps a native input binds the input to what its\n\
+         tag is given, `value: Option<Prop<String>>` read as\n\
+         `value={pp.props.value}`, and hands a change back through a callback:\n\
+         `on_change: rahti::client::Callback<String>` in its signature,\n\
+         `oninput={pp.props.onChange(event.currentTarget.value)}`\n\
+         in its markup, `on_change={setEmail}` on its tag. `cargo rahti generate\n\
+         component <Name> --field` writes one. See \"Wrapping a Native Input\"\n\
+         in `docs/conventions/rendering-and-components.md`."
             .to_string(),
     );
     rules.push(
@@ -2725,8 +2771,8 @@ pub fn rules_md(name: &str, db: bool, ws: bool, a2a: bool) -> String {
          through `pp.rpc`. Bind first-party events with `on…={…}`; never wire\n\
          your own UI with ids, `querySelector`, `addEventListener` or\n\
          `innerHTML`. A dynamic style is `style={cssText}`, and a JavaScript\n\
-         object is spread as `{...object}` where an attribute name goes;\n\
-         `pp-style` and `pp-spread` are refused. \"The Model\" in\n\
+         object is spread as `{...object}` where an attribute name goes.\n\
+         \"The Model\" in\n\
          `docs/conventions/pulsepoint.md` holds the seven rules every other\n\
          PulsePoint rule applies, and \"Reading a Runtime Message\" there maps\n\
          each `[PP-ERROR]` and `[PP-WARN]` to its cause. The directive, hook\n\
@@ -2735,17 +2781,15 @@ pub fn rules_md(name: &str, db: bool, ws: bool, a2a: bool) -> String {
          markup in a binding, JSX attribute names (`className`, `onClick`, …),\n\
          `pp-for` off a `<template>`, directives that do not exist\n\
          (`pp-if`, `pp-show`, `pp-model`, …), a quoted handler, a template\n\
-         written as a string, a script body written as tokens, and a server\n\
-         value inside client code (`onclick=@{…}`, `@{…}` within a `{…}`\n\
-         binding), naming the form to write. A script reads a server value as\n\
-         data: `const id = @{Json(&id)};`."
+         written as a string, and a script body written as tokens,\n\
+         naming the form to write. A route file's script reads a Rust value as\n\
+         data: `const id = pp.props.id;`."
             .to_string(),
     );
     rules.push(
-        "Do not write PulsePoint's runtime-managed DOM attributes by hand. In\n\
-         particular, do not invent `data-pp-*`, `pp-owner`, `pp-ref-owner`,\n\
-         `pp-script`, `pp-data`, `pp-on*`, `pp-event-owner`, `pp-props-owner`, `pp-loop-scope`, `pp-prop-*`, `pp-spread`, `pp-let`, `pp-lazy` or `pp-app`, and write no root-layout marker — `html!` injects\n\
-         them."
+        "A template writes two `pp-` attributes: `pp-for` on a `<template>` and\n\
+         `pp-ref`. Every other `pp-` name, and any name holding `__pp_`, is the\n\
+         runtime's, and `html!` refuses it (`RAHTI_RUNTIME_ATTRIBUTE`)."
             .to_string(),
     );
     rules.push(
@@ -2765,11 +2809,12 @@ pub fn rules_md(name: &str, db: bool, ws: bool, a2a: bool) -> String {
     );
     rules.push(
         "A `<script>` body is JavaScript exactly as written — comments,\n\
-         single quotes and template literals included — with `@{expr}`\n\
-         interpolated. A function handed to a library or a long-lived listener is\n\
-         wrapped in `pp.event(…)` so it reads current state, never a\n\
-         hand-kept \"latest\" ref. A library mounts into an empty element of its\n\
-         own, `<div pp-ref={host}></div>`; re-renders leave its children and the\n\
+         single quotes and template literals included; a route file's script\n\
+         reads a Rust value as `pp.props.name`. A function handed to a library or a\n\
+         long-lived listener is a plain function, subscribed in a `pp.effect`\n\
+         whose dependencies are what it reads, so it subscribes again when they\n\
+         change. A library mounts into an empty element of its own,\n\
+         `<div pp-ref={host}></div>`; re-renders leave its children and the\n\
          attributes it sets alone."
             .to_string(),
     );
@@ -2866,11 +2911,25 @@ pub fn rules_md(name: &str, db: bool, ws: bool, a2a: bool) -> String {
             .to_string(),
     );
     rules.push(
-        "After `cargo rahti upgrade`, read its \"Changes to act on\": each\n\
-         release that changed what a construct means, with the `file:line` of\n\
-         every use in this project and the section that teaches the form to\n\
-         write. Edit those places before building: Rahti keeps no replaced\n\
-         form working, so write only the current one.\n\
+        "`rahti::load_env()` is the only reader of `.env`: startup calls it,\n\
+         and a real environment variable still wins over the file. Write no\n\
+         second reader and add no `dotenv` crate. See \"Environment\n\
+         Reference\" in `docs/conventions/configuration-and-tooling.md`."
+            .to_string(),
+    );
+    rules.push(
+        "MCP is `\"mcp\": true` in `rahti.config.json` and the `mcp` feature\n\
+         of `rahti` together. While it is enabled, `/mcp` and\n\
+         `/.well-known/mcp.json` belong to it: route nothing there. See \"Model\n\
+         Context Protocol\" in `docs/conventions/configuration-and-tooling.md`."
+            .to_string(),
+    );
+    rules.push(
+        "What the documents teach keeps working through the beta to 1.0, so\n\
+         `cargo rahti upgrade` usually lists nothing under \"Changes to act\n\
+         on\". An entry there is a break the maintainers approved, with the\n\
+         `file:line` of every use in this project and the section that\n\
+         teaches the form to write: edit those places before building.\n\
          `docs/conventions/stability.md` says what an application builds on\n\
          and what is experimental."
             .to_string(),
@@ -2924,7 +2983,7 @@ pub fn rules_md(name: &str, db: bool, ws: bool, a2a: bool) -> String {
          data; `Attrs::merge` merges attributes, not Tailwind utilities.\n\
          Static class attributes are not automatically merged. Call `twMerge`\n\
          explicitly in compiled bindings or scripts when utilities conflict;\n\
-         pass server strings through script `@{...}`, never formatted code.\n\
+         pass server strings in as `pp.props.name`, never formatted code.\n\
          Do not add `tw_merge`, npm tooling, or another merger for this\n\
          behavior. `twMerge` does not generate CSS. Read the Tailwind class\n\
          merging agent contract in `docs/conventions/configuration-and-tooling.md`."

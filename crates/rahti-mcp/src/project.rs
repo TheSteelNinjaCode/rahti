@@ -1,3 +1,4 @@
+use rahti_build::context::{self, with_types};
 use std::{
     collections::BTreeSet,
     env, fs,
@@ -83,7 +84,8 @@ impl Project {
             "counts": {
                 "routes": array(&manifest, "routes").len(),
                 "layouts": array(&manifest, "layouts").len(),
-                "components": array(&manifest, "components").len(),
+                "componentFiles": array(&manifest, "components").len(),
+                "components": context::components(&manifest)?.len(),
                 "sockets": array(&manifest, "sockets").len(),
                 "jobs": array(&manifest, "jobs").len(),
                 "pageRpcs": rpc_contracts(&manifest)?.iter().filter(|rpc| rpc["scope"] == "page").count(),
@@ -104,9 +106,7 @@ impl Project {
     }
 
     pub fn components(&self) -> Result<Value, String> {
-        Ok(Value::Array(
-            array(&self.manifest()?, "components").to_vec(),
-        ))
+        Ok(Value::Array(context::components(&self.manifest()?)?))
     }
 
     pub fn rpcs(&self) -> Result<Value, String> {
@@ -120,7 +120,7 @@ impl Project {
     }
 
     pub fn sockets(&self) -> Result<Value, String> {
-        Ok(Value::Array(array(&self.manifest()?, "sockets").to_vec()))
+        Ok(Value::Array(context::sockets(&self.manifest()?)?))
     }
 
     pub fn database_artifacts(&self) -> Result<Value, String> {
@@ -221,6 +221,17 @@ impl Project {
 
     pub fn jobs(&self) -> Result<Value, String> {
         Ok(Value::Array(array(&self.manifest()?, "jobs").to_vec()))
+    }
+
+    pub fn exercise(&self, history: bool) -> Result<Value, String> {
+        if self.transport != "stdio-local" {
+            return Err("Exercise reports are available on local stdio only.".into());
+        }
+        if history {
+            rahti_build::exercises::history(&self.root)
+        } else {
+            rahti_build::exercises::latest(&self.root)
+        }
     }
 
     pub fn server_status(&self) -> Value {
@@ -379,43 +390,6 @@ fn rpc_contracts(manifest: &Value) -> Result<&Vec<Value>, String> {
         "rahti[RAHTI_RPC_CONTRACT_MANIFEST]: rpcContracts must be an array. Run cargo check to regenerate .rahti/manifest.json.".into())
 }
 
-/// A contract with the declarations its shapes name, so one entry can be
-/// read alone. The manifest keeps one copy per file; a contract names only
-/// some of them, and a declaration may name others.
-fn with_types(contract: &Value, rpc_types: &Value) -> Value {
-    let mut contract = contract.clone();
-    let declared = contract["file"]
-        .as_str()
-        .and_then(|file| rpc_types.get(file))
-        .and_then(Value::as_object);
-    let Some(declared) = declared else {
-        return contract;
-    };
-    // `Page<Row>` is declared under that head and named as `Page`.
-    let name = |head: &str| head.split('<').next().unwrap_or(head).to_string();
-    let mut pending: Vec<String> = [&contract["payload"], &contract["response"]]
-        .iter()
-        .filter_map(|part| part["typescript"].as_str())
-        .map(str::to_string)
-        .collect();
-    let mut types = serde_json::Map::new();
-    while let Some(text) = pending.pop() {
-        for word in text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$')) {
-            let found = declared
-                .iter()
-                .find(|(head, _)| name(head) == word && !types.contains_key(*head));
-            if let Some((head, body)) = found {
-                types.insert(head.clone(), body.clone());
-                pending.extend(body.as_str().map(str::to_string));
-            }
-        }
-    }
-    if !types.is_empty() {
-        contract["types"] = Value::Object(types);
-    }
-    contract
-}
-
 fn redact_secrets(value: &mut Value) {
     match value {
         Value::Object(object) => {
@@ -514,6 +488,7 @@ pub(crate) fn test_project() -> TestProject {
   "loading": [],
   "components": [],
   "sockets": [],
+  "context": {"version": 1, "files": {}, "sockets": {}},
   "jobs": [{
     "name": "send_receipt",
     "file": "src/app/account/page.rs",
@@ -530,6 +505,14 @@ pub(crate) fn test_project() -> TestProject {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "http")]
+    #[test]
+    fn exercise_reports_require_local_stdio() {
+        let fixture = test_project();
+        let project = Project::open_http(&fixture.root).unwrap();
+        assert!(project.exercise(true).unwrap_err().contains("stdio"));
+    }
 
     const PULSEPOINT: &str = "# PulsePoint\n\nIntro.\n\n## Bindings\n\n### Forms\n\nA form \
                               submit sends its fields through `pp.rpc`.\n\n### Lists\n\nA list is a \
@@ -692,7 +675,7 @@ mod tests {
                     "open": 1,
                     "openValues": [{
                         "file": "src/app/page.rs", "line": 40, "column": 30,
-                        "expression": "Json(&rows)", "name": "rows", "boundLine": 12,
+                        "expression": "rows", "name": "rows", "boundLine": 12,
                         "reason": "`rows` is bound on line 12 from a method call",
                     }],
                 },

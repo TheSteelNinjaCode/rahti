@@ -269,7 +269,8 @@ pub(crate) fn static_report(root: &Path) -> Result<Report, String> {
     }
     let scripts = script_check::run(root);
     if scripts["status"].as_str() != Some("skipped") {
-        report.finish("scripts", String::new(), script_problems(&scripts));
+        let problems = script_problems(&scripts);
+        report.finish("scripts", String::new(), problems);
     }
     let (_, duplicates) = duplicates::find(root);
     report.finish("reuse", String::new(), duplicate_problems(&duplicates));
@@ -471,13 +472,34 @@ pub fn run(args: &[&str]) -> Result<(), String> {
     progress("cargo check");
     let mut build = build_problems(&root)?;
     let built = !build.iter().any(|problem| problem.severity == "error");
+    // What `html!` and the build refuse in a template, in their own words
+    // and with the fix: beside rustc's when the build fails, and alone for
+    // what compiles but is refused before a build, a name in both a script
+    // and Rust.
+    // A refusal rustc also reports, at the same place, is said once, in
+    // `html!`'s own words.
+    let refusals = refusal_problems(&root);
+    build.retain(|problem| {
+        !refusals.iter().any(|refusal| {
+            refusal.file == problem.file
+                && refusal.line == problem.line
+                && refusal.column == problem.column
+                && refusal.code == problem.code
+        })
+    });
+    build.extend(refusals);
     build.extend(backend_problems(&root));
     build.extend(cache_problems(&root));
 
     progress("formatting");
     let fmt = fmt_problems(&root);
     report.finish("fmt", String::new(), fmt);
-    report.finish("build", "no errors, no warnings".to_string(), build);
+    let detail = if build.is_empty() {
+        "no errors, no warnings".to_string()
+    } else {
+        String::new()
+    };
+    report.finish("build", detail, build);
 
     if built {
         progress("cargo test");
@@ -496,11 +518,14 @@ pub fn run(args: &[&str]) -> Result<(), String> {
             "scripts",
             scripts["reason"].as_str().unwrap_or("nothing to check"),
         ),
-        _ => report.finish(
-            "scripts",
-            format!("{} template script(s)", scripts["templateScripts"]),
-            script_problems(&scripts),
-        ),
+        _ => {
+            let problems = script_problems(&scripts);
+            report.finish(
+                "scripts",
+                format!("{} template script(s)", scripts["templateScripts"]),
+                problems,
+            );
+        }
     }
 
     progress("repeated client code");
@@ -529,6 +554,42 @@ pub fn run(args: &[&str]) -> Result<(), String> {
     } else {
         std::process::exit(1)
     }
+}
+
+/// What `html!` refuses in the project's templates, found by reading them,
+/// each as the build problem it is.
+fn refusal_problems(root: &Path) -> Vec<Problem> {
+    let sources = crate::baseline::capture(root).sources;
+    crate::dev_server::refused(root, sources.iter())
+        .into_iter()
+        .map(|refusal| {
+            let code = refusal
+                .message
+                .strip_prefix("rahti[")
+                .and_then(|rest| rest.split_once(']'))
+                .map_or("html", |(code, _)| code)
+                .to_string();
+            // The code and the command are fields of their own here.
+            let message = refusal
+                .message
+                .split_once("]: ")
+                .map_or(refusal.message.as_str(), |(_, rest)| rest)
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("run: cargo rahti explain"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            Problem {
+                step: "build",
+                severity: "error",
+                file: refusal.file,
+                line: refusal.line as u64,
+                column: refusal.column as u64,
+                next: format!("cargo rahti explain {code}"),
+                code,
+                message,
+            }
+        })
+        .collect()
 }
 
 /// One problem per page whose `cache()` can never apply; see
@@ -830,8 +891,7 @@ fn test_problems(root: &Path) -> Result<(String, Vec<Problem>), String> {
             next: "run `cargo test` and read its output".to_string(),
         });
     }
-    let (skipped, rendered) = test_notes(&stdout);
-    problems.extend(rendered);
+    let skipped = skipped_browser_tests(&stdout);
     Ok((
         tests_detail(
             passed,
@@ -887,49 +947,12 @@ pub(crate) fn counted(stdout: &str, what: &str) -> u64 {
         .sum()
 }
 
-/// What the tests that passed said: how many browser tests were skipped for
-/// want of a browser, and a problem for each binding a test rendered in a
-/// block that does not declare its name.
-///
-/// Such a binding throws in the browser, and its render writes the same
-/// error into `.rahti/dev.log` that fails `status` for its route. The test
-/// run found it without a browser, so it fails the check here.
-pub(crate) fn test_notes(stdout: &str) -> (usize, Vec<Problem>) {
-    const RENDERED: &str = "rahti[RAHTI_UNSCOPED_BINDING]: ";
-    let skipped = stdout
+/// How many browser tests the passing run skipped for want of a browser.
+pub(crate) fn skipped_browser_tests(stdout: &str) -> usize {
+    stdout
         .lines()
         .filter(|line| line.starts_with("rahti browser test skipped"))
-        .count();
-    let mut notes: Vec<Problem> = Vec::new();
-    for line in stdout.lines() {
-        let Some(said) = line.strip_prefix(RENDERED) else {
-            continue;
-        };
-        // "`tick`, read at src/app/page.rs:12, is not declared by …"
-        let place = said
-            .split("read at ")
-            .nth(1)
-            .and_then(|rest| rest.split(',').next())
-            .unwrap_or_default();
-        let (file, at) = place.rsplit_once(':').unwrap_or((place, "0"));
-        let message = format!("a test rendered this binding: {said}");
-        if notes.iter().any(|note| note.message == message) {
-            continue;
-        }
-        notes.push(Problem {
-            step: "tests",
-            severity: "error",
-            file: file.to_string(),
-            line: at.parse().unwrap_or(0),
-            column: 1,
-            code: "RAHTI_UNSCOPED_BINDING".to_string(),
-            message,
-            next: "fix the binding: it throws in the browser; `cargo rahti explain \
-                   RAHTI_UNSCOPED_BINDING`"
-                .to_string(),
-        });
-    }
-    (skipped, notes)
+        .count()
 }
 
 /// How many tests passed, and one problem per test that failed, placed at
@@ -1118,13 +1141,13 @@ pub(crate) fn script_problems(scripts: &Value) -> Vec<Problem> {
             column: value["column"].as_u64().unwrap_or(0),
             code: "server-value-open".to_string(),
             message: format!(
-                "`@{{{}}}` is not typed, so nothing the script makes from it is checked: {}",
+                "`{}` is not typed, so nothing the script makes from it is checked: {}",
                 value["expression"].as_str().unwrap_or(""),
                 value["reason"].as_str().unwrap_or("")
             ),
             next: if value["scriptUnplaced"] == true {
                 "move the script into the `html!` of a function written outside the closure, \
-                 `@{…}` or `macro_rules!` it is in; a type on a `let` does not reach it; see \
+                 `{pp.props.…}` or `macro_rules!` it is in; a type on a `let` does not reach it; see \
                  \"Typed server values\" in docs/conventions/pulsepoint.md"
             } else {
                 "give the value a type in Rust; see \"Typed server values\" in \

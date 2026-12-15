@@ -31,9 +31,6 @@ pub struct Template {
     /// The line and column of the `html!`, both from 1.
     pub line: u32,
     pub column: u32,
-    /// How far into the rendered block a name may be inserted after it is
-    /// rendered: text before this offset keeps its length. `0` is none.
-    pub late: u32,
     pub statics: &'static [&'static str],
 }
 
@@ -190,38 +187,15 @@ pub(crate) fn client_origins() -> Vec<(String, Vec<&'static ClientOrigin>)> {
         .unwrap_or_default()
 }
 
-/// The block that wrote code the edited file has at `line`, which the build
-/// compiled at line `was` under `key`: the compiled code there, else the
-/// first compiled code after it. Empty when the file has none.
-/// The block a piece of patched code is written in. Code in children with
-/// a `<script>` of their own carries the line of their component tag
-/// (`child`), and is named as `html!` names that block: after the file's
-/// convention block (`convention`), or outside a convention file after the
-/// template's own. Any other code is the template's own block's.
-fn block_of<'a>(
-    compiled: impl Iterator<Item = &'a ClientOrigin> + Clone,
-    key: &str,
-    was: u64,
-    child: Option<u64>,
-    convention: Option<&str>,
-) -> &'static str {
-    let own = block_at(compiled, key, was);
-    match child {
-        Some(tag) => format!("{}_c{tag}", convention.unwrap_or(own)).leak(),
-        None => own,
-    }
-}
-
+/// The component that wrote code the edited file has at `line`, which the
+/// build compiled at line `was` under `key`: the compiled code there, else
+/// the first compiled code after it. Empty when the file has none.
 fn block_at<'a>(
     compiled: impl Iterator<Item = &'a ClientOrigin> + Clone,
     key: &str,
     was: u64,
 ) -> &'static str {
     let at = |origin: &&ClientOrigin| u64::from(origin.line) == was;
-    // A template's own code is in its own block, never in a child block
-    // written inside it, which the patch names on its own.
-    let compiled =
-        compiled.filter(|origin| crate::client::writer_of(origin.component) == origin.component);
     compiled
         .clone()
         .find(|origin| at(origin) && origin.key == key)
@@ -311,7 +285,8 @@ fn apply_to<'a>(
         let (Some(key), Some(js)) = (code["key"].as_str(), code["js"].as_str()) else {
             return Err("client code needs a key and its JavaScript".to_string());
         };
-        client.push((kind, key.to_string(), js.to_string()));
+        let props_only = code["propsOnly"].as_bool().unwrap_or(false);
+        client.push((kind, key.to_string(), js.to_string(), props_only));
     }
 
     let in_file = compiled_origins.filter(|origin| origin.file.replace('\\', "/") == file);
@@ -327,13 +302,7 @@ fn apply_to<'a>(
         ) else {
             return Err("an origin needs a key, a line and the line it was compiled at".into());
         };
-        let component = block_of(
-            in_file.clone(),
-            key,
-            was,
-            code["child"].as_u64(),
-            crate::dev::convention_block(file),
-        );
+        let component = block_at(in_file.clone(), key, was);
         let attribute: &'static str = match code["attribute"].as_str() {
             Some(attribute) => attribute.to_string().leak(),
             None => "",
@@ -367,7 +336,7 @@ fn apply_to<'a>(
         None => replaced.sources.remove(file),
     };
     if let Ok(mut known) = CLIENT.lock() {
-        for (kind, key, js) in client {
+        for (kind, key, js, props_only) in client {
             if !known
                 .iter()
                 .any(|code| code.kind == kind && code.key == key)
@@ -377,6 +346,7 @@ fn apply_to<'a>(
                     kind,
                     key: key.leak(),
                     js: js.leak(),
+                    props_only,
                 })));
             }
         }
@@ -414,8 +384,7 @@ fn client_added_by(patch: &Value) -> Vec<&str> {
 }
 
 /// The piece of `template` that `find` is in, when it is in exactly one
-/// place of the compiled markup and replacing it moves nothing a name is
-/// later inserted in front of.
+/// place of the compiled markup.
 fn place(template: &Template, find: &str) -> Result<usize, &'static str> {
     if find.is_empty() {
         return Err("an edit has nothing to find");
@@ -432,9 +401,6 @@ fn place(template: &Template, find: &str) -> Result<usize, &'static str> {
     }
     match found {
         None => Err("the compiled markup does not have this text"),
-        Some((0, at)) if at < template.late as usize => {
-            Err("this text is ahead of a name the block is given when it renders")
-        }
         Some((index, _)) => Ok(index),
     }
 }

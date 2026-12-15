@@ -56,6 +56,9 @@ real environment variable always wins over the file.
 | `AUTH_COOKIE_NAME` | no | `rahti_session` | the cookie's name |
 | `SESSION_LIFETIME_HOURS` | no | `1` | how long a session lasts |
 
+`rahti::auth::SECRET_ENV`, `COOKIE_ENV` and `LIFETIME_ENV` are these three
+names, for code that has to say which one is missing.
+
 `cargo rahti new` generates the first two per project and writes them to
 `.env`, so no two Rahti applications share a signing key or a cookie name. It
 writes them whether or not the project has a database — `AUTH_SECRET` is not a
@@ -234,6 +237,21 @@ Segments may be written either the way the file tree writes them or the way
 | Zero or more | `/docs/[[...slug]]` | — |
 
 A trailing slash is not a different route.
+
+The policy answers the guard's question for any path, so a test or a handler
+asks it rather than matching paths itself:
+
+```rust
+// The policy above: private_routes ["/account"], the default auth_routes.
+let policy = rahti::auth::settings();
+assert!(policy.is_private_route("/account/billing"));
+assert!(policy.is_auth_route("/signin")); // a sign-in page is never private
+assert!(!policy.is_public_route("/account"));
+```
+
+`is_public_route` and `is_private_route` read the lists as the table above
+says: `is_private_route` is `false` for a sign-in page, and otherwise reads
+`public_routes` when `all_private` is on and `private_routes` when it is off.
 
 ## The guard
 

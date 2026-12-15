@@ -1,16 +1,28 @@
-//! Wrapping a page in its layouts.
+//! Wrapping a page in its layouts, and writing the document.
 
 use super::*;
 use axum::body::to_bytes;
 use axum::http::header;
 
-/// A layout, in the shape `layout.rs` exports.
+/// A root layout, in the shape `layout.rs` exports.
 fn shell(children: Html) -> Html {
-    Html::from_raw(format!("<html><body>{}</body></html>", children.as_str()))
+    Html::from_raw(format!(
+        "<!DOCTYPE html><html lang=\"en\"><head><title>t</title></head><body class=\"app\"><header>top</header>{}</body></html>",
+        children.as_str()
+    ))
+    .__route("src/app/layout.rs")
+}
+
+/// A nested layout.
+fn inner(children: Html) -> Html {
+    Html::from_raw(format!("<main>{}</main>", children.as_str()))
+        .__route("src/app/(shop)/layout.rs")
 }
 
 fn page(markup: &str) -> Response {
-    Html::from_raw(markup.to_string()).into_response()
+    Html::from_raw(markup.to_string())
+        .__route("src/app/page.rs")
+        .into_response()
 }
 
 async fn body_of(res: Response) -> String {
@@ -18,94 +30,189 @@ async fn body_of(res: Response) -> String {
     String::from_utf8(bytes.into()).expect("utf-8")
 }
 
-/// The body, with the dev client taken back out.
-///
-/// Every page passes through injection on its way out of a layout — that is
-/// the one place it can be added without an app opting in — so what a layout
-/// produced is what is left once the tag is removed. In a release build there
-/// is nothing to remove.
-async fn wrapped(res: Response) -> String {
-    let body = body_of(res).await;
-    match (
-        body.find("<script id=\"rahti-dev\""),
-        body.find("</script>"),
-    ) {
-        (Some(start), Some(end)) => {
-            format!("{}{}", &body[..start], &body[end + "</script>".len()..])
+/// The description a document carries, parsed.
+fn description(document: &str) -> serde_json::Value {
+    let open = r#"<script type="application/json" pp-app>"#;
+    let start = document.find(open).expect("a description") + open.len();
+    let end = start + document[start..].find("</script>").unwrap();
+    serde_json::from_str(&document[start..end]).expect("JSON")
+}
+
+/// The document without its description and the dev client: the shell the
+/// root layout's head and body tags are.
+fn shell_of(document: &str) -> String {
+    let mut out = document.to_string();
+    for open in [
+        r#"<script type="application/json" pp-app>"#,
+        "<script id=\"rahti-dev\"",
+    ] {
+        if let Some(start) = out.find(open) {
+            let end = start + out[start..].find("</script>").unwrap() + "</script>".len();
+            out.replace_range(start..end, "");
         }
-        _ => body,
     }
+    out
 }
 
+/// A nested layout is not given its page: it renders with `<slot />`, and
+/// the page goes on beside it as an entry of the route.
 #[tokio::test]
-async fn a_page_is_wrapped() {
-    let out = apply_layout(shell, page("<p>hello</p>")).await;
-    assert_eq!(wrapped(out).await, "<html><body><p>hello</p></body></html>");
-}
-
-/// The marker stays, so the next layout in the chain still recognises this as
-/// a page — that is what makes `app/layout.rs` wrap `(marketing)/layout.rs`.
-#[tokio::test]
-async fn layouts_nest() {
-    fn inner(children: Html) -> Html {
-        Html::from_raw(format!("<main>{}</main>", children.as_str()))
-    }
-
+async fn a_nested_layout_renders_with_a_slot_and_stacks_its_page() {
     let once = apply_layout(inner, page("<p>hello</p>")).await;
     assert!(
         once.extensions().get::<PageBody>().is_some(),
         "still a page"
     );
+    let route = once.extensions().get::<Route>().expect("the route so far");
+    assert_eq!(route.0.len(), 1);
+    assert_eq!(route.0[0].key, "src/app/page.rs");
+    assert_eq!(route.0[0].html.as_str(), "<p>hello</p>");
+    assert_eq!(body_of(once).await, "<main><slot /></main>");
+}
 
-    let twice = apply_layout(shell, once).await;
+/// The root layout writes the document: its head and the open and close of
+/// its body served as written, and the body's content the first entry of
+/// the route the description lists.
+#[tokio::test]
+async fn the_root_layout_writes_the_document_and_the_route() {
+    let once = apply_layout(inner, page("<p>hello</p>")).await;
+    let document = body_of(apply_root_layout(shell, once).await).await;
+
     assert_eq!(
-        wrapped(twice).await,
-        "<html><body><main><p>hello</p></main></body></html>"
+        shell_of(&document),
+        "<!DOCTYPE html><html lang=\"en\"><head><title>t</title></head><body class=\"app\"></body></html>",
+    );
+    let app = description(&document);
+    assert_eq!(
+        app["route"],
+        serde_json::json!([
+            { "component": "src/app/layout.rs" },
+            { "component": "src/app/(shop)/layout.rs" },
+            { "component": "src/app/page.rs" },
+        ])
+    );
+    let components = &app["components"];
+    assert_eq!(
+        components["src/app/layout.rs"]["template"],
+        "<header>top</header><slot />"
+    );
+    assert_eq!(
+        components["src/app/(shop)/layout.rs"]["template"],
+        "<main><slot /></main>"
+    );
+    assert_eq!(components["src/app/page.rs"]["template"], "<p>hello</p>");
+    // Nothing of the page is served as markup.
+    assert!(!shell_of(&document).contains("hello"), "{document}");
+}
+
+/// The page's tags name client components, and the description lists them.
+#[tokio::test]
+async fn the_components_a_page_uses_are_described_with_it() {
+    fn card() -> &'static crate::client::Definition {
+        static CARD: crate::client::Definition = crate::client::Definition {
+            key: "src/components/card.rs#Card",
+            template: "<article>{pp.props.label}</article>",
+            imports: &[],
+        };
+        &CARD
+    }
+    let page = crate::client::render_tag(
+        "x-card",
+        card,
+        &[("label", Some(crate::client::prop("Ada")))],
+        Html::empty(),
+    )
+    .__route("src/app/page.rs");
+    let document = body_of(apply_root_layout(shell, page.into_response()).await).await;
+    let app = description(&document);
+    assert_eq!(
+        app["components"]["src/app/page.rs"]["imports"],
+        serde_json::json!({ "x-card": "src/components/card.rs#Card" })
+    );
+    assert_eq!(
+        app["components"]["src/components/card.rs#Card"]["template"],
+        "<article>{pp.props.label}</article>"
     );
 }
 
-/// The dev client goes in once, where the root layout closes `</body>`: a
-/// nested layout's output is the root's deferred children, where a script
-/// would never run and would make a static page look reactive.
+/// A root layout that renders no `<body>` is all template.
 #[tokio::test]
-async fn only_the_root_layout_carries_the_dev_client() {
-    fn inner(children: Html) -> Html {
-        Html::from_raw(format!("<main>{}</main>", children.as_str()))
+async fn a_root_layout_without_a_body_is_its_template() {
+    fn bare(_: Html) -> Html {
+        Html::from_raw("<div><slot /></div>".to_string())
     }
+    let document = body_of(apply_root_layout(bare, page("<p>x</p>")).await).await;
+    assert_eq!(shell_of(&document), "");
+    assert_eq!(
+        description(&document)["components"]["route#0"]["template"],
+        "<div><slot /></div>"
+    );
+}
 
-    let once = apply_layout(inner, page("<p>hello</p>")).await;
-    let twice = apply_root_layout(shell, "layout_root", once).await;
-    let body = body_of(twice).await;
+/// The dev client goes in once, last before `</body>`.
+#[tokio::test]
+async fn the_document_carries_the_dev_client_in_development() {
+    let document = body_of(apply_root_layout(shell, page("<p>x</p>")).await).await;
     if crate::dev::enabled() {
         assert_eq!(
-            body.matches("<script id=\"rahti-dev\"").count(),
+            document.matches("<script id=\"rahti-dev\"").count(),
             1,
-            "{body}"
+            "{document}"
         );
         assert!(
-            body.contains("<script id=\"rahti-dev\" src=\"/__rahti/dev.js\"></script></body>"),
-            "last, before </body>: {body}"
+            document.contains("<script id=\"rahti-dev\" src=\"/__rahti/dev.js\"></script></body>"),
+            "last, before </body>: {document}"
         );
     } else {
-        assert!(!body.contains("rahti-dev"), "{body}");
+        assert!(!document.contains("rahti-dev"), "{document}");
     }
-
     let nested_only = body_of(apply_layout(inner, page("<p>x</p>")).await).await;
     assert!(!nested_only.contains("rahti-dev"), "{nested_only}");
 }
 
-/// The generated 404 is a document too: its browser errors reach the dev log.
+/// The metadata a page and its layouts resolve to is written into the
+/// head as plain tags, which the runtime syncs on a navigation.
 #[tokio::test]
-async fn the_fallback_document_carries_the_dev_client() {
-    let res = root_document(
-        "layout_root",
-        shell(Html::from_raw("<p>missing</p>".into())),
+async fn the_resolved_metadata_is_written_into_the_head() {
+    let res =
+        crate::metadata::apply_metadata(Metadata::new().description("A page"), page("<p>x</p>"))
+            .await;
+    let document = body_of(apply_root_layout(shell, res).await).await;
+    assert!(
+        document
+            .contains("<title>t</title><meta name=\"description\" content=\"A page\" /></head>"),
+        "{document}"
     );
-    let body = body_of(res).await;
+}
+
+/// The generated 404 has no layers: it names its route files itself.
+#[tokio::test]
+async fn the_fallback_document_is_its_route() {
+    let res = root_document(vec![
+        shell(slot()),
+        inner(slot()),
+        Html::from_raw("<p>missing</p>".into()).__route("src/app/not-found.rs"),
+    ]);
+    // A page response: HTML, and marked as a page for the layers that act on
+    // one, such as the one that hands out the CSRF token.
     assert_eq!(
-        body.contains("<script id=\"rahti-dev\""),
+        res.headers().get(header::CONTENT_TYPE).unwrap(),
+        "text/html; charset=utf-8"
+    );
+    assert!(res.extensions().get::<PageBody>().is_some());
+    let document = body_of(res).await;
+    assert_eq!(
+        description(&document)["route"],
+        serde_json::json!([
+            { "component": "src/app/layout.rs" },
+            { "component": "src/app/(shop)/layout.rs" },
+            { "component": "src/app/not-found.rs" },
+        ])
+    );
+    assert_eq!(
+        document.contains("<script id=\"rahti-dev\""),
         crate::dev::enabled(),
-        "{body}"
+        "{document}"
     );
 }
 
@@ -119,19 +226,19 @@ async fn a_response_that_is_not_a_page_is_left_alone() {
         "{\"ok\":true}",
     )
         .into_response();
-    let out = apply_layout(shell, json).await;
+    let out = apply_root_layout(shell, json).await;
 
     assert_eq!(body_of(out).await, "{\"ok\":true}");
 }
 
-/// The body grew, so a length measured before wrapping would be wrong.
+/// The body changed, so a length measured before wrapping would be wrong.
 #[tokio::test]
 async fn the_stale_content_length_is_dropped() {
     let mut res = page("<p>hello</p>");
     res.headers_mut()
         .insert(header::CONTENT_LENGTH, "13".parse().unwrap());
 
-    let out = apply_layout(shell, res).await;
+    let out = apply_layout(inner, res).await;
     assert!(out.headers().get(header::CONTENT_LENGTH).is_none());
 }
 
@@ -144,15 +251,9 @@ async fn the_pages_own_response_survives() {
     res.headers_mut()
         .insert("x-page", "customers".parse().unwrap());
 
-    let out = apply_layout(shell, res).await;
+    let out = apply_root_layout(shell, res).await;
     assert_eq!(out.status(), StatusCode::NOT_FOUND);
     assert_eq!(out.headers().get("x-page").unwrap(), "customers");
-}
-
-#[tokio::test]
-async fn an_empty_page_is_still_wrapped() {
-    let out = apply_layout(shell, page("")).await;
-    assert_eq!(wrapped(out).await, "<html><body></body></html>");
 }
 
 /// The cap guards against a handler streaming something huge into a route a
@@ -160,10 +261,9 @@ async fn an_empty_page_is_still_wrapped() {
 #[tokio::test]
 async fn a_body_too_large_to_wrap_is_reported() {
     let huge = "x".repeat(9 * 1024 * 1024);
-    let mut res = Html::from_raw(huge).into_response();
-    res.extensions_mut().insert(PageBody);
+    let res = Html::from_raw(huge).into_response();
 
-    let out = apply_layout(shell, res).await;
+    let out = apply_layout(inner, res).await;
     assert_eq!(out.status(), StatusCode::INTERNAL_SERVER_ERROR);
     assert!(body_of(out).await.contains("too large"));
 }
@@ -174,257 +274,80 @@ async fn a_body_that_is_not_text_is_reported() {
     let mut res = axum::body::Body::from(vec![0xff, 0xfe, 0xfd]).into_response();
     res.extensions_mut().insert(PageBody);
 
-    let out = apply_layout(shell, res).await;
+    let out = apply_layout(inner, res).await;
     assert_eq!(out.status(), StatusCode::INTERNAL_SERVER_ERROR);
     assert!(body_of(out).await.contains("not valid UTF-8"));
 }
 
-// ------------------------------------------------------ multiple root layouts
-
-/// A document with a head, in the shape a root layout renders one.
-fn document(children: Html) -> Html {
-    Html::from_raw(format!(
-        "<!DOCTYPE html><html><head><title>x</title></head><body>{}</body></html>",
-        children.as_str()
-    ))
-}
-
-/// The pair the client compares: the header off the navigation `fetch`, and
-/// the meta of the document already on screen.
+/// An error page takes the place of the route files below its boundary.
 #[tokio::test]
-async fn a_root_layout_names_the_document_it_rendered() {
-    let out = apply_root_layout(document, "layout_portal", page("<p>hello</p>")).await;
-
+async fn an_error_page_replaces_the_route_below_its_boundary() {
+    fn boundary(info: crate::ErrorInfo) -> Html {
+        Html::from_raw(format!("<p>{}</p>", info.status().as_u16())).__route("src/app/error.rs")
+    }
+    let failed = crate::Error::new(StatusCode::NOT_FOUND, "gone").into_response();
+    // A layout below the boundary rendered nothing: the handler failed
+    // first. One that wrapped a page below it is dropped.
+    let below = apply_layout(inner, page("<p>x</p>")).await;
+    let mut failed = failed;
+    failed
+        .extensions_mut()
+        .insert(below.extensions().get::<Route>().cloned().unwrap());
+    let error = crate::apply_error(boundary, failed).await;
+    let document = body_of(apply_root_layout(shell, error).await).await;
     assert_eq!(
-        out.headers().get(ROOT_LAYOUT_HEADER).unwrap(),
-        "layout_portal"
-    );
-    assert!(
-        wrapped(out)
-            .await
-            .contains("<meta name=\"pp-root-layout\" content=\"layout_portal\" />"),
-        "the document names its root layout"
+        description(&document)["route"],
+        serde_json::json!([
+            { "component": "src/app/layout.rs" },
+            { "component": "src/app/error.rs" },
+        ])
     );
 }
 
-/// Ahead of the stylesheet and the runtime entry, which is where a document
-/// reads best — and inside the head, where a `<meta>` belongs.
+/// In development a server error's page is served plain: each route file's
+/// template in the one above it, and no description, so it shows whether or
+/// not the runtime mounts. Any other error page is described as usual.
 #[tokio::test]
-async fn the_marker_goes_at_the_top_of_the_head() {
-    let out = apply_root_layout(document, "layout_portal", page("")).await;
-    let body = wrapped(out).await;
-
-    let head = body.find("<head>").expect("a head");
-    let meta = body.find("pp-root-layout").expect("the marker");
-    let title = body.find("<title>").expect("a title");
-    assert!(head < meta && meta < title, "{body}");
-}
-
-/// A root layout cloaks its body until the runtime mounts it; a browser that
-/// runs no script is given a style that lifts the cloak, so a page served
-/// live is readable there.
-#[tokio::test]
-async fn the_hydration_cloak_lifts_without_script() {
-    let body = wrapped(apply_root_layout(document, "layout_portal", page("")).await).await;
-    let head_end = body.find("</head>").expect("a head");
-    let reveal = body
-        .find("<noscript><style>body{opacity:1!important;")
-        .expect("the reveal style");
-    assert!(reveal < head_end, "{body}");
-    assert_eq!(body.matches("<noscript>").count(), 1, "{body}");
-}
-
-/// `<header>` starts with `<head`. Skipping that check would put the marker
-/// inside an element the layout wrote.
-#[tokio::test]
-async fn a_document_without_a_head_is_marked_in_its_body() {
-    fn headless(children: Html) -> Html {
-        Html::from_raw(format!(
-            "<html><body><header>{}</header></body></html>",
-            children.as_str()
-        ))
+async fn a_development_server_error_is_served_as_a_plain_body() {
+    fn boundary(info: crate::ErrorInfo) -> Html {
+        Html::from_raw(format!("<p>{}</p>", info.status().as_u16())).__route("src/app/error.rs")
+    }
+    let error = crate::apply_error(boundary, crate::Error::internal("down").into_response()).await;
+    let document = body_of(apply_root_layout(shell, error).await).await;
+    if crate::dev::enabled() {
+        assert!(!document.contains("pp-app"), "{document}");
+        assert!(
+            document.contains("<body class=\"app\"><header>top</header><p>500</p>"),
+            "{document}"
+        );
+    } else {
+        assert_eq!(
+            description(&document)["route"][1]["component"],
+            "src/app/error.rs"
+        );
     }
 
-    let body = wrapped(apply_root_layout(headless, "layout_bare", page("x")).await).await;
-    assert!(
-        body.starts_with("<html><body><meta name=\"pp-root-layout\" content=\"layout_bare\" />"),
-        "{body}"
-    );
-}
-
-/// An author who writes the marker by hand keeps it: two would leave the
-/// client to pick, and the one in the source is the deliberate one.
-#[tokio::test]
-async fn a_hand_written_marker_is_left_alone() {
-    fn pinned(children: Html) -> Html {
-        Html::from_raw(format!(
-            "<html><head><meta name=\"pp-root-layout\" content=\"mine\" /></head><body>{}</body></html>",
-            children.as_str()
-        ))
-    }
-
-    let out = apply_root_layout(pinned, "layout_generated", page("")).await;
-    // The header still reports what the build derived. An author who pins the
-    // markup is taking on keeping the two the same.
+    let missing = crate::Error::new(StatusCode::NOT_FOUND, "gone").into_response();
+    let missing = crate::apply_error(boundary, missing).await;
+    let document = body_of(apply_root_layout(shell, missing).await).await;
     assert_eq!(
-        out.headers().get(ROOT_LAYOUT_HEADER).unwrap(),
-        "layout_generated"
+        description(&document)["route"][1]["component"],
+        "src/app/error.rs"
     );
-
-    let body = wrapped(out).await;
-    assert_eq!(body.matches("pp-root-layout").count(), 1, "{body}");
-    assert!(body.contains("content=\"mine\""), "{body}");
-}
-
-/// The layout layer sits above every route in its subtree. A `route.rs`
-/// answering JSON is not a document, and naming one would be a lie.
-#[tokio::test]
-async fn a_response_that_is_not_a_page_is_never_marked() {
-    let json = (
-        [(header::CONTENT_TYPE, "application/json")],
-        "{\"ok\":true}",
-    )
-        .into_response();
-    let out = apply_root_layout(document, "layout_portal", json).await;
-
-    assert!(out.headers().get(ROOT_LAYOUT_HEADER).is_none());
-    assert_eq!(body_of(out).await, "{\"ok\":true}");
-}
-
-/// The 404 has no layer to be marked by: it is rendered below the static-file
-/// fallback, with its layouts called directly.
-#[tokio::test]
-async fn a_document_assembled_by_hand_can_be_marked() {
-    let out = root_document(
-        "layout_root",
-        document(Html::from_raw("<p>gone</p>".into())),
-    );
-
-    assert_eq!(
-        out.headers().get(ROOT_LAYOUT_HEADER).unwrap(),
-        "layout_root"
-    );
-    assert!(body_of(out).await.contains("content=\"layout_root\""));
-}
-
-// ------------------------------------------------- one pass, same document
-//
-// The pieces are decided against the layout's own output and written in one
-// pass. This is the plain procedure that pass must agree with: each piece
-// written after the last, into a fresh copy of the document, each searching
-// the copy the one before left. It exists only as this test's reference.
-
-fn sequential_insert(html: String, at: usize, text: &str) -> String {
-    let mut out = String::with_capacity(html.len() + text.len());
-    out.push_str(&html[..at]);
-    out.push_str(text);
-    out.push_str(&html[at..]);
-    out
-}
-
-fn sequential(
-    html: &str,
-    client: Option<&str>,
-    head: &str,
-    tags: &str,
-    regions: &'static str,
-) -> String {
-    use crate::document::open_tag_end;
-    let mut html = html.to_string();
-
-    if let Some(client) = client {
-        html = match html.rfind("</body>").or_else(|| html.rfind("</html>")) {
-            Some(at) => sequential_insert(html, at, client),
-            None => html + client,
-        };
-    }
-
-    if !head.is_empty() {
-        html = if let Some(at) = open_tag_end(&html, "<head") {
-            sequential_insert(html, at, head)
-        } else if let Some(at) = open_tag_end(&html, "<body") {
-            sequential_insert(html, at, head)
-        } else {
-            format!("{head}{html}")
-        };
-    }
-
-    if !tags.is_empty() {
-        html = if let Some(at) = html.find("</head>") {
-            sequential_insert(html, at, tags)
-        } else if let Some(at) = open_tag_end(&html, "<html") {
-            sequential_insert(html, at, &format!("<head>{tags}</head>"))
-        } else {
-            format!("<head>{tags}</head>{html}")
-        };
-    }
-    let template = format!("<template id=\"rahti-metadata\">{tags}</template>");
-    html = match html.find("</body>") {
-        Some(at) => sequential_insert(html, at, &template),
-        None => format!("{html}{template}"),
-    };
-
-    match html.rfind("</body>") {
-        Some(at) => sequential_insert(html, at, regions),
-        None => format!("{html}{regions}"),
-    }
-}
-
-fn one_pass(
-    html: &str,
-    client: Option<&str>,
-    head: &str,
-    tags: &str,
-    regions: &'static str,
-) -> String {
-    let mut plan = Vec::new();
-    if let Some(client) = client {
-        let at = html
-            .rfind("</body>")
-            .or_else(|| html.rfind("</html>"))
-            .unwrap_or(html.len());
-        plan.push(Insertion::before(at, client.to_string()));
-    }
-    if !head.is_empty() {
-        plan.push(head_placement(html, head.to_string()));
-    }
-    crate::metadata::plan(html, tags.to_string(), &mut plan);
-    plan.push(crate::loading::placement(html, regions));
-    assemble(html.to_string(), plan)
 }
 
 #[test]
-fn one_pass_writes_the_document_the_separate_passes_wrote() {
-    let documents = [
-        "<!DOCTYPE html><html lang=\"en\"><head><title>t</title></head><body><p>x</p></body></html>",
-        "<html><head></head><body></body></html>",
-        "<html><head></head><body><pre>&lt;/body&gt;</pre><script>const s = \"</body>\";</script></body></html>",
-        "<html><body><header>h</header><p>x</p></body></html>",
-        "<html><p>no body tags</p></html>",
-        "<body><p>no html tag</p></body>",
-        "<p>a fragment</p>",
-        "",
-        "<html><head><meta charset=\"UTF-8\" /></head></html>",
-        "<html lang=\"en\"><header></header><body class=\"app\">x</body></html>",
-        "<html><head></head><body>one</body><body>two</body></html>",
-        "<html><head></head><head></head><body>x</body></html>",
-    ];
-    let client = "<script data-client src=\"/c.js\"></script>";
-    let head = "<meta name=\"id\" content=\"x\" /><link rel=\"modulepreload\" href=\"/a.js\" />";
-    let tags = "<title data-rahti-metadata=\"\">T</title>";
-    let regions = "<div id=\"regions\" hidden></div>";
-
-    for document in documents {
-        for client in [None, Some(client)] {
-            for head in ["", head] {
-                for tags in ["", tags] {
-                    assert_eq!(
-                        one_pass(document, client, head, tags, regions),
-                        sequential(document, client, head, tags, regions),
-                        "document {document:?}, client {client:?}, head {head:?}, tags {tags:?}"
-                    );
-                }
-            }
-        }
-    }
+fn a_plain_body_places_each_template_in_the_slot_above_it() {
+    let entry = |key, html: &str| Entry {
+        key,
+        html: Html::from_raw(html.to_string()),
+    };
+    assert_eq!(
+        placed(&[
+            entry("a", "<main><slot /></main>"),
+            entry("b", "<section><slot /><slot /></section>"),
+            entry("c", "<p>x</p>"),
+        ]),
+        "<main><section><p>x</p><slot /></section></main>"
+    );
 }

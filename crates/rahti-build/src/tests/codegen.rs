@@ -129,13 +129,10 @@ fn entries(files: &[(Kind, &str, &[&str])]) -> Vec<Entry> {
             } else {
                 Vec::new()
             };
-            let relative = file.trim_start_matches("src/app/").to_string();
             Entry {
                 kind: *kind,
                 file: (*file).to_string(),
                 module: route::module_name(*kind, &dirs, &mut used),
-                component: (!matches!(kind, Kind::Route | Kind::Loading))
-                    .then(|| route::component_id(*kind, &relative)),
                 methods: methods.iter().map(|m| (*m).to_string()).collect(),
                 rpcs: Vec::new(),
                 auth_rpcs: Vec::new(),
@@ -202,12 +199,14 @@ fn gen_manifest(
     manifest_json(&Manifest {
         entries,
         components,
+        declared: &[],
         component_rpcs,
         sockets: &[],
         jobs: &[],
         database,
         config,
         contracts: &serde_json::json!([]),
+        context: &serde_json::json!({}),
         rpc_types: &serde_json::json!({}),
     })
 }
@@ -384,9 +383,9 @@ fn an_optional_catch_all_is_mounted_twice() {
 fn a_page_is_wrapped_in_the_layouts_above_it() {
     let out = gen_routes(&app(), &[], &config());
     // The outermost layout owns the document, so it is applied by its own
-    // call — the one that stamps the identity the client navigates by.
+    // call: the one that writes the document and the route's description.
     assert!(
-        out.contains("::rahti::apply_root_layout(l_root::layout, \"layout_"),
+        out.contains("::rahti::apply_root_layout(l_root::layout, res)"),
         "{out}"
     );
     assert!(
@@ -440,7 +439,7 @@ fn metadata_is_layered_from_root_to_page() {
         "{group}"
     );
     assert!(
-        group.contains("apply_root_layout_metadata(l_root::layout, \"layout_"),
+        group.contains("apply_root_layout_metadata(l_root::layout, l_root::metadata(), res)"),
         "{group}"
     );
     assert!(
@@ -655,10 +654,11 @@ fn the_error_ui_stays_inside_its_root_layout() {
 
 // ------------------------------------------------------ multiple root layouts
 
-/// Every page's document is named in the response, and two shells never share
-/// a name: that pair is what tells the client a navigation cannot be a swap.
+/// Each root layout writes the documents of its own pages: a navigation
+/// between two of them loads the page in full, which the runtime decides by
+/// the root layout each description names first.
 #[test]
-fn each_root_layout_is_applied_under_its_own_name() {
+fn each_root_layout_writes_the_documents_of_its_own_pages() {
     let out = gen_routes(
         &as_root(
             entries(&[
@@ -673,15 +673,12 @@ fn each_root_layout_is_applied_under_its_own_name() {
         &config(),
     );
 
-    let main = route::component_id(Kind::Layout, "layout.rs");
-    let portal = route::component_id(Kind::Layout, "(portal)/layout.rs");
-    assert_ne!(main, portal);
     assert!(
-        out.contains(&format!("apply_root_layout(l_root::layout, \"{main}\"")),
+        out.contains("apply_root_layout(l_root::layout, res)"),
         "{out}"
     );
     assert!(
-        out.contains(&format!("apply_root_layout(l_portal::layout, \"{portal}\"")),
+        out.contains("apply_root_layout(l_portal::layout, res)"),
         "{out}"
     );
 }
@@ -762,27 +759,23 @@ fn the_not_found_page_is_wrapped_and_served_as_a_fallback() {
     let out = gen_routes(&app(), &[], &config());
     assert!(out.contains("async fn not_found()"), "{out}");
     assert!(out.contains("axum::http::StatusCode::NOT_FOUND"), "{out}");
-    assert!(
-        out.contains("l_root::layout(nf_root::not_found().await)"),
-        "{out}"
-    );
+    assert!(out.contains("nf_root::not_found().await"), "{out}");
     assert!(
         out.contains("axum::routing::any(not_found).layer(::rahti::auth_guard())"),
         "{out}"
     );
 }
 
-/// The 404 renders below the static-file fallback, with no layer to carry the
-/// document's identity — so the generated handler carries it instead, and a
-/// navigation into a 404 is judged like any other.
+/// The 404 renders below the static-file fallback, with no layers to build
+/// its route, so the generated handler names it: each layout rendered with
+/// its slot, root first, then the 404 page.
 #[test]
-fn the_not_found_page_names_its_root_layout() {
+fn the_not_found_page_is_its_route() {
     let out = gen_routes(&app(), &[], &config());
-    let id = route::component_id(Kind::Layout, "layout.rs");
     assert!(
-        out.contains(&format!(
-            "::rahti::root_document_metadata(\"{id}\", l_root::layout("
-        )),
+        out.contains(
+            "::rahti::root_document_metadata(vec![l_root::layout(::rahti::slot()), nf_root::not_found().await], "
+        ),
         "{out}"
     );
 }
@@ -915,11 +908,26 @@ fn a_region_inside_a_group_covers_the_groups_parent_path() {
     assert!(out.contains("(\"/\", ld_marketing::loading"), "{out}");
 }
 
+/// A region under a dynamic segment is listed by its folder, as the runtime
+/// matches it: `[id]` is any one segment.
+#[test]
+fn a_region_under_a_dynamic_segment_is_listed_by_its_folder() {
+    let out = gen_routes(
+        &entries(&[
+            (PAGE, "src/app/customers/[id]/page.rs", &[]),
+            (LOADING, "src/app/(shop)/customers/[id]/loading.rs", &[]),
+        ]),
+        &[],
+        &config(),
+    );
+    assert!(out.contains("(\"/customers/[id]\", "), "{out}");
+}
+
 #[test]
 fn the_manifest_records_what_each_region_covers() {
     let out = gen_manifest(&with_loading(), &[], &[], None, &config());
     assert!(
-        out.contains("{ \"file\": \"src/app/slow/loading.rs\", \"component\": "),
+        out.contains("{ \"file\": \"src/app/slow/loading.rs\", \"covers\": \"/slow\" }"),
         "{out}"
     );
     assert!(out.contains("\"covers\": \"/slow\""), "{out}");
@@ -1004,25 +1012,64 @@ fn the_manifest_marks_authenticated_page_rpcs() {
     );
 }
 
-/// The manifest describes the markup that ships, so the name it reports is
-/// the one the macro stamps.
+/// A route file is named by its path, which is also what the runtime names
+/// it by: the manifest writes no other name for it.
 #[test]
-fn the_manifest_reports_the_component_names() {
-    let entries = app();
-    let out = gen_manifest(&entries, &[], &[], None, &config());
-    let page = entries
-        .iter()
-        .find(|e| e.file == "src/app/users/page.rs")
-        .unwrap();
-    assert!(
-        out.contains(&format!(
-            "\"component\": \"{}\"",
-            page.component.as_deref().unwrap()
-        )),
-        "{out}"
+fn a_route_file_is_named_by_its_path_alone() {
+    let out = gen_manifest(&app(), &[], &[], None, &config());
+    assert!(out.contains("\"file\": \"src/app/users/page.rs\""), "{out}");
+    assert!(!out.contains("\"component\""), "{out}");
+}
+
+/// Each component file lists what it declares: a client component with the
+/// tag it is written as and the key its definition is sent under, a server
+/// component under its own name.
+#[test]
+fn the_manifest_reports_each_component_with_its_kind_tag_and_key() {
+    let file = "src/components/dialog.rs".to_string();
+    let declared = [
+        crate::components::Component {
+            file: file.clone(),
+            name: "DialogContent".into(),
+            client: true,
+        },
+        crate::components::Component {
+            file: file.clone(),
+            name: "Sizes".into(),
+            client: false,
+        },
+    ];
+    let out = manifest_json(&Manifest {
+        entries: &app(),
+        components: std::slice::from_ref(&file),
+        declared: &declared,
+        component_rpcs: &[],
+        sockets: &[],
+        jobs: &[],
+        database: None,
+        config: &config(),
+        contracts: &serde_json::json!([]),
+        context: &serde_json::json!({}),
+        rpc_types: &serde_json::json!({}),
+    });
+    let manifest: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(
+        manifest["components"][0]["declares"],
+        serde_json::json!([
+            {
+                "name": "DialogContent",
+                "kind": "client",
+                "tag": "x-dialog-content",
+                "key": "src/components/dialog.rs#DialogContent",
+            },
+            {
+                "name": "Sizes",
+                "kind": "server",
+                "tag": "Sizes",
+                "key": "src/components/dialog.rs#Sizes",
+            },
+        ])
     );
-    // A `route.rs` renders none.
-    assert!(out.contains("\"component\": null"), "{out}");
 }
 
 #[test]
@@ -1059,7 +1106,9 @@ fn the_manifest_lists_the_component_files() {
     ];
     let out = gen_manifest(&app(), &components, &[], None, &config());
     assert!(
-        out.contains("{ \"file\": \"src/components/user_card.rs\", \"rpcs\": [] }"),
+        out.contains(
+            "{ \"file\": \"src/components/user_card.rs\", \"declares\": [], \"rpcs\": [] }"
+        ),
         "{out}"
     );
 }
@@ -1658,7 +1707,7 @@ fn the_manifest_lists_the_rpcs_of_a_component() {
 
     assert!(
         out.contains(
-            "{ \"file\": \"src/components/like_button.rs\", \"rpcs\": [{ \"name\": \"like\", \"module\": \"like_button\", \"auth\": false }] }"
+            "{ \"file\": \"src/components/like_button.rs\", \"declares\": [], \"rpcs\": [{ \"name\": \"like\", \"module\": \"like_button\", \"auth\": false }] }"
         ),
         "{out}"
     );
@@ -1700,6 +1749,7 @@ fn the_manifest_lists_the_sockets() {
     let out = manifest_json(&Manifest {
         entries: &app(),
         components: &[],
+        declared: &[],
         component_rpcs: &[],
         sockets: &sockets(&[
             ("chat", "src/app/page.rs"),
@@ -1709,6 +1759,7 @@ fn the_manifest_lists_the_sockets() {
         database: None,
         config: &config(),
         contracts: &serde_json::json!([]),
+        context: &serde_json::json!({}),
         rpc_types: &serde_json::json!({}),
     });
     assert!(
@@ -1729,12 +1780,14 @@ fn the_manifest_says_whether_other_agents_can_reach_the_application() {
         let out = manifest_json(&Manifest {
             entries: &app(),
             components: &[],
+            declared: &[],
             component_rpcs: &[],
             sockets: &[],
             jobs: &[],
             database: None,
             config,
             contracts: &serde_json::json!([]),
+            context: &serde_json::json!({}),
             rpc_types: &serde_json::json!({}),
         });
         serde_json::from_str::<serde_json::Value>(&out).expect("a JSON manifest")
@@ -1756,12 +1809,14 @@ fn the_manifest_marks_authenticated_sockets() {
     let out = manifest_json(&Manifest {
         entries: &app(),
         components: &[],
+        declared: &[],
         component_rpcs: &[],
         sockets: &guarded,
         jobs: &[],
         database: None,
         config: &config(),
         contracts: &serde_json::json!([]),
+        context: &serde_json::json!({}),
         rpc_types: &serde_json::json!({}),
     });
     assert!(

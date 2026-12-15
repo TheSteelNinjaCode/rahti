@@ -6,6 +6,10 @@
 //! emits, and the markup goes through the real `html!` macro — so a change
 //! that breaks the contract between the macro, the runtime and the generated
 //! router fails here.
+//!
+//! `html!` names a route file's template by its file. These templates are
+//! written in a test file, so each names the route file it stands for with
+//! `__route`, as `html!` does in `src/app/`.
 
 // `html!` expands to `crate::rahti::` paths, so an app has to make the
 // runtime reachable there. `src/main.rs` says exactly this line, and a test
@@ -19,7 +23,8 @@ use axum::middleware::map_response;
 use axum::response::Response;
 use axum::routing::get;
 use http_body_util::BodyExt;
-use rahti::{Bindings, Error, ErrorInfo, Html, component, html};
+use rahti::{Error, ErrorInfo, Html, component, html};
+use serde_json::{Value, json};
 use tower::ServiceExt;
 
 // ------------------------------------------------------------ the app
@@ -29,35 +34,73 @@ fn layout(children: Html) -> Html {
     html! {
         <html lang="en">
             <body class="app">
-                @{children}
+                <header>"Top"</header>
+                {pp.props.children}
             </body>
         </html>
     }
+    .__route("src/app/layout.rs")
 }
 
 /// A section wrapper, as a nested `layout.rs` writes it.
 fn section_layout(children: Html) -> Html {
     html! {
         <main class="section">
-            @{children}
+            {pp.props.children}
         </main>
     }
+    .__route("src/app/(shop)/layout.rs")
 }
 
 /// The nearest boundary, as `error.rs` writes it.
 fn boundary(error: ErrorInfo) -> Html {
+    let reason = error.reason();
+    let message = error.message();
     html! {
         <section class="error">
-            <h1>@{error.reason()}</h1>
-            <p>@{error.message()}</p>
+            <h1>{pp.props.reason}</h1>
+            <p>{pp.props.message}</p>
         </section>
+    }
+    .__route("src/app/error.rs")
+}
+
+/// A client component: sent to the browser once, as written, and placed by
+/// its tag with the props it is given.
+#[component]
+fn Counter(label: &str, start: i32) -> Html {
+    html! {
+        <div class="counter">
+            <b>{pp.props.label}</b>
+            <button onclick={setCount(count + 1)}>{count}</button>
+            <script>r##"
+                const [count, setCount] = pp.state(pp.props.start);
+            "##</script>
+        </div>
     }
 }
 
-/// A component taking its tag's `{…}` props, as `Bindings`.
+/// A client component placing what its tag holds, and telling its writer
+/// through the callback prop its tag is given.
 #[component]
-fn Button(bindings: Bindings, children: Html) -> Html {
-    html! { <button class="btn" @{..bindings}>@{children}</button> }
+fn Button(on_click: rahti::client::Callback, children: Html) -> Html {
+    html! {
+        <button class="btn" onclick={pp.props.onClick?.(event)}>
+            {pp.props.children}
+        </button>
+    }
+}
+
+/// A server component: it renders where it is written, as markup of the
+/// file that writes it.
+#[component]
+fn Sizes() -> Html {
+    html! {
+        <>
+            <option value="s">"Small"</option>
+            <option value="l">"Large"</option>
+        </>
+    }
 }
 
 async fn users() -> Html {
@@ -66,12 +109,17 @@ async fn users() -> Html {
     html! {
         <section class="users">
             <h1>"Users"</h1>
-            <p title=@{name}>@{name}</p>
+            <p title={pp.props.name}>{pp.props.name}</p>
+            <p class="props" title={pp.props.name}>{pp.props.name}</p>
             <p>"Seen "{count}" times"</p>
-            <p class="note" data-note=@{note}>@{note}</p>
-            <Button onclick={save()}>"Save"</Button>
+            <p class="note" data-note={pp.props.note}>{pp.props.note}</p>
+            <select><Sizes /></select>
+            <Counter label={pp.props.name} start={3} />
+            <Counter label="Second" start={7} />
+            <Button on_click={() => save()}>"Save"</Button>
         </section>
     }
+    .__route("src/app/users/page.rs")
 }
 
 async fn missing() -> rahti::Result {
@@ -95,9 +143,7 @@ fn app() -> Router {
     // Pages under the root layout.
     let pages = Router::new()
         .route("/users", get(users))
-        .layer(map_response(|res| {
-            rahti::apply_root_layout(layout, "layout_root", res)
-        }));
+        .layer(map_response(|res| rahti::apply_root_layout(layout, res)));
 
     // Pages under a nested layout and an error boundary at the root. The
     // panic layer sits closest to the handler; the nested layout belongs to
@@ -110,9 +156,7 @@ fn app() -> Router {
         ))
         .layer(map_response(|res| rahti::apply_layout(section_layout, res)))
         .layer(map_response(|res| rahti::apply_error(boundary, res)))
-        .layer(map_response(|res| {
-            rahti::apply_root_layout(layout, "layout_root", res)
-        }));
+        .layer(map_response(|res| rahti::apply_root_layout(layout, res)));
 
     // A route handler inherits neither.
     let api = Router::new().route("/api/health", get(health));
@@ -140,6 +184,27 @@ async fn get_url(url: &str) -> (StatusCode, String, Response<Body>) {
     (status, text, Response::from_parts(parts, Body::empty()))
 }
 
+/// The description a document carries, parsed.
+fn description(document: &str) -> Value {
+    let open = r#"<script type="application/json" pp-app>"#;
+    let start = document.find(open).expect("a description") + open.len();
+    let end = start + document[start..].find("</script>").unwrap();
+    let json = &document[start..end];
+    let lower = json.to_ascii_lowercase();
+    assert!(
+        !lower.contains("</script") && !lower.contains("<!"),
+        "nothing in it can end its script: {json}"
+    );
+    serde_json::from_str(json).expect("JSON")
+}
+
+/// The template the description gives the component `key`.
+fn template<'a>(app: &'a Value, key: &str) -> &'a str {
+    app["components"][key]["template"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no component {key}: {app}"))
+}
+
 // ---------------------------------------------------------------- pages
 
 #[tokio::test]
@@ -160,17 +225,17 @@ async fn a_page_travels_compressed_when_the_browser_accepts_it() {
     assert_eq!(res.headers()[header::VARY], "accept-encoding");
 }
 
+/// The document is the root layout's `<html>` and `<body>`, and inside the
+/// body the route's description: the root layout's body, the page, and
+/// every client component the page's tags name.
 #[tokio::test]
-async fn a_page_is_rendered_inside_its_layout() {
+async fn a_page_is_served_as_the_description_of_its_route() {
     let (status, body, res) = get_url("/users").await;
 
     assert_eq!(status, StatusCode::OK);
+    assert!(body.starts_with("<html lang=\"en\">"), "{body}");
     assert!(
-        body.starts_with("<html lang=\"en\"><body class=\"app\">"),
-        "{body}"
-    );
-    assert!(
-        body.contains("<section class=\"users\"><h1>Users</h1>"),
+        body.contains("<body class=\"app\"><script type=\"application/json\" pp-app>"),
         "{body}"
     );
     assert!(body.trim_end().ends_with("</body></html>"), "{body}");
@@ -178,34 +243,141 @@ async fn a_page_is_rendered_inside_its_layout() {
         res.headers().get(header::CONTENT_TYPE).unwrap(),
         "text/html; charset=utf-8"
     );
+
+    let app = description(&body);
+    assert_eq!(
+        app["route"],
+        json!([
+            { "component": "src/app/layout.rs" },
+            { "component": "src/app/users/page.rs" },
+        ])
+    );
+    assert_eq!(
+        template(&app, "src/app/layout.rs"),
+        "<header>Top</header><slot />"
+    );
+    assert!(
+        template(&app, "src/app/users/page.rs")
+            .starts_with("<section class=\"users\"><h1>Users</h1>"),
+        "{app}"
+    );
+    // Nothing of the page is served as markup: the runtime renders it.
+    let open = body
+        .find("<script type=\"application/json\" pp-app>")
+        .unwrap();
+    let close = open + body[open..].find("</script>").unwrap();
+    let served = format!("{}{}", &body[..open], &body[close..]);
+    assert!(!served.contains("<section"), "{served}");
 }
 
 /// Rust values are escaped on the way in, in both positions.
 #[tokio::test]
 async fn interpolated_values_are_escaped() {
     let (_, body, _) = get_url("/users").await;
+    let app = description(&body);
+    let page = template(&app, "src/app/users/page.rs");
 
     assert!(
-        body.contains("<p title=\"Ada &amp; &lt;Lovelace&gt;\">"),
-        "{body}"
+        page.contains("<p title=\"Ada &amp; &lt;Lovelace&gt;\">Ada &amp; &lt;Lovelace&gt;</p>"),
+        "{page}"
     );
-    assert!(body.contains(">Ada &amp; &lt;Lovelace&gt;</p>"), "{body}");
-    assert!(!body.contains("<Lovelace>"), "{body}");
+    // `{pp.props.name}` is written exactly as `{pp.props.name}` is.
+    assert!(
+        page.contains(
+            "<p class=\"props\" title=\"Ada &amp; &lt;Lovelace&gt;\">Ada &amp; &lt;Lovelace&gt;</p>"
+        ),
+        "{page}"
+    );
+    assert!(!page.contains("<Lovelace>"), "{page}");
 }
 
-/// A value's braces are references, never a client expression, and inside
-/// the root layout's `@{children}` they ride one encoding layer up so the browser's
-/// parse of the deferred template leaves the reference for the runtime.
+/// A value's braces are references, never a client expression.
 #[tokio::test]
 async fn a_value_cannot_open_a_client_expression() {
     let (_, body, _) = get_url("/users").await;
+    let app = description(&body);
+    let page = template(&app, "src/app/users/page.rs");
     assert!(
-        body.contains(
-            "<p class=\"note\" data-note=\"&amp;#123;steal()&amp;#125;\">&amp;#123;steal()&amp;#125;</p>"
+        page.contains(
+            "<p class=\"note\" data-note=\"&#123;steal()&#125;\">&#123;steal()&#125;</p>"
         ),
-        "{body}"
+        "{page}"
     );
-    assert!(!body.contains("{steal()}"), "{body}");
+    assert!(!page.contains("{steal()}"), "{page}");
+}
+
+/// A `{…}` binding belongs to the client runtime: it is in the template as
+/// written, for the runtime to compile into nothing and look up.
+#[tokio::test]
+async fn a_client_binding_reaches_the_browser_intact() {
+    let (_, body, _) = get_url("/users").await;
+    let app = description(&body);
+    assert!(
+        template(&app, "src/app/users/page.rs").contains("<p>Seen {count} times</p>"),
+        "{app}"
+    );
+}
+
+/// A server component is markup of the file that writes it: its options are
+/// the page's, with nothing around them, even under a `<select>`.
+#[tokio::test]
+async fn a_server_component_renders_where_it_is_written() {
+    let (_, body, _) = get_url("/users").await;
+    let app = description(&body);
+    assert!(
+        template(&app, "src/app/users/page.rs").contains(
+            "<select><option value=\"s\">Small</option><option value=\"l\">Large</option></select>"
+        ),
+        "{app}"
+    );
+}
+
+/// A client component's tag carries its props: a string as the attribute's
+/// text, anything else as JSON the runtime reads as that value. Its
+/// definition is described once, however many tags name it, under its
+/// `file#Function` key.
+#[tokio::test]
+async fn a_client_component_is_its_tag_and_one_definition() {
+    let (_, body, _) = get_url("/users").await;
+    let app = description(&body);
+    let page = template(&app, "src/app/users/page.rs");
+    assert!(
+        page.contains("<x-counter label=\"Ada &amp; &lt;Lovelace&gt;\" start=\"{3}\"></x-counter>"),
+        "{page}"
+    );
+    assert!(
+        page.contains("<x-counter label=\"Second\" start=\"{7}\"></x-counter>"),
+        "{page}"
+    );
+
+    let key = "crates/rahti/tests/router.rs#Counter";
+    assert_eq!(
+        app["components"]["src/app/users/page.rs"]["imports"]["x-counter"],
+        key
+    );
+    let counter = template(&app, key);
+    assert!(counter.starts_with("<div class=\"counter\">"), "{counter}");
+    assert!(counter.contains("<b>{pp.props.label}</b>"), "{counter}");
+    // The page and two components: the two counters share one definition.
+    assert_eq!(app["components"].as_object().unwrap().len(), 4, "{app}");
+}
+
+/// A callback on a component's tag is the caller's code, written on the tag
+/// for the runtime to hand the component; what the tag holds is placed
+/// where the component writes `{pp.props.children}`.
+#[tokio::test]
+async fn a_tags_client_prop_and_children_are_the_callers() {
+    let (_, body, _) = get_url("/users").await;
+    let app = description(&body);
+    assert!(
+        template(&app, "src/app/users/page.rs")
+            .contains("<x-button on-click=\"{() =&gt; save()}\">Save</x-button>"),
+        "{app}"
+    );
+    assert!(
+        template(&app, "crates/rahti/tests/router.rs#Button").contains("<slot></slot>"),
+        "{app}"
+    );
 }
 
 /// A `macro_rules!` variable is substituted wherever markup is tokens, a
@@ -252,33 +424,24 @@ fn a_macro_variable_substitutes_inside_a_binding() {
 }
 
 /// Outside a binding a variable is a tag name, an attribute value, text, or
-/// part of a server value. A string is never substituted into, so a script
-/// takes the value as a server value bound above the template.
+/// part of a server value.
 #[test]
 fn a_macro_variable_substitutes_into_markup() {
     macro_rules! panel {
-        ($tag:ident, $label:literal, $text:literal, $value:expr, $i:literal) => {{
-            let index = $i;
+        ($tag:ident, $label:literal, $text:literal, $value:expr, $i:literal) => {
             html! {
-                <$tag title=$label data-total=@{$value}>
+                <$tag title=$label data-total={pp.props.$value}>
                     $text
-                    <b hidden={count > index}>"more"</b>
-                    <script>r##"
-                        const index = @{index};
-                        const count = 1;
-                    "##</script>
+                    <b hidden={count > $i}>"more"</b>
                 </$tag>
             }
-        }};
+        };
     }
     let body = panel!(section, "Totals", "Sum", 1 + 1, 7);
-    let body = body.as_str();
-    assert!(
-        body.starts_with("<section title=\"Totals\" data-total=\"2\">Sum<b hidden="),
-        "{body}"
+    assert_eq!(
+        body.as_str(),
+        "<section title=\"Totals\" data-total=\"2\">Sum<b hidden=\"{count &gt; 7}\">more</b></section>"
     );
-    assert!(body.contains("pp-data='[7]'"), "{body}");
-    assert!(body.ends_with("</section>"), "{body}");
 }
 
 /// PulsePoint reads `${` as a literal template placeholder, so a dollar sign
@@ -291,7 +454,7 @@ fn a_dollar_sign_never_touches_the_binding_after_it() {
         "<p>{\"$\"}{price}</p>"
     );
     assert_eq!(
-        html! { <p>@{value}{price}</p> }.as_str(),
+        html! { <p>{pp.props.value}{price}</p> }.as_str(),
         "<p>{\"$\"}{price}</p>"
     );
     assert_eq!(
@@ -307,65 +470,8 @@ fn a_dollar_sign_never_touches_the_binding_after_it() {
     // A literal `${…}` is still written as text, braces and all.
     assert_eq!(
         html! { <p>"$&#123;price&#125;"</p> }.as_str(),
-        "<p>$&amp;#123;price&amp;#125;</p>"
+        "<p>$&#123;price&#125;</p>"
     );
-}
-
-/// Static options, as a component returns them for a `<select>`.
-#[component]
-fn Sizes() -> Html {
-    html! {
-        <>
-            <option value="s">"Small"</option>
-            <option value="l">"Large"</option>
-        </>
-    }
-}
-
-/// Cells with state of their own, as a component returns them for a `<tr>`.
-#[component]
-fn Cells() -> Html {
-    html! {
-        <>
-            <td>{count}</td>
-            <script>r##"const [count] = pp.state(0);"##</script>
-        </>
-    }
-}
-
-/// Through the real macro: a fragment with client code is named, so the
-/// runtime mounts it as a component; one with none ships unnamed, so it is
-/// plain grouping even under a `<select>`, where the runtime refuses a named
-/// fragment because no wrapper element can live there.
-#[test]
-fn only_a_fragment_with_client_code_is_named() {
-    let select = html! { <select><Sizes /></select> };
-    assert_eq!(
-        select.as_str(),
-        "<select><!--pp:--><option value=\"s\">Small</option><option value=\"l\">Large</option><!--/pp--></select>"
-    );
-    let row = html! { <tr><Cells /></tr> };
-    assert!(
-        row.as_str().starts_with("<tr><!--pp:cells_"),
-        "{}",
-        row.as_str()
-    );
-}
-
-/// A component tag's `{…}` props reach the element the component renders,
-/// as live source.
-#[tokio::test]
-async fn bindings_put_a_callers_handler_on_the_element() {
-    let (_, body, _) = get_url("/users").await;
-    assert!(body.contains("onclick=\"{save()}\""), "{body}");
-}
-
-/// A `{…}` binding belongs to the client runtime: it is still in the HTML,
-/// as written, for the runtime to read back off the page.
-#[tokio::test]
-async fn a_client_binding_reaches_the_browser_intact() {
-    let (_, body, _) = get_url("/users").await;
-    assert!(body.contains("Seen {count} times"), "{body}");
 }
 
 // --------------------------------------------------------------- layers
@@ -392,22 +498,28 @@ async fn an_unrouted_url_is_not_answered() {
 
 // ------------------------------------------------------------- failures
 
-/// A page returning `Err` is replaced by its boundary, keeping the status,
-/// and the layouts above the boundary still wrap the result.
+/// A page returning `Err` is replaced by its boundary, keeping the status:
+/// the boundary is the route's entry below the layouts above it.
 #[tokio::test]
 async fn a_failed_page_is_replaced_by_its_boundary() {
     let (status, body, _) = get_url("/customers").await;
 
     assert_eq!(status, StatusCode::NOT_FOUND);
-    assert!(
-        body.starts_with("<html lang=\"en\"><body class=\"app\">"),
-        "{body}"
+    assert!(body.starts_with("<html lang=\"en\">"), "{body}");
+    let app = description(&body);
+    assert_eq!(
+        app["route"],
+        json!([
+            { "component": "src/app/layout.rs" },
+            { "component": "src/app/error.rs" },
+        ])
     );
+    let error = template(&app, "src/app/error.rs");
     assert!(
-        body.contains("<section class=\"error\"><h1>Not Found</h1>"),
-        "{body}"
+        error.starts_with("<section class=\"error\"><h1>Not Found</h1>"),
+        "{error}"
     );
-    assert!(body.contains("<p>no such customer</p>"), "{body}");
+    assert!(error.contains("<p>no such customer</p>"), "{error}");
 }
 
 /// The layout below the boundary belongs to the subtree that failed, so the
@@ -415,28 +527,45 @@ async fn a_failed_page_is_replaced_by_its_boundary() {
 #[tokio::test]
 async fn the_layouts_below_the_boundary_are_skipped() {
     let (_, body, _) = get_url("/customers").await;
-    assert!(!body.contains("<main class=\"section\">"), "{body}");
+    let app = description(&body);
+    assert!(
+        app["components"].get("src/app/(shop)/layout.rs").is_none(),
+        "{app}"
+    );
 }
 
 /// A panicking handler becomes a rendered page rather than a dropped
-/// connection.
+/// connection. In development a server error's page is served as plain
+/// markup, with no description, so it shows even when the runtime does not
+/// mount; anywhere else it is described like every page.
 #[tokio::test]
 async fn a_panicking_page_is_caught_and_rendered() {
     let (status, body, _) = get_url("/boom").await;
 
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
-    assert!(body.contains("<h1>Internal Server Error</h1>"), "{body}");
-    assert!(body.contains("the database went away"), "{body}");
     assert!(
         body.starts_with("<html lang=\"en\">"),
         "the boundary is still wrapped: {body}"
     );
+    if cfg!(debug_assertions) {
+        assert!(!body.contains("pp-app"), "{body}");
+        assert!(
+            body.contains(
+                "<body class=\"app\"><header>Top</header><section class=\"error\"><h1>Internal Server Error</h1>"
+            ),
+            "{body}"
+        );
+        assert!(body.contains("the database went away"), "{body}");
+    } else {
+        let app = description(&body);
+        let error = template(&app, "src/app/error.rs");
+        assert!(error.contains("<h1>Internal Server Error</h1>"), "{error}");
+    }
 }
 
 // ----------------------------------------------------------- live reload
 
-/// The root layout injects the client, once, where it closes `</body>`; a
-/// nested layout's output is the root's children and gets none.
+/// The root layout injects the client, once, where it closes `</body>`.
 #[tokio::test]
 async fn the_dev_client_is_injected_once() {
     let (_, body, _) = get_url("/customers").await;
@@ -453,335 +582,95 @@ async fn the_dev_client_is_injected_once() {
     }
 }
 
-// ----------------------------------------------------- unscoped bindings
+// ------------------------------------------------- mounting in a browser
 
-/// A component with a scope of its own, which places what it is handed.
-#[component]
-fn Frame(children: Html) -> Html {
+/// A root layout that loads the runtime, as the scaffold's does.
+#[cfg(feature = "browser-test")]
+fn mounting_layout(children: Html) -> Html {
     html! {
-        <div class="frame">
-            <b>{inner}</b>
-            @{children}
-            <script>r##"const [inner] = pp.state(1);"##</script>
-        </div>
+        <html lang="en">
+            <head><script type="module" src="/main.js"></script></head>
+            <body>{pp.props.children}</body>
+        </html>
     }
+    .__route("src/app/layout.rs")
 }
 
-/// The same, handed its markup as a prop.
-#[component]
-fn Slot(body: Html) -> Html {
-    html! {
-        <div class="slot">
-            <b>{inner}</b>
-            @{body}
-            <script>r##"const [inner] = pp.state(1);"##</script>
-        </div>
-    }
-}
-
-/// A component with a scope and a loop, which places a cell in each row.
-#[component]
-fn Rows(cell: Html) -> Html {
-    html! {
-        <table>
-            <template pp-for="row in rows">
-                <tr key={row.id}>@{cell}</tr>
-            </template>
-            <script>r##"const rows = [{ id: 1, name: "a" }];"##</script>
-        </table>
-    }
-}
-
-/// A script-less component: what it places renders in its caller's block.
-#[component]
-fn Plain(children: Html) -> Html {
-    html! {
-        <section class="plain">@{children}</section>
-    }
-}
-
-/// Templates built on their own and rendered in a block whose script does
-/// not declare what they read: each binding throws on the page.
-async fn handed() -> Html {
-    let children = html! { <p>{handedChildren}</p> };
-    let through = html! { <p>{throughPlain}</p> };
-    let under = html! { <p>{underPlain}</p> };
-    let prop = html! { <p>{asProp}</p> };
-    let call = html! { <p>{called}</p> };
-    let list = Html::concat([
-        html! { <p>{first}</p> },
-        html! { <button onclick={second()}>"Second"</button> },
-    ]);
-    let stray = html! { <p>{nowhere}</p> };
+#[cfg(feature = "browser-test")]
+async fn counters() -> Html {
     html! {
         <main>
-            <Frame>@{children}</Frame>
-            <Frame>
-                <Plain>@{through}</Plain>
-            </Frame>
-            <Plain>
-                <Frame>@{under}</Frame>
-            </Plain>
-            <Slot body=@{prop} />
-            @{Frame(call)}
-            <Frame>@{list}</Frame>
-            @{stray}
-            <script>r##"
-                const [handedChildren, throughPlain, underPlain, asProp, called, first] = [1, 2, 3, 4, 5, 6];
-                function second() {}
-            "##</script>
+            <Counter label="First" start={3} />
+            <Counter label="Second" start={7} />
         </main>
     }
+    .__route("src/app/page.rs")
 }
 
-/// The same templates where the block that renders them declares what they
-/// read, and the code that is the same in every scope.
-async fn kept() -> Html {
-    let direct = html! { <p>{tick}</p> };
-    let plain = html! { <p>{tick}</p> };
-    let list = Html::concat([html! { <p>{tick}</p> }, html! { <i>{tick}</i> }]);
-    // Never placed: compiled, and read for what it compiled to.
-    let unplaced = html! { <p>{ghost}</p> };
-    let everywhere = html! {
-        <button onclick={event.preventDefault()}>{pp.props.label}{window.name}</button>
+/// A description document mounts under the security headers every
+/// response carries: `script-src 'self'`, and Trusted Types required for
+/// the runtime's own policy. The description is data, which no policy
+/// runs; the runtime renders it, a client component reads the props its
+/// tag was given, and a click changes its state, with no violation.
+#[cfg(feature = "browser-test")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_description_mounts_under_the_content_security_policy() {
+    use rahti::browser::{Browser, serve};
+    let bundle = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../public/js/pp-reactive-v2.min.js");
+    let Ok(bundle) = std::fs::read_to_string(&bundle) else {
+        eprintln!("skipped: no bundle at {}", bundle.display());
+        return;
     };
-    // Markup written for the component that renders it.
-    let theirs = html! { <p>{inner}</p> };
-    let cell = html! { <td>{row.name}</td> };
-    html! {
-        <main data-unplaced=@{unplaced.as_str().len()}>
-            @{direct}
-            <Plain>@{plain}</Plain>
-            @{list}
-            <Frame>@{everywhere}</Frame>
-            <Frame>@{theirs}</Frame>
-            <Frame>
-                <>
-                    <p>{inner}</p>
-                </>
-            </Frame>
-            <Rows cell=@{cell} />
-            <script>r##"const [tick] = pp.state(0);"##</script>
-        </main>
-    }
-}
-
-/// A component with a scope of its own that builds part of its markup on
-/// its own, around a script-less component: what it writes between that
-/// component's tags is its own to read.
-#[component]
-fn Holder() -> Html {
-    let nested = html! {
-        <Plain>
-            <i>{held}</i>
-        </Plain>
+    let script = |body: String| {
+        (
+            [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+            body,
+        )
     };
-    html! {
-        <div class="holder">
-            @{nested}
-            @{if true {
-                html! {
-                    <Plain>
-                        <b>{held}</b>
-                    </Plain>
-                }
-            } else {
-                Html::empty()
-            }}
-            <script>r##"const [held] = pp.state(1);"##</script>
-        </div>
-    }
-}
-
-/// Fragment-rooted children read the component that places them: a name of
-/// the writer's is not declared there, through a script-less component too,
-/// while the placing component's own names and loop rows are.
-async fn fragments() -> Html {
-    html! {
-        <main>
-            <Frame>
-                <>
-                    <i>{fragmentTick}</i>
-                    <button onclick={fragmentSave()}>"Save"</button>
-                </>
-            </Frame>
-            <Frame>
-                <Plain>
-                    <>
-                        <i>{throughFragment}</i>
-                    </>
-                </Plain>
-            </Frame>
-            <Plain>
-                <>
-                    <i>{ownTick}{pp.props.label}</i>
-                </>
-            </Plain>
-            <Frame>
-                <>
-                    <b>{inner}</b>
-                    <Plain>
-                        <i>{ownTick}</i>
-                    </Plain>
-                </>
-            </Frame>
-            <Holder />
-            <script>r##"
-                const [fragmentTick, throughFragment, ownTick] = [1, 2, 3];
-                function fragmentSave() {}
-            "##</script>
-        </main>
-    }
-}
-
-/// The two pages behind the session guard, as the generated router has
-/// every page: it is what knows which request a page renders for.
-fn scoped() -> Router {
-    Router::new()
-        .route("/handed", get(handed))
-        .route("/kept", get(kept))
-        .route("/fragments", get(fragments))
-        .layer(rahti::auth_guard())
-}
-
-async fn render(url: &str) -> String {
-    let res = scoped()
-        .oneshot(Request::builder().uri(url).body(Body::empty()).unwrap())
+    let main = "import \"/js/pp-reactive-v2.min.js\";\n\
+                import \"/_rahti/client.js\";\n\
+                globalThis.pp.mount();\n";
+    let app = Router::new()
+        .route("/", get(counters))
+        .layer(map_response(|res| {
+            rahti::apply_root_layout(mounting_layout, res)
+        }))
+        .route(
+            "/js/pp-reactive-v2.min.js",
+            get(move || {
+                let bundle = bundle.clone();
+                async move { script(bundle) }
+            }),
+        )
+        .route(
+            "/main.js",
+            get(move || async move { script(main.to_string()) }),
+        )
+        .merge(rahti::client::routes())
+        .layer(rahti::security_headers());
+    let addr = serve(app).await;
+    let Some(mut browser) = Browser::launch().await.expect("the browser starts") else {
+        return;
+    };
+    browser.goto(&format!("http://{addr}/")).await.unwrap();
+    browser
+        .wait_for("document.querySelectorAll('x-counter button')[1]?.textContent === '7'")
         .await
-        .expect("the router answered");
-    assert_eq!(res.status(), StatusCode::OK);
-    let bytes = res.into_body().collect().await.expect("a body").to_bytes();
-    String::from_utf8(bytes.to_vec()).expect("utf-8")
-}
+        .unwrap();
+    assert_eq!(browser.text("x-counter b").await.unwrap(), "First");
+    browser.click("x-counter button").await.unwrap();
+    browser
+        .wait_for("document.querySelector('x-counter button')?.textContent === '4'")
+        .await
+        .unwrap();
 
-/// The name each render error of `route` reports, sorted.
-fn reported(route: &str) -> Vec<String> {
-    let mut names: Vec<String> = rahti::testing::render_errors()
+    // This router serves no dev client and no icon: only what it serves
+    // is held to the policy.
+    let violations: Vec<_> = browser
+        .errors()
         .into_iter()
-        .filter(|error| error.route == route)
-        .map(|error| {
-            let (_, rest) = error.message.split_once('`').expect("a name");
-            rest.split('`').next().expect("a name").to_string()
-        })
+        .filter(|error| !error.text.contains("/__rahti/dev.js") && !error.text.contains("favicon"))
         .collect();
-    names.sort();
-    names
-}
-
-/// Fragment-rooted children between a component's tags read the component
-/// that places them, so a name of the writer's is reported there as the page
-/// renders, with the form that fixes it. Element-rooted children a component
-/// builds in a `let`, or writes inline, are owned by that component and not
-/// by the file it is declared in.
-#[cfg(debug_assertions)]
-#[tokio::test]
-async fn fragment_children_that_read_the_writer_are_reported() {
-    let body = render("/fragments").await;
-    assert_eq!(
-        reported("/fragments"),
-        ["fragmentSave", "fragmentTick", "throughFragment"]
-    );
-    let errors = rahti::testing::render_errors();
-    let error = errors
-        .iter()
-        .find(|error| error.route == "/fragments" && error.message.contains("`fragmentTick`"))
-        .expect("the report");
-    assert!(error.at.contains("tests/router.rs:"), "{error:?}");
-    assert!(
-        error
-            .message
-            .contains("Fragment-rooted (`<>…</>`) children"),
-        "{error:?}"
-    );
-
-    // What `Holder` writes between `Plain`'s tags reads `Holder`: both the
-    // template in its `let` and the one written inline name it as owner.
-    let owner = body
-        .split("pp-component=\"holder_")
-        .nth(1)
-        .and_then(|rest| rest.split('"').next())
-        .map(|hash| format!("holder_{hash}"))
-        .expect("the holder");
-    assert_eq!(
-        body.matches(&format!("<template pp-owner=\"{owner}\">"))
-            .count(),
-        2,
-        "{body}"
-    );
-}
-
-/// A template with no `<script>` reads the scope of the block that renders
-/// it. Handed to a component with a scope of its own — between its tags, as
-/// a prop, through a script-less component, in a list — its binding reads a
-/// name that component does not declare, and the page that rendered it is
-/// told so as it renders, once.
-#[cfg(debug_assertions)]
-#[tokio::test]
-async fn a_binding_rendered_in_a_block_that_does_not_declare_it_is_reported() {
-    let body = render("/handed").await;
-    // The page renders all the same: the binding fails in the browser.
-    assert!(body.contains("<p>{handedChildren}</p>"), "{body}");
-    render("/handed").await;
-
-    assert_eq!(
-        reported("/handed"),
-        [
-            "asProp",
-            "called",
-            "first",
-            "handedChildren",
-            "nowhere",
-            "second",
-            "throughPlain",
-            "underPlain"
-        ]
-    );
-
-    let errors = rahti::testing::render_errors();
-    let error = errors
-        .iter()
-        .find(|error| error.route == "/handed" && error.message.contains("`handedChildren`"))
-        .expect("the report");
-    // Where the binding is written, and the block that rendered it.
-    assert!(error.at.contains("tests/router.rs:"), "{error:?}");
-    assert!(
-        error.message.starts_with(&format!(
-            "rahti[RAHTI_UNSCOPED_BINDING]: `handedChildren`, read at {}, is not declared by \
-             the block that renders it: `frame_",
-            error.at
-        )),
-        "{error:?}"
-    );
-    for form in [
-        "tests/router.rs:",
-        "<Card><p>{handedChildren}</p></Card>",
-        "<Card handedChildren={handedChildren} />",
-        "`pp.props.handedChildren`",
-        "run: cargo rahti explain RAHTI_UNSCOPED_BINDING",
-    ] {
-        assert!(error.message.contains(form), "{form}: {error:?}");
-    }
-    // The page's own block answers for what it places itself.
-    let stray = errors
-        .iter()
-        .find(|error| error.route == "/handed" && error.message.contains("`nowhere`"))
-        .expect("the report");
-    assert!(
-        stray
-            .message
-            .contains("the block that renders it: the block written at "),
-        "{stray:?}"
-    );
-}
-
-/// Nothing is reported where the binding has its name: placed by the block
-/// that wrote it, through a script-less component, in a list, in the rows
-/// of the component's loop, or never placed at all; and nothing for `pp`,
-/// an event or the window.
-#[cfg(debug_assertions)]
-#[tokio::test]
-async fn a_binding_rendered_where_its_name_is_declared_is_not_reported() {
-    let body = render("/kept").await;
-    assert!(body.contains("<td>{row.name}</td>"), "{body}");
-    assert_eq!(reported("/kept"), Vec::<String>::new());
+    assert!(violations.is_empty(), "{violations:?}");
 }

@@ -1,37 +1,59 @@
 # PulsePoint Navigation
 
 SPA navigation, scroll restoration, loading regions and `pp.redirect`.
-Rahti stays the URL and response authority: PulsePoint fetches the next
-document from the server and replaces the page's body with it. Never add a
-second client router.
+Rahti stays the URL and response authority: the runtime fetches the next
+document from the server, reads the route description in its body, and
+mounts that route in place of the one on screen. Never add a second client
+router.
 
 ## Links
 
 - `pp.mount()` — which `public/js/main.js` calls — turns on navigation
   interception for every eligible same-origin link. There is nothing to opt
   into.
-- `<a pp-spa="false">` makes that one link a normal browser navigation.
-- External links, downloads, `target="_blank"` and modifier-key clicks are
-  never intercepted.
+- A link keeps out of client navigation the way HTML already says it
+  belongs to the browser: `rel="external"`, a `target` other than `_self`,
+  or `download`. Links to another origin and modifier-key clicks are never
+  intercepted either.
+
+  ```rust
+  html! {
+      <nav>
+          <a href="/reports">"Reports"</a>
+          <a href="/legacy/export" rel="external">"Export (full load)"</a>
+          <a href="/files/report.pdf" download>"Download"</a>
+      </nav>
+  }
+  ```
+
+- A link to the same path and query with a `#hash` pushes a history entry
+  and scrolls the element with that id into view; nothing is fetched.
 - A click a handler already cancelled with `event.preventDefault()` is not
   followed. The handler owns it: it can close a panel first and navigate
   with `pp.redirect(url)` when it is ready.
-- A navigation fetches the next document, replaces the whole `<body>` with
-  the new one, and updates the title and the history entry. The window and
-  everything a module script put on it stay. A redirect the server answers
-  with is followed inside the same navigation; a response from a different
-  root layout is loaded with a normal browser navigation instead.
-- Every component on the page is unmounted — effect cleanups run — and the
-  new document's components mount fresh. Component state does not carry
-  across a navigation, including the state of a component in a layout both
-  pages share. A value that must outlive a navigation lives in the URL, on
-  the server, or in a store module (see "Splitting a Large Page" in
+- A navigation fetches the next document and reads its description. The
+  head is brought into step with it (see "The Document Across a
+  Navigation"), the body is replaced, and the next route is mounted. A
+  redirect the server answers with is followed inside the same navigation;
+  a page under a different root layout is loaded with a normal browser
+  navigation instead (see "Crossing Root Layouts").
+- A layout the next route shares stays mounted: its state, effects, refs
+  and DOM — a typed input, a scrolled pane — are kept, its effects do not
+  run again, and only what it holds at `{pp.props.children}` is replaced. A layout
+  is shared when the next route has it at the same place, rendered to the
+  same markup, with the same components below it. The page always
+  remounts, query or parameters alike: its effect cleanups run and it
+  mounts fresh. A layout whose markup differs between the two pages — a
+  server value that changes per request, an "active link" class written
+  from Rust — remounts, and so does every layout below it. A layout
+  stays when a nested layout appears or goes away under it (`/` to
+  `/dashboard` with its own layout, and back). A
+  value that must outlive any navigation lives in the URL, on the server,
+  or in a store module (see "Splitting a Large Page" in
   `pulsepoint-performance.md`).
 - The runtime dispatches `pp:navigation:start`, `pp:navigation:complete` and
   `pp:navigation:error` on `document`, each with the target in
-  `event.detail.url`. `public/js/main.js` listens for
-  `pp:navigation:complete` to carry the page's managed `<head>` metadata
-  across; application code rarely needs these events.
+  `event.detail.url`. Application code rarely needs them.
 - A response outside 2xx that is an HTML document — the application's 404
   page, an `error.rs` boundary's page — is shown in place like any other
   page: the URL is the one the reader asked for, and Back returns from it.
@@ -46,6 +68,13 @@ After mount, `pp.redirect(url)` navigates through the SPA path for a
 same-origin URL and with a normal browser navigation for any other. An rpc
 does not redirect: it returns data, and the script calls `pp.redirect(url)`
 with what it returned.
+
+```javascript
+async function save() {
+    const order = await pp.rpc("save_order", { items });
+    if (order) pp.redirect("/orders/" + order.id);
+}
+```
 
 ## History Entries a Page Owns
 
@@ -72,8 +101,8 @@ rather than leave the page. Such a part owns one entry while it is open:
 - An entry left behind when the page unmounts is harmless; do not go back
   from an effect cleanup, which would undo the navigation that unmounted it.
 
-The listener is a long-lived one, so
-it is installed in a `pp.effect` and reads state through `pp.event`:
+The listener is a plain function subscribed in a `pp.effect` whose
+dependencies are the values it reads, so it always sees the current `open`:
 
 ```javascript
 const [open, setOpen] = pp.state(false);
@@ -87,90 +116,103 @@ function hide() {
     setOpen(false);
     if (onEntry()) history.back();
 }
-const popped = pp.event(() => {
-    if (open && !onEntry()) setOpen(false);
-});
 pp.effect(() => {
+    const popped = () => {
+        if (open && !onEntry()) setOpen(false);
+    };
     window.addEventListener("popstate", popped);
     return () => window.removeEventListener("popstate", popped);
-}, []);
+}, [open]);
 ```
 
 ## Scroll
 
-- Every history entry saves its scroll positions; Back and Forward restore
-  the saved state rather than the live one.
-- A push navigation resets the window to the top.
-- A scrollable container that is not marked keeps its position across child
-  navigations, so a shared sidebar or navigation rail stays put.
-- `pp-reset-scroll="true"` on a container resets it on every navigation,
-  Back and Forward included — put it on a section layout's main content
-  pane. While a document holds such a container, Back and Forward do not
-  restore the window's own scroll position either: the window returns to the
-  top.
-- `pp-scroll-key="name"` gives a container a stable restoration identity when
-  it has no stable `id` or its classes change between routes.
-- `<body pp-reset-scroll="true">` resets the window and every scrollable
-  element on navigation.
+The runtime restores scroll itself; the browser's own restoration is off
+while it navigates. It knows a scrolling pane by its `id`: give every pane
+whose position matters a stable `id`, the same on every page that renders
+it. A pane without one always starts at the top.
+
+- Every history entry saves the window's scroll position and that of each
+  pane with an `id` the reader scrolled.
+- A link, a `pp.redirect` or any other push starts the window at the top.
+  A pane keeps its position while the layout file that writes it stays in
+  the route: a sidebar in a section layout keeps its place across the pages
+  of that section, and so does a pane written by a layout both routes share
+  from the root down. A pane written by the page, or by a layout the next
+  route does not have, starts at the top.
+- Back and Forward put the window and every saved pane back where the entry
+  left them.
+- A link to a `#hash`, and a navigation whose URL carries one, scroll the
+  element with that id into view.
 - Saved scroll positions live in the history entry's state object. Always
   spread `history.state` when writing state with `pushState` or
   `replaceState`; a fresh object drops them.
-- Back or Forward to an entry the page pushed itself also resets every
-  `pp-reset-scroll="true"` container, so keep a panel that owns a history
-  entry out of such a pane.
 
-A navigation replaces `<body>`, `<title>` and the managed metadata. Nothing
-else in `<head>` changes and no `<script>` tag in the incoming body runs, so
-a stylesheet or module that only some pages need goes in the root layout or
-is loaded with `import()` from an effect. `<body>`'s attributes are replaced
-with the new document's, `style` excepted.
+```rust
+pub fn layout(children: Html) -> Html {
+    html! {
+        <div class="docs">
+            <nav id="docs-sidebar" class="overflow-y-auto">"…"</nav>
+            <main>{pp.props.children}</main>
+        </div>
+    }
+}
+```
+
+Here `#docs-sidebar` keeps its scroll position on every navigation between
+the pages this layout wraps, and starts at the top when the reader arrives
+from a route this layout is not part of.
+
+## The Document Across a Navigation
+
+A navigation keeps the window, `<html>` and everything a module script put
+on the window. The runtime brings the rest into step with the next
+document:
+
+- `<title>`;
+- every `<meta>` except the charset, and every `<link>` that loads nothing
+  — canonical, alternate, icon: each the next page has that this one lacks
+  is added, each the next page lacks is removed, and one both have stays;
+- `lang` and `dir` on `<html>`;
+- `<body>`'s attributes, `style` excepted.
+
+Stylesheets, preloads and scripts in `<head>` stay as they are: what has
+run or applied cannot be taken back. A stylesheet or module that only some
+pages need goes in the root layout, or is loaded with `import()` from an
+effect.
 
 ## Loading Regions
 
-While a navigation is in flight the runtime replaces the first element in the
-document marked `pp-loading-content="true"` — or the whole `<body>` when
-nothing is marked — with the markup of the nearest loading region, then
-restores it from the response. Everything outside that element stays on
-screen as it is, state included, until the response replaces the body. Marking a section layout's content pane rather
-than a root layout's `@{children}` keeps the chrome around it on screen for the wait.
-The regions come from the application's `loading.rs` files; Rahti renders
-them once and writes them into every document inside a hidden container, so
-nothing is authored by hand beyond `pp-loading-content` and the optional
-`pp-loading-transition` timing.
+While a navigation is in flight the runtime shows the markup of the
+application's `loading.rs` that covers the path being opened — the deepest
+folder whose path it falls under. It stands where the page is: the layouts
+around it stay on screen, and every component on the page is unmounted when
+it appears. The response replaces it when it arrives; a response that
+arrives first means it is never shown. Where the browser has view
+transitions, the swap to the loading markup is one.
 
-The region is chosen from the path in the address bar when the navigation
-starts. For a link or `pp.redirect` that is the page being left; for Back and
-Forward the browser has already moved the address, so it is the entry being
-returned to. The request starts at once, and the marked element starts
-fading out with it, over `fadeOut` (250 ms by default). The loading markup
-replaces it only if the response has not arrived by then, so a fast response
-never shows the region.
-Ownership, the literal-path walk, the
-build-time refusal of a region under a dynamic segment, and the transition
-JSON are all in "Loading Regions" in `routing.md`.
+A loading region is shown as written: HTML and styles, with nothing to run.
+Nothing is marked in a layout for it. Where a `loading.rs` goes, what it may
+contain and which file covers which path are in "Loading Regions" in
+`routing.md`.
 
-An application with no `loading.rs` writes no container. A navigation then
-leaves the current page on screen, unchanged, until the response arrives and
-replaces the body. The same holds when no loading region covers the path
-the region is chosen from.
+An application with no `loading.rs` lists none. A navigation then leaves the
+current page on screen, unchanged, until the response arrives. The same
+holds when no loading region covers the path being opened.
 
 A wait inside a page — an rpc, a submit, a filter, an upload — is the owning
-component's state (`pp.state`, or `pp.transition()`), never a loading region.
+component's state, a pending flag in `pp.state`, never a loading region.
 
 ## Crossing Root Layouts
 
-A body swap only makes sense while the document stays the same. When an
-application has more than one root layout, the two shells have different
-`<head>` contents — different stylesheets, different scripts, possibly a
-different runtime setup — and swapping one body into the other would leave
-the page running the wrong shell.
+An application with more than one root layout has documents with different
+`<head>` contents — different stylesheets, different scripts — and mounting
+one shell's route under the other's head would leave the page running the
+wrong one.
 
-PulsePoint therefore compares the `X-PP-Root-Layout` header of the navigation
-response with the `<meta name="pp-root-layout">` of the current document. When
-both are present and they differ, it abandons the SPA path and sets
-`window.location.href` to the target, which is an ordinary full load. Equal
-values navigate in place as usual.
-
-Rahti sends both halves for every page a root layout wraps, including the root
-404, so nothing has to be written by hand. See "Root Layouts" in `routing.md`
-for how the identity is derived and how a second root layout is declared.
+The runtime compares the first route file of the next page's description —
+its root layout — with the root layout of the route on screen. When they
+differ, it abandons the SPA path and loads the target with a normal browser
+navigation, its own head and scripts with it. Equal root layouts navigate in
+place as usual. Nothing is written by hand for this; see "Root Layouts" in
+`routing.md` for how a second root layout is declared.

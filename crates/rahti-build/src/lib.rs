@@ -13,6 +13,7 @@ pub mod build_output;
 mod client_types;
 mod codegen;
 mod components;
+pub mod context;
 mod contracts;
 /// One section of the convention documents, by heading or by search.
 pub mod conventions;
@@ -20,6 +21,7 @@ mod css;
 mod db;
 pub mod dev_server;
 pub mod duplicates;
+pub mod exercises;
 pub mod explain;
 pub mod hot;
 mod i18n;
@@ -226,7 +228,8 @@ pub fn run() {
     }
 
     // `html!` reads this during expansion to work out which part of a file
-    // path is the route, so `pp-component` names survive a moved app dir.
+    // path is the route, so a route file's script keeps its name in a moved
+    // app dir.
     println!("cargo:rustc-env=RAHTI_APP_DIR={}", config.app_dir);
     // And this to know whether `main.js` publishes `twMerge`: only the
     // Tailwind scaffold imports the helper.
@@ -302,7 +305,7 @@ pub fn run() {
             codegen::routes_rs(&scan.entries, &components.rpcs, &sockets, &config),
         ),
     );
-    let contracts = contracts::inventory(
+    let mut contracts = contracts::inventory(
         &scan.entries,
         &components.rpcs,
         ROUTES_PATH,
@@ -313,9 +316,17 @@ pub fn run() {
     for path in &contracts.read {
         println!("cargo:rerun-if-changed={path}");
     }
+    let (declarations, socket_types) = client_types::generate(
+        &contracts.contracts,
+        &contracts.types,
+        &sockets,
+        config.css.engine == Engine::Tailwind,
+    );
+    contracts.context["sockets"] = socket_types;
     let manifest = codegen::manifest_json(&codegen::Manifest {
         entries: &scan.entries,
         components: &components.files,
+        declared: &components.components,
         component_rpcs: &components.rpcs,
         sockets: &sockets,
         jobs: &jobs.jobs,
@@ -323,18 +334,11 @@ pub fn run() {
         config: &config,
         contracts: &contracts.contracts,
         rpc_types: &contracts.types,
+        context: &contracts.context,
     });
     write_if_changed(MANIFEST_PATH, &manifest);
     write_if_changed(RPC_SHAPES_PATH, &contracts.shapes);
-    write_if_changed(
-        CLIENT_TYPES_PATH,
-        &client_types::render(
-            &contracts.contracts,
-            &contracts.types,
-            &sockets,
-            config.css.engine == Engine::Tailwind,
-        ),
-    );
+    write_if_changed(CLIENT_TYPES_PATH, &declarations);
 }
 
 fn check_reserved_routes(entries: &[scanner::Entry], mcp: bool, a2a: bool) {

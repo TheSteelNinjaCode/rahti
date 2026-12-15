@@ -17,16 +17,24 @@ belong at the proxy or gateway.
 
 ## HTML and Script Safety
 
-`@{...}` interpolation escapes values in HTML text and attributes, braces
-included: `{` and `}` become `&#123;` and `&#125;`. Braces are not
-HTML-special, but the PulsePoint runtime looks up every `{…}` in a reactive
-block: a bare name reads the block's state or, when the block has no such
-name, a window global; the exact source of a compiled binding runs it; and a
-call to one of the runtime's own `__pp_…` render helpers is evaluated. Nothing
-is compiled, so no new code runs, but an unescaped stored value could
-therefore read state and globals or run code the page already carries. Attribute spreads (`@{..attrs}`) follow the same rule. `Html`
-values bypass escaping because they are already trusted, and keep their braces
-live.
+A page's body is not served as markup. It is one
+`<script type="application/json" pp-app>`, the description the runtime
+mounts: every template the route reaches, written by the server per request,
+as JSON text. The runtime parses each template in the browser and runs the
+client code `html!` compiled into `/_rahti/client.js`, and nothing else.
+
+A Rust value written as `{pp.props.name}` is escaped in HTML text and attributes, braces
+included: `&`, `<`, `>` become references, quotes too in an attribute, and
+`{` and `}` become `&#123;` and `&#125;`. That is one layer, applied once.
+Braces are not HTML-special, but the runtime looks up every `{…}` in a
+template it reads: a bare name reads the file's state, and the exact source
+of a compiled binding runs that binding. Nothing is compiled in the browser,
+so no new code runs, but an unescaped stored `{count}` would show the file's
+state, or run a binding the page already carries, instead of the user's
+text. The runtime reads `&#123;` as a brace and never as a binding. Server
+attribute spreads (`{...pp.props.attrs}`) and a string prop on a client component's tag follow
+the same rule. `Html` values bypass escaping because they are already
+trusted, and keep their braces live.
 
 - Prefer normal string/value interpolation.
 - Use `Html::escape` when manually converting untrusted text to `Html`.
@@ -35,14 +43,25 @@ live.
 - Never concatenate untrusted values into an `Html::from_raw` string: its
   braces are live PulsePoint expressions.
 
-Inside `<script>`, use primitive `RenderJs` values or `Json(&value)`. Rahti
-JSON-quotes strings and neutralizes `<` so user data cannot inject
-`</script>` or an HTML comment opener. Do not build JavaScript source with
-`format!` and inject it as trusted HTML.
+Each template is written into the description as a JSON string that nothing
+in it can end the `<script>` it sits in: `</script`, in any case, is
+written `<\/script` and `<!` is written `\u003c!`, the two sequences the HTML
+parser reads inside a script's text. A prop that is not a string reaches its tag as a JSON binding the
+runtime reads as a value, never evaluates, with a brace inside a string
+written `\u007b` and `<` written `\u003c`.
 
-PulsePoint text bindings escape rendered values. Runtime-managed raw HTML
-mechanisms are an explicit trust boundary and should not receive unsanitized
-content.
+A route file's JavaScript reads a Rust value as `pp.props.name`, any
+`Serialize` value, sent as data beside the script and never written into its
+source. Rahti JSON-quotes strings and writes `<` as `\u003c`, so user data
+cannot inject `</script>` or an HTML comment opener; a data block's
+`{pp.props.data}` is written the same way. A client component's script reads
+a server value as a prop. Do not build JavaScript source with `format!` and
+inject it as trusted HTML.
+
+PulsePoint text bindings escape rendered values. The runtime writes markup
+only through its `pulsepoint` Trusted Types policy, the one policy the default
+Content Security Policy allows (`require-trusted-types-for 'script';
+trusted-types pulsepoint`); see `security-middleware.md`.
 
 ## CSRF and RPC
 
@@ -200,8 +219,12 @@ errors stay private diagnostics. See `a2a.md` in a project that enabled A2A.
 
 ## Development Mode
 
-Development mode injects a reload client and exposes internal dev endpoints.
-Release builds disable it unless `RAHTI_DEV` overrides the default.
+Development mode injects a reload client and diagnostics bridge into every
+page and exposes internal dev endpoints under `/__rahti/`: the reload
+stream and its client, the browser log, the server's status, boot id, build
+state and shutdown, and a running server's template patch. A 5xx in development answers with a plain page that carries the
+diagnostic. Release builds disable all of it unless `RAHTI_DEV` overrides the
+default.
 
 Do not enable `RAHTI_DEV` in production. Bind the server and expose it through
 an appropriately configured reverse proxy/TLS boundary for production use.

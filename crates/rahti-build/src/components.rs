@@ -46,6 +46,8 @@ pub struct Scan {
     pub modules: Vec<(String, String)>,
     /// Every component file found, crate-root-relative.
     pub files: Vec<String>,
+    /// Every `#[component]` those files declare, in the order they are read.
+    pub components: Vec<Component>,
     /// Every `#[rpc]` found in those files, in the order they are read.
     pub rpcs: Vec<Rpc>,
     /// Every `#[socket]` found in those files, in the order they are read.
@@ -61,6 +63,7 @@ pub fn scan(dir: &Path) -> Scan {
     let mut scan = Scan {
         modules: Vec::new(),
         files: Vec::new(),
+        components: Vec::new(),
         rpcs: Vec::new(),
         sockets: Vec::new(),
         watched: vec![normalize(dir)],
@@ -125,6 +128,7 @@ fn walk(dir: &Path, parents: &mut Vec<String>, scan: &mut Scan) {
                     auth: callable.auth,
                 });
             }
+            scan.components.extend(declared(&file));
             scan.files.push(file.clone());
             scan.watched.push(file);
         }
@@ -148,6 +152,124 @@ fn walk(dir: &Path, parents: &mut Vec<String>, scan: &mut Scan) {
         walk(&child, parents, scan);
         parents.pop();
     }
+}
+
+/// A `#[component]` as the manifest reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Component {
+    /// The file it is declared in, crate-root-relative.
+    pub file: String,
+    /// The function: `DialogContent`.
+    pub name: String,
+    /// A client component is rendered in the browser from its definition;
+    /// a server component renders inline, in Rust.
+    pub client: bool,
+}
+
+impl Component {
+    /// The tag it is written as: `x-dialog-content` for a client component,
+    /// `DialogContent` for a server one.
+    pub fn tag(&self) -> String {
+        if self.client {
+            rahti_js::template::component_tag(&self.name)
+        } else {
+            self.name.clone()
+        }
+    }
+
+    /// The key its definition is sent under, and a runtime message names it
+    /// by: `src/components/ui/dialog.rs#DialogContent`.
+    pub fn key(&self) -> String {
+        format!("{}#{}", self.file, self.name)
+    }
+}
+
+/// Whether a `#[component]` function is a client component, as
+/// `#[component]` decides: its markup holds a `<script>` or JavaScript that
+/// reads `pp.props`, or it takes a `Prop` or a `Callback` its markup reads.
+pub fn is_client(function: &syn::ItemFn) -> bool {
+    use quote::ToTokens;
+    use syn::visit::Visit;
+
+    #[derive(Default)]
+    struct Markup {
+        client: bool,
+        mentions_props: bool,
+    }
+    impl<'ast> Visit<'ast> for Markup {
+        fn visit_macro(&mut self, invocation: &'ast syn::Macro) {
+            let named_html = invocation
+                .path
+                .segments
+                .last()
+                .is_some_and(|segment| segment.ident == "html");
+            if !named_html {
+                return;
+            }
+            if rahti_js::template::parse(invocation.tokens.clone())
+                .is_ok_and(|parsed| parsed.has_script || parsed.reads_props)
+            {
+                self.client = true;
+            }
+            self.mentions_props |= rahti_js::template::mentions_props(invocation.tokens.clone());
+        }
+    }
+
+    let mut markup = Markup::default();
+    markup.visit_block(&function.block);
+    let fills_in_browser = function.sig.inputs.iter().any(|input| {
+        matches!(input, syn::FnArg::Typed(typed)
+            if rahti_js::binding_param(&typed.ty.to_token_stream().to_string()).is_some())
+    });
+    markup.client || (fills_in_browser && markup.mentions_props)
+}
+
+/// Whether a function carries `#[component]`.
+pub fn is_component(function: &syn::ItemFn) -> bool {
+    function.attrs.iter().any(|attribute| {
+        attribute
+            .path()
+            .segments
+            .last()
+            .is_some_and(|segment| segment.ident == "component")
+    })
+}
+
+/// Every `#[component]` a file declares, each with its kind.
+pub fn declared(file: &str) -> Vec<Component> {
+    use syn::visit::Visit;
+
+    #[derive(Default)]
+    struct Functions {
+        found: Vec<(String, bool)>,
+    }
+    impl<'ast> Visit<'ast> for Functions {
+        fn visit_item_fn(&mut self, item: &'ast syn::ItemFn) {
+            if is_component(item) {
+                self.found
+                    .push((item.sig.ident.to_string(), is_client(item)));
+            }
+            syn::visit::visit_item_fn(self, item);
+        }
+    }
+
+    let Ok(source) = fs::read_to_string(file) else {
+        return Vec::new();
+    };
+    let Ok(parsed) = syn::parse_file(source.trim_start_matches('\u{feff}')) else {
+        return Vec::new();
+    };
+    let mut functions = Functions::default();
+    functions.visit_file(&parsed);
+    functions
+        .found
+        .into_iter()
+        .map(|(name, client)| Component {
+            file: file.to_string(),
+            name,
+            client,
+        })
+        .collect()
 }
 
 /// `crate::components::` plus this — `forms::input` for

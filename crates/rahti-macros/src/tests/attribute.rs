@@ -29,9 +29,9 @@ fn error_with(attr: &str, item: &str) -> String {
     }
 }
 
-/// The name the block should end up carrying.
+/// The key the markup is handed: the file and the function.
 fn id(function: &str) -> String {
-    component::function_identifier(FILE, function)
+    component::definition_key(FILE, function)
 }
 
 // ------------------------------------------------------------------ naming
@@ -50,7 +50,7 @@ fn the_markup_is_named_after_the_function() {
 #[test]
 fn the_function_is_otherwise_untouched() {
     let out = expanded(
-        "pub fn UserCard(name: &str, children: Html) -> Html { html! { <article>@{children}</article> } }",
+        "pub fn UserCard(name: &str, children: Html) -> Html { html! { <article>{pp.props.children}</article> } }",
     );
     assert!(out.contains("pub fn UserCard"), "{out}");
     assert!(out.contains("name : & str"), "{out}");
@@ -87,30 +87,22 @@ fn every_branch_of_the_tail_is_named() {
     assert_eq!(out.matches("@ component").count(), 2, "{out}");
 }
 
-/// A block bound to a `let` is a fragment this component assembles, not the
-/// component itself — naming it too would put one name on two elements.
+/// A block bound to a `let` is markup this component assembles, not the
+/// component itself.
 #[test]
 fn a_fragment_built_on_the_way_is_not_named() {
     let out = expanded(
-        "fn Badge() -> Html { let inner = html! { <i>x</i> }; html! { <b>@{inner}</b> } }",
+        "fn Badge() -> Html { let inner = html! { <i>x</i> }; html! { <b>{pp.props.inner}</b> } }",
     );
     assert_eq!(out.matches("@ component").count(), 1, "{out}");
     // The one that is named is the tail, not the `let`.
     let named = out.find("@ component").unwrap();
-    assert!(out[named..].contains("@ { inner }"), "{out}");
+    assert!(out[named..].contains("pp . props . inner"), "{out}");
 }
 
 #[test]
 fn an_explicit_return_is_named() {
     let out = expanded("fn Badge() -> Html { return html! { <b>x</b> }; }");
-    assert_eq!(out.matches("@ component").count(), 1, "{out}");
-}
-
-/// An `html!` interpolated inside the root renders below it, and the root
-/// already carries the name.
-#[test]
-fn a_nested_block_is_not_named_again() {
-    let out = expanded("fn Badge() -> Html { html! { <b>@{html! { <i>x</i> }}</b> } }");
     assert_eq!(out.matches("@ component").count(), 1, "{out}");
 }
 
@@ -122,7 +114,7 @@ fn a_nested_block_is_not_named_again() {
 #[test]
 fn a_companion_struct_is_generated() {
     let out = expanded(
-        "pub fn UserCard(name: &str, children: Html) -> Html { html! { <article>@{children}</article> } }",
+        "pub fn UserCard(name: &str, children: Html) -> Html { html! { <article>{pp.props.children}</article> } }",
     );
     assert!(out.contains("pub struct UserCard"), "{out}");
     assert!(out.contains("__rahti_call"), "{out}");
@@ -182,7 +174,7 @@ fn a_self_parameter_is_refused() {
 fn the_attribute_takes_no_arguments() {
     let msg = error_with("\"name\"", "fn Badge() -> Html { html! { <b>x</b> } }");
     assert!(msg.contains("takes no arguments"), "{msg}");
-    assert!(msg.contains("pp-component"), "{msg}");
+    assert!(msg.contains("<Card>"), "{msg}");
 }
 
 #[test]
@@ -225,6 +217,193 @@ fn a_component_that_renders_nothing_is_rejected() {
     );
 }
 
+// ------------------------------------------------------ client components
+
+const CLIENT: &str = r###"pub fn Counter(start: i64, label: &str) -> Html {
+    html! { <div><button>{label}</button><script>r##"const [n, setN] = pp.state(pp.props.start); const label = pp.props.label;"##</script></div> }
+}"###;
+
+/// A template with a `<script>` is a client component's: its definition is
+/// expanded beside the function, not in it, with the parameters it reads.
+#[test]
+fn a_client_component_has_its_definition_beside_the_function() {
+    let out = expanded(CLIENT);
+    assert!(
+        out.contains(":: rahti :: client :: ClientComponent for Counter"),
+        "{out}"
+    );
+    assert!(
+        out.contains("fn definition () -> & 'static :: rahti :: client :: Definition"),
+        "{out}"
+    );
+    // Through the file's own `html`, so its import is the one used.
+    assert!(out.contains("Definition { html ! {"), "{out}");
+    assert!(
+        out.contains(&format!("@ component \"{}\" [start label]", id("Counter"))),
+        "{out}"
+    );
+}
+
+/// A file that names the macro by its path keeps that path.
+#[test]
+fn a_client_definition_expands_through_the_path_it_was_written_by() {
+    let out = expanded(&CLIENT.replace("    html! {", "    crate::rahti::html! {"));
+    assert!(
+        out.contains("Definition { crate :: rahti :: html ! {"),
+        "{out}"
+    );
+    let out = expanded(
+        &CLIENT
+            .replace("    html! {", "    return html! {")
+            .replace("</div> }", "</div> };"),
+    );
+    assert!(out.contains("Definition { html ! {"), "{out}");
+}
+
+/// Its function renders its tag, every parameter a prop.
+#[test]
+fn a_client_components_function_renders_its_tag() {
+    let out = expanded(CLIENT);
+    assert!(
+        out.contains(":: rahti :: client :: render_tag (\"x-counter\""),
+        "{out}"
+    );
+    assert!(
+        out.contains("(\"start\" , :: rahti :: client :: ToProp :: to_prop (& start))"),
+        "{out}"
+    );
+    assert!(out.contains(":: rahti :: Html :: empty ()"), "{out}");
+}
+
+/// A body `let` its markup reads is worked out where the tag renders, and
+/// handed as a prop of its own name.
+#[test]
+fn a_client_components_computed_value_is_a_prop_of_its_tag() {
+    let out = expanded(
+        r###"pub fn Badge(name: &str) -> Html { let short = initials(name); html! { <b title={pp.props.name}>{pp.props.short}<script>r##"const a = 1;"##</script></b> } }"###,
+    );
+    assert!(
+        out.contains("(\"short\" , :: rahti :: client :: ToProp :: to_prop (& (short)))"),
+        "{out}"
+    );
+    // A component that works one out is placed only where the server
+    // renders its tag.
+    assert!(!out.contains(":: rahti :: client :: Nests for"), "{out}");
+}
+
+/// A component placed in a client component's markup is rendered by the
+/// browser, so its tag is checked as a call that is never made.
+#[test]
+fn a_component_in_a_client_components_markup_is_checked() {
+    let out = expanded(
+        r###"pub fn List(size: usize) -> Html { html! { <ul><Row label="a" count={pp.props.size} on_pick={pick} /><script>r##"const pick = () => {};"##</script></ul> } }"###,
+    );
+    assert!(
+        out.contains(":: rahti :: client :: nests :: < Row > ()"),
+        "{out}"
+    );
+    assert!(
+        out.contains("Row :: __rahti_call (Row , Row { label : \"a\" , count : (size) , on_pick : :: rahti :: client :: FromBinding :: __binding (\"\") ,"),
+        "{out}"
+    ); // And checked to pass what `Row` requires.
+    assert!(
+        out.contains("require (< Row as :: rahti :: client :: Required > :: PROPS , & [\"label\" , \"count\" , \"on_pick\"] ,)"),
+        "{out}"
+    );
+}
+
+/// The companion is a server component's, one field per parameter, and
+/// each prop is checked to be one the browser can read.
+#[test]
+fn a_client_components_props_are_checked_to_serialize() {
+    let out = expanded(CLIENT);
+    assert!(
+        out.contains("pub start : __RahtiP0 , pub label : __RahtiP1"),
+        "{out}"
+    );
+    // The prop's call is its check, reported once at the parameter's type.
+    assert!(
+        out.contains("(\"start\" , :: rahti :: client :: ToProp :: to_prop (& start))"),
+        "{out}"
+    );
+    assert!(
+        out.contains("(\"label\" , :: rahti :: client :: ToProp :: to_prop (& label))"),
+        "{out}"
+    );
+    assert!(!out.contains("__rahti_prop :: < i64 >"), "{out}");
+}
+
+/// Only a server component renders where the server places it: a client
+/// component does not implement `RendersOnServer`, and takes client code
+/// on its tag.
+#[test]
+fn a_client_component_takes_client_code_and_a_server_component_does_not() {
+    let out = expanded(CLIENT);
+    assert!(
+        out.contains(":: rahti :: client :: TakesClientCode for Counter"),
+        "{out}"
+    );
+    assert!(!out.contains("RendersOnServer"), "{out}");
+
+    let out = expanded("pub fn Badge(label: &str) -> Html { html! { <b>{pp.props.label}</b> } }");
+    assert!(
+        out.contains(":: rahti :: client :: RendersOnServer for Badge"),
+        "{out}"
+    );
+    assert!(!out.contains("TakesClientCode"), "{out}");
+}
+
+#[test]
+fn a_client_components_children_are_handed_to_its_tag() {
+    let out = expanded(
+        r###"pub fn Panel(children: Html) -> Html { html! { <div>{pp.props.children}<script>r##"const [a] = pp.state(0);"##</script></div> } }"###,
+    );
+    assert!(out.contains("& [] , children ,"), "{out}");
+    // `children` is a field to fill, and no prop of the tag.
+    assert!(out.contains("pub children : __RahtiP0"), "{out}");
+    assert!(!out.contains("\"children\""), "{out}");
+}
+
+/// A client component's parameter is the type a server component's is:
+/// `&str` borrows from the caller, and the tag writes it.
+#[test]
+fn a_client_prop_may_borrow() {
+    let out = expanded(
+        r###"pub fn Badge(label: &str) -> Html { html! { <b>{pp.props.label.trim()}</b> } }"###,
+    );
+    assert!(
+        out.contains("(\"label\" , :: rahti :: client :: ToProp :: to_prop (& label))"),
+        "{out}"
+    );
+}
+
+/// A parameter Rust spells raw, `r#type`, is a client prop as any other.
+#[test]
+fn a_raw_parameter_is_a_client_prop() {
+    let out = expanded(
+        r###"pub fn Field(r#type: &str) -> Html { html! { <div><b>{kind}</b><script>r##"const kind = pp.props.type;"##</script></div> } }"###,
+    );
+    assert!(
+        out.contains("(\"type\" , :: rahti :: client :: ToProp :: to_prop (& r#type))"),
+        "{out}"
+    );
+}
+
+#[test]
+fn a_client_component_with_two_templates_is_refused() {
+    let msg = error(
+        r###"pub fn Badge(on: bool) -> Html { if on { html! { <b>{pp.props.on ? "on" : "off"}</b> } } else { html! { <i>x</i> } } }"###,
+    );
+    assert!(msg.contains("RAHTI_CLIENT_TEMPLATES"), "{msg}");
+}
+
+#[test]
+fn a_server_component_is_left_a_server_component() {
+    let out = expanded("pub fn Badge(label: &str) -> Html { html! { <b>{pp.props.label}</b> } }");
+    assert!(!out.contains("__rahti_definition"), "{out}");
+    assert!(out.contains("__rahti_call"), "{out}");
+}
+
 /// The error is reported alongside the function, so everything that calls it
 /// still resolves and the one real problem is the one rustc prints.
 #[test]
@@ -245,4 +424,219 @@ fn a_failure_is_reported_as_an_item() {
         out.trim_end().ends_with(';'),
         "an item, not an expression: {out}"
     );
+}
+
+// ------------------------------------------------------------------- props
+
+/// The refusal an expansion carries beside the component, if any.
+fn refusal(item: &str) -> Option<String> {
+    let out = expanded(item);
+    let at = out.find("compile_error !")?;
+    Some(out[at..].to_string())
+}
+
+/// What a client component's props struct lists as required, as written.
+fn required(item: &str) -> String {
+    let out = expanded(item);
+    let at = out
+        .find("const PROPS")
+        .unwrap_or_else(|| panic!("no `Required` in:\n{out}"));
+    let end = out[at..].find(';').unwrap() + at;
+    out[at..end].trim_end().to_string()
+}
+
+#[test]
+fn a_prop_or_a_callback_outside_an_option_is_one_a_tag_has_to_pass() {
+    let props = required(
+        r###"pub fn Counted(label: &str, value: Prop<String>, title: Option<Prop<String>>, on_input: Callback<String>, on_close: Option<Callback>, children: Html) -> Html {
+            html! { <label>{pp.props.label}{pp.props.value}{pp.props.title}{pp.props.children}</label> }
+        }"###,
+    );
+    assert!(props.contains("(\"value\" ,"), "{props}");
+    assert!(props.contains("(\"on_input\" ,"), "{props}");
+    // Each carries the refusal the tag that leaves it out gets.
+    assert!(
+        props.contains("rahti[RAHTI_PROP_MISSING]: `<Counted>` is not passed `value`, which `Counted` declares as `value: Prop<String>`"),
+        "{props}"
+    );
+    assert!(
+        props.contains("`<Counted on_input={(value) => …} />`"),
+        "{props}"
+    );
+    // An `Option` may be left out, and a value the server knows keeps its
+    // default.
+    for optional in ["\"title\"", "\"on_close\"", "\"label\"", "\"children\""] {
+        assert!(!props.contains(optional), "{optional}: {props}");
+    }
+}
+
+#[test]
+fn a_server_component_requires_nothing() {
+    let props = required(
+        "pub fn Badge(label: &str, children: Html) -> Html { html! { <b>{pp.props.label}{pp.props.children}</b> } }",
+    );
+    assert!(props.ends_with("= & []"), "{props}");
+}
+
+#[test]
+fn a_prop_a_tag_left_out_is_not_written() {
+    let out = expanded(
+        r###"pub fn Field(value: Option<Prop<String>>, note: Option<String>) -> Html {
+            html! { <input value={pp.props.value} title={pp.props.note} /> }
+        }"###,
+    );
+    assert!(
+        out.contains("(\"value\" , :: rahti :: client :: optional_prop (& value))"),
+        "{out}"
+    );
+    // The `Option` of a value is that value's, written `null` when `None`.
+    assert!(
+        out.contains("(\"note\" , :: rahti :: client :: ToProp :: to_prop (& note))"),
+        "{out}"
+    );
+    // What the browser is sent is checked as the `Prop` itself.
+    assert!(
+        out.contains("__rahti_prop :: < Prop < String >> ()"),
+        "{out}"
+    );
+}
+
+#[test]
+fn a_prop_the_component_reads_and_no_parameter_declares_is_refused() {
+    let markup = refusal(
+        r###"fn Counted(on_input: Callback<String>) -> Html {
+            html! { <input value={pp.props.value} oninput={pp.props.onInput?.(event.currentTarget.value)} /> }
+        }"###,
+    )
+    .expect("a markup read is refused");
+    assert!(
+        markup.contains("rahti[RAHTI_PROP_UNDECLARED]: `Counted` reads `pp.props.value`, and no parameter of `Counted` declares `value`"),
+        "{markup}"
+    );
+    assert!(markup.contains("It declares `on_input`"), "{markup}");
+
+    // In a script, and named as a tag writes it.
+    let script = refusal(
+        r###"fn Picker(label: &str) -> Html {
+            html! { <div>{pp.props.label}<script>r##"const now = pp.props.onlineNow;"##</script></div> }
+        }"###,
+    )
+    .expect("a script read is refused");
+    assert!(
+        script.contains(
+            "reads `pp.props.onlineNow`, and no parameter of `Picker` declares `online_now`"
+        ),
+        "{script}"
+    );
+    assert!(script.contains("`online_now: Prop<T>`"), "{script}");
+}
+
+#[test]
+fn every_kind_of_parameter_declares_the_prop_it_names() {
+    for item in [
+        // A value the server knows, a `Prop`, an optional one and a callback,
+        // each read under the name `pp.props` gives it.
+        r###"fn Field(label: &str, aria_label: Prop<String>, max: Option<Prop<String>>, on_change: Callback<String>) -> Html {
+            html! { <input title={pp.props.label} aria-label={pp.props.ariaLabel} max={pp.props.max} onchange={pp.props.onChange?.("")} /> }
+        }"###,
+        // A keyword parameter is read without its `r#`.
+        r###"fn Input(r#type: &str) -> Html {
+            html! { <input type={pp.props.type} /> }
+        }"###,
+        // `pp.props` used whole is the script check's to type.
+        r###"fn Chip(rest: Prop<Attributes>) -> Html {
+            html! { <b {...pp.props.rest}>"chip"<script>r##"const all = pp.props;"##</script></b> }
+        }"###,
+        // A `let` the component works out per tag is read by its name.
+        r###"fn Avatar(user_name: &str) -> Html {
+            let shout = user_name.to_uppercase();
+            html! { <b title={pp.props.shout}>{pp.props.userName}</b> }
+        }"###,
+    ] {
+        assert_eq!(refusal(item), None, "{item}");
+    }
+}
+
+#[test]
+fn a_server_component_that_declares_a_prop_the_browser_fills_is_refused() {
+    for (ty, written) in [
+        ("Prop<String>", "Prop<String>"),
+        ("Option<Prop<u32>>", "Option<Prop<u32>>"),
+        ("Callback<(u32, String)>", "Callback<(u32, String)>"),
+    ] {
+        let item = format!("pub fn Badge(label: {ty}) -> Html {{ html! {{ <b>\"x\"</b> }} }}");
+        let refused = refusal(&item).unwrap_or_else(|| panic!("{ty} is refused"));
+        assert!(
+            refused.contains(&format!(
+                "rahti[RAHTI_BINDING_ON_SERVER_COMPONENT]: `Badge` declares `label: {written}`"
+            )),
+            "{refused}"
+        );
+        // The component is still expanded, so its tags resolve.
+        assert!(expanded(&item).contains("__rahti_call"), "{ty}");
+    }
+    // Read in the browser, it is a client component's.
+    assert_eq!(
+        refusal("pub fn Badge(label: Prop<String>) -> Html { html! { <b>{pp.props.label}</b> } }"),
+        None
+    );
+}
+
+#[test]
+fn a_client_component_whose_script_types_its_props_itself_is_refused() {
+    let refused = refusal(
+        r###"fn Picker(value: Prop<String>) -> Html {
+            html! { <b>{pp.props.value}<script>r##"/** @typedef {{ value: string }} Props */"##</script></b> }
+        }"###,
+    )
+    .expect("a `Props` typedef is refused");
+    assert!(
+        refused.contains(
+            "rahti[RAHTI_PROPS_TYPEDEF]: `Picker`'s script declares a type named `Props`"
+        ),
+        "{refused}"
+    );
+    assert!(
+        refused.contains("`value: Prop<String>` for `value: string`"),
+        "{refused}"
+    );
+    // What it must not catch: a type of the script's own under another name,
+    // and a script that only reads `pp.props`.
+    for item in [
+        r###"fn Picker(value: Prop<String>) -> Html {
+            html! { <b>{pp.props.value}<script>r##"/** @typedef {{ id: number }} Row */ const rows = [];"##</script></b> }
+        }"###,
+        r###"fn Picker(value: Prop<String>) -> Html {
+            html! { <b><script>r##"/** @type {string} */ const shown = pp.props.value;"##</script></b> }
+        }"###,
+    ] {
+        assert_eq!(refusal(item), None, "{item}");
+    }
+}
+
+/// Each parameter's type is checked for the `Default` a tag that leaves the
+/// prop out is handed, at the parameter, not at a tag.
+#[test]
+fn each_parameter_is_checked_for_a_default_at_its_type() {
+    let out = expanded("pub fn Card(count: u32, item: Item) -> Html { html! { <p>x</p> } }");
+    assert!(
+        out.contains("a_tag_may_leave_out_this_prop_so_its_type_has_a_default :: < u32 > ()"),
+        "{out}"
+    );
+    assert!(
+        out.contains("a_tag_may_leave_out_this_prop_so_its_type_has_a_default :: < Item > ()"),
+        "{out}"
+    );
+    // A borrowed, `impl` or generic parameter is left to a tag that omits it.
+    for item in [
+        "pub fn Card(user: &User) -> Html { html! { <p>x</p> } }",
+        "pub fn Card(run: impl Fn()) -> Html { html! { <p>x</p> } }",
+        "pub fn Card<T: Display>(value: T) -> Html { html! { <p>x</p> } }",
+    ] {
+        let out = expanded(item);
+        assert!(
+            !out.contains("a_tag_may_leave_out_this_prop_so_its_type_has_a_default"),
+            "{item}: {out}"
+        );
+    }
 }

@@ -41,7 +41,7 @@ fn a_trait_error_takes_its_code_from_the_note() {
     let line = message(json!({
         "level": "error",
         "code": { "code": "E0277" },
-        "message": "`Row` cannot be written into a `<script>` with `@{…}`",
+        "message": "`Row` cannot be read as `pp.props` in a route file's JavaScript",
         "spans": [{ "file_name": "src/app/page.rs", "line_start": 4, "column_start": 5, "is_primary": true }],
         "children": [
             { "level": "note", "message": "run: cargo rahti explain RAHTI_RENDER_JS" },
@@ -222,7 +222,7 @@ fn a_script_error_is_a_problem_at_its_template() {
     assert!(script_problems(&json!({ "status": "passed", "errors": [] })).is_empty());
 }
 
-/// A server value the check could not type is a note at its `@{…}` that
+/// A Rust value the check could not type is a note where the script reads it that
 /// names the binding to type, and fails nothing.
 #[test]
 fn an_open_server_value_is_a_note_at_its_place() {
@@ -234,7 +234,7 @@ fn an_open_server_value_is_a_note_at_its_place() {
             "open": 1,
             "openValues": [{
                 "file": "src/app/page.rs", "line": 40, "column": 30,
-                "expression": "Json(&rows)", "name": "rows", "boundLine": 12,
+                "expression": "pp.props.rows", "name": "rows", "boundLine": 12,
                 "reason": "`rows` is bound on line 12 from a method call, which states no \
                            type: write `let rows: Type = …;`",
             }],
@@ -245,7 +245,7 @@ fn an_open_server_value_is_a_note_at_its_place() {
     assert_eq!(problems[0].severity, "note");
     assert_eq!(problems[0].code, "server-value-open");
     assert_eq!(problems[0].place(), "src/app/page.rs:40:30");
-    assert!(problems[0].message.contains("`@{Json(&rows)}`"));
+    assert!(problems[0].message.contains("`pp.props.rows`"));
     assert!(
         problems[0]
             .message
@@ -654,33 +654,16 @@ pub(crate) mod admin;
     assert!(!report.ok(), "tests that never run fail the check");
 }
 
-/// What passing tests wrote is read too: a browser test that ran nothing,
-/// and a binding a test rendered in a block that does not declare it.
+/// A browser test that ran nothing is counted from what the passing run wrote.
 #[test]
-fn a_skipped_browser_test_and_a_rendered_error_are_said() {
+fn a_skipped_browser_test_is_said() {
     let stdout = "\
 ---- app_tests::browser::the_button_counts stdout ----
 rahti browser test skipped: no Chrome, Chromium or Edge found (set RAHTI_BROWSER)
 
 ---- app_tests::pages::the_lab_renders stdout ----
-rahti[RAHTI_UNSCOPED_BINDING]: `tick`, read at src/app/lab/page.rs:78, is not declared by the block that renders it: `frame`, written at src/components/frame.rs:9.
-  A template with no `<script>` reads the scope of whichever block places it.
-rahti[RAHTI_UNSCOPED_BINDING]: `tick`, read at src/app/lab/page.rs:78, is not declared by the block that renders it: `frame`, written at src/components/frame.rs:9.
 ";
-    let (skipped, rendered) = test_notes(stdout);
-    assert_eq!(skipped, 1);
-    assert_eq!(rendered.len(), 1, "the same render is one problem");
-    let found = &rendered[0];
-    assert_eq!(
-        (found.file.as_str(), found.line),
-        ("src/app/lab/page.rs", 78)
-    );
-    assert_eq!(found.code, "RAHTI_UNSCOPED_BINDING");
-
-    // The binding throws in the browser: the check fails without one.
-    let mut report = Report::default();
-    report.finish("tests", tests_detail(21, 0, 0), rendered);
-    assert!(!report.ok());
+    assert_eq!(skipped_browser_tests(stdout), 1);
 
     assert_eq!(tests_detail(41, 0, 0), "41 passed");
     assert!(

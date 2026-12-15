@@ -1,14 +1,18 @@
-//! Wrapping a page in its layouts.
+//! Wrapping a page in its layouts, and writing the document.
 //!
 //! `src/routes.rs` groups routes by the layout chain they inherit and hangs
 //! one [`apply_layout`] layer per layout on the group, deepest layout first.
 //! A response therefore climbs out through `(marketing)/layout.rs` and then
 //! `app/layout.rs`, which is the nesting order Next.js uses.
 //!
-//! The outermost layout of a chain is the *root layout*: the one that owns
-//! the document. It is applied by [`apply_root_layout`] instead, which is the
-//! same wrap plus the identity the client runtime navigates by — see
-//! [`ROOT_LAYOUT_HEADER`].
+//! A page is not placed inside its layout on the server. Each route file is
+//! one entry of the route the runtime mounts: a layout is rendered once with
+//! `<slot />` where its page goes, and the template below it travels on as
+//! the next entry. The outermost layout of a chain, the *root layout*, owns
+//! the document and is applied by [`apply_root_layout`]: its `<head>` is
+//! served as written, and its body is the first entry. The document's body
+//! is then the route's description, `<script type="application/json"
+//! pp-app>`, which the runtime replaces with the route it describes.
 //!
 //! Composition happens on the response rather than at the call site because
 //! the build script only text-scans `app/` — it cannot know that
@@ -16,11 +20,12 @@
 //! wrapper with the right signature.
 
 use axum::body::{Body, to_bytes};
-use axum::http::{HeaderName, HeaderValue, StatusCode, header};
+use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 
-use super::document::{Insertion, assemble, contains, open_tag_end};
-use super::html::{Html, PageBody};
+use super::definition::{Entry, write_description};
+use super::document::{Insertion, assemble, open_tag_end, rfind};
+use super::html::{Html, PageBody, Template};
 use super::metadata::{Metadata, ResolvedMetadata};
 
 #[cfg(test)]
@@ -32,21 +37,26 @@ mod tests;
 /// into a route that a layout covers.
 const MAX_PAGE_BYTES: usize = 8 * 1024 * 1024;
 
-/// Which root layout rendered this response.
-///
-/// PulsePoint reads it off the navigation `fetch` and compares it with the
-/// `<meta name="pp-root-layout">` of the document already on screen. Equal
-/// means the two pages share a document shell and the body can be swapped in
-/// place; different means they do not, and the runtime falls back to a full
-/// browser load so the new shell's stylesheets, scripts and `<head>` actually
-/// take effect.
-///
-/// Lowercase because `HeaderValue`/`HeaderName` want it that way; HTTP header
-/// names are case-insensitive and the client reads `X-PP-Root-Layout`.
-pub const ROOT_LAYOUT_HEADER: HeaderName = HeaderName::from_static("x-pp-root-layout");
+/// Where a layout places its page: the runtime mounts the next route entry
+/// there.
+const SLOT: &str = "<slot />";
 
-/// The same identity, in the document itself.
-const ROOT_LAYOUT_META: &str = "name=\"pp-root-layout\"";
+/// The route files a response has passed through so far, page first.
+#[derive(Clone, Default)]
+pub(crate) struct Route(pub(crate) Vec<Entry>);
+
+/// A development error page: served as a plain body, each route file's
+/// template placed in the one above it, with no description. The runtime
+/// finds nothing to mount and leaves it as served, so the error shows even
+/// when the runtime is what failed.
+#[derive(Clone, Copy)]
+pub(crate) struct PlainDocument;
+
+/// What a layout is called with for its `children`: the place its page
+/// goes.
+pub fn slot() -> Html {
+    Html::from_raw(SLOT.to_string())
+}
 
 /// Feed a response body through one layout.
 ///
@@ -54,7 +64,7 @@ const ROOT_LAYOUT_META: &str = "name=\"pp-root-layout\"";
 /// what keeps `route.rs` handlers and files served out of `public/` from
 /// being wrapped in a page shell.
 pub async fn apply_layout(layout: fn(Html) -> Html, res: Response) -> Response {
-    wrap(layout, None, res, None).await
+    wrap(layout, None, res, false).await
 }
 
 /// Apply a layout and merge the metadata it supplies below its parent.
@@ -63,61 +73,58 @@ pub async fn apply_layout_metadata(
     metadata: Metadata,
     res: Response,
 ) -> Response {
-    wrap(layout, Some(metadata), res, None).await
+    wrap(layout, Some(metadata), res, false).await
 }
 
 /// The same, for the layout that owns the document.
-///
-/// `id` names the root layout — a value the build derives from the layout
-/// file, so two root layouts never share one. It is written into the response
-/// header and into the document's `<head>`, which is the pair the client
-/// navigation compares.
-pub async fn apply_root_layout(
-    layout: fn(Html) -> Html,
-    id: &'static str,
-    res: Response,
-) -> Response {
-    wrap(layout, None, res, Some(id)).await
+pub async fn apply_root_layout(layout: fn(Html) -> Html, res: Response) -> Response {
+    wrap(layout, None, res, true).await
 }
 
 /// Apply a document-owning layout together with its metadata defaults.
 pub async fn apply_root_layout_metadata(
     layout: fn(Html) -> Html,
-    id: &'static str,
     metadata: Metadata,
     res: Response,
 ) -> Response {
-    wrap(layout, Some(metadata), res, Some(id)).await
+    wrap(layout, Some(metadata), res, true).await
 }
 
-/// A page the router assembled by calling its layouts directly, marked as the
-/// document of `id`.
+/// The document of a route the router rendered by calling its files
+/// directly: `route` from the root layout, rendered with [`slot`], to the
+/// page.
 ///
 /// The generated 404 handler is the one caller: it has no layer to hang
 /// [`apply_root_layout`] on, because it renders below the static-file
 /// fallback rather than inside a route group.
-pub fn root_document(id: &'static str, html: Html) -> Response {
-    root_document_metadata(id, html, Metadata::new())
+pub fn root_document(route: Vec<Html>) -> Response {
+    root_document_metadata(route, Metadata::new())
 }
 
 /// Assemble a generated fallback document with its inherited metadata.
-pub fn root_document_metadata(id: &'static str, html: Html, metadata: Metadata) -> Response {
-    let html = html.into_string();
-    let mut plan = Vec::with_capacity(5);
-    plan.extend(head_insertion(&html, id));
-    super::metadata::insertions(&html, metadata, &mut plan);
-    plan.extend(super::loading::insertion(&html));
-    plan.extend(super::dev::insertion(&html));
-    let mut res = Html::from_raw(assemble(html, plan)).into_response();
-    set_root_header(&mut res, id);
-    res
+pub fn root_document_metadata(route: Vec<Html>, metadata: Metadata) -> Response {
+    let mut route = route.into_iter();
+    let Some(root) = route.next() else {
+        return Html::empty().into_response();
+    };
+    let entries: Vec<Entry> = route.map(entry).collect();
+    // A page like any other: HTML, and marked so the layers that act on a
+    // page (the CSRF token among them) act on this one.
+    Html::from_raw(document(root, entries, metadata, false)).into_response()
+}
+
+fn entry(html: Html) -> Entry {
+    Entry {
+        key: html.file(),
+        html,
+    }
 }
 
 async fn wrap(
     layout: fn(Html) -> Html,
     metadata: Option<Metadata>,
     mut res: Response,
-    root: Option<&'static str>,
+    root: bool,
 ) -> Response {
     if res.extensions().get::<PageBody>().is_none() {
         return res;
@@ -140,8 +147,8 @@ async fn wrap(
         }
     };
 
-    let inner = match String::from_utf8(bytes.into()) {
-        Ok(inner) => inner,
+    let text = match String::from_utf8(bytes.into()) {
+        Ok(text) => text,
         Err(_) => {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -151,97 +158,105 @@ async fn wrap(
         }
     };
 
-    let wrapped = layout(Html::from_raw(inner)).into_string();
+    // The template below this layout is the next entry of the route.
+    let template = parts.extensions.remove::<Template>();
+    let (uses, file) = template.map_or((Default::default(), ""), |t| (t.uses, t.file));
+    let mut route = parts.extensions.remove::<Route>().unwrap_or_default();
+    route.0.push(entry(Html::from_parts(text, uses, file)));
 
-    // What the framework adds is decided against the document as the layout
-    // rendered it and written in one pass, rather than one copy of the
-    // document per piece.
-    let mut plan = Vec::with_capacity(5);
+    let rendered = layout(slot());
+    parts.headers.remove(header::CONTENT_LENGTH);
 
-    // The root layout owns the document, so it is the one wrap that can carry
-    // the app-wide furniture: the dev client (nothing outside dev mode), the
-    // identity the client navigates by, and the loading regions it reads at
-    // the start of a navigation. A nested layout's output is children of the
-    // root's deferred `<template>`: a script added there would never run, and
-    // would make a page with no client code of its own look like one.
-    if let Some(id) = root {
-        plan.extend(head_insertion(&wrapped, id));
+    if root {
         let metadata = parts
             .extensions
             .remove::<ResolvedMetadata>()
             .map(|resolved| resolved.0)
             .unwrap_or_default();
-        super::metadata::insertions(&wrapped, metadata, &mut plan);
-        plan.extend(super::loading::insertion(&wrapped));
-        // Last before `</body>`, after anything else placed there.
-        plan.extend(super::dev::insertion(&wrapped));
+        route.0.reverse();
+        let plain = parts.extensions.remove::<PlainDocument>().is_some();
+        let body = document(rendered, route.0, metadata, plain);
+        return Response::from_parts(parts, Body::from(body));
     }
-    let body = assemble(wrapped, plan);
 
-    // The length changed, and the marker stays so any outer layout in the
-    // chain still recognises this as a page.
-    parts.headers.remove(header::CONTENT_LENGTH);
-    let mut res = Response::from_parts(parts, Body::from(body));
-    if let Some(id) = root {
-        set_root_header(&mut res, id);
-    }
-    res
+    // The marker stays so any outer layout in the chain still recognises
+    // this as a page.
+    let (text, uses, file) = rendered.into_parts();
+    parts.extensions.insert(Template { uses, file });
+    parts.extensions.insert(route);
+    Response::from_parts(parts, Body::from(text))
 }
 
-fn set_root_header(res: &mut Response, id: &str) {
-    if let Ok(value) = HeaderValue::from_str(id) {
-        res.headers_mut().insert(ROOT_LAYOUT_HEADER, value);
-    }
-}
-
-/// Lifts the hydration cloak when scripting is off. A root layout hides its
-/// `<body>` until the runtime has mounted it — `opacity: 0`, no pointer
-/// events, no selection, as inline style — and nothing would ever lift it
-/// in a browser that runs no script, so a page served live would still show
-/// nothing. An `!important` declaration outranks the inline one.
-const NO_SCRIPT_REVEAL: &str = "<noscript><style>body{opacity:1!important;\
-     pointer-events:auto!important;user-select:auto!important}</style></noscript>";
-
-/// The document's head furniture: its `<meta name="pp-root-layout">`
-/// identity, the [`NO_SCRIPT_REVEAL`] style, and a module preload for each
-/// import of the application entry it loads.
+/// The document a root layout renders, with the route's description for a
+/// body: `root` rendered with [`slot`], and `below` from the next layout to
+/// the page.
 ///
-/// A layout that already carries the meta wrote it by hand; leave it, so an
-/// author who wants to pin the identity themselves can.
-fn head_insertion(html: &str, id: &str) -> Option<Insertion> {
-    let mut tags = String::new();
-    if !contains(html, ROOT_LAYOUT_META) {
-        tags.push_str("<meta ");
-        tags.push_str(ROOT_LAYOUT_META);
-        tags.push_str(" content=\"");
-        tags.push_str(&escape(id));
-        tags.push_str("\" />");
+/// The root layout's `<head>` and the open and close of its `<body>` are
+/// served as written. What its `<body>` holds is the route's first entry.
+/// What the framework adds is decided against that shell and written into
+/// it in one pass: the module preloads, the metadata tags, the description,
+/// and in development the diagnostics client.
+fn document(root: Html, below: Vec<Entry>, metadata: Metadata, plain: bool) -> String {
+    let (text, uses, file) = root.into_parts();
+    let (shell, body, at) = split_body(text);
+    let mut entries = Vec::with_capacity(below.len() + 1);
+    entries.push(Entry {
+        key: file,
+        html: Html::from_parts(body, uses, file),
+    });
+    entries.extend(below);
+
+    let description = if plain {
+        placed(&entries)
+    } else {
+        let mut description = String::new();
+        write_description(&entries, super::loading::description(), &mut description);
+        description
+    };
+
+    let mut plan = Vec::with_capacity(4);
+    if let Some(links) = super::preload::links_for(&shell) {
+        plan.push(head_placement(&shell, links));
     }
-    tags.push_str(NO_SCRIPT_REVEAL);
-    if let Some(links) = super::preload::links_for(html) {
-        tags.push_str(links);
-    }
-    Some(head_placement(html, tags))
+    super::metadata::insertions(&shell, metadata, &mut plan);
+    plan.push(Insertion::after(at, description));
+    // Last before `</body>`, after anything else placed there.
+    plan.extend(super::dev::insertion(&shell));
+    assemble(shell, plan)
 }
 
-/// Where `tags` go at the top of the document's head.
-fn head_placement(html: &str, tags: String) -> Insertion {
-    // Straight after the opening `<head>`, ahead of the stylesheet and the
-    // runtime entry: the client only ever queries for the identity, but a
-    // document reads better with it at the top, and a preload is worth most
-    // when the browser meets it first.
-    //
-    // A layout is free to render a document without a head. The parser keeps
-    // a `<meta>` in the body where it finds it, and `querySelector` finds it
-    // there, so the pair still matches. With neither, the tags lead.
+/// The route's templates as one body: each placed at the first `<slot />`
+/// of the one above it.
+fn placed(entries: &[Entry]) -> String {
+    let mut placed = String::new();
+    for entry in entries.iter().rev() {
+        placed = entry.html.as_str().replacen(SLOT, &placed, 1);
+    }
+    placed
+}
+
+/// `html` as its shell and its body: the document without what its
+/// `<body>` holds, that content, and where it stood in the shell. A layout
+/// with no `<body>` is all body, and its shell is empty.
+fn split_body(html: String) -> (String, String, usize) {
+    let Some(open) = open_tag_end(&html, "<body") else {
+        return (String::new(), html, 0);
+    };
+    let close = rfind(&html, "</body>")
+        .filter(|close| *close >= open)
+        .unwrap_or(html.len());
+    let body = html[open..close].to_string();
+    let mut shell = html;
+    shell.replace_range(open..close, "");
+    (shell, body, open)
+}
+
+/// Where `tags` go at the top of the document's head: straight after the
+/// opening `<head>`, ahead of the stylesheet and the runtime entry, since a
+/// preload is worth most when the browser meets it first.
+fn head_placement(html: &str, tags: &'static str) -> Insertion {
     let at = open_tag_end(html, "<head")
-        .or_else(|| open_tag_end(html, "<body"))
+        .or_else(|| open_tag_end(html, "<html"))
         .unwrap_or(0);
     Insertion::after(at, tags)
-}
-
-/// Attribute-safe. Ids are build-derived identifiers, so this only matters
-/// for a `pp-component` name an author wrote by hand.
-fn escape(id: &str) -> String {
-    id.replace('&', "&amp;").replace('"', "&quot;")
 }

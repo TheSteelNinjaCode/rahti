@@ -117,6 +117,30 @@ Blocks with bare text are left untouched because their whitespace can affect
 rendered output. `--check` reports differences without writing and exits
 unsuccessfully if formatting differs.
 
+## Inspect and exercise an application
+
+Run `cargo check` to generate the manifest. Use a concrete path to see
+the owning files, contracts, binding reads, test references and evidence
+from the running development server.
+
+```text
+cargo rahti context /orders/7 --json
+cargo rahti inspect component OrderCard
+cargo rahti inspect file src/app/orders/[id]/page.rs
+cargo rahti diagnose
+```
+
+These queries accept `--project <directory>`. The local development server
+also supports explicit browser exercises with `cargo rahti stress`,
+`cargo rahti profile` and `cargo rahti test --journeys <file.json>`.
+Add `--server` to profile or stress to sample the server working set.
+Use `navigate` and `waitPath` for multi-page journeys.
+Use `--trace` with profiles or journeys for runtime reads and RPC timing.
+Use `--repro` only with repeatable test data. It can execute writes twice.
+Journey `--minimize` can run a case up to ten times. Use `--share` to
+save a summary for local MCP `context` with `kind: exercise`. See
+`cargo rahti docs local browser exercises` for examples.
+
 ## License
 
 Licensed under either of Apache License, Version 2.0 or MIT license at your

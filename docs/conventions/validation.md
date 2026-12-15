@@ -135,6 +135,7 @@ what has been collected so far.
 
 ## Error Contract
 
+The status is `rahti::VALIDATION_STATUS`, `StatusCode::UNPROCESSABLE_ENTITY`.
 `ValidationErrors` converts into `rahti::Error`, so `validator.finish()?`
 works inside an RPC's ordinary `rahti::Result<T>` alongside database and
 other errors. No second RPC result type is required.
@@ -160,7 +161,7 @@ field message:
 }
 ```
 
-PulsePoint rejects with a `RpcError`. Its `message` is the `error` summary,
+PulsePoint rejects with a `PulsePoint.RuntimeRpcError`. Its `message` is the `error` summary,
 `status` is `422`, and `errors` is the field map. Read a field directly in
 the caller:
 
@@ -179,20 +180,21 @@ try {
 ### A reusable field
 
 A form kit keeps the field map in the form's state and hands each field its
-own message as a `{…}` prop. Fields written between the form's tags read the
-writing block's state, however many components deep they are placed:
+own message as a `{…}` prop. `Field` is a client component: `name` and
+`label` are its Rust parameters, and `error` is the caller's `{…}` prop, an
+`Option<Prop<String>>` that a tag may leave out. Fields written between the form's tags read the
+writing file's state, however many components deep they are placed:
 
 ```rust
+use crate::rahti::client::Prop;
+
 #[component]
-pub fn Field(name: &str, label: &str, bindings: Bindings) -> Html {
+pub fn Field(name: &str, label: &str, error: Option<Prop<String>>) -> Html {
     html! {
-        <label class="field" @{..bindings}>
-            @{label}
-            <input name=@{name} aria-invalid={pp.props.error ? "true" : "false"} />
+        <label class="field">
+            {pp.props.label}
+            <input name={pp.props.name} aria-invalid={pp.props.error ? "true" : "false"} />
             <small hidden={!pp.props.error}>{pp.props.error}</small>
-            <script>r##"
-                /** @typedef {{ error?: string }} Props */
-            "##</script>
         </label>
     }
 }

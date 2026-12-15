@@ -19,7 +19,7 @@
 //!   `this`; an expression's function value is then called with the event;
 //! - a component script is `function (pp, __pp_server)`, returning `pp` and
 //!   the script's top-level bindings, where `__pp_server[i]` is the value of
-//!   the script's `i`-th `@{…}`.
+//!   the script's `i`-th server value.
 //!
 //! [`rpc_calls`] reads the `pp.rpc` calls a piece of code makes, which `html!`
 //! checks against the `#[rpc]` each one names.
@@ -39,6 +39,7 @@ mod derive;
 mod duplicates;
 pub mod explain;
 mod helpers;
+pub mod hooks;
 mod identifier;
 mod infer;
 mod names;
@@ -52,9 +53,42 @@ pub mod template;
 pub use derive::{Binding, Derived, derive};
 pub use duplicates::{Declared, declared_functions};
 pub use identifier::is_valid_js_identifier;
+
+/// Where byte `at` of code written as one string literal sits in its file,
+/// for a refusal to name: ` (at src/app/page.rs:31:30)`, its line and
+/// column counted from one. A span cannot point inside a literal on stable
+/// Rust, so the words do. `literal` is the literal's span, `source` the code
+/// between its quotes. With no file, ` (line 31)`; with no text for the
+/// literal, the line alone.
+pub fn place_in_literal(
+    file: Option<&str>,
+    literal: proc_macro2::Span,
+    source: &str,
+    at: usize,
+) -> String {
+    let before = source.get(..at).unwrap_or_default();
+    let start = literal.start();
+    let line = start.line + before.matches('\n').count();
+    let column = match before.rfind('\n') {
+        Some(newline) => Some(before[newline + 1..].chars().count() + 1),
+        // On the literal's first line, after `r##"`.
+        None => literal.source_text().and_then(|text| {
+            let quote = text.find('"')?;
+            Some(start.column + text[..=quote].chars().count() + before.chars().count() + 1)
+        }),
+    };
+    match (file, column) {
+        (Some(file), Some(column)) => format!(" (at {file}:{line}:{column})"),
+        (Some(file), None) => format!(" (at {file}:{line})"),
+        (None, _) => format!(" (line {line})"),
+    }
+}
 pub use infer::{Caught, Param, Shape, event_calls, script_shape};
-pub use names::{free_names, is_global};
-pub use props::{PropReads, called_name, functions_returning_nothing, prop_reads, required_props};
+pub use names::{NameRead, PropsRead, free_names, is_global, name_reads, props_reads};
+pub use props::{
+    BindingParam, PropReads, binding_param, called_name, functions_returning_nothing,
+    observes_only_props, prop_reads, props_typedef_at, typescript_props,
+};
 pub use reads::{Read, Step, rpc_reads};
 pub use rpc::{Code, Key, Literal, Payload, RpcCall, RpcName, rpc_calls};
 pub use state::{NameUse, Origin, State, StateUses, Use, state_uses};
@@ -63,6 +97,8 @@ pub use state::{NameUse, Origin, State, StateUses, Use, state_uses};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Error {
     pub message: String,
+    /// The byte in the code the parser points at, when it points at one.
+    pub at: Option<usize>,
 }
 
 impl std::fmt::Display for Error {
@@ -132,24 +168,6 @@ pub fn handler(source: &str) -> Result<String, Error> {
     ))
 }
 
-/// The registry function for a native handler handed to a component as a
-/// prop: the function the component calls with the event, closed over the
-/// scope of whoever wrote the tag. Its key is
-/// [`template::handler_prop_source`].
-///
-/// A handler that evaluates to a function, `onclick={save}`, has that
-/// function called with the event, as the runtime does for a handler on an
-/// element: the component calls the prop and may ignore what it returns.
-pub fn handler_prop(source: &str) -> Result<String, Error> {
-    let handler = handler(source)?;
-    Ok(format!(
-        "(__pp_scope) => {{ const __pp_handler = {handler}; return function (__pp_event) {{ \
-         const __pp_result = __pp_handler.call(this, __pp_scope, __pp_event); \
-         return typeof __pp_result === \"function\" ? __pp_result.call(this, __pp_event) : \
-         __pp_result; }}; }}"
-    ))
-}
-
 /// A compiled component script.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Script {
@@ -165,9 +183,11 @@ pub fn component_script(source: &str) -> Result<Script, Error> {
     if awaits_at_top_level(source) {
         return Err(Error {
             message: TOP_LEVEL_AWAIT.into(),
+            at: None,
         });
     }
-    let wrapped = format!("function __pp_script(pp, __pp_server) {{\n{source}\n}}");
+    const OPENING: &str = "function __pp_script(pp, __pp_server) {\n";
+    let wrapped = format!("{OPENING}{source}\n}}");
     let mut bindings = Vec::new();
     analyze(&wrapped, |program| {
         let [Statement::FunctionDeclaration(function)] = program.body.as_slice() else {
@@ -204,6 +224,14 @@ pub fn component_script(source: &str) -> Result<Script, Error> {
             }
         }
         Ok(())
+    })
+    // The parser points into the wrapped text: back into the script's own.
+    .map_err(|error| Error {
+        at: error
+            .at
+            .and_then(|at| at.checked_sub(OPENING.len()))
+            .filter(|at| *at <= source.len()),
+        ..error
     })?;
     bindings.retain(|name| name != "pp");
     bindings.dedup();
@@ -255,11 +283,12 @@ fn expression_free_names(source: &str) -> Result<Vec<String>, Error> {
     if source.trim().is_empty() {
         return Err(Error {
             message: "an empty binding is not an expression".into(),
+            at: None,
         });
     }
     // The newline keeps a trailing `// comment` from swallowing the paren.
     let wrapped = format!("({source}\n);");
-    analyze(&wrapped, |program| {
+    analyze_code(&wrapped, |program| {
         // One statement, whose expression is the parenthesized source itself:
         // `a) + (b` parses too, as a sum, and must not pass as one expression.
         let [Statement::ExpressionStatement(statement)] = program.body.as_slice() else {
@@ -277,7 +306,7 @@ fn expression_free_names(source: &str) -> Result<Vec<String>, Error> {
 
 fn statements_free_names(source: &str) -> Result<Vec<String>, Error> {
     let wrapped = format!("function __pp_handler() {{\n{source}\n}}");
-    analyze(&wrapped, |program| match program.body.as_slice() {
+    analyze_code(&wrapped, |program| match program.body.as_slice() {
         [Statement::FunctionDeclaration(function)]
             if function.span.end as usize == wrapped.len() =>
         {
@@ -285,6 +314,15 @@ fn statements_free_names(source: &str) -> Result<Vec<String>, Error> {
         }
         _ => Err(not_one("a handler", "an expression or a statement body")),
     })
+}
+
+/// [`analyze`] for a binding or a handler, whose tokens already place every
+/// error: the offset into the wrapped text is dropped.
+fn analyze_code(
+    text: &str,
+    check: impl FnOnce(&Program<'_>) -> Result<(), Error>,
+) -> Result<Vec<String>, Error> {
+    analyze(text, check).map_err(|error| Error { at: None, ..error })
 }
 
 /// Parses `text` as strict code, hands the program to `check`, and returns
@@ -299,6 +337,7 @@ fn analyze(
     if let Some(error) = parsed.diagnostics.errors().next() {
         return Err(Error {
             message: error.message.to_string(),
+            at: error.labels.first().map(|label| label.offset() as usize),
         });
     }
     let program = parsed.program;
@@ -309,6 +348,7 @@ fn analyze(
     if let Some(error) = built.diagnostics.errors().next() {
         return Err(Error {
             message: error.message.to_string(),
+            at: error.labels.first().map(|label| label.offset() as usize),
         });
     }
     let mut names: Vec<String> = built
@@ -333,6 +373,7 @@ fn declare_from_scope(names: &[String]) -> String {
 fn not_one(what: &str, expected: &str) -> Error {
     Error {
         message: format!("{what} must be {expected}"),
+        at: None,
     }
 }
 

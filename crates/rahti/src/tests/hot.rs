@@ -5,7 +5,6 @@ static CARD: Template = Template {
     file: "src/tests/hot_card.rs",
     line: 4,
     column: 5,
-    late: 0,
     statics: &["<div class=\"card\"><h2>", "</h2><p>Hello there</p></div>"],
 };
 
@@ -13,7 +12,6 @@ static NAMED: Template = Template {
     file: "src/tests/hot_named.rs",
     line: 9,
     column: 5,
-    late: 12,
     statics: &["<section class=\"box\"><p>One</p>", "</section>"],
 };
 
@@ -104,19 +102,16 @@ fn a_patch_replaces_text_and_the_next_one_starts_from_what_was_compiled() {
         json!({ "file": CARD.file, "templates": [{ "line": 99, "column": 1, "edits": [] }] });
     assert!(apply(nowhere).is_err());
 
-    // A name is inserted into the rendered block at a fixed offset: text in
-    // front of it keeps its place, text behind it is free.
-    assert!(
-        apply(patch(
-            &NAMED,
-            json!([{ "find": "<section", "replace": "<article" }])
-        ))
-        .is_err()
-    );
-    apply(patch(&NAMED, json!([{ "find": "One", "replace": "Two" }]))).unwrap();
+    // Nothing is inserted into rendered markup: every static run is free,
+    // the root's tag included.
+    apply(patch(
+        &NAMED,
+        json!([{ "find": "<section", "replace": "<article" }, { "find": "One", "replace": "Two" }]),
+    ))
+    .unwrap();
     assert_eq!(
         render(&NAMED),
-        "<section class=\"box\"><p>Two</p>|</section>|"
+        "<article class=\"box\"><p>Two</p>|</section>|"
     );
 
     // Client code an edit added is served with what was compiled, once.
@@ -166,7 +161,6 @@ fn a_render_outside_a_request_is_not_filed_under_a_route() {
         file: "src/tests/hot_loose.rs",
         line: 1,
         column: 1,
-        late: 0,
         statics: &["<p>loose</p>"],
     };
     let mut out = String::new();
@@ -175,11 +169,11 @@ fn a_render_outside_a_request_is_not_filed_under_a_route() {
     assert_eq!(routes_rendering(LOOSE.file), None);
 }
 
-/// Patched code is named by the block it is written in: a child block with a
-/// `<script>` of its own by the line of its tag, and the template's own code
-/// by the compiled code nearest it, never by a child block's.
+/// Patched code is named by the component that wrote it: the compiled code
+/// at the line the build compiled it at, else the nearest compiled code
+/// after it.
 #[test]
-fn patched_code_is_named_by_the_block_it_is_written_in() {
+fn patched_code_is_named_by_the_component_that_wrote_it() {
     let origin = |key: &'static str, line: u32, component: &'static str| ClientOrigin {
         kind: crate::client::ClientKind::Expression,
         key,
@@ -189,24 +183,15 @@ fn patched_code_is_named_by_the_block_it_is_written_in() {
         attribute: "",
     };
     let compiled = [
-        origin("first", 3, "page_1"),
-        origin("child", 10, "page_1_c9"),
-        origin("last", 20, "page_1"),
+        origin("first", 3, "src/app/lab/page.rs"),
+        origin("child", 10, "src/app/lab/page.rs#Counter"),
+        origin("last", 20, "src/app/lab/page.rs"),
     ];
-    // New code in the template's own block, compiled nowhere: the nearest
-    // compiled code at or after it that is the template's own.
     assert_eq!(
-        block_of(compiled.iter(), "new", 9, None, Some("page_1")),
-        "page_1"
+        block_at(compiled.iter(), "child", 10),
+        "src/app/lab/page.rs#Counter"
     );
-    // A child block's code, named by the line its tag was compiled at.
-    assert_eq!(
-        block_of(compiled.iter(), "child", 10, Some(12), Some("page_1")),
-        "page_1_c12"
-    );
-    // Outside a convention file, named after the template's own block.
-    assert_eq!(
-        block_of(compiled.iter(), "child", 3, Some(4), None),
-        "page_1_c4"
-    );
+    // New code compiled nowhere: the nearest compiled code at or after it.
+    assert_eq!(block_at(compiled.iter(), "new", 11), "src/app/lab/page.rs");
+    assert_eq!(block_at(compiled.iter(), "new", 21), "");
 }

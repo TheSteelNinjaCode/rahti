@@ -209,6 +209,7 @@ fn the_shipped_store_is_the_one_this_workspace_proves() {
         ),
         ("src/a2a_agent.rs", templates::A2A_AGENT),
         ("src/session_store.rs", templates::SESSION_STORE_RS),
+        ("src/db.rs", templates::DB_RS),
         ("src/models/session.rs", templates::MODEL_SESSION_RS),
         (
             "src/migrations/m20261129_000002_create_session.rs",
@@ -310,7 +311,7 @@ fn migration_dates_are_the_utc_calendar() {
 
 // ---------------------------------------------------------- native routes
 
-const WEB_LAYOUT: &str = "pub fn layout(children: Html) -> Html {\n    html! {\n        <!DOCTYPE html>\n        <html lang=\"en\">\n            <head>\n                <meta charset=\"UTF-8\" />\n                <link href=@{rahti::asset(\"/css/app.css\")} rel=\"stylesheet\" />\n            </head>\n            <body>\n                <header>\"Site\"</header>\n                @{children}\n            </body>\n        </html>\n    }\n}\n";
+const WEB_LAYOUT: &str = "pub fn layout(children: Html) -> Html {\n    let styles = rahti::asset(\"/css/app.css\");\n    html! {\n        <!DOCTYPE html>\n        <html lang=\"en\">\n            <head>\n                <meta charset=\"UTF-8\" />\n                <link href={pp.props.styles} rel=\"stylesheet\" />\n            </head>\n            <body>\n                <header>\"Site\"</header>\n                {pp.props.children}\n            </body>\n        </html>\n    }\n}\n";
 
 fn app(name: &str, config: &str) -> std::path::PathBuf {
     let root = project(name, config);
@@ -331,7 +332,7 @@ fn each_native_package_gets_a_route_tree_of_its_own() {
             layout.contains("\npub const ROOT_LAYOUT: bool = true;\n"),
             "{layout}"
         );
-        assert!(layout.contains("@{children}"), "{layout}");
+        assert!(layout.contains("{pp.props.children}"), "{layout}");
         assert!(!layout.contains("<header>"), "{layout}");
         assert!(
             layout.contains(&format!("the {package} package")),
@@ -340,9 +341,17 @@ fn each_native_package_gets_a_route_tree_of_its_own() {
         // The project's own stylesheet, at the template's indentation.
         assert!(
             layout.contains(
-                &"            <head>\n                <meta charset=\"UTF-8\" />\n                \
-                 <link href=@{rahti::asset(\"/css/app.css\")} rel=\"stylesheet\" />\n                \
-                 <link href=@{rahti::asset(\"/css/{folder}.css\")} rel=\"stylesheet\" />\n            </head>"
+                "            <head>\n                <meta charset=\"UTF-8\" />\n                \
+                 <link href={pp.props.styles} rel=\"stylesheet\" />\n                \
+                 <link href={pp.props.platformStyles} rel=\"stylesheet\" />\n            </head>"
+            ),
+            "{layout}"
+        );
+        // With the `let`s that head reads.
+        assert!(
+            layout.contains(
+                &"    let styles = rahti::asset(\"/css/app.css\");\n    \
+                 let platform_styles = rahti::asset(\"/css/{folder}.css\");\n    html! {"
                     .replace("{folder}", folder)
             ),
             "{layout}"
@@ -374,6 +383,27 @@ fn each_native_package_gets_a_route_tree_of_its_own() {
     assert!(android.contains("touch-action: manipulation;"));
     let desktop = fs::read_to_string(root.join("public/css/desktop.css")).unwrap();
     assert!(desktop.contains("cursor: default;"));
+}
+
+/// A head that reads a value the layout does not bind in a `let` of its own
+/// line is not copied: the native layout falls back to the default head.
+#[test]
+fn a_head_whose_values_cannot_be_found_falls_back_to_the_default() {
+    let root = app("native-routes-head", "{}");
+    let bound_elsewhere =
+        WEB_LAYOUT.replace("    let styles = rahti::asset(\"/css/app.css\");\n", "");
+    fs::write(root.join("src/app/layout.rs"), bound_elsewhere).unwrap();
+    native_routes(&root).unwrap();
+
+    let layout = fs::read_to_string(root.join("src/app/android/layout.rs")).unwrap();
+    for part in [
+        "let styles = rahti::asset(\"/css/styles.css\");",
+        "let main_js = rahti::asset(\"/js/main.js\");",
+        "<script type=\"module\" src={pp.props.mainJs}></script>",
+    ] {
+        assert!(layout.contains(part), "{part} is missing:\n{layout}");
+    }
+    assert!(!layout.contains("/css/app.css"), "{layout}");
 }
 
 /// A stylesheet that is there is somebody's, like a tree that is.
@@ -568,7 +598,7 @@ fn a_dynamic_page_takes_its_parameter() {
         source.contains("pub async fn page(Path(id): Path<String>) -> Html {"),
         "{source}"
     );
-    assert!(source.contains("@{&id}"), "{source}");
+    assert!(source.contains("{pp.props.id}"), "{source}");
     assert_eq!(crate::fmt::format_source(&source).unwrap(), source);
 
     let tests = fs::read_to_string(root.join("src/tests/orders.rs")).unwrap();
@@ -660,19 +690,21 @@ fn a_component_is_one_file_named_for_its_tag() {
     component(&root, "Notice", &[]).unwrap();
 
     let field = fs::read_to_string(root.join("src/components/date_field.rs")).unwrap();
+    // Its props are its parameters: its script declares no type for them.
+    assert!(!field.contains("Props"), "{field}");
     for part in [
-        "use crate::rahti::{Bindings, Html, component, html};",
-        "#[component]\npub fn DateField(label: &str, name: &str, bindings: Bindings) -> Html {",
-        "<label class=\"field\" @{..bindings}>",
+        "use crate::rahti::client::{Callback, Prop};",
+        "`<DateField label=\"Email\" name=\"email\"",
+        "#[component]\npub fn DateField(\n    label: &str,\n    name: &str,\n    value: Option<Prop<String>>,\n    error: Option<Prop<String>>,\n    on_change: Callback<String>,\n) -> Html {",
+        "<label class=\"field\">",
+        "{pp.props.label}",
+        "name={pp.props.name}",
         "value={pp.props.value ?? \"\"}",
         "<small class=\"field-error\" hidden={!pp.props.error}>{pp.props.error}</small>",
-        "/** @typedef {{ value?: string, error?: string, onChange?: (value: string) => void }} Props */",
-        "oninput={pp.props.onChange?.(event.currentTarget.value)}",
+        "oninput={pp.props.onChange(event.currentTarget.value)}",
     ] {
         assert!(field.contains(part), "{part} is missing:\n{field}");
     }
-    // The caller's props are spread on the root and nowhere below it.
-    assert_eq!(field.matches("@{..bindings}").count(), 1, "{field}");
     // A second field left as generated is the first one again, which
     // `check` says; once it is a field of its own the two are two.
     component(&root, "TimeField", &["--field"]).unwrap();
@@ -680,7 +712,7 @@ fn a_component_is_one_file_named_for_its_tag() {
     let time = root.join("src/components/time_field.rs");
     let own = fs::read_to_string(&time)
         .unwrap()
-        .replace("name=@{name}", "type=\"time\" name=@{name}");
+        .replace("name={pp.props.name}", "type=\"time\" name={pp.props.name}");
     fs::write(&time, own).unwrap();
     assert!(rahti_build::duplicates::find(&root).1.is_empty());
     assert_eq!(crate::fmt::format_source(&field).unwrap(), field);

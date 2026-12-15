@@ -80,44 +80,6 @@ pub fn parse_segment(raw: &str) -> Segment {
     }
 }
 
-/// The `pp-component` name the `html!` macro stamps on this file's root
-/// element: `customers/[id]/page.rs` -> `page_1c8d5e30`.
-///
-/// `relative` is the file's path below the app directory, forward slashes,
-/// no leading slash — exactly the string the macro hashes.
-///
-/// Mirrors `crates/rahti-macros/src/component.rs` and must stay
-/// byte-identical to it: the macro derives its copy from the source path at
-/// expansion time, which is all it can see, while this one lets the manifest
-/// report the same names and lets `scanner::validate` prove they are unique.
-pub fn component_id(kind: Kind, relative: &str) -> String {
-    let prefix = match kind {
-        Kind::Page => "page",
-        Kind::Layout => "layout",
-        Kind::Error => "error",
-        // Underscored: `not-found` is not a legal JavaScript identifier.
-        Kind::NotFound => "not_found",
-        Kind::Route | Kind::Loading => {
-            unreachable!("`html!` stamps no block for a `route.rs` or a `loading.rs`")
-        }
-    };
-    format!("{prefix}_{:08x}", fnv1a32(relative))
-}
-
-/// FNV-1a, 32-bit.
-///
-/// Chosen over `DefaultHasher`, whose output std explicitly does not promise
-/// to keep stable: these names end up in checked-in markup and in client
-/// code, so the same path must hash the same on every machine and release.
-fn fnv1a32(input: &str) -> u32 {
-    let mut hash: u32 = 0x811c_9dc5;
-    for byte in input.as_bytes() {
-        hash ^= u32::from(*byte);
-        hash = hash.wrapping_mul(0x0100_0193);
-    }
-    hash
-}
-
 /// Does `dirs` sit at or below `ancestor`?
 ///
 /// Compared as raw directory names, so a layout inside `(marketing)` covers
@@ -136,6 +98,23 @@ pub fn rank(url: &str) -> u8 {
     } else {
         0
     }
+}
+
+/// The folder a `loading.rs` sits in, as the runtime matches it against the
+/// path being opened: `/customers/[id]`, `/posts/[...id]`, `/docs/[[...slug]]`.
+/// A route group adds nothing.
+pub fn folder_path(dirs: &[String]) -> String {
+    let mut path = String::new();
+    for dir in dirs {
+        if !matches!(parse_segment(dir), Segment::Group) {
+            path.push('/');
+            path.push_str(dir);
+        }
+    }
+    if path.is_empty() {
+        path.push('/');
+    }
+    path
 }
 
 /// Turn the directory chain into one or more URLs.

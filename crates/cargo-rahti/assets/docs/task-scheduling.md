@@ -139,7 +139,7 @@ table. A scheduler works from the mark, not from when its process started:
   dispatch, and the schedule then waits a whole interval again.
 - **Several processes submit one job.** Each process moves the mark before it
   submits, and only the one that moved it submits. The rest count the
-  occurrence in `claimedElsewhere` and wait for the next one. Three web
+  occurrence in `claimed_elsewhere` (`claimedElsewhere` in JSON) and wait for the next one. Three web
   replicas running the same schedule enqueue one daily job.
 - **A schedule seen for the first time owes nothing.** Its mark starts at that
   moment, so a schedule added today does not fire for yesterday.

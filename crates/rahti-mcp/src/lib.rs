@@ -24,6 +24,22 @@ use serde::Deserialize;
 use serde_json::Value;
 
 pub use project::Project;
+use std::collections::BTreeMap;
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ContextRequest {
+    #[schemars(description = "Project alias from list_projects, default main. Never a path.")]
+    project: Option<String>,
+    #[schemars(
+        description = "route (default), brief, file, component, rpc, socket, job, diagnose, exercise or history (local stdio) or summary"
+    )]
+    kind: Option<String>,
+    #[schemars(
+        description = "Concrete route such as /orders/7, route pattern, or exact symbol name. Omit for diagnose, exercise, history or summary."
+    )]
+    target: Option<String>,
+}
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct DiagnosticsRequest {
@@ -56,6 +72,7 @@ struct ExplainRequest {
 #[derive(Debug, Clone)]
 pub struct RahtiMcp {
     project: Project,
+    additional: BTreeMap<String, Project>,
     #[expect(dead_code, reason = "read by the `tool_handler` expansion")]
     tool_router: ToolRouter<Self>,
 }
@@ -64,8 +81,67 @@ impl RahtiMcp {
     pub fn new(project: Project) -> Self {
         Self {
             project,
+            additional: BTreeMap::new(),
             tool_router: Self::tool_router(),
         }
+    }
+
+    /// Only the stdio launcher supplies additional roots. Tool calls never
+    /// add projects or change a shared active project.
+    #[cfg(feature = "stdio")]
+    pub fn add_project(&mut self, alias: String, project: Project) -> Result<(), String> {
+        if alias.is_empty()
+            || alias == "main"
+            || !alias
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            || self.additional.contains_key(&alias)
+        {
+            return Err(format!(
+                "Invalid or duplicate project alias {alias:?}. Use letters, digits, - or _ and reserve main for --project."
+            ));
+        }
+        self.additional.insert(alias, project);
+        Ok(())
+    }
+
+    fn lookup(&self, request: ContextRequest) -> Result<Value, String> {
+        let alias = request.project.as_deref().unwrap_or("main");
+        let project = if alias == "main" {
+            &self.project
+        } else {
+            self.additional.get(alias).ok_or_else(|| {
+                format!("Unknown project {alias:?}. Use list_projects for configured aliases.")
+            })?
+        };
+        let kind = request.kind.as_deref().unwrap_or("route");
+        let target = request.target.as_deref();
+        let mut result = match (kind, target) {
+            ("summary", None) => project.summary()?,
+            ("exercise" | "history", None) => project.exercise(kind == "history")?,
+            ("brief", Some(path)) => rahti_build::context::brief(&rahti_build::context::route(
+                &project.manifest()?,
+                path,
+                &project.server_status(),
+            )?),
+            ("diagnose", None) => {
+                rahti_build::context::diagnose(&project.manifest()?, &project.server_status())?
+            }
+            ("route", Some(path)) => {
+                rahti_build::context::route_at(project.root(), &project.manifest()?, path)?
+            }
+            ("file" | "component" | "rpc" | "job" | "socket", Some(name)) => {
+                rahti_build::context::inspect(&project.manifest()?, kind, name)?
+            }
+            _ => {
+                return Err(
+                    "Specify a declaration or route, or omit target for summary, exercise and diagnose."
+                        .into(),
+                );
+            }
+        };
+        result["project"] = Value::String(alias.to_owned());
+        Ok(result)
     }
 
     fn tool_result(result: Result<Value, String>) -> Result<Json<Value>, ErrorData> {
@@ -77,6 +153,25 @@ impl RahtiMcp {
 
 #[tool_router]
 impl RahtiMcp {
+    #[tool(
+        description = "Configured project aliases for context. Other tools and resources always use main."
+    )]
+    fn list_projects(&self) -> Json<Value> {
+        Json(
+            serde_json::json!({"default":"main","projects":std::iter::once("main").chain(self.additional.keys().map(String::as_str)).collect::<Vec<_>>()}),
+        )
+    }
+
+    #[tool(
+        description = "Inspect one route with layouts, components, script bindings, RPC and socket contracts and browser evidence, or one named declaration. Use kind diagnose for missing evidence. Use brief for a compact route index. Local stdio exposes exercise for the last shared summary and history for comparisons. Project is an alias from list_projects."
+    )]
+    fn context(
+        &self,
+        Parameters(request): Parameters<ContextRequest>,
+    ) -> Result<Json<Value>, ErrorData> {
+        Self::tool_result(self.lookup(request))
+    }
+
     #[tool(description = "Summarize the Rahti project and its authentication boundaries")]
     fn project_summary(&self) -> Result<Json<Value>, ErrorData> {
         Self::tool_result(self.project.summary())
@@ -87,7 +182,9 @@ impl RahtiMcp {
         Self::tool_result(self.project.routes())
     }
 
-    #[tool(description = "List application components and their component-owned RPCs")]
+    #[tool(
+        description = "List component functions: kind (client or server), the tag each is written as, the key a runtime message names it by, location, Rust parameters (a client component's props), the props it reads, the props a caller must pass, and the file's RPC names"
+    )]
     fn list_components(&self) -> Result<Json<Value>, ErrorData> {
         Self::tool_result(self.project.components())
     }
@@ -100,7 +197,7 @@ impl RahtiMcp {
     }
 
     #[tool(
-        description = "List WebSocket endpoints, including whether each handshake requires a session"
+        description = "List WebSocket arguments, browser send and receive shapes, named types, contract gaps, locations and authentication"
     )]
     fn list_sockets(&self) -> Result<Json<Value>, ErrorData> {
         Self::tool_result(self.project.sockets())
@@ -270,6 +367,8 @@ mod tests {
         assert!(tools.iter().any(|tool| tool.name == "list_rpcs"));
         assert!(tools.iter().any(|tool| tool.name == "recent_diagnostics"));
         for tool in [
+            "context",
+            "list_projects",
             "list_jobs",
             "server_status",
             "browser_status",

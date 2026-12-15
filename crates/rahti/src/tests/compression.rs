@@ -125,7 +125,7 @@ fn kept_encoder_memory_writes_the_same_bytes() {
         let mut encoder = brotli::CompressorWriter::new(
             Vec::new(),
             ENCODER_BUFFER,
-            u32::from(QUALITY),
+            u32::from(BROTLI_QUALITY),
             window_bits(body.len()),
         );
         encoder.write_all(body).unwrap();
@@ -151,9 +151,51 @@ fn kept_encoder_memory_writes_the_same_bytes() {
         assert_eq!(kept, fresh(body.as_bytes()), "{} bytes", body.len());
     }
     // The thread now holds what those encoders gave back, within its bounds.
-    let (bytes, words) = (BYTES.with_borrow(Vec::len), WORDS.with_borrow(Vec::len));
+    let (bytes, words) = kept_here();
     assert!((1..=KEPT_CELLS).contains(&bytes), "{bytes} byte cells");
     assert!((1..=KEPT_CELLS).contains(&words), "{words} word cells");
+}
+
+/// How many cells of bytes and of words this thread keeps.
+fn kept_here() -> (usize, usize) {
+    SHELF.with(|shelf| {
+        let kept = shelf.kept();
+        (kept.bytes.len(), kept.words.len())
+    })
+}
+
+/// A thread's kept memory outlives its last use by `IDLE_SWEEPS` sweeps,
+/// then is given back, and the next page is compressed to the same bytes.
+#[test]
+fn kept_encoder_memory_is_given_back_once_idle() {
+    let page = "<li class=\"row\">a row &lt;&amp;&gt;</li>".repeat(300);
+    let first = Encoding::Brotli.compress(page.as_bytes(), false).unwrap();
+    let used = SHELF.with(|shelf| shelf.last_used.load(Ordering::Relaxed));
+    assert_ne!(kept_here(), (0, 0));
+
+    SHELF.with(|shelf| shelf.release_if_idle(used + IDLE_SWEEPS - 1));
+    assert_ne!(kept_here(), (0, 0), "released before it was idle");
+
+    SHELF.with(|shelf| shelf.release_if_idle(used + IDLE_SWEEPS));
+    assert_eq!(kept_here(), (0, 0), "kept after it was idle");
+
+    assert_eq!(
+        Encoding::Brotli.compress(page.as_bytes(), false).unwrap(),
+        first
+    );
+    assert_ne!(kept_here(), (0, 0));
+}
+
+/// A shelf in use is passed over rather than waited for.
+#[test]
+fn a_shelf_in_use_is_not_emptied() {
+    let page = "<p>kept while in use</p>".repeat(1_000);
+    Encoding::Brotli.compress(page.as_bytes(), false).unwrap();
+    SHELF.with(|shelf| {
+        let held = shelf.kept();
+        shelf.release_if_idle(u64::MAX);
+        assert!(!held.bytes.is_empty() || !held.words.is_empty());
+    });
 }
 
 /// Both encoders give back what they were given.
