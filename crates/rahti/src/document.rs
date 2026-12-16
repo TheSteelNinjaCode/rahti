@@ -77,18 +77,19 @@ pub(crate) fn assemble(mut html: String, insertions: Vec<Insertion>) -> String {
         }
     });
 
-    // Written into the document's own buffer, last place first, so an offset
-    // decided against the original text is still right when its turn comes.
-    // The buffer grows at most once. Building the result in a second buffer
-    // the size of the document measured slower than moving its tail.
+    // Advance through the shell so each insertion moves only its original
+    // tail. The body can be much larger than the shell and must not be moved
+    // again when the metadata and preloads go in.
     let added: usize = insertions
         .iter()
         .map(|insertion| insertion.text.len())
         .sum();
     let end = html.len();
     html.reserve(added);
-    for (_, insertion) in order.into_iter().rev() {
-        html.insert_str(insertion.at.min(end), &insertion.text);
+    let mut written = 0;
+    for (_, insertion) in order {
+        html.insert_str(insertion.at.min(end) + written, &insertion.text);
+        written += insertion.text.len();
     }
     html
 }

@@ -103,6 +103,7 @@ const ENCODER_BUFFER: usize = 4096;
 /// bytes. See [`Scratch`].
 const SMALLEST_KEPT_CELL: usize = 16 * 1024;
 const LARGEST_KEPT_CELL: usize = 1024 * 1024;
+const LARGEST_KEPT_COMMAND_CELL: usize = 256 * 1024;
 
 /// How many pieces of each kind one thread keeps.
 const KEPT_CELLS: usize = 4;
@@ -308,10 +309,9 @@ impl Encoding {
 /// reads its hash table as it finds it, and one left uncleared sends it out
 /// of bounds.
 ///
-/// A thread keeps at most [`KEPT_CELLS`] pieces of bytes and as many of
-/// words, each between [`SMALLEST_KEPT_CELL`] and [`LARGEST_KEPT_CELL`], and
-/// the newest replaces the oldest, so what is kept follows the sizes being
-/// served.
+/// A thread keeps at most [`KEPT_CELLS`] pieces of bytes, as many of
+/// words, and one command buffer. The newest replaces the oldest, so
+/// what is kept follows the sizes being served.
 ///
 /// What a thread keeps is given back once it has compressed nothing for
 /// [`IDLE_SWEEPS`] sweeps: see [`Shelf`].
@@ -354,6 +354,7 @@ struct Shelf {
 struct KeptCells {
     bytes: Vec<Cell<u8>>,
     words: Vec<Cell<u32>>,
+    commands: Vec<Cell<brotli::enc::command::Command>>,
 }
 
 impl Shelf {
@@ -418,12 +419,12 @@ fn sweep(now: u64) {
 }
 
 macro_rules! kept_cells {
-    ($type:ty, $kept:ident) => {
+    ($type:ty, $kept:ident, $largest:expr, $count:expr) => {
         impl Allocator<$type> for Scratch {
             type AllocatedMemory = Cell<$type>;
 
             fn alloc_cell(&mut self, len: usize) -> Cell<$type> {
-                if worth_keeping(len * size_of::<$type>()) {
+                if (SMALLEST_KEPT_CELL..=$largest).contains(&(len * size_of::<$type>())) {
                     let cell = SHELF
                         .try_with(|shelf| {
                             let mut kept = shelf.kept();
@@ -436,7 +437,7 @@ macro_rules! kept_cells {
                         .ok()
                         .flatten();
                     if let Some(mut cell) = cell {
-                        cell.slice_mut().fill(0);
+                        cell.slice_mut().fill(<$type>::default());
                         return cell;
                     }
                 }
@@ -444,7 +445,9 @@ macro_rules! kept_cells {
             }
 
             fn free_cell(&mut self, cell: Cell<$type>) {
-                if worth_keeping(cell.slice().len() * size_of::<$type>()) {
+                if (SMALLEST_KEPT_CELL..=$largest)
+                    .contains(&(cell.slice().len() * size_of::<$type>()))
+                {
                     // A thread that is ending has no shelf left; its cell is
                     // dropped instead.
                     let _ = SHELF.try_with(move |shelf| {
@@ -452,7 +455,7 @@ macro_rules! kept_cells {
                             .last_used
                             .store(SWEEPS.load(Ordering::Relaxed), Ordering::Relaxed);
                         let mut kept = shelf.kept();
-                        if kept.$kept.len() == KEPT_CELLS {
+                        if kept.$kept.len() == $count {
                             kept.$kept.remove(0);
                         }
                         kept.$kept.push(cell);
@@ -463,12 +466,14 @@ macro_rules! kept_cells {
     };
 }
 
-kept_cells!(u8, bytes);
-kept_cells!(u32, words);
-
-fn worth_keeping(bytes: usize) -> bool {
-    (SMALLEST_KEPT_CELL..=LARGEST_KEPT_CELL).contains(&bytes)
-}
+kept_cells!(u8, bytes, LARGEST_KEPT_CELL, KEPT_CELLS);
+kept_cells!(u32, words, LARGEST_KEPT_CELL, KEPT_CELLS);
+kept_cells!(
+    brotli::enc::command::Command,
+    commands,
+    LARGEST_KEPT_COMMAND_CELL,
+    1
+);
 
 /// Every other kind of memory the encoder asks for is small at
 /// [`BROTLI_QUALITY`]
@@ -491,7 +496,6 @@ system_cells!(
     u16,
     i32,
     u64,
-    brotli::enc::command::Command,
     brotli::enc::floatX,
     brotli::enc::v8,
     brotli::enc::s16,
@@ -527,10 +531,10 @@ fn quality(parameter: Option<&str>) -> Option<u16> {
 fn window_bits(len: usize) -> u32 {
     const SMALLEST_WINDOW: u32 = 14;
     const LARGEST_WINDOW: u32 = 22;
-    let bits = usize::BITS - len.leading_zeros();
-    // One more than the length's own bits: a window holds 16 bytes fewer
-    // than its size.
-    (bits + 1).clamp(SMALLEST_WINDOW, LARGEST_WINDOW)
+    // A window holds 16 bytes fewer than its size. The bit length of
+    // `len + 15` rounds `len + 16` up to the next power of two.
+    let bits = usize::BITS - len.saturating_add(15).leading_zeros();
+    bits.clamp(SMALLEST_WINDOW, LARGEST_WINDOW)
 }
 
 /// Compress `response` when its whole body can be held, and answer from the

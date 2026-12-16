@@ -101,9 +101,13 @@ fn the_preferred_encoding_follows_the_weights() {
 #[test]
 fn the_window_is_fitted_to_the_body() {
     assert_eq!(window_bits(0), 14);
-    assert_eq!(window_bits(13_286), 15);
-    assert_eq!(window_bits(16_384), 16);
-    assert_eq!(window_bits(230_591), 19);
+    assert_eq!(window_bits(13_286), 14);
+    assert_eq!(window_bits(16_368), 14);
+    assert_eq!(window_bits(16_369), 15);
+    assert_eq!(window_bits(20_526), 15);
+    assert_eq!(window_bits(32_752), 15);
+    assert_eq!(window_bits(32_753), 16);
+    assert_eq!(window_bits(230_591), 18);
     assert_eq!(window_bits(usize::MAX), 22);
     for len in [1_usize, 4_000, 16_368, 16_369, 100_000, 1 << 20] {
         let bits = window_bits(len);
@@ -154,6 +158,11 @@ fn kept_encoder_memory_writes_the_same_bytes() {
     let (bytes, words) = kept_here();
     assert!((1..=KEPT_CELLS).contains(&bytes), "{bytes} byte cells");
     assert!((1..=KEPT_CELLS).contains(&words), "{words} word cells");
+    SHELF.with(|shelf| {
+        let kept = shelf.kept();
+        assert_eq!(kept.commands.len(), 1);
+        assert!(std::mem::size_of_val(kept.commands[0].slice()) <= LARGEST_KEPT_COMMAND_CELL);
+    });
 }
 
 /// How many cells of bytes and of words this thread keeps.
@@ -172,12 +181,14 @@ fn kept_encoder_memory_is_given_back_once_idle() {
     let first = Encoding::Brotli.compress(page.as_bytes(), false).unwrap();
     let used = SHELF.with(|shelf| shelf.last_used.load(Ordering::Relaxed));
     assert_ne!(kept_here(), (0, 0));
+    assert!(SHELF.with(|shelf| !shelf.kept().commands.is_empty()));
 
     SHELF.with(|shelf| shelf.release_if_idle(used + IDLE_SWEEPS - 1));
     assert_ne!(kept_here(), (0, 0), "released before it was idle");
 
     SHELF.with(|shelf| shelf.release_if_idle(used + IDLE_SWEEPS));
     assert_eq!(kept_here(), (0, 0), "kept after it was idle");
+    assert!(SHELF.with(|shelf| shelf.kept().commands.is_empty()));
 
     assert_eq!(
         Encoding::Brotli.compress(page.as_bytes(), false).unwrap(),

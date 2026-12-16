@@ -21,6 +21,17 @@ project was last upgraded with and the tool's own, with the `file:line` of
 every place the project uses the construct; see "Scaffold CLI" in
 `configuration-and-tooling.md`.
 
+## 0.3.4
+
+### Changed
+
+- Initial documents reserve room for the route description and validate the
+  description's UTF-8 once. Document assembly inserts head markup before
+  the body. Whole-response Brotli uses the smallest supported window that
+  covers the input, up to the encoder's maximum. Each worker reuses one
+  bounded Brotli command buffer, released with its other encoder memory
+  after idleness.
+
 ## 0.3.3
 
 ### Added

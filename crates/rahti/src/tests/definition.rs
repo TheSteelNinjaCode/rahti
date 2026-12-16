@@ -325,12 +325,13 @@ fn a_description_carries_the_loading_list_and_names_markup_no_file_wrote() {
 /// tag, closing or opening, is not.
 #[test]
 fn a_json_string_cannot_end_its_script() {
-    let text = "<p class=\"a\">x</p><!-- c --></script></SCRIPT ></scrip>\\\n\t\u{1}é";
-    let mut out = String::from("kept ");
-    json_string(text, &mut out);
+    let text = "<p class=\"a\">x</p><!-- c --></script></SCRIPT ></scrip>é\\\n\t\u{1}🦀";
+    let mut written = Vec::from("kept ".as_bytes());
+    json_string(text, &mut written);
+    let out = String::from_utf8(written).unwrap();
     assert_eq!(
         out,
-        r#"kept "<p class=\"a\">x</p>\u003c!-- c --><\/script><\/SCRIPT ></scrip>\\\n\t\u0001é""#
+        r#"kept "<p class=\"a\">x</p>\u003c!-- c --><\/script><\/SCRIPT ></scrip>é\\\n\t\u0001🦀""#
     );
     let back: String = serde_json::from_str(&out["kept ".len()..]).unwrap();
     assert_eq!(back, text);

@@ -681,72 +681,77 @@ pub(crate) struct Entry {
 
 /// Write the description of a route: `entries` from the root layout to the
 /// page, every definition their tags reach once, and the loading markup.
-pub(crate) fn write_description(entries: &[Entry], loading: Option<&str>, out: &mut String) {
+pub(crate) fn write_description(entries: &[Entry], loading: Option<&str>, document: &mut String) {
     // Only composition discovers imports while writing. Keep those for
     // development diagnostics without running a server component twice.
     let mut composed = Uses::new();
     let room: usize = entries.iter().map(|entry| entry.html.as_str().len()).sum();
+    // Keep one byte buffer until the description is complete. Validating the
+    // accumulating document after each JSON string rereads the earlier fields.
+    let mut bytes = std::mem::take(document).into_bytes();
+    let out = &mut bytes;
     out.reserve(room + room / 16 + 128);
-    out.push_str("<script type=\"application/json\" pp-app>{\"components\":{");
+    out.extend_from_slice(b"<script type=\"application/json\" pp-app>{\"components\":{");
     let mut written: Vec<&'static str> = Vec::new();
     let mut first = true;
     let mut pending: Vec<&'static Definition> = Vec::new();
     for (index, entry) in entries.iter().enumerate() {
         if !first {
-            out.push(',');
+            out.push(b',');
         }
         first = false;
         json_string(&key_of(entry, index), out);
-        out.push_str(":{\"template\":");
+        out.extend_from_slice(b":{\"template\":");
         json_string(entry.html.as_str(), out);
-        out.push_str(",\"imports\":{");
+        out.extend_from_slice(b",\"imports\":{");
         write_imports(entry.html.uses().iter(), out, &mut pending);
-        out.push_str("}}");
+        out.extend_from_slice(b"}}");
     }
     while let Some(definition) = pending.pop() {
         if written.contains(&definition.key) {
             continue;
         }
         written.push(definition.key);
-        out.push(',');
+        out.push(b',');
         json_string(definition.key, out);
-        out.push_str(":{\"template\":");
+        out.extend_from_slice(b":{\"template\":");
         if let Some(compose) = definition.compose {
             let html = compose();
             if crate::dev::enabled() {
                 composed.join(html.uses());
             }
             json_string(html.as_str(), out);
-            out.push_str(",\"imports\":{");
+            out.extend_from_slice(b",\"imports\":{");
             write_imports(html.uses().iter(), out, &mut pending);
         } else {
             json_string(definition.template, out);
-            out.push_str(",\"imports\":{");
+            out.extend_from_slice(b",\"imports\":{");
             let imports = definition.imports.iter().map(|(tag, made)| (*tag, made()));
             write_imports(imports, out, &mut pending);
         }
-        out.push_str("}}");
+        out.extend_from_slice(b"}}");
     }
     if crate::dev::enabled()
         && let Some((tag, first, second)) = route_shared_tag(entries, &composed)
     {
         report_shared_tag(tag, first, second);
     }
-    out.push_str("},\"route\":[");
+    out.extend_from_slice(b"},\"route\":[");
     for (index, entry) in entries.iter().enumerate() {
         if index > 0 {
-            out.push(',');
+            out.push(b',');
         }
-        out.push_str("{\"component\":");
+        out.extend_from_slice(b"{\"component\":");
         json_string(&key_of(entry, index), out);
-        out.push('}');
+        out.push(b'}');
     }
-    out.push(']');
+    out.push(b']');
     if let Some(loading) = loading {
-        out.push_str(",\"loading\":");
-        out.push_str(loading);
+        out.extend_from_slice(b",\"loading\":");
+        out.extend_from_slice(loading.as_bytes());
     }
-    out.push_str("}</script>");
+    out.extend_from_slice(b"}</script>");
+    *document = String::from_utf8(bytes).expect("description contains only UTF-8 and ASCII");
 }
 
 /// A route file's key: the file, or for markup no route file wrote, its
@@ -761,15 +766,15 @@ fn key_of(entry: &Entry, index: usize) -> std::borrow::Cow<'static, str> {
 
 fn write_imports<'a>(
     imports: impl Iterator<Item = (&'a str, &'static Definition)>,
-    out: &mut String,
+    out: &mut Vec<u8>,
     pending: &mut Vec<&'static Definition>,
 ) {
     for (index, (tag, definition)) in imports.enumerate() {
         if index > 0 {
-            out.push(',');
+            out.push(b',');
         }
         json_string(tag, out);
-        out.push(':');
+        out.push(b':');
         json_string(definition.key, out);
         pending.push(definition);
     }
@@ -803,9 +808,8 @@ static CLASS: [u8; 256] = {
 /// Markup is dense with `"`, so this runs once per template on every page.
 /// A byte's class is one table load; a `\\` goes before a quote, which then
 /// starts the next run: one copy and one push each.
-pub(crate) fn json_string(text: &str, out: &mut String) {
+pub(crate) fn json_string(text: &str, written: &mut Vec<u8>) {
     let bytes = text.as_bytes();
-    let mut written = std::mem::take(out).into_bytes();
     written.reserve(bytes.len() + bytes.len() / 8 + 2);
     written.push(b'"');
     let mut from = 0;
@@ -854,7 +858,4 @@ pub(crate) fn json_string(text: &str, out: &mut String) {
     }
     written.extend_from_slice(&bytes[from..]);
     written.push(b'"');
-    // Every byte written is one of `text`'s, kept whole between the ASCII
-    // bytes escaped around it, or ASCII.
-    *out = String::from_utf8(written).expect("escaping ASCII keeps UTF-8");
 }

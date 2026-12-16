@@ -55,19 +55,19 @@ pub fn install(regions: &[Region<'_>]) {
 /// Split out from [`install`] so it can be tested without touching the
 /// process-wide slot.
 fn list(regions: &[Region<'_>]) -> String {
-    let mut out = String::from("[");
+    let mut out = vec![b'['];
     for (index, (path, render)) in regions.iter().enumerate() {
         if index > 0 {
-            out.push(',');
+            out.push(b',');
         }
-        out.push_str("{\"path\":");
+        out.extend_from_slice(b"{\"path\":");
         json_string(path, &mut out);
-        out.push_str(",\"markup\":");
+        out.extend_from_slice(b",\"markup\":");
         json_string(render().as_str(), &mut out);
-        out.push('}');
+        out.push(b'}');
     }
-    out.push(']');
-    out
+    out.push(b']');
+    String::from_utf8(out).expect("loading list contains only UTF-8 and ASCII")
 }
 
 /// The installed list, if this app has a `loading.rs`.

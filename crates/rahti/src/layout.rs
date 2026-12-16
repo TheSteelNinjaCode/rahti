@@ -223,9 +223,8 @@ fn document(root: Html, below: Vec<Entry>, metadata: Metadata, plain: bool) -> S
         placed(&entries)
     } else if !super::ssr::is_navigation() {
         let total_html: usize = entries.iter().map(|e| e.html.as_str().len()).sum();
-        // Pre-size once for SSR HTML + `pp-app` JSON so `description` never
-        // reallocates across the document wrap.
-        let mut description = String::with_capacity(total_html * 2 + 512);
+        // Reserve for both copies and the escapes in the JSON copy.
+        let mut description = String::with_capacity(total_html * 2 + total_html / 8 + 512);
         let start_len = description.len();
         description.push_str(super::ssr::SSR_START);
         let body_start = description.len();
@@ -238,9 +237,8 @@ fn document(root: Html, below: Vec<Entry>, metadata: Metadata, plain: bool) -> S
         write_description(&entries, super::loading::description(), &mut description);
         description
     } else {
-        let mut description = String::with_capacity(
-            entries.iter().map(|e| e.html.as_str().len()).sum::<usize>() + 512,
-        );
+        let total_html: usize = entries.iter().map(|e| e.html.as_str().len()).sum();
+        let mut description = String::with_capacity(total_html + total_html / 8 + 512);
         write_description(&entries, super::loading::description(), &mut description);
         description
     };
