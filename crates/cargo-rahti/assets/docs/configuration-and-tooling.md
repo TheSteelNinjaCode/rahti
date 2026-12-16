@@ -670,6 +670,15 @@ visits using the same static, dynamic and catch-all precedence as status.
 An empty visit list proves nothing. Open the real URL with
 `cargo rahti status --visit /orders/7`.
 
+Both route views include `performance` grouped by page pattern. See
+"Route performance" in `diagnostics.md`. The full view also lists
+`serverCalls` for direct awaited calls to local functions resolved from the
+indexed Rust files. Each entry gives the `caller`, enclosing `function`,
+await `line`, target `file`, declared `name` and declaration line `definedAt`.
+The target joins `files` as a reading hint. The call may be in a helper,
+branch or RPC. Method calls, macro bodies and indirect calls can be missed.
+These sites are static hints and carry no runtime arguments or timings.
+
 The `calls` inventory records `kind` as `tag` for markup, `clientTag` for a
 client component tag, `rustCall` for a direct component function call and
 `candidate` for a component used as a value. A `tag` entry lists the Rust props written on it as `props` and the

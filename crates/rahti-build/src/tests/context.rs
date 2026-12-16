@@ -210,3 +210,46 @@ fn a_component_parameter_says_how_its_tag_passes_it() {
         assert_eq!(super::parameter(name, ty), expected, "{name}: {ty}");
     }
 }
+
+#[test]
+fn awaited_local_helpers_are_hints_without_importing_their_contracts() {
+    let tree = crate::tree::Tree::new("awaited-helpers");
+    tree.file("lib.rs", "mod inventory;");
+    tree.file("inventory.rs", "pub async fn overview(_value: &str) {}");
+    let code = r#"use crate::inventory::overview as load;
+async fn page() {
+    load("secret-value").await;
+    crate::inventory::overview("private").await;
+    external::request().await;
+}"#;
+    tree.file("page.rs", code);
+    let mut sources = Default::default();
+    let path = tree.path().join("page.rs");
+    let mut scope = crate::shapes::Scope::new(&mut sources, &path.to_string_lossy());
+    let info = source(
+        "page",
+        &syn::parse_file(code).unwrap(),
+        &BTreeMap::new(),
+        &mut scope,
+    );
+    let mut m = fixture();
+    m["context"]["files"]["page"] = info;
+    let status = json!({"performance":[{"route":"/items/{id}","mode":"navigation"},{"route":"/items/new","mode":"document"}],
+        "performanceNotes":[{"route":"/items/{id}","code":"slow-route"}]});
+    let view = route(&m, "/items/42", &status).unwrap();
+    assert_eq!(array(&view, "serverCalls").len(), 2, "{view}");
+    let call = &view["serverCalls"][0];
+    assert_eq!(call["name"], "overview");
+    assert_eq!(call["line"], 3);
+    assert_eq!(call["definedAt"], 1);
+    assert!(call["file"].as_str().unwrap().ends_with("/inventory.rs"));
+    assert!(array(&view, "files").contains(&call["file"]));
+    assert!(!view.to_string().contains("secret-value"));
+    assert_eq!(array(&view, "gaps").len(), 0);
+    assert_eq!(array(&view, "performance").len(), 1);
+    assert_eq!(brief(&view)["performance"], view["performance"]);
+    assert_eq!(
+        diagnose(&m, &status).unwrap()["performanceFindings"][0]["file"],
+        "page"
+    );
+}

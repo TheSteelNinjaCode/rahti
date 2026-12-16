@@ -1380,7 +1380,12 @@ pub(crate) fn server_problems(status: &Value) -> Vec<Problem> {
         };
         problems.push(problem(String::new(), code, summary, next));
     }
-    for note in status["browser"]["notes"].as_array().into_iter().flatten() {
+    for note in status["browser"]["notes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .chain(status["performanceNotes"].as_array().into_iter().flatten())
+    {
         problems.push(problem(
             String::new(),
             note["code"].as_str().unwrap_or("no-frame"),

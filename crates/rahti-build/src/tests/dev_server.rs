@@ -1061,3 +1061,27 @@ fn a_patch_that_names_its_routes_leaves_the_others_proved() {
     assert_eq!(report["unresolved"].as_array().unwrap().len(), 1);
     assert_eq!(report["unresolved"][0]["route"], "/cart");
 }
+
+#[test]
+fn route_timings_are_actionable_notes_without_claiming_a_browser_visit() {
+    let root = project("performance-notes");
+    let address = answer_always(
+        r#"{"boot":"boot-1","performance":[
+        {"route":"/a","mode":"document","medianMs":300,"lastBytes":524288},
+        {"route":"/a","mode":"navigation","baselineMs":80,"medianMs":180},
+        {"route":"/b","mode":"navigation","baselineMs":1,"medianMs":10},
+        {"route":"/c","mode":"navigation","baselineMs":150,"medianMs":260}
+    ]}"#,
+    );
+    let info = info_json(&address).replace("\"startedAtMs\":1", "\"startedAtMs\":99999999999999");
+    fs::write(root.join(INFO_PATH), info).unwrap();
+    let report = status(&root);
+    assert_eq!(report["ok"], true, "{report}");
+    assert_eq!(report["browser"]["routes"], json!([]));
+    let notes = report["performanceNotes"].as_array().unwrap();
+    assert_eq!(notes.len(), 3);
+    assert_eq!(notes[0]["code"], "slow-route");
+    assert_eq!(notes[1]["code"], "large-page");
+    assert_eq!(notes[2]["code"], "route-regression");
+    assert!(performance_notes(&Value::Null).is_empty());
+}

@@ -858,7 +858,9 @@ The current implementation covers:
   DevTools protocol against the application's own router;
 - agent context from the generated manifest, test references and browser
   evidence through `context`, `inspect`, `diagnose` and MCP, including
-  component declarations, Rust calls and candidate references, script
+  direct awaited helper locations, development page timings by pattern and
+  mode, document size, advisory performance findings, component declarations,
+  Rust calls and candidate references, script
   bindings, same-module socket helpers, typed delegated frames and typed stream event schemas.
   Stdio callers can select a project configured by the launcher;
 - explicit local browser exercises through `stress`, `profile` and

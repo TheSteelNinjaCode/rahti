@@ -1252,3 +1252,22 @@ async fn dev_session_denial_clears_pending_and_records_decision() {
     assert_eq!(status_json["lastDecision"]["decision"], "denied");
     assert!(client_script().contains(r#"addEventListener("session""#));
 }
+
+#[test]
+fn performance_groups_prefer_literals_then_parameters_over_catch_alls() {
+    let written = written_from_manifest(
+        r#"{"routes":[
+        {"kind":"page","url":"/items/{*rest}","file":"deep"},
+        {"kind":"page","url":"/items/{id}","file":"item"},
+        {"kind":"page","url":"/items/new","file":"new"}
+    ]}"#,
+    );
+    for (path, pattern) in [
+        ("/items/new", "/items/new"),
+        ("/items/123", "/items/{id}"),
+        ("/items/a/b", "/items/{*rest}"),
+    ] {
+        assert_eq!(written.page(path).unwrap().0, pattern);
+    }
+    assert!(written.page("/missing").is_none());
+}

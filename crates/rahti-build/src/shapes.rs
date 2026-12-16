@@ -445,20 +445,22 @@ impl<'a> Scope<'a> {
     }
 
     pub(crate) fn component_path(&mut self, path: &[String]) -> Option<(PathBuf, String)> {
+        let (file, function) = self.local_function(path)?;
+        function
+            .attrs
+            .iter()
+            .any(|attr| attr.path().is_ident("component"))
+            .then(|| (file, function.sig.ident.to_string()))
+    }
+
+    pub(crate) fn local_function(&mut self, path: &[String]) -> Option<(PathBuf, syn::ItemFn)> {
         let home = self.home.clone();
         self.functions = true;
         let located = self.locate(&home, path, 0);
         self.functions = false;
         match located {
             Located::Item(module, item) => match *item {
-                Item::Fn(function)
-                    if function
-                        .attrs
-                        .iter()
-                        .any(|attr| attr.path().is_ident("component")) =>
-                {
-                    Some((module.file, function.sig.ident.to_string()))
-                }
+                Item::Fn(function) => Some((module.file, function)),
                 _ => None,
             },
             Located::External(_) => None,

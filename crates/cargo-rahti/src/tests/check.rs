@@ -785,3 +785,13 @@ fn a_backend_the_manifest_does_not_enable_is_refused() {
     // No SeaORM at all is not this check's business.
     assert!(backend_mismatches("sqlite", "[dependencies]\naxum = \"0.8\"\n").is_empty());
 }
+
+#[test]
+fn performance_evidence_is_advisory() {
+    let issues = server_problems(&json!({"running":true,"performanceNotes":[{
+        "code":"slow-route","message":"slow document","next":"compare the timings"
+    }]}));
+    assert_eq!(issues.len(), 1);
+    assert_eq!(issues[0].severity, "note");
+    assert_eq!(issues[0].code, "slow-route");
+}

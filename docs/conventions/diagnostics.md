@@ -47,6 +47,49 @@ A source file is one under `src/`, `Cargo.toml`, `rahti.config.json`, `.env`
 or `build.rs`. The test suite, `src/tests/` and `src/tests.rs`, is compiled
 into no server, so an edit there leaves the server current.
 
+### Route performance
+
+Run `cargo rahti context /orders/7` after a full load and after following a
+link in the application. Compare the two rows in `performance`. A `document`
+request normally includes SSR HTML and the route description. A PulsePoint
+`navigation` request normally sends the description without that HTML.
+A successful GET can be measured even when no browser painted it.
+
+The development server groups requests by manifest page pattern and mode.
+It retains up to 256 groups in memory, each with its first five and latest
+five samples. A restart or accepted template patch clears the history.
+Patterns longer than 512 bytes are skipped. No concrete parameter, query,
+account identifier or response content is saved in these samples.
+Different users, filters and cache states can contribute to the same median.
+
+- `requests` counts successful page responses (HTTP 200).
+  `lastMs` measures server work up to the response, including waits.
+  `medianMs` covers the latest five requests or as many as have completed.
+  These times exclude body transfer, browser work and painting.
+- `lastAssemblyMs` measures final document assembly, including the route
+  description and any SSR copy. `lastBytes` counts that document before
+  compression. Both are null when a page cache hit skipped assembly.
+  `lastPageCache` is `HIT`, `MISS`, `BYPASS` or null when unmarked.
+  Application data caches do not set this field.
+- After ten requests, `baselineMs` is the first five requests' median.
+  `note[route-regression]` compares it to the recent median when the latter
+  is at least twice as high and at least 100 ms higher. Otherwise a median
+  of at least 300 ms gives `note[slow-route]`. `note[large-page]` starts
+  at 512 KiB for the last document. These are prompts to investigate.
+  They appear in `status`, `check` and `diagnose.performanceFindings`.
+  They never fail the check. An empty sample list means no evidence.
+
+Repeat comparable requests with the same test account and inputs. If
+`lastMs` is high and assembly is cheap, inspect `serverCalls` in route
+context and time those helpers. The difference includes middleware, page
+code, layouts and other work. It cannot establish database time or query
+count. Check for repeated reads and independent sequential waits. For a
+large response, inspect serialized fields and initial list sizes. Compare
+again after the edit, recording the old measurements before restarting.
+Keep authorization checks live. A private page must not use shared page
+caching. If caching derived data, scope it by all relevant inputs, bound
+its lifetime and invalidate it after committed changes. See `caching.md`.
+
 ### What `status` Exits With
 
 `cargo rahti status` exits `0` exactly when nothing failed, and `1`

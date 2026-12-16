@@ -21,6 +21,15 @@ project was last upgraded with and the tool's own, with the `file:line` of
 every place the project uses the construct; see "Scaffold CLI" in
 `configuration-and-tooling.md`.
 
+## 0.3.3
+
+### Added
+
+- Route context identifies directly awaited Rust helpers and reports
+  development server timings for documents and PulsePoint navigation.
+  `diagnose`, `status` and `check` flag slow routes, increases in median
+  server time and large documents. See "Route performance" in `diagnostics.md`.
+
 ## 0.3.2
 
 ### Added

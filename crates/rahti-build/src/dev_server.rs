@@ -989,6 +989,53 @@ pub fn server_errors(root: &Path, boot: Option<&str>) -> Vec<Value> {
     errors.split_off(skip)
 }
 
+/// Performance is evidence for investigation. A slow sample is not a failed test.
+fn performance_notes(samples: &Value) -> Vec<Value> {
+    let mut notes = Vec::new();
+    for sample in samples.as_array().into_iter().flatten() {
+        let (Some(route), Some(mode), Some(ms)) = (
+            sample["route"].as_str(),
+            sample["mode"].as_str(),
+            sample["medianMs"].as_f64(),
+        ) else {
+            continue;
+        };
+        let mut note = |code: &str, message: String, next: &str| {
+            notes.push(json!({"code":code,"route":route,"mode":mode,
+                "message":format!("{route} ({mode}) {message}"),
+                "next":format!("Run cargo rahti context {route} and {next}")}));
+        };
+        if let Some(base) = sample["baselineMs"].as_f64()
+            && ms >= base * 2.0
+            && ms - base >= 100.0
+        {
+            note(
+                "route-regression",
+                format!(
+                    "median server time rose from {base:.1} ms to {ms:.1} ms (first five vs latest five)."
+                ),
+                "repeat with comparable inputs and cache state. Check serverCalls and lastAssemblyMs.",
+            );
+        } else if ms >= 300.0 {
+            note(
+                "slow-route",
+                format!("median server time is {ms:.1} ms across up to five recent requests."),
+                "compare lastMs with lastAssemblyMs. Time awaited helpers before changing queries or caching.",
+            );
+        }
+        if let Some(bytes) = sample["lastBytes"].as_u64()
+            && bytes >= 512 * 1024
+        {
+            note(
+                "large-page",
+                format!("last rendered document was {bytes} bytes before compression."),
+                "inspect initial lists and serialized fields. Send only the first page where appropriate.",
+            );
+        }
+    }
+    notes
+}
+
 /// Everything an agent needs to decide its next step, with no secrets in it.
 ///
 /// `ok` is the verdict `cargo rahti status` exits with, and `failures` is why
@@ -1020,6 +1067,13 @@ pub fn status(root: &Path) -> Value {
     let stale = !changed.is_empty();
     let browser = browser_report(root, Some(&info.boot));
     let server_errs = server_errors(root, Some(&info.boot));
+    let performance = live
+        .get("performance")
+        .filter(|p| p.is_array())
+        .cloned()
+        .unwrap_or_else(|| json!([]));
+    let performance_notes = performance_notes(&performance);
+    notes.extend(performance_notes.iter().cloned());
     notes.extend(browser["notes"].as_array().into_iter().flatten().cloned());
     let mut report = json!({
         "running": true,
@@ -1032,6 +1086,8 @@ pub fn status(root: &Path) -> Value {
         "patchedFiles": patched,
         "build": failed_build(&live),
         "browser": browser,
+        "performance": performance,
+        "performanceNotes": performance_notes,
         "serverErrors": server_errs,
         "jobs": live.get("jobs"),
         "devSession": live.get("devSession"),

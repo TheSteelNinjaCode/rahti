@@ -59,6 +59,9 @@ use tokio_stream::{Stream, StreamExt};
 
 use crate::document::Insertion;
 
+#[path = "dev_performance.rs"]
+pub(crate) mod performance;
+
 #[path = "dev_session.rs"]
 mod session;
 
@@ -333,6 +336,7 @@ async fn status(headers: HeaderMap) -> Response {
         "jobs": crate::jobs::status().await,
         "allocations": crate::memory::sample(),
         "devSession": session::summary(),
+        "performance": performance::report(),
     }))
     .into_response()
 }
@@ -469,6 +473,7 @@ async fn template_patch(
                 "file": patch["file"],
                 "routes": patch["file"].as_str().and_then(crate::hot::routes_rendering),
             }));
+            performance::clear();
             let _ = tx.send(Signal::Reload);
             StatusCode::RESET_CONTENT.into_response()
         }
@@ -1043,14 +1048,15 @@ struct Written {
 
 impl Written {
     /// The files the page at `path` is rendered from: the route with the
-    /// most literal segments wins, as the router decides.
+    /// most specific matching segments wins, as the router decides.
     fn files_of_route(&self, path: &str) -> &[String] {
-        let literal = |pattern: &str| pattern.split('/').filter(|s| !s.starts_with('{')).count();
+        self.page(path).map_or(&[], |(_, files)| files.as_slice())
+    }
+
+    fn page(&self, path: &str) -> Option<&(String, Vec<String>)> {
         self.routes
             .iter()
-            .filter(|(pattern, _)| route_matches(pattern, path))
-            .max_by_key(|(pattern, _)| literal(pattern))
-            .map_or(&[], |(_, files)| files.as_slice())
+            .find(|(pattern, _)| route_matches(pattern, path))
     }
 }
 
@@ -1099,6 +1105,23 @@ fn written_from_manifest(json: &str) -> Written {
         }
         written.routes.push((url.to_string(), files));
     }
+    // Match dev_server::best_page. Sort once so requests do not allocate
+    // ranking keys and a catch-all never wins over a parameter.
+    written.routes.sort_by_cached_key(|(pattern, _)| {
+        pattern
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                if s.starts_with("{*") {
+                    2
+                } else if s.starts_with('{') {
+                    1
+                } else {
+                    0
+                }
+            })
+            .collect::<Vec<_>>()
+    });
     written
 }
 
@@ -1200,6 +1223,8 @@ fn init_diagnostics() {
             return;
         }
 
+        // Resolve route patterns once, outside the request path.
+        let _ = written();
         let session = json!({
             "kind": "session",
             "receivedAtMs": now_millis(),

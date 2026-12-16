@@ -14,6 +14,7 @@ struct RustCalls<'a, 's> {
     imports: &'a Imports,
     scope: &'a mut crate::shapes::Scope<'s>,
     calls: Vec<Value>,
+    awaits: Vec<Value>,
 }
 impl RustCalls<'_, '_> {
     fn record(&mut self, expr: &syn::ExprPath, kind: &str) {
@@ -58,6 +59,29 @@ impl<'ast> syn::visit::Visit<'ast> for RustCalls<'_, '_> {
             }
         }
     }
+    fn visit_expr_await(&mut self, expr: &'ast syn::ExprAwait) {
+        if let syn::Expr::Call(call) = &*expr.base
+            && let syn::Expr::Path(path) = &*call.func
+            && path.qself.is_none()
+        {
+            let segments = path
+                .path
+                .segments
+                .iter()
+                .map(|s| s.ident.to_string())
+                .collect::<Vec<_>>();
+            if let Some((file, function)) = self.scope.local_function(&segments) {
+                self.awaits.push(json!({
+                    "line": expr.await_token.span.start().line,
+                    "file": file.to_string_lossy().replace('\\', "/"),
+                    "name": function.sig.ident.to_string(),
+                    "definedAt": function.sig.ident.span().start().line,
+                }));
+            }
+        }
+        syn::visit::visit_expr_await(self, expr);
+    }
+
     fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
         if let syn::Expr::Path(path) = &*call.func {
             self.record(path, "rustCall");
@@ -198,6 +222,7 @@ pub(crate) fn source(
             imports,
             scope,
             calls: Vec::new(),
+            awaits: Vec::new(),
         };
         syn::visit::Visit::visit_block(&mut rust, &f.block);
         let mut templates = Vec::new();
@@ -262,8 +287,10 @@ pub(crate) fn source(
                 blocks.push(json!({"function":name,"calls":calls,"scripts":scripts}));
             }
         }
-        if !rust.calls.is_empty() {
-            blocks.push(json!({"function":name,"calls":rust.calls,"scripts":[]}));
+        if !rust.calls.is_empty() || !rust.awaits.is_empty() {
+            blocks.push(
+                json!({"function":name,"calls":rust.calls,"scripts":[],"awaits":rust.awaits}),
+            );
         }
     }
     json!({"traceSites":trace_sites,"definitions":definitions,"blocks":blocks,"gaps":gaps})
@@ -386,6 +413,7 @@ pub fn route(m: &Value, path: &str, status: &Value) -> Result<Value, String> {
     pending.extend(loading.iter().copied());
     pending.extend(layouts.iter().chain(&errors).copied());
     let mut files = BTreeSet::new();
+    let mut server_calls = Vec::new();
     let mut referenced = BTreeSet::new();
     let mut scripts = Vec::new();
     let mut calls = Vec::new();
@@ -405,6 +433,12 @@ pub fn route(m: &Value, path: &str, status: &Value) -> Result<Value, String> {
             gaps.push(format!("{file}: {gap}"));
         }
         for block in array(info, "blocks") {
+            for call in array(block, "awaits") {
+                let mut item = call.clone();
+                item["caller"] = json!(file);
+                item["function"] = block["function"].clone();
+                server_calls.push(item);
+            }
             for script in array(block, "scripts") {
                 let mut item = script.clone();
                 item["file"] = json!(file);
@@ -472,7 +506,20 @@ pub fn route(m: &Value, path: &str, status: &Value) -> Result<Value, String> {
     let mut layouts = compact(layouts, "wraps");
     layouts.sort_by_key(|l| l["file"].as_str().unwrap_or_default().matches('/').count());
     let errors = compact(errors, "catches");
+    let performance: Vec<_> = array(status, "performance")
+        .iter()
+        .filter(|sample| sample["route"] == *url)
+        .collect();
     let mut docs = vec!["routing"];
+    if !server_calls.is_empty() || !performance.is_empty() {
+        docs.extend(["diagnostics", "caching"]);
+    }
+    // Add navigation hints only after selecting the contracts this route owns.
+    for call in &server_calls {
+        if let Some(target) = call["file"].as_str() {
+            files.insert(target);
+        }
+    }
     if !components.is_empty() {
         docs.push("rendering-and-components");
     }
@@ -489,6 +536,7 @@ pub fn route(m: &Value, path: &str, status: &Value) -> Result<Value, String> {
         json!({"path":path,"route":route,"layouts":layouts,"errors":errors,"loading":loading,
         "routePrivacyKnown":false,"routePolicy":"runtime","files":files,
         "scope":"Static tags, Rust calls, candidate function references and scripts across these files, including helpers and conditional branches. Runtime execution is not inferred.",
+        "performance":performance,"serverCalls":server_calls,
         "components":components,"calls":calls,"scripts":scripts,"sockets":sockets,"rpcs":rpcs,
         "gaps":gaps,"docs":docs,"server":{"running":status["running"],"stale":status["stale"],
         "changedFiles":status["changedFiles"],"next":status["next"]},
@@ -636,7 +684,23 @@ pub fn diagnose(m: &Value, status: &Value) -> Result<Value, String> {
         .take(10)
         .map(|(site, (count, routes))| json!({"at":site,"count":count,"routes":routes}))
         .collect();
-    Ok(json!({"contractGaps":gaps,"suspectSites":ranked,"server":status}))
+    let findings: Vec<_> = array(status, "performanceNotes")
+        .iter()
+        .map(|note| {
+            let mut finding = note.clone();
+            if let Some(pattern) = note["route"].as_str()
+                && let Some(route) = array(m, "routes")
+                    .iter()
+                    .find(|r| r["url"] == pattern && r["kind"] == "page")
+            {
+                finding["file"] = route["file"].clone();
+            }
+            finding
+        })
+        .collect();
+    Ok(
+        json!({"contractGaps":gaps,"suspectSites":ranked,"performanceFindings":findings,"server":status}),
+    )
 }
 
 /// A navigation index. Keep contract uncertainty and the need for runtime policy checks visible.
@@ -658,6 +722,7 @@ pub fn brief(view: &Value) -> Value {
     json!({"path":view["path"],"file":view["route"]["file"],"pattern":view["route"]["url"],
         "routePrivacyKnown":false,"files":view["files"],"components":symbols("components"),
         "rpcs":symbols("rpcs"),"sockets":symbols("sockets"),"gaps":view["gaps"],
+        "performance":view["performance"],
         "visits":array(&view["browser"],"visits").len(),"problems":array(&view["browser"],"problems").len(),
         "running":view["server"]["running"],"stale":view["server"]["stale"]})
 }

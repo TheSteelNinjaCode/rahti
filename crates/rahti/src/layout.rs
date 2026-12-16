@@ -181,7 +181,14 @@ async fn wrap(
             .unwrap_or_default();
         route.0.reverse();
         let plain = parts.extensions.remove::<PlainDocument>().is_some();
+        let start = crate::dev::enabled().then(std::time::Instant::now);
         let body = document(rendered, route.0, metadata, plain);
+        if let Some(start) = start {
+            parts.extensions.insert(crate::dev::performance::Document {
+                assembly: start.elapsed(),
+                bytes: body.len(),
+            });
+        }
         return Response::from_parts(parts, Body::from(body));
     }
 

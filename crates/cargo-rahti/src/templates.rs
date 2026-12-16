@@ -2000,13 +2000,13 @@ pub fn agents_md(name: &str, db: bool, ws: bool, a2a: bool) -> String {
     let mut out = String::new();
     out.push_str(&format!("# {name} — Agent Guide\n\n"));
     out.push_str(
-        "This is a Rahti application: server-routed Rust, routes under `src/app/`,\n\
-         typed HTML through `html!`, pages the bundled PulsePoint runtime renders\n\
-         from a description the server writes. Not React, Leptos or htmx: look a\n\
-         rule up first, and let the tools say what is wrong.\n\n\
+        "Rahti routes Rust pages under `src/app/`. PulsePoint renders the server's `html!` description.\n\
+         Look up Rahti conventions before editing.\n\n\
          ## The loop\n\n\
          1. **Look it up.** `cargo rahti docs <words>` searches `docs/conventions/`.\n\
-         \x20  After `cargo check`, use `cargo rahti context /path` for contracts and browser evidence.\n\
+         \x20  After `cargo check`, use `cargo rahti context /path` for contracts, browser evidence, `serverCalls` and `performance`.\n\
+         \x20  Compare document and navigation times. Check repeated reads and payloads (`cargo rahti docs route performance`).\n\
+         \x20  Keep authorization live. Scope cached data by user and inputs and invalidate on writes.\n\
          \x20  Use `cargo rahti diagnose` for gaps and `cargo rahti docs local browser exercises` for tests.\n\
          2. **Edit**, then **`cargo rahti check`**: formatting (`cargo rahti fmt`\n\
          \x20  fixes it), the build (a warning fails), the tests, script types and\n\

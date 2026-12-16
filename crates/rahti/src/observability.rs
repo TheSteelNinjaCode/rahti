@@ -402,10 +402,10 @@ where
         let state = self.state;
         let policy = &state.0.policy;
         if !policy.enabled {
-            // Development: the one thing kept is where a page's URL was
-            // redirected, which `cargo rahti status` reads.
+            // Development keeps page timing and redirect evidence for status.
             if crate::dev::enabled() && request.method() == Method::GET {
                 let uri = request.uri().clone();
+                let started = Instant::now();
                 let response = self.inner.call(request);
                 return Box::pin(async move {
                     let response = if spa_nav {
@@ -413,7 +413,7 @@ where
                     } else {
                         response.await?
                     };
-                    note_redirect(&uri, &response);
+                    note_page(&uri, &response, spa_nav, started.elapsed());
                     Ok(response)
                 });
             }
@@ -457,7 +457,7 @@ where
             response.headers_mut().insert(REQUEST_ID, header);
 
             if let Some(uri) = &redirected {
-                note_redirect(uri, &response);
+                note_page(uri, &response, spa_nav, elapsed);
             }
             if observed {
                 METRICS.finish(response.status(), elapsed, policy.slow_request);
@@ -477,10 +477,11 @@ where
     }
 }
 
-/// Tell the development log that `uri` was answered with a redirect.
-fn note_redirect<B>(uri: &axum::http::Uri, response: &Response<B>) {
+fn note_page<B>(uri: &Uri, response: &Response<B>, navigation: bool, elapsed: Duration) {
     if let Some(to) = redirect_target(response) {
         crate::dev::record_redirect(uri.path(), to);
+    } else if response.status() == StatusCode::OK {
+        crate::dev::performance::record(uri.path(), navigation, elapsed, response);
     }
 }
 
