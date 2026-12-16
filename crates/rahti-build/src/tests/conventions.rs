@@ -272,6 +272,7 @@ fn the_workspace_documents_answer_a_question_in_its_own_words() {
         ("shared helper functions", "Shared Client Helpers"),
         ("format money", "Shared Client Helpers"),
         ("duplicate function", "Write It Once"),
+        ("repeated cards", "Reuse repeated UI"),
     ] {
         let answer = search(query);
         let named: Vec<&str> = std::iter::once(&answer["heading"])

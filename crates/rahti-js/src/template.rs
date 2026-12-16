@@ -468,6 +468,8 @@ pub struct ComponentCall {
 /// A client component's tag: `<x-card title="…" count=@{n}>…</x-card>`.
 #[derive(Debug)]
 pub struct ClientTag {
+    /// Index into ClientValues::nested for a converted Rust component call.
+    pub nested: Option<usize>,
     /// The tag as written: `x-card`.
     pub name: String,
     pub span: Span,
@@ -803,6 +805,12 @@ pub fn mark_server_only(ops: &mut [Op]) {
 /// A component placed in a client component's markup.
 #[derive(Debug)]
 pub struct NestedCall {
+    /// A Rust expression on this tag needs the enclosing function's scope.
+    pub instance: bool,
+    /// A binding, spread, key or ref requires a browser tag.
+    pub client_only: bool,
+    /// Computed props of this call, excluding those in its children.
+    pub computed: std::ops::Range<usize>,
     pub name: proc_macro2::Ident,
     /// The Rust props as written: a literal, `true`, or `(expr)`.
     pub props: Vec<(proc_macro2::Ident, TokenStream)>,
@@ -881,11 +889,14 @@ fn convert(
             }
             Op::Children => ops.push(Op::Static("<slot></slot>".into())),
             Op::Component(call) => {
+                let start = values.computed.len();
+                let mut instance = false;
                 let tag = component_tag(&call.name.to_string());
                 let mut props = Vec::new();
                 for (prop, expr) in &call.props {
                     let attribute = parameter_attribute(&prop.to_string());
                     let written = literal_prop(expr).unwrap_or_else(|| {
+                        instance = true;
                         let inner = match expr.clone().into_iter().next() {
                             Some(TokenTree::Group(group))
                                 if group.delimiter() == Delimiter::Parenthesis =>
@@ -925,8 +936,13 @@ fn convert(
                         ))
                     })
                     .collect();
+                let client_only = !call.client.is_empty();
                 props.extend(call.client);
+                let index = values.nested.len();
                 values.nested.push(NestedCall {
+                    client_only,
+                    instance,
+                    computed: start..values.computed.len(),
                     name: call.name.clone(),
                     props: call.props,
                     bindings,
@@ -937,6 +953,7 @@ fn convert(
                     children
                 });
                 ops.push(Op::ClientTag(ClientTag {
+                    nested: Some(index),
                     name: tag,
                     span: call.name.span(),
                     props,
@@ -2759,6 +2776,7 @@ impl Parser {
             }
             self.next();
             ops.push(Op::ClientTag(ClientTag {
+                nested: None,
                 name,
                 span: open,
                 props,
@@ -2772,6 +2790,7 @@ impl Parser {
         self.next();
         let children = self.children(&name, open)?;
         ops.push(Op::ClientTag(ClientTag {
+            nested: None,
             name,
             span: open,
             props,
@@ -3271,6 +3290,7 @@ pub fn write_literal_attribute(markup: &mut String, name: &str, value: Option<&s
 /// and `pp-ref`, as they are written after its name: ` key="{row.id}"`.
 pub fn client_attributes(props: &[ClientProp]) -> String {
     let tag = ClientTag {
+        nested: None,
         name: String::new(),
         span: Span::call_site(),
         props: props.to_vec(),

@@ -1714,6 +1714,8 @@ fn a_component_in_a_client_components_markup_is_its_tag() {
         panic!("one nested call: {:?}", values.nested);
     };
     assert_eq!(call.name.to_string(), "Chip");
+    assert!(call.instance && call.client_only);
+    assert_eq!(call.computed, 0..1);
     let props: Vec<String> = call
         .props
         .iter()

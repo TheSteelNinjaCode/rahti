@@ -115,6 +115,26 @@ pub mod jobs;
 pub mod page;
 
 #[component]
+pub fn ServerWrap(name: &str, children: Html) -> Html {
+    html! { <span title=@{name}>@{children}</span> }
+}
+
+#[component]
+pub fn InstanceWrap(name: &str) -> Html {
+    html! { <div><ServerWrap name=@{name}>{pp.props.name}</ServerWrap></div> }
+}
+
+#[component]
+pub fn InstanceLabel(label: &str) -> Html {
+    html! { <div><Badge label=@{label} count={1} />{pp.props.label}</div> }
+}
+
+#[component]
+pub fn BrowserParent(label: &str) -> Html {
+    html! { <div><InstanceLabel label="Rust" />{pp.props.label}</div> }
+}
+
+#[component]
 pub fn Scripted(label: &str) -> Html {
     html! {
         <b>@{label}
@@ -467,4 +487,15 @@ fn attrs_on_a_client_component_is_reported_once_with_what_to_take() {
         ),
         "{errors}"
     );
+}
+
+#[test]
+fn instance_parts_need_a_rust_call_and_a_self_closing_tag() {
+    let errors = errors();
+    for message in [
+        "a server component with instance props must be self-closing here",
+        "this component renders a server child per instance",
+    ] {
+        assert!(errors.contains(message), "missing {message}: {errors}");
+    }
 }

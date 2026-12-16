@@ -285,7 +285,7 @@ window.format = {
         meaning: "A client component's markup is sent once and rendered in the browser. In \
                   its markup and component `<script>`, `@{param}` reads a parameter and any \
                   other `@{…}` is worked out where its tag renders, each handed on the tag \
-                  as a prop. `@{..attrs}` and a `@{…}` in a data `<script>` are refused \
+                  as a prop. A server child with instance props must be self-closing and its parent placed by Rust. `@{..attrs}` and a `@{…}` in a data `<script>` are refused \
                   there: spread `{...pp.props.rest}` or pass the value as a prop instead.",
         wrong: "#[component]\npub fn Badge(attrs: Attrs) -> Html {\n    html! {\n        <span @{..attrs}>\n            <script>r##\"const [n] = pp.state(0);\"##</script>\n        </span>\n    }\n}",
         right: "#[component]\npub fn Badge(rest: Prop<serde_json::Value>) -> Html {\n    html! {\n        <span {...pp.props.rest}>\n            <script>r##\"const [n] = pp.state(0);\"##</script>\n        </span>\n    }\n}",

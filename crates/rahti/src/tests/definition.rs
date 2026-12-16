@@ -4,6 +4,7 @@ fn row() -> &'static Definition {
     static ROW: Definition = Definition {
         key: "src/components/row.rs#Row",
         template: "<li>{pp.props.label}</li>",
+        compose: None,
         imports: &[],
     };
     &ROW
@@ -13,6 +14,7 @@ fn list() -> &'static Definition {
     static LIST: Definition = Definition {
         key: "src/components/list.rs#List",
         template: "<ul><x-row label=\"{pp.props.first}\"></x-row><slot /></ul>",
+        compose: None,
         imports: &[("x-row", row)],
     };
     &LIST
@@ -338,6 +340,7 @@ fn other_row() -> &'static Definition {
     static ROW: Definition = Definition {
         key: "src/components/admin/row.rs#Row",
         template: "<li class=\"admin\">{pp.props.label}</li>",
+        compose: None,
         imports: &[],
     };
     &ROW
@@ -373,7 +376,10 @@ fn a_tag_written_twice_for_one_component_is_not_refused() {
         html: Html::__using("<x-list></x-list><x-row></x-row>".to_string(), uses),
     }];
     // The page names `x-row`, and so does the list it writes: one component.
-    assert!(route_shared_tag(&entries).is_none());
+    assert!(route_shared_tag(&entries, &Uses::new()).is_none());
+    let mut composed = Uses::new();
+    composed.tag("x-row", other_row);
+    assert_eq!(route_shared_tag(&entries, &composed).unwrap().0, "x-row");
 }
 
 /// A layout and its page are two files of one route, and a definition a tag
@@ -395,7 +401,7 @@ fn a_route_finds_a_shared_tag_across_its_files_and_definitions() {
             html: Html::__using("<x-row></x-row>".to_string(), using("x-row", other_row)),
         },
     ];
-    let (tag, ..) = route_shared_tag(&across_files).expect("a layout and a page");
+    let (tag, ..) = route_shared_tag(&across_files, &Uses::new()).expect("a layout and a page");
     assert_eq!(tag, "x-row");
 
     // The page's own `x-row` against the one its list imports.
@@ -405,7 +411,8 @@ fn a_route_finds_a_shared_tag_across_its_files_and_definitions() {
         key: "src/app/page.rs",
         html: Html::__using("<x-list></x-list><x-row></x-row>".to_string(), uses),
     }];
-    let (tag, first, second) = route_shared_tag(&through_a_definition).expect("a definition");
+    let (tag, first, second) =
+        route_shared_tag(&through_a_definition, &Uses::new()).expect("a definition");
     assert_eq!(tag, "x-row");
     assert_ne!(first.key, second.key);
 }

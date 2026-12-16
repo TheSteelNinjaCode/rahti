@@ -70,7 +70,7 @@ The server runtime exports:
 - `Attrs`, `Attributes`, `AttrList`, `Presence`, and `attribute`: whether an
   attribute is written at all, and what a `@{..spread}` puts on a tag;
 - `client` also holds what a client component is: its `Definition` (key,
-  template, imports), the `Uses` a template carries to its route,
+  template, imports and optional per-response composition), the `Uses` a template carries to its route,
   `Callback<T>`, `ToProp` and the traits (`ClientComponent`,
   `TakesClientCode`, `RendersOnServer`, `Nests`) whose unmet bounds are the
   compiler's refusals; the description writer, `write_description`, is in
@@ -211,8 +211,11 @@ The server runtime exports:
   each template (`template::kind`): a route file's, written per request; a
   client component's, written once as its definition by `into_client`, which
   turns `@{param}` into `{pp.props.param}`, another `@{…}` into a prop worked
-  out per tag, `@{children}` into `<slot>` and a nested component into its
-  `x-` tag; or server markup, inlined into its writer's. An uppercase-named
+  out per tag and `@{children}` into `<slot>`; or server markup, inlined
+  into its writer's. Within a client definition Rust resolves nested
+  calls to browser tags or server markup. Fixed server calls compose once
+  per response with their imports and reactive children. A server leaf with
+  Rust expressions travels in a named slot on each server-created instance. An uppercase-named
   tag is a component call: props map to the function's parameters by name,
   `on_…={…}` fills a `Callback`, other `{…}` values are written on a client
   component's tag, and the tag's children become its `children` argument. A

@@ -20,7 +20,7 @@
 //! ```
 //!
 //! A **client component** is one whose markup has a `<script>` or reads
-//! `pp.props`. Its template is sent once, as written, as the definition a
+//! `pp.props`. Its template is composed on the server and sent once as the definition a
 //! page carries when it writes `<x-counter>`; the browser renders it. Its
 //! parameters are its props, owned and serializable, and calling the
 //! function renders its tag.
@@ -142,6 +142,10 @@ pub fn expand(attr: TokenStream, item: TokenStream, file: &str) -> Result<TokenS
         #companion
         #[doc(hidden)]
         impl<#(#types,)*> ::rahti::client::RendersOnServer for #ident<#(#types,)*> {}
+        #[doc(hidden)]
+        impl<#(#types,)*> ::rahti::client::Nests for #ident<#(#types,)*> {
+            const CLIENT: Option<fn() -> &'static ::rahti::client::Definition> = None;
+        }
     })
 }
 
@@ -271,16 +275,25 @@ fn client_component(
             .into_iter()
             .next()
             .map_or(name_span, |tt| tt.span());
-        props.push(quote_spanned! {at=>
-            (#attribute, ::rahti::client::ToProp::to_prop(&(#expr)))
-        });
+        let owner = values
+            .nested
+            .iter()
+            .find(|call| call.computed.contains(&index));
+        let value = quote_spanned! {at=> ::rahti::client::ToProp::to_prop(&(#expr)) };
+        let value = if let Some(call) = owner {
+            let item = &call.name;
+            quote! { if <#item as ::rahti::client::Nests>::CLIENT.is_some() { #value } else { None } }
+        } else {
+            value
+        };
+        props.push(quote! { (#attribute, #value) });
     }
 
-    // A component this markup places is rendered by the browser, so its
-    // function never runs: its tag is checked here, against its
-    // parameters, as a call that is never made.
+    // Fixed calls are composed in the definition. A server leaf reading
+    // this function's locals travels with the instance in a private slot.
     let mut placed = TokenStream::new();
-    for call in &values.nested {
+    let mut fragments = Vec::new();
+    for (index, call) in values.nested.iter().enumerate() {
         let callee = &call.name;
         let at = Span::call_site().located_at(callee.span());
         let mut fields = TokenStream::new();
@@ -300,6 +313,27 @@ fn client_component(
             fields.extend(quote! { children: ::rahti::Html::empty(), });
         }
         placed.extend(crate::required_check(callee, &passed));
+        if call.instance && call.children && !call.client_only {
+            placed.extend(quote_spanned! {at=>
+                const _: () = { assert!(<#callee as ::rahti::client::Nests>::CLIENT.is_some(),
+                    "rahti[RAHTI_SERVER_VALUE_IN_CLIENT]: a server component with instance props must be self-closing here. Put the reactive children in a separate wrapper."); };
+            });
+        }
+        if call.client_only {
+            placed.extend(quote_spanned! {at=> ::rahti::client::takes_client_code::<#callee>(); });
+        } else if call.instance && !call.children {
+            let slot = format!("rahti-part-{index}");
+            fragments.push(quote_spanned! {at=>
+                if <#callee as ::rahti::client::Nests>::CLIENT.is_none() {
+                    #[allow(clippy::needless_update)]
+                    let html = #callee::__rahti_call(#callee, #callee {
+                        #fields ..::core::default::Default::default()
+                    });
+                    ::rahti::client::fragment(#slot, html)
+                } else { ::rahti::Html::empty() }
+            });
+            continue;
+        }
         placed.extend(quote_spanned! {at=>
             ::rahti::client::nests::<#callee>();
             #[allow(clippy::needless_update)]
@@ -311,6 +345,9 @@ fn client_component(
                 },
             );
         });
+    }
+    if !fragments.is_empty() {
+        children = quote! { ::rahti::Html::concat([#children, #(#fragments),*]) };
     }
     let placed = if placed.is_empty() {
         TokenStream::new()
@@ -336,10 +373,21 @@ fn client_component(
     let types: Vec<proc_macro2::Ident> = (0..params.len())
         .map(|i| quote::format_ident!("__RahtiP{i}"))
         .collect();
+    let instance_calls = values
+        .nested
+        .iter()
+        .filter(|call| call.instance && !call.client_only && !call.children)
+        .map(|call| &call.name);
     let nests = if values.computed.is_empty() {
         quote! {
             #[doc(hidden)]
-            impl<#(#types,)*> ::rahti::client::Nests for #ident<#(#types,)*> {}
+            impl<#(#types,)*> ::rahti::client::Nests for #ident<#(#types,)*> {
+                const CLIENT: Option<fn() -> &'static ::rahti::client::Definition> = {
+                    #(assert!(<#instance_calls as ::rahti::client::Nests>::CLIENT.is_some(),
+                        "rahti[RAHTI_SERVER_VALUE_IN_CLIENT]: this component renders a server child per instance. Place it in a page, layout or server component.");)*
+                    Some(<Self as ::rahti::client::ClientComponent>::definition)
+                };
+            }
         }
     } else {
         TokenStream::new()

@@ -294,6 +294,11 @@ fix the documentation in the same change, and call out the mismatch.
     change.
     → stability.md "One Rahti", "The Surface"; workspace-testing.md "Scaffold or upgrade change"
 
+63. Before copying a UI block, look for an existing component. If cards,
+    rows or sections share structure and purpose, extract one component.
+    Pass differences as props or children. Review the page for copies.
+    → rendering-and-components.md "Reuse repeated UI"
+
 ## Repository Map
 
 - `crates/rahti/` - server runtime: HTML values, layouts, metadata, errors,

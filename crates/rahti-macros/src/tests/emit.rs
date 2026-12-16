@@ -253,7 +253,7 @@ fn a_client_definition_is_one_static() {
     );
     assert!(out.contains("pp-script"), "{out}");
     assert!(
-        out.contains("(\"x-row\" , :: rahti :: client :: definition_of :: < Row > as fn () -> & 'static :: rahti :: client :: Definition)"),
+        out.contains("(\"x-row\" , :: rahti :: client :: nested_definition :: < Row > as fn () -> & 'static :: rahti :: client :: Definition)"),
         "{out}"
     );
     assert!(out.contains("& __RAHTI_DEFINITION"), "{out}");
@@ -266,7 +266,7 @@ fn a_client_definition_is_one_static() {
 fn a_client_definition_imports_a_tag_once() {
     let out = definition_code(r#"<div>{pp.props.a}<Row /><Row /></div>"#);
     assert_eq!(
-        out.matches("definition_of :: < Row > as").count(),
+        out.matches("nested_definition :: < Row > as").count(),
         1,
         "{out}"
     );

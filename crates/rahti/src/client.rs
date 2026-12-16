@@ -26,9 +26,10 @@ use crate::html::RenderJs;
 pub use crate::definition::{
     Callback, ClientComponent, Definition, FromBinding, Import, Nests, Prop, PropValue,
     RendersOnServer, Required, TagLiteral, TakesClientCode, ToProp, Uses,
-    a_tag_may_leave_out_this_prop_so_its_type_has_a_default, definition_of, nests, optional_prop,
-    prop, render_tag, renders_in_colgroup, renders_in_optgroup, renders_in_select,
-    renders_while_loading, require, takes_client_code, used, with_attributes, write_prop,
+    a_tag_may_leave_out_this_prop_so_its_type_has_a_default, definition_of, fragment,
+    nested_definition, nests, optional_prop, prop, render_tag, renders_in_colgroup,
+    renders_in_optgroup, renders_in_select, renders_while_loading, require, takes_client_code,
+    used, with_attributes, write_prop,
 };
 
 #[cfg(test)]

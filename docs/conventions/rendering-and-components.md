@@ -679,13 +679,50 @@ A client component is one template:
 - **Its own `<style>`** is adopted once and scoped to its tag
   (`@scope (x-counter) { … }`), so `.label` in it styles only this
   component. Scoping needs a browser with `@scope`; see `stability.md`.
-- **Its markup places client components only.** A server component renders
-  on the server, and a client component's markup is rendered in the browser:
-  place the server component in the page, layout or server component that
-  places this one, and hand what it renders over as children. A client
-  component that works out an `@{…}` per tag cannot be placed inside another
-  client component's markup either, because there the browser renders its
-  tag; read a parameter as `@{name}`, or work the value out in its script.
+- **Its markup can place server and client components.** A nested client
+  component must be able to render from browser props alone. If its
+  function computes a value for each tag, place it from a page, layout
+  or server component.
+
+### Server components inside a client template
+
+Write an icon, badge or wrapper by its Rust name. The event belongs to the
+button and the count to the enclosing script. The badge only supplies HTML.
+
+```rust
+#[component]
+pub fn Badge(children: Html) -> Html {
+    html! { <span class="badge">@{children}</span> }
+}
+
+#[component]
+pub fn Cart() -> Html {
+    html! {
+        <button onclick={setCount(count + 1)}>
+            "Add to cart "
+            <Badge>{count}</Badge>
+            <script>r##"
+                const [count, setCount] = pp.state(0);
+            "##</script>
+        </button>
+    }
+}
+```
+
+- A call with no props or literal props, such as `<Search class="size-4" />`,
+  runs in Rust as the server prepares the enclosing template for this
+  response. All instances of that template share its output. The browser
+  mounts it with the client component. It adds no custom element for the
+  server call. Inside a `pp-for` the browser repeats the resulting markup.
+- Children keep their writer's scope. They can read state and row values,
+  call handlers and place more components. Put `{count}` between the tags
+  of a badge with `children: Html`. A server prop cannot read browser state.
+- A self-closing server tag with a Rust expression, such as
+  `<Label text=@{name} />`, renders separately for each instance. Rust must
+  place the enclosing client component so that its function runs. Keep
+  reactive children in a separate wrapper when a server tag needs instance
+  props (`RAHTI_SERVER_VALUE_IN_CLIENT`). Client parameters are still sent
+  to the browser. Never use them for secrets.
 
 A client component tag is a custom element, and the browser's parser moves a
 custom element out of a `<select>`, an `<optgroup>` and a `<colgroup>`, so
@@ -833,12 +870,61 @@ let rows = Html::concat(items.iter().map(|item| html! {
 A component that takes `children` and passes them on writes `@{children}`
 between the next component's tags, alone or beside markup of its own.
 
+## Reuse repeated UI
+
+Before adding a second card, row, control or section, check the page,
+`src/components/` and installed UI components for a match. Ask whether a
+change to the layout, accessibility or behavior should apply to both. If
+so, reuse the existing component or extract the shared structure into one
+`#[component]` and replace both copies. Different labels, values, colors
+or icons still count as the same pattern.
+
+Keep page data and section order in the page. Give each component one job.
+A growing section with its own purpose can move into a named component
+even when used once. Leave a simple, unique element inline. If a component
+needs many flags to switch between unrelated layouts, share just the frame.
+
+For a grid of statistics, keep the grid in the page. The card owns spacing,
+typography and the mapping from a meaningful variant to its color.
+
+```rust
+#[component]
+pub fn StatCard(label: &str, warning: bool, children: Html) -> Html {
+    let tone = if warning { "text-amber-800" } else { "text-teal-800" };
+    html! {
+        <div class="rounded-xl border p-4">
+            <dt class=@{tone}>@{label}</dt>
+            <dd class="text-2xl font-bold">@{children}</dd>
+        </div>
+    }
+}
+```
+
+In a page that has the Rust values `paid` and `overdue`:
+
+```rust
+html! {
+    <dl class="grid grid-cols-2 gap-4">
+        <StatCard label="Paid">@{paid}</StatCard>
+        <StatCard label="Overdue" warning>@{overdue}</StatCard>
+    </dl>
+}
+```
+
+- Pass simple values and variants as typed props. Use `children: Html`
+  for varying markup such as an icon beside a number. A scripted parent
+  can write `<StatCard label="Paid">{paidCount}</StatCard>`. The parent
+  owns the live count and the card stays a server component.
+- For a collection, write the item once. Use `Html::concat` with a Rust
+  iterator for server data or a keyed `<template pp-for>` for browser
+  data. Put the key on the repeated element or client component.
+- Before handing off, compare the rendered variants and exercise their
+  controls. Check that a shared layout change has one place to edit.
+  Review visual repetition even when `cargo rahti check` passes.
+
 ## Write It Once
 
-Markup, bindings and script functions are written once; a copy is a
-duplicate to remove, not a second implementation to keep in step. When the
-same element with the same handlers, or the same script function, is about
-to appear in a second place, stop and give it one home:
+Give repeated controls and script functions one home.
 
 | What is about to be copied | Where it goes |
 | --- | --- |

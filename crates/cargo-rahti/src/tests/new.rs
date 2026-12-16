@@ -1426,6 +1426,24 @@ fn the_guide_is_short_and_names_the_loop() {
     assert!(guide.contains(t::GUIDE_PAGE));
 }
 
+#[test]
+fn both_agent_guides_cover_repeated_ui_without_requiring_client_code() {
+    for guide in [
+        t::agents_md("example", false, false, false),
+        t::rules_md("example", false, false, false),
+    ] {
+        for term in [
+            "Reuse repeated UI",
+            "card",
+            "props",
+            "children",
+            "#[component]",
+        ] {
+            assert!(guide.contains(term), "missing {term} in {guide}");
+        }
+    }
+}
+
 /// The page the guide shows is one an agent copies, so it is written the way
 /// both formatters leave it and with no cast.
 #[test]

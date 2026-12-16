@@ -674,3 +674,64 @@ async fn a_description_mounts_under_the_content_security_policy() {
         .collect();
     assert!(violations.is_empty(), "{violations:?}");
 }
+
+#[component]
+fn PrintedLabel(value: &str) -> Html {
+    html! { <strong>@{value}</strong> }
+}
+
+#[component]
+fn LiveChild(title: &str) -> Html {
+    html! { <em>{pp.props.title}</em> }
+}
+
+#[component]
+fn PrintedFrame(children: Html) -> Html {
+    html! { <section>@{children}<LiveChild /></section> }
+}
+
+#[component]
+fn MixedPanel(name: &str) -> Html {
+    html! {
+        <article>
+            <PrintedFrame><button onclick={increase()}>{count}</button></PrintedFrame>
+            <PrintedLabel value=@{name.trim()} />
+            <script>r##"
+                const [count, setCount] = pp.state(0);
+                function increase() { setCount(count + 1); }
+            "##</script>
+        </article>
+    }
+}
+
+#[tokio::test]
+async fn composed_definitions_carry_imports_and_escape_each_instances_markup() {
+    for name in ["<Ada>{count}", "Bert"] {
+        let page = html! { <main><MixedPanel name=@{name} /></main> }.__route("src/app/page.rs");
+        let response = rahti::root_document(vec![layout(rahti::slot()), page]);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let app = description(std::str::from_utf8(&body).unwrap());
+        let panel = "crates/rahti/tests/router.rs#MixedPanel";
+        let markup = template(&app, panel);
+        assert!(markup.contains("<section><button"), "{markup}");
+        assert!(markup.contains("{count}</button>"), "{markup}");
+        assert_eq!(
+            app["components"][panel]["imports"]["x-live-child"],
+            "crates/rahti/tests/router.rs#LiveChild"
+        );
+        let page = template(&app, "src/app/page.rs");
+        assert!(!page.contains("rahti-value0"), "{page}");
+        assert!(!page.contains("<Ada>"), "{page}");
+        if name == "Bert" {
+            assert!(
+                page.contains("<strong>Bert</strong>") && !page.contains("Ada"),
+                "{page}"
+            );
+        } else {
+            assert!(
+                page.contains("<strong>&lt;Ada&gt;&#123;count&#125;</strong>"),
+                "{page}"
+            );
+        }
+    }
+}

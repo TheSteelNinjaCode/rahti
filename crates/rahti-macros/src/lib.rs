@@ -332,9 +332,10 @@ fn expand(mut parsed: Parsed, file: &str) -> Result<TokenStream, parse::Error> {
     if template::is_loading_file(file) && kind == Kind::Route {
         template::mark_server_only(&mut parsed.ops);
     }
+    let mut nested = Vec::new();
     if kind == Kind::Client {
         let params = std::mem::take(&mut parsed.params);
-        template::into_client(&mut parsed.ops, &params, &mut parsed.client_code);
+        nested = template::into_client(&mut parsed.ops, &params, &mut parsed.client_code).nested;
     }
     let sources = std::mem::take(&mut parsed.client_code);
 
@@ -375,7 +376,7 @@ fn expand(mut parsed: Parsed, file: &str) -> Result<TokenStream, parse::Error> {
     STATICS.take();
     if kind == Kind::Client {
         let key = parsed.forced_component.clone().unwrap_or_default();
-        let definition = definition(parsed.ops, &key)?;
+        let definition = definition(parsed.ops, &key, &nested)?;
         return Ok(quote! {{ #registrations #definition }});
     }
     let mut ops = parsed.ops;
@@ -412,81 +413,126 @@ fn check_hooks(sources: &[parse::ClientSource]) -> Result<(), parse::Error> {
     Ok(())
 }
 
-/// A client component's definition: its template, sent as written, and the
-/// definitions of the tags it writes.
-///
-/// A client template holds no server value (`template::check` refused
-/// one), so every piece of it is known here and the whole definition is a
-/// `static`, written once per process.
-fn definition(ops: Vec<Op>, key: &str) -> Result<TokenStream, parse::Error> {
-    let mut template = String::new();
-    let mut imports: Vec<(String, proc_macro2::Ident)> = Vec::new();
-    write_definition(ops, &mut template, &mut imports)?;
-    let imports = imports.iter().map(|(tag, item)| {
-        quote! { (#tag, ::rahti::client::definition_of::<#item> as fn() -> &'static ::rahti::client::Definition) }
+/// Keep the static fast path when every nested tag is a browser component.
+/// Rust resolves imported names, aliases and the rendering kind of each tag.
+fn definition(
+    ops: Vec<Op>,
+    key: &str,
+    nested: &[template::NestedCall],
+) -> Result<TokenStream, parse::Error> {
+    let mut builder = DefinitionBuilder {
+        template: String::new(),
+        imports: Vec::new(),
+        calls: nested,
+    };
+    let composed = builder.write(ops)?;
+    let template = builder.template;
+    if nested.is_empty() {
+        return Ok(quote! {
+            static __RAHTI_DEFINITION: ::rahti::client::Definition = ::rahti::client::Definition {
+                key: #key, template: #template, imports: &[], compose: None,
+            };
+            &__RAHTI_DEFINITION
+        });
+    }
+    let items = builder.imports.iter().map(|(_, item)| item);
+    let imports = builder.imports.iter().map(|(tag, item)| {
+        quote! { (#tag, ::rahti::client::nested_definition::<#item> as fn() -> &'static ::rahti::client::Definition) }
     });
     Ok(quote! {
+        const __RAHTI_MIXED: bool = false #(|| <#items as ::rahti::client::Nests>::CLIENT.is_none())*;
         static __RAHTI_DEFINITION: ::rahti::client::Definition = ::rahti::client::Definition {
             key: #key,
             template: #template,
-            imports: &[#(#imports),*],
+            imports: if __RAHTI_MIXED { &[] } else { &[#(#imports),*] },
+            compose: if __RAHTI_MIXED { Some(|| #composed) } else { None },
         };
         &__RAHTI_DEFINITION
     })
 }
 
-fn write_definition(
-    ops: Vec<Op>,
-    template: &mut String,
-    imports: &mut Vec<(String, proc_macro2::Ident)>,
-) -> Result<(), parse::Error> {
-    for op in ops {
-        match op {
-            Op::Static(markup) => template.push_str(&markup),
-            Op::ClientTag(tag) => {
-                for piece in template::client_tag_pieces(&tag) {
-                    match piece {
-                        Ok(markup) => template.push_str(&markup),
-                        Err(prop) => {
-                            return Err(parse::Error {
-                                span: prop_span(prop),
-                                msg: authoring::server_value_in_client(parse::ServerUse::Script),
-                            });
-                        }
+struct DefinitionBuilder<'a> {
+    template: String,
+    imports: Vec<(String, proc_macro2::Ident)>,
+    calls: &'a [template::NestedCall],
+}
+
+impl DefinitionBuilder<'_> {
+    fn write(&mut self, ops: Vec<Op>) -> Result<TokenStream, parse::Error> {
+        let mut parts = Vec::new();
+        for op in ops {
+            match op {
+                Op::Static(markup) => {
+                    self.template.push_str(&markup);
+                    parts.push(quote! { ::rahti::Html::from_raw(#markup.into()) });
+                }
+                Op::ClientTag(tag) => {
+                    let mut open = String::new();
+                    for piece in template::client_tag_pieces(&tag) {
+                        open.push_str(&piece.map_err(|prop| parse::Error {
+                            span: prop_span(prop),
+                            msg: authoring::server_value_in_client(parse::ServerUse::Script),
+                        })?);
                     }
+                    self.template.push_str(&open);
+                    let call = tag.nested.map(|index| (index, &self.calls[index]));
+                    let close = format!("</{}>", tag.name);
+                    let name = tag.name;
+                    if let Some((_, call)) = call
+                        && !self.imports.iter().any(|(known, _)| *known == name)
+                    {
+                        self.imports.push((name.clone(), call.name.clone()));
+                    }
+                    let children = self.write(tag.children.unwrap_or_default())?;
+                    self.template.push_str(&close);
+                    let Some((index, call)) = call else {
+                        parts.push(quote! { ::rahti::Html::concat([::rahti::Html::from_raw(#open.into()), #children, ::rahti::Html::from_raw(#close.into())]) });
+                        continue;
+                    };
+                    let item = &call.name;
+                    let server = if call.instance {
+                        let slot = format!(r#"<slot name="rahti-part-{index}"></slot>"#);
+                        quote! { ::rahti::Html::from_raw(#slot.into()) }
+                    } else if call.client_only {
+                        quote! { unreachable!() }
+                    } else {
+                        let fields = call
+                            .props
+                            .iter()
+                            .map(|(prop, value)| quote! { #prop: #value, });
+                        let child = call
+                            .children
+                            .then(|| quote! { children: __rahti_nested_children, });
+                        quote! {{
+                            #[allow(clippy::needless_update)]
+                            let html = #item::__rahti_call(#item, #item { #(#fields)* #child ..::core::default::Default::default() });
+                            html
+                        }}
+                    };
+                    parts.push(quote! {{
+                        let __rahti_nested_children = #children;
+                        if let Some(definition) = <#item as ::rahti::client::Nests>::CLIENT {
+                            let mut uses = ::rahti::client::Uses::new();
+                            uses.tag(#name, definition);
+                            ::rahti::Html::concat([::rahti::Html::__using(#open.into(), uses), __rahti_nested_children, ::rahti::Html::from_raw(#close.into())])
+                        } else { #server }
+                    }});
                 }
-                if let Some(item) = tag_item(&tag)
-                    && !imports.iter().any(|(known, _)| *known == tag.name)
-                {
-                    imports.push((tag.name.clone(), item));
+                Op::ScriptData(values) if values.is_empty() => {}
+                _ => {
+                    return Err(parse::Error {
+                        span: proc_macro2::Span::call_site(),
+                        msg: authoring::server_value_in_client(parse::ServerUse::Script),
+                    });
                 }
-                if let Some(children) = tag.children {
-                    write_definition(children, template, imports)?;
-                }
-                template.push_str(&format!("</{}>", tag.name));
-            }
-            // An empty `pp-data` is never written: a client template's
-            // script reads no server value.
-            Op::ScriptData(values) if values.is_empty() => {}
-            Op::Text(expr) | Op::ScriptText(expr) | Op::Attr { expr, .. } => {
-                return Err(parse::Error {
-                    span: Borrowed::new(&expr).first,
-                    msg: authoring::server_value_in_client(parse::ServerUse::Script),
-                });
-            }
-            Op::Children
-            | Op::ScriptData(_)
-            | Op::OpenTag(_)
-            | Op::DollarGuard
-            | Op::Component(_) => {
-                return Err(parse::Error {
-                    span: proc_macro2::Span::call_site(),
-                    msg: authoring::server_value_in_client(parse::ServerUse::Script),
-                });
             }
         }
+        Ok(if parts.is_empty() {
+            quote! { ::rahti::Html::empty() }
+        } else {
+            quote! { ::rahti::Html::concat([#(#parts),*]) }
+        })
     }
-    Ok(())
 }
 
 /// Where a tag's prop is written.

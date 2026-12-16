@@ -36,6 +36,8 @@ pub struct Definition {
     pub template: &'static str,
     /// Each tag the template writes, and the definition it names.
     pub imports: &'static [Import],
+    /// Resolve server calls in this template once per response.
+    pub compose: Option<fn() -> Html>,
 }
 
 /// A tag a template writes, `x-card`, and the definition it names.
@@ -128,12 +130,14 @@ fn report_shared_tag(tag: &'static str, first: &Definition, second: &Definition)
 /// files, and the definitions their tags reach.
 pub(crate) fn route_shared_tag(
     entries: &[Entry],
+    composed: &Uses,
 ) -> Option<(&'static str, &'static Definition, &'static Definition)> {
     let mut named: Vec<(&'static str, &'static Definition)> = Vec::new();
     let mut seen: Vec<&'static str> = Vec::new();
     let mut pending: Vec<(&'static str, &'static Definition)> = entries
         .iter()
         .flat_map(|entry| entry.html.uses().iter())
+        .chain(composed.iter())
         .collect();
     while let Some((tag, definition)) = pending.pop() {
         match named.iter().find(|(known, _)| *known == tag) {
@@ -458,7 +462,7 @@ const fn same_name(a: &str, b: &str) -> bool {
 #[diagnostic::on_unimplemented(
     message = "`{Self}` is a server component, and a client component's markup is rendered in the browser",
     label = "a server component renders on the server, where its tag stands",
-    note = "place `{Self}` in a server template (a page, a layout or a server component), and hand what it renders to this one as children, `{{pp.props.children}}`",
+    note = "place `{Self}` in a server template (a page, a layout or a server component), and place its output at `@{{children}}`",
     note = "or give `{Self}` a `<script>` of its own, which makes it a client component"
 )]
 pub trait ClientComponent {
@@ -466,15 +470,31 @@ pub trait ClientComponent {
     fn definition() -> &'static Definition;
 }
 
-/// A client component whose markup works out no value per instance, so a
-/// tag the browser renders, in another client component's markup, can
-/// place it.
+/// A server call or a browser tag that can occur in a client definition.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` works out a value on the server for each tag, and here the browser renders its tag",
     label = "placed in a client component's markup",
     note = "inside `{Self}`, read a parameter as `{{pp.props.name}}` or in its script, and leave the working-out to the script; or place `{Self}` in a server template"
 )]
-pub trait Nests {}
+pub trait Nests {
+    /// A browser tag names its definition. A server call contributes markup.
+    const CLIENT: Option<fn() -> &'static Definition>;
+}
+
+#[doc(hidden)]
+pub fn nested_definition<T: Nests>() -> &'static Definition {
+    T::CLIENT.expect("only browser tags are imported")()
+}
+
+/// A server-rendered part supplied by one instance of a client component.
+#[doc(hidden)]
+pub fn fragment(name: &'static str, content: Html) -> Html {
+    let (body, uses, _) = content.into_parts();
+    Html::__using(
+        format!(r#"<template slot="{name}">{body}</template>"#),
+        uses,
+    )
+}
 
 /// What `<Card on_pick={…}>` asks of `Card` beyond its props: a tag that
 /// hands the browser client code, `key` or `pp-ref` names a client
@@ -662,11 +682,9 @@ pub(crate) struct Entry {
 /// Write the description of a route: `entries` from the root layout to the
 /// page, every definition their tags reach once, and the loading markup.
 pub(crate) fn write_description(entries: &[Entry], loading: Option<&str>, out: &mut String) {
-    if crate::dev::enabled()
-        && let Some((tag, first, second)) = route_shared_tag(entries)
-    {
-        report_shared_tag(tag, first, second);
-    }
+    // Only composition discovers imports while writing. Keep those for
+    // development diagnostics without running a server component twice.
+    let mut composed = Uses::new();
     let room: usize = entries.iter().map(|entry| entry.html.as_str().len()).sum();
     out.reserve(room + room / 16 + 128);
     out.push_str("<script type=\"application/json\" pp-app>{\"components\":{");
@@ -693,11 +711,26 @@ pub(crate) fn write_description(entries: &[Entry], loading: Option<&str>, out: &
         out.push(',');
         json_string(definition.key, out);
         out.push_str(":{\"template\":");
-        json_string(definition.template, out);
-        out.push_str(",\"imports\":{");
-        let imports = definition.imports.iter().map(|(tag, made)| (*tag, made()));
-        write_imports(imports, out, &mut pending);
+        if let Some(compose) = definition.compose {
+            let html = compose();
+            if crate::dev::enabled() {
+                composed.join(html.uses());
+            }
+            json_string(html.as_str(), out);
+            out.push_str(",\"imports\":{");
+            write_imports(html.uses().iter(), out, &mut pending);
+        } else {
+            json_string(definition.template, out);
+            out.push_str(",\"imports\":{");
+            let imports = definition.imports.iter().map(|(tag, made)| (*tag, made()));
+            write_imports(imports, out, &mut pending);
+        }
         out.push_str("}}");
+    }
+    if crate::dev::enabled()
+        && let Some((tag, first, second)) = route_shared_tag(entries, &composed)
+    {
+        report_shared_tag(tag, first, second);
     }
     out.push_str("},\"route\":[");
     for (index, entry) in entries.iter().enumerate() {

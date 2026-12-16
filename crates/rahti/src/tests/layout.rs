@@ -143,6 +143,7 @@ async fn the_components_a_page_uses_are_described_with_it() {
         static CARD: crate::client::Definition = crate::client::Definition {
             key: "src/components/card.rs#Card",
             template: "<article>{pp.props.label}</article>",
+            compose: None,
             imports: &[],
         };
         &CARD

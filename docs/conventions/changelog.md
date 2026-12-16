@@ -21,6 +21,16 @@ project was last upgraded with and the tool's own, with the `file:line` of
 every place the project uses the construct; see "Scaffold CLI" in
 `configuration-and-tooling.md`.
 
+## 0.3.1
+
+### Added
+
+- Client components can place server icons, badges and wrappers directly.
+  Children keep the enclosing script and row scope. Self-closing server
+  calls can read instance values when Rust places the parent.
+  See "Server components inside a client template" in
+  `rendering-and-components.md`.
+
 ## 0.1.0
 
 The first beta. What an application builds on is "The Surface" in

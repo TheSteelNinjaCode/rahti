@@ -2043,10 +2043,9 @@ pub fn agents_md(name: &str, db: bool, ws: bool, a2a: bool) -> String {
          4. A block has one root and one `<script>`, written\n\
          \x20  `<script>r##\"…\"##</script>`. Client code reads only names its own\n\
          \x20  script declares, a `pp-for` row, `pp`, `event`, or `window.name`.\n\
-         5. Write client code once: needed twice, it becomes a `#[component]`, or a\n\
-         \x20  `public/js/` module when it renders nothing (`RAHTI_DUPLICATE_CLIENT_CODE`).\n\
-         \x20  One with a `<script>` or a `pp.props` read is a client component,\n\
-         \x20  written `<Name />` as any other: its parameters are props (`@{name}`, `pp.props.name`).\n\
+         5. Reuse repeated UI. Find or extract one `#[component]` for similar cards or rows. Vary props and children.\n\
+         \x20  A `<script>` or `pp.props` makes a client component. It can place server icons and badges directly.\n\
+         \x20  Share repeated handlers in components and non-UI helpers in `public/js/` (`RAHTI_DUPLICATE_CLIENT_CODE`).\n\
          6. An `#[rpc]` lives in the file whose script calls it. Parameters are\n\
          \x20  owned (`String`, not `&str`); it returns `rahti::Result<T>`; a struct a\n\
          \x20  template reads is `pub` and derives `Serialize`.\n\
@@ -2066,7 +2065,8 @@ pub fn agents_md(name: &str, db: bool, ws: bool, a2a: bool) -> String {
          \x20   ignored `.env`, never in `rahti.config.json` or a committed file.\n\n\
          Every rule, in full and numbered, is `docs/conventions/rules.md`.\n\n\
          ## Read this when doing that\n\n\
-         Each is a file in `docs/conventions/`. Read the one for the work in hand.\n\n\
+         `cargo rahti docs` searches `docs/conventions/`, including installed add-on guides\n\
+         for `rahti-icons` and `rahti-ui`. Their manifests live at the project root.\n\n\
          | Doing | Read |\n| --- | --- |\n\
          | A page, layout, dynamic route, API endpoint, error or 404 page | `routing.md` |\n\
          | `html!`, components, props, children, wrapping an input, which scope a `{…}` reads | `rendering-and-components.md` |\n\
@@ -2533,7 +2533,7 @@ pub fn rules_md(name: &str, db: bool, ws: bool, a2a: bool) -> String {
          `Callback` is one its tag has to pass; in an `Option` a tag may leave\n\
          it out, and it is read as possibly missing (`pp.props.onPick?.(id)`).\n\
          `pp.props` is typed from the signature and from nothing else: no\n\
-         `@typedef` names `Props`. Its script holds no `@{…}`, and `@{children}`\n\
+         `@typedef` names `Props`. Its script can read `@{…}`, and `@{children}`\n\
          places its children.\n\
          A prop is named as its parameter is, also when that is a Rust keyword\n\
          (`type=\"number\"`, `for=\"email\"`); the raw identifier (`r#type`)\n\
@@ -2569,7 +2569,14 @@ pub fn rules_md(name: &str, db: bool, ws: bool, a2a: bool) -> String {
             .to_string(),
     );
     rules.push(
-        "Client code is written once. When the same element with the same\n\
+        "Reuse repeated UI. Before copying a card, row or section, look for\n\
+         an existing component. If structure and purpose match, extract one\n\
+         `#[component]` and replace both copies. Pass labels, values and color\n\
+         variants as typed props and varying markup as `children: Html`. Keep\n\
+         the page focused on data and section order. Review for near copies\n\
+         even when checks pass. See \"Reuse repeated UI\" in\n\
+         `docs/conventions/rendering-and-components.md`.\n\
+         Client code is written once. When the same element with the same\n\
          handlers, or the same script function, is about to appear in a\n\
          second place, it becomes a `#[component]`\n\
          (`cargo rahti generate component <Name>`, with `--field` for one\n\

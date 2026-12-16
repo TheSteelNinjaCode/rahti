@@ -322,8 +322,7 @@ fn a_client_components_computed_value_is_a_prop_of_its_tag() {
     assert!(!out.contains(":: rahti :: client :: Nests for"), "{out}");
 }
 
-/// A component placed in a client component's markup is rendered by the
-/// browser, so its tag is checked as a call that is never made.
+/// A nested tag with a callback is checked as a browser call.
 #[test]
 fn a_component_in_a_client_components_markup_is_checked() {
     let out = expanded(
