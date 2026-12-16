@@ -508,6 +508,155 @@
     }
   });
 
+  // Dev-only browser session handoff UI. Shown in the developer's own browser
+  // tabs so they can approve or revoke temporary local access without pasting
+  // credentials; suppressed inside `cargo rahti status --visit` screenshots.
+  let sessionPanel = null;
+  const showSession = (report) => {
+    sessionPanel?.remove();
+    sessionPanel = null;
+    if (window.__rahtiDevVisit) return;
+    if (!report || (report.state !== "pending" && report.state !== "active")) return;
+
+    const type = { fontFamily: "ui-monospace, Consolas, monospace", fontSize: "13px" };
+    if (report.state === "pending") {
+      const paths = Array.isArray(report.paths) && report.paths.length > 0
+        ? report.paths.join(", ")
+        : "protected routes";
+      const box = element("div", {
+        ...type,
+        position: "fixed",
+        right: "16px",
+        bottom: "16px",
+        zIndex: "2147483647",
+        maxWidth: "360px",
+        padding: "14px 16px",
+        borderRadius: "8px",
+        background: "#111827",
+        color: "#f9fafb",
+        boxShadow: "0 10px 25px rgba(0, 0, 0, 0.35)",
+        border: "1px solid #374151",
+        lineHeight: "1.45",
+      });
+      box.setAttribute("role", "dialog");
+      box.setAttribute("aria-label", "Rahti dev session request");
+
+      const statusLine = element("div", { marginTop: "8px", color: "#fca5a5", display: "none" }, "");
+      const actions = element("div", { display: "flex", gap: "8px", marginTop: "12px" });
+      const approveBtn = element("button", {
+        ...type,
+        padding: "6px 12px",
+        borderRadius: "6px",
+        border: "0",
+        background: "#2563eb",
+        color: "#ffffff",
+        fontWeight: "600",
+        cursor: "pointer",
+      }, "Share session");
+      approveBtn.type = "button";
+      const denyBtn = element("button", {
+        ...type,
+        padding: "6px 12px",
+        borderRadius: "6px",
+        border: "1px solid #4b5563",
+        background: "transparent",
+        color: "#e5e7eb",
+        cursor: "pointer",
+      }, "Deny");
+      denyBtn.type = "button";
+
+      const sendDecision = async (decision) => {
+        approveBtn.disabled = true;
+        denyBtn.disabled = true;
+        statusLine.style.display = "none";
+        try {
+          const res = await fetch("/__rahti/dev/session/respond", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            credentials: "same-origin",
+            body: JSON.stringify({ id: String(report.id || ""), decision }),
+          });
+          if (!res.ok) {
+            const payload = await res.json().catch(() => null);
+            statusLine.textContent = payload?.error || `Request failed (${res.status}).`;
+            statusLine.style.display = "block";
+            approveBtn.disabled = false;
+            denyBtn.disabled = false;
+          }
+        } catch {
+          statusLine.textContent = "Could not reach the dev server.";
+          statusLine.style.display = "block";
+          approveBtn.disabled = false;
+          denyBtn.disabled = false;
+        }
+      };
+      approveBtn.addEventListener("click", () => sendDecision("approve"));
+      denyBtn.addEventListener("click", () => sendDecision("deny"));
+      actions.append(approveBtn, denyBtn);
+
+      box.append(
+        element("div", { fontWeight: "700", marginBottom: "4px" }, "Agent requested session access"),
+        element("div", { color: "#d1d5db" }, `Paths: ${paths}`),
+        element("div", { color: "#93c5fd", marginTop: "2px" }, `Code: ${String(report.code || "")}`),
+        element(
+          "div",
+          { color: "#9ca3af", fontSize: "12px", marginTop: "6px" },
+          "Shares your local dev session in server memory for 15 min. No credentials are logged or shown to the agent.",
+        ),
+        statusLine,
+        actions,
+      );
+      sessionPanel = box;
+    } else if (report.state === "active") {
+      const pill = element("div", {
+        ...type,
+        position: "fixed",
+        right: "12px",
+        bottom: "12px",
+        zIndex: "2147483646",
+        display: "flex",
+        alignItems: "center",
+        gap: "10px",
+        padding: "6px 10px",
+        borderRadius: "6px",
+        background: "#111827",
+        color: "#f9fafb",
+        border: "1px solid #374151",
+        boxShadow: "0 2px 8px rgba(0, 0, 0, 0.3)",
+      });
+      pill.setAttribute("role", "status");
+      const revokeBtn = element("button", {
+        ...type,
+        padding: "2px 8px",
+        borderRadius: "4px",
+        border: "1px solid #6b7280",
+        background: "transparent",
+        color: "#fca5a5",
+        cursor: "pointer",
+      }, "Revoke");
+      revokeBtn.type = "button";
+      revokeBtn.addEventListener("click", () => {
+        fetch("/__rahti/dev/session/revoke", {
+          method: "POST",
+          credentials: "same-origin",
+        }).catch(() => {});
+      });
+      pill.append(element("span", {}, "Dev session shared"), revokeBtn);
+      sessionPanel = pill;
+    }
+    if (sessionPanel) {
+      sessionPanel.id = "rahti-dev-session";
+      document.documentElement.append(sessionPanel);
+    }
+  };
+  source.addEventListener("session", (event) => {
+    try {
+      showSession(JSON.parse(event.data));
+    } catch {
+      // Ignore malformed session events.
+    }
+  });
+
   source.addEventListener("reload", () => location.reload());
 
   // Stylesheets can be swapped in place. Re-pointing `href` re-fetches the

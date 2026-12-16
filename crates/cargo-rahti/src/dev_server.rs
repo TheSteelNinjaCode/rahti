@@ -984,6 +984,24 @@ pub fn run_status(args: &[&str]) -> Result<(), String> {
     let root = project_root()?;
     let options = status_options(args)?;
 
+    if options.revoke_session {
+        let Some(info) = running_server(&root) else {
+            return Err("no development server is running".into());
+        };
+        let status = dev_server::revoke_session(&info)?;
+        if status != 204 {
+            return Err(format!(
+                "dev server answered HTTP {status} when revoking session"
+            ));
+        }
+        if options.json {
+            println!("{}", json!({ "revoked": true }));
+        } else {
+            say("Revoked dev browser session.");
+        }
+        return Ok(());
+    }
+
     let mut report = status_report(&root);
     let mut visited = None;
     if options.visit {
@@ -999,14 +1017,60 @@ pub fn run_status(args: &[&str]) -> Result<(), String> {
             (options.paths.clone(), Vec::new())
         };
         let url = report["url"].as_str().unwrap_or_default().to_string();
-        let pages = if open.is_empty() {
+        let redeem_path = if options.browser_session && !open.is_empty() {
+            if !crate::visit::is_local(&url) {
+                return Err(format!(
+                    "`--browser-session` is only allowed for a server on this machine, and {url} \
+                     is not one"
+                ));
+            }
+            let Some(info) = running_server(&root) else {
+                return Err("no development server is running to request a session from".into());
+            };
+            Some(obtain_browser_session(
+                &info,
+                &open,
+                options.wait_secs,
+                options.json,
+            )?)
+        } else {
+            None
+        };
+        let screenshot_dir = options
+            .screenshot
+            .then(|| root.join(".rahti").join("screenshots"));
+        let config = crate::visit::VisitConfig {
+            sign_in: &options.sign_in,
+            redeem_path: redeem_path.as_deref(),
+            screenshot_dir: screenshot_dir.as_deref(),
+            full_page: options.full_page,
+            viewport: options.viewport,
+        };
+        let page_visits = if open.is_empty() {
             Vec::new()
         } else {
-            crate::visit::visit(&url, &open, &options.sign_in)?
+            crate::visit::visit_with(&url, &open, &config)?
         };
+        let pages: Vec<(String, crate::visit::Outcome)> = page_visits
+            .iter()
+            .map(|entry| (entry.path.clone(), entry.outcome.clone()))
+            .collect();
         // What the pages reported is read back as any load's is.
         report = status_report(&root);
         let mut visit = visit_report(&pages, &needs_url);
+        if options.screenshot {
+            visit["screenshotsRequested"] = json!(true);
+            if let Some(items) = visit["pages"].as_array_mut() {
+                for (item, recorded) in items.iter_mut().zip(&page_visits) {
+                    if let Some(path) = &recorded.screenshot {
+                        item["screenshot"] = json!(path);
+                    }
+                }
+            }
+        }
+        if options.browser_session {
+            visit["browserSession"] = json!(true);
+        }
         // What signed in, never with what.
         visit["signedIn"] = json!(
             options
@@ -1039,8 +1103,101 @@ pub fn run_status(args: &[&str]) -> Result<(), String> {
     }
 }
 
+/// Reuse an active dev browser-session grant, or prompt the user's open browser
+/// tab and wait up to `wait_secs` for approval, then mint a single-use redeem
+/// path for the local headless browser. Never prints or returns any cookie.
+fn obtain_browser_session(
+    info: &ServerInfo,
+    paths: &[String],
+    wait_secs: u64,
+    json_mode: bool,
+) -> Result<String, String> {
+    use std::io::Write;
+
+    let current = dev_server::session_status(info)?;
+    if current["active"] == true {
+        let minted = dev_server::mint_session(info)?;
+        return minted["redeemPath"]
+            .as_str()
+            .map(str::to_string)
+            .ok_or_else(|| "dev server returned no redeemPath".into());
+    }
+
+    let req = dev_server::request_session(info, paths)?;
+    let id = req["id"].as_str().unwrap_or_default().to_string();
+    let code = req["code"].as_str().unwrap_or_default().to_string();
+    let approve_path = req["approvePath"].as_str().unwrap_or_default();
+    let approve_url = format!("{}{approve_path}", info.url.trim_end_matches('/'));
+    let notice = format!(
+        "[rahti] Waiting for browser session approval (code {code})...\n\
+         [rahti] Click \"Share session\" in any open dev tab, or open:\n\
+         [rahti]   {approve_url}\n"
+    );
+    if json_mode {
+        eprint!("{notice}");
+        let _ = std::io::stderr().flush();
+    } else {
+        print!("{notice}");
+        let _ = std::io::stdout().flush();
+    }
+
+    if wait_secs == 0 {
+        return Err(format!(
+            "browser session approval requested (code {code}). Ask the user to click \
+             \"Share session\" in their open dev tab or open {approve_url}, then run this \
+             command again."
+        ));
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(wait_secs);
+    loop {
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "timed out after {wait_secs}s waiting for browser session approval (code {code}). \
+                 Ask the user to approve in their browser or open {approve_url}, then re-run."
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(400));
+        let state = dev_server::session_status(info)?;
+        if state["active"] == true {
+            let minted = dev_server::mint_session(info)?;
+            return minted["redeemPath"]
+                .as_str()
+                .map(str::to_string)
+                .ok_or_else(|| "dev server returned no redeemPath".into());
+        }
+        if state["lastDecision"]["id"].as_str() == Some(id.as_str())
+            && state["lastDecision"]["decision"].as_str() == Some("denied")
+        {
+            return Err(
+                "browser session request was denied in the browser; no page was visited.".into(),
+            );
+        }
+    }
+}
+
+/// Default seconds `--browser-session` waits for the user to approve in their
+/// browser.
+const DEFAULT_SESSION_WAIT_SECS: u64 = 60;
+
+/// Parse `<width>x<height>` for `--viewport`.
+fn parse_viewport(raw: &str) -> Result<(u32, u32), String> {
+    let usage = "`--viewport` takes `<width>x<height>`, e.g. `--viewport 1280x800` \
+                 (width 320..=3840, height 320..=2160)";
+    let (w, h) = raw
+        .split_once('x')
+        .or_else(|| raw.split_once('X'))
+        .ok_or(usage)?;
+    let width: u32 = w.parse().map_err(|_| usage)?;
+    let height: u32 = h.parse().map_err(|_| usage)?;
+    if !(320..=3840).contains(&width) || !(320..=2160).contains(&height) {
+        return Err(usage.into());
+    }
+    Ok((width, height))
+}
+
 /// What `status` was asked for.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) struct StatusOptions {
     pub json: bool,
     /// Load pages in a headless browser before the report is read.
@@ -1051,15 +1208,68 @@ pub(crate) struct StatusOptions {
     /// `--sign-in <path> <rpc> <json>`, in the order written: run before
     /// any page is opened.
     pub sign_in: Vec<crate::visit::SignIn>,
+    /// Reuse or request the user's current local browser session via in-browser
+    /// approval before visiting pages.
+    pub browser_session: bool,
+    /// Seconds to wait for browser session approval (`0` returns immediately).
+    pub wait_secs: u64,
+    /// Revoke any active dev browser-session grant on the running server.
+    pub revoke_session: bool,
+    /// Capture PNG screenshots of painted pages under `.rahti/screenshots/`.
+    pub screenshot: bool,
+    /// Capture the full scrollable page height (requires `--screenshot`).
+    pub full_page: bool,
+    /// Optional headless browser viewport `(width, height)`.
+    pub viewport: Option<(u32, u32)>,
+}
+
+impl Default for StatusOptions {
+    fn default() -> Self {
+        Self {
+            json: false,
+            visit: false,
+            paths: Vec::new(),
+            sign_in: Vec::new(),
+            browser_session: false,
+            wait_secs: DEFAULT_SESSION_WAIT_SECS,
+            revoke_session: false,
+            screenshot: false,
+            full_page: false,
+            viewport: None,
+        }
+    }
 }
 
 pub(crate) fn status_options(args: &[&str]) -> Result<StatusOptions, String> {
     let mut options = StatusOptions::default();
+    let mut wait_set = false;
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         match *arg {
             "--json" => options.json = true,
             "--visit" => options.visit = true,
+            "--browser-session" => options.browser_session = true,
+            "--revoke-session" => options.revoke_session = true,
+            "--screenshot" => options.screenshot = true,
+            "--full-page" => options.full_page = true,
+            "--wait" => {
+                let raw = args
+                    .next()
+                    .ok_or("`--wait` takes a number of seconds (0..=300)")?;
+                let secs: u64 = raw
+                    .parse()
+                    .ok()
+                    .filter(|v| *v <= 300)
+                    .ok_or("`--wait` takes a whole number of seconds from 0 to 300")?;
+                options.wait_secs = secs;
+                wait_set = true;
+            }
+            "--viewport" => {
+                let raw = args
+                    .next()
+                    .ok_or("`--viewport` takes `<width>x<height>`, e.g. `1280x800`")?;
+                options.viewport = Some(parse_viewport(raw)?);
+            }
             "--sign-in" => {
                 let usage = "`--sign-in` takes three values: the sign-in page's path, its \
                              rpc, and a JSON object of a test account's arguments, as \
@@ -1088,8 +1298,39 @@ pub(crate) fn status_options(args: &[&str]) -> Result<StatusOptions, String> {
             other => return Err(format!("unknown option `{other}`")),
         }
     }
+    if options.revoke_session
+        && (options.visit
+            || options.browser_session
+            || !options.sign_in.is_empty()
+            || options.screenshot
+            || options.full_page
+            || options.viewport.is_some()
+            || wait_set)
+    {
+        return Err("`--revoke-session` runs on its own (with optional `--json`)".into());
+    }
     if !options.sign_in.is_empty() && !options.visit {
         return Err("`--sign-in` signs the visit in: write it with `--visit`".into());
+    }
+    if options.browser_session && !options.visit {
+        return Err(
+            "`--browser-session` shares a session with the visit: write it with `--visit`".into(),
+        );
+    }
+    if options.browser_session && !options.sign_in.is_empty() {
+        return Err("use either `--browser-session` or `--sign-in`, not both".into());
+    }
+    if wait_set && !options.browser_session {
+        return Err("`--wait` applies to `--browser-session`".into());
+    }
+    if options.screenshot && !options.visit {
+        return Err("`--screenshot` captures visited pages: write it with `--visit`".into());
+    }
+    if options.full_page && !options.screenshot {
+        return Err("`--full-page` requires `--screenshot`".into());
+    }
+    if options.viewport.is_some() && !options.visit {
+        return Err("`--viewport` sizes the visit browser: write it with `--visit`".into());
     }
     Ok(options)
 }
@@ -1174,11 +1415,13 @@ pub(crate) fn judge_visit(report: &mut Value, visit: &Value, named: bool) {
     };
     let signed_in = visit["signedIn"]
         .as_array()
-        .is_some_and(|steps| !steps.is_empty());
+        .is_some_and(|steps| !steps.is_empty())
+        || visit["browserSession"] == true;
     if !signed_in && unreached.iter().any(|page| page["outcome"] == "redirected") {
         message.push_str(
-            ". A page that sends a visitor to sign in is reached with \
-             `--sign-in <path> <rpc> '<json>'` and a seeded test account",
+            ". A page that sends a visitor to sign in is reached with `--browser-session` \
+             (asks the user to approve sharing their current browser session) or \
+             `--sign-in <path> <rpc> '<json>'` with a seeded test account",
         );
     }
     report["ok"] = json!(false);
@@ -1215,6 +1458,10 @@ pub(crate) fn count_errors(visit: &mut Value, report: &Value) {
 pub(crate) fn describe_visit(visit: &Value) -> String {
     let mut out = String::new();
     let pages = visit["pages"].as_array().cloned().unwrap_or_default();
+    let screenshots_requested = visit["screenshotsRequested"] == true;
+    if visit["browserSession"] == true {
+        out.push_str("Visit: using approved browser session\n");
+    }
     for step in visit["signedIn"].as_array().into_iter().flatten() {
         out.push_str(&format!(
             "Visit: signed in through `{}` on {}\n",
@@ -1247,18 +1494,32 @@ pub(crate) fn describe_visit(visit: &Value) -> String {
                 }
                 _ => String::new(),
             };
+            let shot = page["screenshot"]
+                .as_str()
+                .map(|file| format!(", screenshot {file}"))
+                .unwrap_or_default();
+            let no_shot = if screenshots_requested {
+                " (no screenshot captured)"
+            } else {
+                ""
+            };
             let said = match page["outcome"].as_str() {
-                Some("painted") => format!("painted{reported}"),
+                Some("painted") => format!("painted{shot}{reported}"),
                 Some("status") => format!(
-                    "answered HTTP {}, so the page asked for was not rendered{reported}",
+                    "answered HTTP {}, so the page asked for was not rendered{no_shot}{reported}",
                     page["status"]
                 ),
                 Some("redirected") => format!(
-                    "redirected to {}, so this page was not loaded",
+                    "redirected to {}, so this page was not loaded{no_shot}",
                     page["to"].as_str().unwrap_or("another page")
                 ),
-                Some("no-frame") => format!("loaded, but no animation frame ran{reported}"),
-                _ => format!("failed: {}", page["reason"].as_str().unwrap_or("unknown")),
+                Some("no-frame") => {
+                    format!("loaded, but no animation frame ran{no_shot}{reported}")
+                }
+                _ => format!(
+                    "failed: {}{no_shot}",
+                    page["reason"].as_str().unwrap_or("unknown")
+                ),
             };
             out.push_str(&format!("  {path}: {said}\n"));
         }
@@ -1393,6 +1654,13 @@ pub(crate) fn describe(report: &Value) -> String {
         for said in text(&report["build"], "output").lines() {
             line(&mut out, format!("    {said}"));
         }
+    }
+
+    if report["devSession"]["active"] == true {
+        line(
+            &mut out,
+            "Dev session: shared (browser session active; revoke with `cargo rahti status --revoke-session` or in the browser)".to_string(),
+        );
     }
 
     let browser = &report["browser"];

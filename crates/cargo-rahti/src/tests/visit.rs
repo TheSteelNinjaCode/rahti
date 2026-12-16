@@ -237,3 +237,106 @@ fn a_visit_signs_in_through_the_pages_rpc() {
     );
     assert!(!refused.contains("not-ada-secret"), "{refused}");
 }
+
+#[test]
+fn screenshot_filename_normalizes_paths() {
+    assert_eq!(screenshot_filename("/"), "index.png");
+    assert_eq!(screenshot_filename("/chat"), "chat.png");
+    assert_eq!(
+        screenshot_filename("/teams/7?tab=members#top"),
+        "teams-7.png"
+    );
+}
+
+#[test]
+fn visit_with_redeems_session_and_screenshots_only_painted_pages() {
+    if find_browser().is_none() {
+        let required = std::env::var("RAHTI_BROWSER_REQUIRED")
+            .is_ok_and(|value| !value.is_empty() && value != "0");
+        assert!(
+            !required,
+            "no browser found, and RAHTI_BROWSER_REQUIRED is set"
+        );
+        eprintln!("visit screenshot test skipped: no Chrome, Chromium or Edge found");
+        return;
+    }
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut request = [0u8; 8192];
+            let read = stream.read(&mut request).unwrap_or(0);
+            let request = String::from_utf8_lossy(&request[..read]).to_string();
+            let reply = |stream: &mut std::net::TcpStream, head: &str, body: &str| {
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {head}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            };
+            if request.starts_with("GET /redeem?token=ok ") {
+                reply(
+                    &mut stream,
+                    "200 OK\r\nSet-Cookie: s=1; Path=/; HttpOnly; SameSite=Lax\r\nContent-Type: text/plain",
+                    "ok",
+                );
+            } else if request.starts_with("GET /signin ") {
+                reply(
+                    &mut stream,
+                    "200 OK\r\nContent-Type: text/html",
+                    "<!doctype html><title>Sign in</title><p>sign in</p>",
+                );
+            } else if request.contains("Cookie: s=1") {
+                reply(
+                    &mut stream,
+                    "200 OK\r\nContent-Type: text/html",
+                    "<!doctype html><title>Chat</title><main>protected chat</main>",
+                );
+            } else {
+                reply(&mut stream, "302 Found\r\nLocation: /signin", "");
+            }
+        }
+    });
+
+    let dir = std::env::temp_dir().join(format!("rahti-visit-shots-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Without a session, /chat redirects and NO screenshot is captured.
+    let unauth = visit_with(
+        &base,
+        &["/chat".to_string()],
+        &VisitConfig {
+            screenshot_dir: Some(&dir),
+            ..VisitConfig::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(unauth[0].outcome, Outcome::Redirected("/signin".into()));
+    assert_eq!(unauth[0].screenshot, None);
+    assert!(!dir.join("chat.png").exists());
+
+    // With a redeemed session, /chat paints and a valid PNG screenshot is saved.
+    let authed = visit_with(
+        &base,
+        &["/chat".to_string()],
+        &VisitConfig {
+            redeem_path: Some("/redeem?token=ok"),
+            screenshot_dir: Some(&dir),
+            viewport: Some((800, 600)),
+            ..VisitConfig::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(authed[0].outcome, Outcome::Painted);
+    assert_eq!(
+        authed[0].screenshot.as_deref(),
+        Some(".rahti/screenshots/chat.png")
+    );
+    let png = std::fs::read(dir.join("chat.png")).unwrap();
+    assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"), "valid PNG header");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

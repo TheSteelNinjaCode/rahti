@@ -895,7 +895,7 @@ fn the_client_asks_for_the_next_server_and_shows_builds() {
 /// An event with no data never reaches a page's listener.
 #[test]
 fn every_signal_carries_data() {
-    for signal in [Signal::Css, Signal::Reload, Signal::Build] {
+    for signal in [Signal::Css, Signal::Reload, Signal::Build, Signal::Session] {
         assert!(!signal_data(signal).is_empty(), "{}", signal.name());
     }
 }
@@ -934,4 +934,321 @@ fn a_session_that_was_not_the_server_carries_only_what_it_inherited() {
         carried_routes(&carry_over(&served(&earlier), None, "new")),
         ["/broken-on-purpose"]
     );
+}
+
+static SESSION_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[tokio::test]
+async fn dev_session_handoff_requires_token_same_origin_and_valid_cookie() {
+    use axum::body::Body;
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    let _guard = SESSION_TEST_LOCK.lock().await;
+    session::reset_for_tests();
+    let secret = "test-dev-session-secret-0123456789abcdef";
+    let cookie_name = "rahti_dev_test_session";
+    crate::auth::configure(crate::auth::AuthSettings {
+        secret: secret.into(),
+        cookie: cookie_name.into(),
+        ..crate::auth::AuthSettings::from_env()
+    });
+
+    // Build a signed cookie through the real auth layer on a tiny sign-in route.
+    let auth_app = Router::new()
+        .route(
+            "/test-signin",
+            axum::routing::get(|| async {
+                crate::auth::sign_in(&json!({ "id": 1, "name": "Ada" }));
+                "ok"
+            }),
+        )
+        .layer(crate::auth::layer());
+    let signin_res = auth_app
+        .oneshot(Request::get("/test-signin").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let set_cookie = signin_res
+        .headers()
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    let cookie_pair = set_cookie.split(';').next().unwrap().to_string();
+
+    let app = routes(PathBuf::from("public"));
+    let tok = token();
+
+    // Status without dev token is refused.
+    let unauth = app
+        .clone()
+        .oneshot(
+            Request::get(session::STATUS_PATH)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    // Mint before approval returns 409.
+    let early_mint = app
+        .clone()
+        .oneshot(
+            Request::post(session::MINT_PATH)
+                .header(TOKEN_HEADER, tok)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(early_mint.status(), StatusCode::CONFLICT);
+
+    // Request session handoff.
+    let req_res = app
+        .clone()
+        .oneshot(
+            Request::post(session::REQUEST_PATH)
+                .header(TOKEN_HEADER, tok)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"paths":["/chat"]}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(req_res.status(), StatusCode::OK);
+    let req_bytes = axum::body::to_bytes(req_res.into_body(), 16 * 1024)
+        .await
+        .unwrap();
+    let req_json: Value = serde_json::from_slice(&req_bytes).unwrap();
+    let id = req_json["id"].as_str().unwrap().to_string();
+    assert!(req_json["code"].as_str().unwrap().contains('-'));
+
+    // Cross-origin approval is refused.
+    let cross = app
+        .clone()
+        .oneshot(
+            Request::post(session::RESPOND_PATH)
+                .header(header::HOST, "127.0.0.1:3000")
+                .header(header::ORIGIN, "https://evil.example")
+                .header("sec-fetch-site", "cross-site")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "id": id, "decision": "approve" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cross.status(), StatusCode::FORBIDDEN);
+
+    // Same-origin approval without a session cookie returns 400.
+    let unsigned = app
+        .clone()
+        .oneshot(
+            Request::post(session::RESPOND_PATH)
+                .header(header::HOST, "127.0.0.1:3000")
+                .header(header::ORIGIN, "http://127.0.0.1:3000")
+                .header("sec-fetch-site", "same-origin")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "id": id, "decision": "approve" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unsigned.status(), StatusCode::BAD_REQUEST);
+
+    // Same-origin approval with valid HttpOnly session cookie succeeds.
+    let approved = app
+        .clone()
+        .oneshot(
+            Request::post(session::RESPOND_PATH)
+                .header(header::HOST, "127.0.0.1:3000")
+                .header(header::ORIGIN, "http://127.0.0.1:3000")
+                .header("sec-fetch-site", "same-origin")
+                .header(header::COOKIE, &cookie_pair)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "id": id, "decision": "approve" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(approved.status(), StatusCode::OK);
+
+    // Session status reports active=true and never leaks the cookie value.
+    let status_res = app
+        .clone()
+        .oneshot(
+            Request::get(session::STATUS_PATH)
+                .header(TOKEN_HEADER, tok)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(status_res.status(), StatusCode::OK);
+    let status_text = String::from_utf8(
+        axum::body::to_bytes(status_res.into_body(), 16 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    let status_json: Value = serde_json::from_str(&status_text).unwrap();
+    assert_eq!(status_json["active"], true);
+    assert!(!status_text.contains(&cookie_pair));
+
+    // Mint a single-use redeem path.
+    let mint_res = app
+        .clone()
+        .oneshot(
+            Request::post(session::MINT_PATH)
+                .header(TOKEN_HEADER, tok)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(mint_res.status(), StatusCode::OK);
+    let mint_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(mint_res.into_body(), 16 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let redeem_path = mint_json["redeemPath"].as_str().unwrap().to_string();
+
+    // Non-local Host cannot redeem.
+    let remote = app
+        .clone()
+        .oneshot(
+            Request::get(&redeem_path)
+                .header(header::HOST, "example.com")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(remote.status(), StatusCode::FORBIDDEN);
+
+    // Local Host redeems once and receives HttpOnly Set-Cookie.
+    let redeemed = app
+        .clone()
+        .oneshot(
+            Request::get(&redeem_path)
+                .header(header::HOST, "127.0.0.1:3000")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(redeemed.status(), StatusCode::OK);
+    let redeemed_cookie = redeemed
+        .headers()
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(redeemed_cookie.starts_with(&format!("{cookie_pair};")));
+    assert!(redeemed_cookie.contains("HttpOnly"));
+
+    // Single-use: replaying the same redeem path is refused.
+    let replay = app
+        .clone()
+        .oneshot(
+            Request::get(&redeem_path)
+                .header(header::HOST, "127.0.0.1:3000")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(replay.status(), StatusCode::FORBIDDEN);
+
+    // Revoke clears the active grant.
+    let revoked = app
+        .clone()
+        .oneshot(
+            Request::post(session::REVOKE_PATH)
+                .header(TOKEN_HEADER, tok)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(revoked.status(), StatusCode::NO_CONTENT);
+    assert_eq!(session::summary()["active"], false);
+}
+
+#[tokio::test]
+async fn dev_session_denial_clears_pending_and_records_decision() {
+    use axum::body::Body;
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    let _guard = SESSION_TEST_LOCK.lock().await;
+    session::reset_for_tests();
+    let app = routes(PathBuf::from("public"));
+    let tok = token();
+
+    let req_res = app
+        .clone()
+        .oneshot(
+            Request::post(session::REQUEST_PATH)
+                .header(TOKEN_HEADER, tok)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"paths":["/account"]}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let req_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(req_res.into_body(), 16 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let id = req_json["id"].as_str().unwrap().to_string();
+
+    let deny = app
+        .clone()
+        .oneshot(
+            Request::post(session::RESPOND_PATH)
+                .header(header::HOST, "127.0.0.1:3000")
+                .header(header::ORIGIN, "http://127.0.0.1:3000")
+                .header("sec-fetch-site", "same-origin")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "id": id, "decision": "deny" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(deny.status(), StatusCode::OK);
+
+    let status_res = app
+        .clone()
+        .oneshot(
+            Request::get(session::STATUS_PATH)
+                .header(TOKEN_HEADER, tok)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(status_res.into_body(), 16 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(status_json["active"], false);
+    assert!(status_json["pending"].is_null());
+    assert_eq!(status_json["lastDecision"]["decision"], "denied");
+    assert!(client_script().contains(r#"addEventListener("session""#));
 }

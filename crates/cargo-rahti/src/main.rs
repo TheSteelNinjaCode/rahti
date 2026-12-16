@@ -287,7 +287,7 @@ USAGE:
     cargo rahti dev [--timeout <seconds>]
     cargo rahti restart [--build] [--timeout <seconds>]
     cargo rahti stop [--timeout <seconds>]
-    cargo rahti status [--json] [--visit [path...] [--sign-in <path> <rpc> <json>]...]
+    cargo rahti status [--json] [--revoke-session] [--visit [path...] [--screenshot [--full-page]] [--viewport <WxH>] [--browser-session [--wait <seconds>] | --sign-in <path> <rpc> <json>...]]
     cargo rahti check [--json]
     cargo rahti stress <rpc|socket> <name> [--share] [--repro] [--server] [--path /] [--args <json>] [--clients N] [--count N] [--frame <json>] [--replies N] [--expect <json>] [--trace] [--timeout-ms N]
     cargo rahti profile <path> [--share] [--repro] [--trace] [--server] [--steps <json>] [--cycles N] [--timeout-ms N]
@@ -387,6 +387,22 @@ RESTART, STOP, STATUS:
                          the page at <path> with a seeded test account's
                          JSON values. Local servers only; the values are
                          never printed or stored.
+    --browser-session    Status --visit: reuse an approved local dev browser
+                         session, or prompt the user's open dev tab to share
+                         their current signed-in session (15 min in-memory
+                         grant, no credentials pasted or logged). Local only.
+    --wait <seconds>     Status --visit --browser-session: how long to wait
+                         for approval (0..=300, default 60; 0 requests and
+                         returns the approval URL immediately).
+    --revoke-session     Status: revoke any active or pending browser session
+                         grant on the running development server.
+    --screenshot         Status --visit: save a PNG screenshot under
+                         .rahti/screenshots/ for each page that paints
+                         (skipped for redirected or failed pages).
+    --full-page          Status --visit --screenshot: capture the full
+                         scrollable page height.
+    --viewport <WxH>     Status --visit: set the headless browser viewport,
+                         e.g. 1280x800 or 390x844.
 
 CHECK:
     One verdict on the source as it stands. Runs, in order: the formatting

@@ -1406,6 +1406,83 @@ fn a_visit_sent_to_sign_in_says_how_to_sign_in() {
     assert!(describe_visit(&signed).contains("signed in through `sign_in` on /signin"));
 }
 
+#[test]
+fn status_options_parses_browser_session_screenshot_and_viewport() {
+    let parsed = status_options(&[
+        "--visit",
+        "/chat",
+        "--browser-session",
+        "--wait",
+        "15",
+        "--screenshot",
+        "--full-page",
+        "--viewport",
+        "390x844",
+    ])
+    .unwrap();
+    assert!(parsed.visit);
+    assert_eq!(parsed.paths, ["/chat"]);
+    assert!(parsed.browser_session);
+    assert_eq!(parsed.wait_secs, 15);
+    assert!(parsed.screenshot);
+    assert!(parsed.full_page);
+    assert_eq!(parsed.viewport, Some((390, 844)));
+
+    let revoke = status_options(&["--revoke-session", "--json"]).unwrap();
+    assert!(revoke.revoke_session);
+    assert!(revoke.json);
+
+    // Invalid combinations are refused with clear errors.
+    assert!(status_options(&["--browser-session"]).is_err());
+    assert!(
+        status_options(&["--visit", "--browser-session", "--sign-in", "/s", "f", "{}"]).is_err()
+    );
+    assert!(status_options(&["--visit", "--wait", "10"]).is_err());
+    assert!(status_options(&["--screenshot"]).is_err());
+    assert!(status_options(&["--visit", "--full-page"]).is_err());
+    assert!(status_options(&["--viewport", "1280x800"]).is_err());
+    assert!(status_options(&["--visit", "--viewport", "100x100"]).is_err());
+    assert!(status_options(&["--revoke-session", "--visit"]).is_err());
+}
+
+#[test]
+fn redirected_page_with_screenshots_says_no_screenshot_captured_and_suggests_browser_session() {
+    use crate::visit::Outcome;
+    let mut redirected = visit_report(
+        &[(
+            "/chat".to_string(),
+            Outcome::Redirected("/signin?next=%2Fchat".into()),
+        )],
+        &[],
+    );
+    redirected["screenshotsRequested"] = json!(true);
+
+    let mut report = json!({ "ok": true, "failures": [] });
+    judge_visit(&mut report, &redirected, true);
+    let message = report["failures"][0]["message"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(message.contains("--browser-session"), "{message}");
+    assert!(message.contains("--sign-in"), "{message}");
+
+    let text = describe_visit(&redirected);
+    assert!(text.contains("(no screenshot captured)"), "{text}");
+
+    let mut painted = visit_report(&[("/chat".to_string(), Outcome::Painted)], &[]);
+    painted["browserSession"] = json!(true);
+    painted["screenshotsRequested"] = json!(true);
+    painted["pages"][0]["screenshot"] = json!(".rahti/screenshots/chat.png");
+    let ok_text = describe_visit(&painted);
+    assert!(
+        ok_text.contains("using approved browser session"),
+        "{ok_text}"
+    );
+    assert!(
+        ok_text.contains("painted, screenshot .rahti/screenshots/chat.png"),
+        "{ok_text}"
+    );
+}
+
 /// Field report: `cargo rahti stop` stopped the server and left the
 /// `cargo rahti dev` that started it watching, so the next save built the
 /// project and started the server again. `stop` asks the watcher to end

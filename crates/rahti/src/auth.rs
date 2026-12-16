@@ -1132,6 +1132,27 @@ fn cookie_line(name: &str, value: &str, expires: u64) -> String {
     line
 }
 
+/// Format a `Set-Cookie` header value for a session cookie. Used by dev-only
+/// browser session handoff when redeeming a locally approved grant.
+pub(crate) fn session_cookie_line(name: &str, value: &str, expires: u64) -> String {
+    cookie_line(name, value, expires)
+}
+
+/// Verify the request's session cookie against the active policy (and revocable
+/// session store, if configured). Returns `(cookie_name, raw_value, expires_at)`
+/// only when the cookie is valid, unexpired, and not revoked.
+pub(crate) async fn verified_cookie(headers: &HeaderMap) -> Option<(String, String, u64)> {
+    let settings = settings();
+    let raw = read_cookie(headers, &settings.cookie)?;
+    let session = decode(raw, &settings.secret).filter(|s| !s.expired())?;
+    let session = if let Some(store) = settings.sessions.as_ref() {
+        recorded(store.as_ref(), session).await?
+    } else {
+        session
+    };
+    Some((settings.cookie.clone(), raw.to_string(), session.expires))
+}
+
 fn cleared_cookie_line(name: &str) -> String {
     let mut line = format!("{name}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0");
     if !super::dev::enabled() {

@@ -2157,7 +2157,11 @@ pub fn rules_md(name: &str, db: bool, ws: bool, a2a: bool) -> String {
          `cargo rahti status --visit` loads every route under either note in a\n\
          headless browser that paints it, then reports; a route with a\n\
          parameter needs a path, `--visit /teams/1`, and a private page needs\n\
-         `--sign-in <path> <rpc> '<json>'` with a seeded test account. Do that, or show the page\n\
+         `--browser-session` (prompts the user's open dev browser tab to share\n\
+         their current local session, no credentials pasted) or `--sign-in <path> <rpc> '<json>'`\n\
+         with a seeded test account. Pass `--screenshot` (with optional `--full-page`\n\
+         or `--viewport <WxH>`) to capture PNGs of painted pages under `.rahti/screenshots/`\n\
+         for visual inspection; redirected pages capture no screenshot. Do that, or show the page\n\
          and reload it, before you report a route as working. No console error and an empty `.rahti/dev.log` only mean that\n\
          nothing threw. See \"A Hidden Page Runs No Animation Frames\" in\n\
          `docs/conventions/diagnostics.md`.\n\n\

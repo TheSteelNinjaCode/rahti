@@ -278,12 +278,12 @@ fix the documentation in the same change, and call out the mismatch.
 59. A2A is `"a2a": true`, the `a2a` feature and `src/a2a_agent.rs` together;
     `message.caller` is the only verified field.
     → a2a.md "Enable and configure", "What the handler receives"
-60. A hidden page gets no animation frames and reports nothing. Test a page
-    that is shown; `cargo rahti status --visit` loads every route under
-    `note[no-frame]` or `note[untested]` where it is painted,
-    `--visit /a /teams/7` loads the paths named, and `--sign-in <path> <rpc>
-    '<json>'` signs it in first with a seeded test account, never a real one.
-    → diagnostics.md "A Hidden Page Runs No Animation Frames", "Visiting Pages"
+60. A hidden page gets no animation frames. Test a shown page: `cargo rahti
+    status --visit` paints `note[no-frame]`/`note[untested]` or named paths,
+    `--screenshot` saves PNGs for painted pages only, `--browser-session`
+    requests in-browser local session approval, and `--sign-in <path> <rpc>
+    '<json>'` uses a seeded test account, never a real one.
+    → diagnostics.md "A Hidden Page Runs No Animation Frames", "Visiting Pages", "Visual Verification (`--screenshot`)"
 61. Read whether a native picker is open with `element.matches(":open")`,
     never a flag, and prove it with a browser test.
     → pulsepoint-web-apis.md "Native Pickers and Controls"

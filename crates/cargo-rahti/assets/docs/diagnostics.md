@@ -282,28 +282,88 @@ with `to`, `status` with `status`, or `failed` with a `reason`, and its route's 
 `warnings`; `needsUrl`; and `signedIn`, each step's `path` and `rpc`.
 
 The visit starts with no session, so a private page answers with a redirect
-to the sign-in page. `--sign-in <path> <rpc> '<json>'` signs it in first: it
-opens `<path>`, the page whose `#[rpc]` signs in, and calls that rpc with the
-JSON object's values, through the application's own sign-in. Repeat it for a
-sign-in of several steps; each runs in order before any page is opened.
+to the sign-in page. There are two ways to reach private pages on a local
+development server:
+
+1. **Test account (`--sign-in`)**: `--sign-in <path> <rpc> '<json>'` opens
+   `<path>`, the page whose `#[rpc]` signs in, and calls that rpc with the
+   JSON object's values, through the application's own sign-in. Repeat it for
+   a sign-in of several steps; each runs in order before any page is opened.
+
+   ```text
+   cargo rahti status --visit /admin /teams/7 --sign-in /signin sign_in '{"login":"ada"}'
+   ```
+
+   The values are a seeded test account's, never a real person's password: a
+   command line is kept in shell history and in an agent's transcript. They are
+   sent only to a server on this machine, `127.0.0.1`, `localhost` or `[::1]`,
+   and `--sign-in` is refused for any other; they are never printed, logged or
+   written to the report, which records only the path and the rpc. The session
+   lives in the visit's own browser profile and is removed with it. A sign-in
+   that fails stops the visit before any page is opened, naming the rpc and the
+   status it answered.
+
+2. **Browser session handoff (`--browser-session`)**: when no seeded test
+   account fits — OAuth, passkeys, 2FA, or a developer already signed in in
+   their own browser — pass `--browser-session` (local servers only, mutually
+   exclusive with `--sign-in`).
+
+   ```text
+   cargo rahti status --visit /chat --browser-session --screenshot
+   ```
+
+   If no browser session grant is active yet, the development server broadcasts
+   an approval prompt with a verification code to every open dev tab and prints
+   a fallback approval URL (`/__rahti/dev/session/approve/<id>`). When the
+   developer clicks **Share session**, the server verifies the browser's
+   `HttpOnly` session cookie directly and holds it in server memory only for up
+   to 15 minutes (or until revoked or the server restarts). The cookie value is
+   never returned to the CLI, printed, or written to `.rahti/dev.log`. Each
+   visit mints a single-use, 30-second localhost redeem token that the headless
+   browser exchanges for the `HttpOnly` cookie before opening the requested
+   paths.
+
+   Use `--wait <seconds>` (0..=300, default 60) to control how long the command
+   waits for approval; `--wait 0` triggers the browser prompt and returns the
+   code and approval URL immediately so an agent can ask the user to approve
+   and re-run. Subsequent visits reuse the active grant across template
+   hot-patches without re-prompting. Revoke access at any time from the browser
+   badge or with `cargo rahti status --revoke-session`.
+
+### Visual Verification (`--screenshot`)
+
+Pass `--screenshot` with `--visit` to capture a PNG of each painted page under
+`.rahti/screenshots/` (gitignored with `/.rahti`), and optionally `--full-page`
+for the full scrollable height or `--viewport <WxH>` (default `1280x800`, e.g.
+`--viewport 390x844` for mobile):
 
 ```text
-cargo rahti status --visit /admin /teams/7 --sign-in /signin sign_in '{"login":"ada"}'
+cargo rahti status --visit /chat --browser-session --screenshot --viewport 1280x800
 ```
 
-The values are a seeded test account's, never a real person's password: a
-command line is kept in shell history and in an agent's transcript. They are
-sent only to a server on this machine, `127.0.0.1`, `localhost` or `[::1]`,
-and `--sign-in` is refused for any other; they are never printed, logged or
-written to the report, which records only the path and the rpc. The session
-lives in the visit's own browser profile and is removed with it. A sign-in
-that fails stops the visit before any page is opened, naming the rpc and the
-status it answered. A sign-in the rpc cannot finish, a second factor with a
-code sent elsewhere, is done in a browser of your own: sign in there and load
-the pages. A visit proves that a page loads and paints with no
-error; it clicks nothing, so behaviour behind an interaction is still a test
-or a browser of your own. `RAHTI_BROWSER` names the browser executable when
-none is found.
+Screenshots are captured **only** when the requested path paints without
+redirecting or returning an error status. A redirected private page records no
+screenshot and exits `1`, so an agent cannot mistake a sign-in page for the
+protected route it edited. In `--json`, each painted page carries its path in
+`visit.pages[].screenshot`.
+
+A typical loop for visually iterating on a protected layout:
+
+1. Edit the layout and run `cargo rahti restart` (template edits hot-patch the
+   running server and preserve an active browser session grant).
+2. Run `cargo rahti status --visit /chat --screenshot`. If `/chat` redirects to
+   sign-in, `status` exits `1`, captures no screenshot, and reports that access
+   is needed.
+3. Run `cargo rahti status --visit /chat --browser-session --screenshot` (or
+   `--wait 0` to prompt asynchronously). The user clicks **Share session** in
+   their browser — no credentials are pasted into chat.
+4. Inspect `.rahti/screenshots/chat.png` to confirm the rendered layout, iterate
+   with subsequent `--browser-session --screenshot` runs while the grant is
+   active, and run `cargo rahti status --revoke-session` when finished.
+
+A visit proves that a page loads and paints with no error; it clicks nothing,
+so behaviour behind an interaction is still a test or a browser of your own.
+`RAHTI_BROWSER` names the browser executable when none is found.
 
 ### Script Type Errors
 

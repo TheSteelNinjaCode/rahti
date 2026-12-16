@@ -39,6 +39,8 @@ getrandom = "0.4"
 # 127.0.0.1 only, so plain WebSocket and no TLS. The version `rahti`'s
 # browser tests already build.
 tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+# Decoding PNG screenshots returned by Chrome DevTools `Page.captureScreenshot`.
+base64 = "0.23"
 
 [dev-dependencies]
 rahti.workspace = true

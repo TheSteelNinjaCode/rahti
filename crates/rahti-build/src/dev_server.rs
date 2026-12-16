@@ -29,6 +29,10 @@ const STATUS_PATH: &str = "/__rahti/dev/status";
 const SHUTDOWN_PATH: &str = "/__rahti/dev/shutdown";
 const BUILD_PATH: &str = "/__rahti/dev/build";
 const PATCH_PATH: &str = "/__rahti/dev/patch";
+const SESSION_STATUS_PATH: &str = "/__rahti/dev/session";
+const SESSION_REQUEST_PATH: &str = "/__rahti/dev/session/request";
+const SESSION_MINT_PATH: &str = "/__rahti/dev/session/mint";
+const SESSION_REVOKE_PATH: &str = "/__rahti/dev/session/revoke";
 const TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_RESPONSE: u64 = 1024 * 1024;
 const MAX_CHANGED_FILES: usize = 20;
@@ -114,6 +118,48 @@ pub fn report_build(info: &ServerInfo, state: BuildState, output: &str) -> Resul
 /// `409` when the patch does not fit what the server was compiled from.
 pub fn send_patch(info: &ServerInfo, patch: &Value) -> Result<(u16, String), String> {
     request(info, "POST", PATCH_PATH, &patch.to_string())
+}
+
+/// Current dev browser-session handoff state (`active`, `pending`, `lastDecision`).
+pub fn session_status(info: &ServerInfo) -> Result<Value, String> {
+    let (status, body) = request(info, "GET", SESSION_STATUS_PATH, "")?;
+    if status != 200 {
+        return Err(format!(
+            "dev server answered HTTP {status} for session status"
+        ));
+    }
+    serde_json::from_str(&body).map_err(|error| format!("invalid session status JSON: {error}"))
+}
+
+/// Ask open browser tabs (and the fallback approval URL) to share the user's
+/// current dev session for `paths`.
+pub fn request_session(info: &ServerInfo, paths: &[String]) -> Result<Value, String> {
+    let payload = json!({ "paths": paths }).to_string();
+    let (status, body) = request(info, "POST", SESSION_REQUEST_PATH, &payload)?;
+    if status != 200 {
+        return Err(format!(
+            "dev server answered HTTP {status} for session request: {}",
+            body.trim()
+        ));
+    }
+    serde_json::from_str(&body).map_err(|error| format!("invalid session request JSON: {error}"))
+}
+
+/// Mint a single-use, short-lived redeem path for the local headless browser.
+pub fn mint_session(info: &ServerInfo) -> Result<Value, String> {
+    let (status, body) = request(info, "POST", SESSION_MINT_PATH, "")?;
+    if status != 200 {
+        return Err(format!(
+            "dev server answered HTTP {status} when minting browser session: {}",
+            body.trim()
+        ));
+    }
+    serde_json::from_str(&body).map_err(|error| format!("invalid session mint JSON: {error}"))
+}
+
+/// Revoke any active or pending dev browser-session handoff.
+pub fn revoke_session(info: &ServerInfo) -> Result<u16, String> {
+    request(info, "POST", SESSION_REVOKE_PATH, "").map(|(status, _)| status)
 }
 
 /// One HTTP/1.1 exchange over a plain socket. The server is on this machine
@@ -988,6 +1034,7 @@ pub fn status(root: &Path) -> Value {
         "browser": browser,
         "serverErrors": server_errs,
         "jobs": live.get("jobs"),
+        "devSession": live.get("devSession"),
         "scripts": scripts,
         "buildOutput": build_output,
         "notes": notes,

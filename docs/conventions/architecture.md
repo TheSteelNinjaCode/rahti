@@ -793,7 +793,12 @@ The current implementation covers:
   and unpainted routes, or the paths it is given, in a headless Chrome or
   Edge driven over the DevTools protocol, then reports, failing when it
   reached nothing it was sent to; `--sign-in` signs it in first through the
-  application's own sign-in rpc, on a local server only;
+  application's own sign-in rpc, `--browser-session` requests a temporary
+  in-memory local session handoff approved in the user's open browser tab
+  (redeemed via single-use localhost token, revocable with `--revoke-session`
+  or the browser badge), and `--screenshot` (with optional `--full-page` and
+  `--viewport <WxH>`) captures PNGs under `.rahti/screenshots/` for painted
+  pages only;
 - native-picker state in browser tests: `rahti::browser` reads `:open` and
   calls `showPicker()`, and `cargo rahti check` notes picker behaviour no
   test reads;

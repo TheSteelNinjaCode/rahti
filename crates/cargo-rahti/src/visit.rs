@@ -18,6 +18,8 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as B64_STANDARD;
 use serde_json::{Value, json};
 use tungstenite::stream::MaybeTlsStream;
 use tungstenite::{Message, WebSocket};
@@ -157,21 +159,65 @@ fn find_browser() -> Option<PathBuf> {
     candidates.into_iter().find(|candidate| candidate.is_file())
 }
 
-/// Sign in through `sign_in`, then open each of `paths` under `base` in
-/// turn, in one headless browser, and say what each did. An `Err` is a
-/// browser that could not be started or reached, or a sign-in that failed,
-/// before any page is opened; a page that fails to load is an
-/// [`Outcome::Failed`] and the visit goes on. The session lives in the
-/// browser's own profile and goes with it.
-pub(crate) fn visit(
+/// Options for [`visit_with`]: sign-in steps, an optional single-use dev
+/// browser-session redeem path, and optional screenshot capture.
+#[derive(Debug, Default)]
+pub(crate) struct VisitConfig<'a> {
+    pub sign_in: &'a [SignIn],
+    pub redeem_path: Option<&'a str>,
+    pub screenshot_dir: Option<&'a Path>,
+    pub full_page: bool,
+    pub viewport: Option<(u32, u32)>,
+}
+
+/// What [`visit_with`] observed for one page: its path, outcome, and the
+/// relative path of its PNG screenshot when captured.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PageVisit {
+    pub path: String,
+    pub outcome: Outcome,
+    pub screenshot: Option<String>,
+}
+
+/// Deterministic `.png` filename for a visited route path, stored under
+/// `.rahti/screenshots/`.
+pub(crate) fn screenshot_filename(path: &str) -> String {
+    let bare = path.split(['?', '#']).next().unwrap_or(path);
+    let trimmed = bare.trim_matches('/');
+    if trimmed.is_empty() {
+        return "index.png".to_string();
+    }
+    let mut slug = String::with_capacity(trimmed.len() + 4);
+    let mut prev_dash = false;
+    for ch in trimmed.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !slug.is_empty() {
+            slug.push('-');
+            prev_dash = true;
+        }
+    }
+    let slug = slug.trim_end_matches('-');
+    if slug.is_empty() {
+        "page.png".to_string()
+    } else {
+        format!("{slug}.png")
+    }
+}
+
+/// Sign in through `config.sign_in` or redeem an approved dev browser session,
+/// then open each of `paths` under `base` in turn in one headless browser.
+/// Captures a PNG screenshot only for pages whose outcome is [`Outcome::Painted`].
+pub(crate) fn visit_with(
     base: &str,
     paths: &[String],
-    sign_in: &[SignIn],
-) -> Result<Vec<(String, Outcome)>, String> {
-    if !sign_in.is_empty() && !is_local(base) {
+    config: &VisitConfig<'_>,
+) -> Result<Vec<PageVisit>, String> {
+    if (!config.sign_in.is_empty() || config.redeem_path.is_some()) && !is_local(base) {
         return Err(format!(
-            "`--sign-in` sends a test account's values only to a server on this machine, \
-             and {base} is not one"
+            "session sign-in and `--browser-session` are only allowed for a server on this \
+             machine, and {base} is not one"
         ));
     }
     let executable = find_browser().ok_or(format!(
@@ -179,18 +225,53 @@ pub(crate) fn visit(
          {BROWSER_ENV} to a browser executable."
     ))?;
     let mut browser = Browser::launch(&executable)?;
+    if let Some((width, height)) = config.viewport {
+        browser.set_viewport(width, height)?;
+    }
     let base = base.trim_end_matches('/');
-    for step in sign_in {
+    if let Some(redeem_path) = config.redeem_path {
+        browser.redeem_session(base, redeem_path)?;
+    }
+    for step in config.sign_in {
         browser.sign_in(base, step)?;
     }
     let mut visited = Vec::new();
     for path in paths {
         let outcome = browser.open(&format!("{base}{path}"));
-        visited.push((path.clone(), outcome));
+        let screenshot = if outcome == Outcome::Painted {
+            if let Some(dir) = config.screenshot_dir {
+                Some(browser.capture_screenshot(path, dir, config.full_page)?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        visited.push(PageVisit {
+            path: path.clone(),
+            outcome,
+            screenshot,
+        });
     }
     // Leaving the last page sends what it has not sent yet.
     let _ = browser.open_blank();
     Ok(visited)
+}
+
+#[cfg(test)]
+pub(crate) fn visit(
+    base: &str,
+    paths: &[String],
+    sign_in: &[SignIn],
+) -> Result<Vec<(String, Outcome)>, String> {
+    let config = VisitConfig {
+        sign_in,
+        ..VisitConfig::default()
+    };
+    Ok(visit_with(base, paths, &config)?
+        .into_iter()
+        .map(|entry| (entry.path, entry.outcome))
+        .collect())
 }
 
 /// A headless browser with one page, closed and its profile removed when it
@@ -293,12 +374,87 @@ impl Browser {
             .unwrap_or_default()
             .to_string();
         browser.command("Page.enable", json!({}), true)?;
+        // Suppress the dev-session floating badge inside headless verification
+        // visits so screenshots show only the application's own UI.
+        browser.command(
+            "Page.addScriptToEvaluateOnNewDocument",
+            json!({ "source": "window.__rahtiDevVisit = true;" }),
+            true,
+        )?;
         browser.command(
             "Emulation.setFocusEmulationEnabled",
             json!({ "enabled": true }),
             true,
         )?;
         Ok(browser)
+    }
+
+    fn set_viewport(&mut self, width: u32, height: u32) -> Result<(), String> {
+        self.command(
+            "Emulation.setDeviceMetricsOverride",
+            json!({
+                "width": width,
+                "height": height,
+                "deviceScaleFactor": 1,
+                "mobile": width <= 500,
+            }),
+            true,
+        )?;
+        Ok(())
+    }
+
+    /// Redeem a single-use local dev browser-session token so this ephemeral
+    /// browser profile receives the user's approved `HttpOnly` session cookie.
+    fn redeem_session(&mut self, base: &str, redeem_path: &str) -> Result<(), String> {
+        self.load(&format!("{base}{redeem_path}"))
+            .map_err(|why| format!("redeeming browser session failed: {why}"))?;
+        let status = self
+            .evaluate(
+                "performance.getEntriesByType('navigation')[0]?.responseStatus ?? 0",
+                Duration::from_secs(5),
+            )
+            .ok()
+            .and_then(|value| value.as_u64())
+            .unwrap_or(0);
+        if status != 200 {
+            return Err(format!(
+                "redeeming browser session failed with HTTP {status}. Request approval again \
+                 with `--browser-session`."
+            ));
+        }
+        Ok(())
+    }
+
+    /// Capture a PNG screenshot of the currently painted page and write it
+    /// under `dir`, returning the `.rahti/screenshots/<name>.png` path.
+    fn capture_screenshot(
+        &mut self,
+        path: &str,
+        dir: &Path,
+        full_page: bool,
+    ) -> Result<String, String> {
+        let reply = self.command_within(
+            "Page.captureScreenshot",
+            json!({
+                "format": "png",
+                "captureBeyondViewport": full_page,
+            }),
+            true,
+            LOAD_TIMEOUT,
+        )?;
+        let encoded = reply["data"]
+            .as_str()
+            .ok_or("browser returned no screenshot data")?;
+        let bytes = B64_STANDARD
+            .decode(encoded)
+            .map_err(|error| format!("invalid screenshot base64: {error}"))?;
+        std::fs::create_dir_all(dir)
+            .map_err(|error| format!("cannot create {}: {error}", dir.display()))?;
+        let filename = screenshot_filename(path);
+        let target = dir.join(&filename);
+        std::fs::write(&target, bytes)
+            .map_err(|error| format!("cannot write {}: {error}", target.display()))?;
+        Ok(format!(".rahti/screenshots/{filename}"))
     }
 
     /// Load `url`, wait for its load event and an animation frame, and leave

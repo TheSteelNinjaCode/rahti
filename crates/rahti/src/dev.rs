@@ -59,6 +59,9 @@ use tokio_stream::{Stream, StreamExt};
 
 use crate::document::Insertion;
 
+#[path = "dev_session.rs"]
+mod session;
+
 #[cfg(test)]
 #[path = "tests/dev.rs"]
 mod tests;
@@ -157,6 +160,8 @@ enum Signal {
     /// A build of the next server started, failed or finished: show what
     /// [`BUILD`] holds.
     Build,
+    /// A dev browser-session approval request or grant changed.
+    Session,
 }
 
 impl Signal {
@@ -165,6 +170,7 @@ impl Signal {
             Signal::Css => "css",
             Signal::Reload => "reload",
             Signal::Build => "build",
+            Signal::Session => "session",
         }
     }
 }
@@ -204,6 +210,9 @@ pub fn routes(public_dir: PathBuf) -> Router {
 
     let builds = tx.clone();
     let patches = tx.clone();
+    let session_req = tx.clone();
+    let session_resp = tx.clone();
+    let session_rev = tx.clone();
     Router::new()
         .route(SSE_PATH, get(move || stream(tx.subscribe())))
         .route(SCRIPT_PATH, get(script))
@@ -219,6 +228,22 @@ pub fn routes(public_dir: PathBuf) -> Router {
         .route(LOG_INGEST_PATH, post(browser_log))
         .route(STATUS_PATH, get(status))
         .route(SHUTDOWN_PATH, post(shutdown))
+        .route(session::STATUS_PATH, get(session::status))
+        .route(
+            session::REQUEST_PATH,
+            post(move |headers, body| session::request(session_req.clone(), headers, body)),
+        )
+        .route(session::MINT_PATH, post(session::mint))
+        .route(
+            session::REVOKE_PATH,
+            post(move |headers| session::revoke(session_rev.clone(), headers)),
+        )
+        .route(session::APPROVE_PAGE_PATH, get(session::approve_page))
+        .route(
+            session::RESPOND_PATH,
+            post(move |headers, body| session::respond(session_resp.clone(), headers, body)),
+        )
+        .route(session::REDEEM_PATH, get(session::redeem))
 }
 
 /// The credential tooling proves it can read `.rahti/dev-server.json` with.
@@ -307,6 +332,7 @@ async fn status(headers: HeaderMap) -> Response {
         "restored": crate::hot::patched(true),
         "jobs": crate::jobs::status().await,
         "allocations": crate::memory::sample(),
+        "devSession": session::summary(),
     }))
     .into_response()
 }
@@ -347,6 +373,7 @@ const CHECKING: &str = r#"{"state":"checking"}"#;
 fn signal_data(signal: Signal) -> String {
     match signal {
         Signal::Build => build_data().unwrap_or_else(|| BUILD_CLEAR.to_string()),
+        Signal::Session => session::sse_data(),
         Signal::Css | Signal::Reload => signal.name().to_string(),
     }
 }
@@ -1413,6 +1440,11 @@ async fn stream(
     let building = tokio_stream::iter(
         build_data().map(|data| Ok(Event::default().event(Signal::Build.name()).data(data))),
     );
+    // A page opened while a session prompt or grant is active shows it too.
+    let session_init = tokio_stream::iter(
+        session::initial_sse_data()
+            .map(|data| Ok(Event::default().event(Signal::Session.name()).data(data))),
+    );
 
     let updates = BroadcastStream::new(rx)
         .filter_map(Result::ok)
@@ -1439,6 +1471,7 @@ async fn stream(
     // a terminator, and `map_while` stops the moment it arrives.
     let events = boot
         .chain(building)
+        .chain(session_init)
         .chain(updates)
         .map(Some)
         .merge(stop)

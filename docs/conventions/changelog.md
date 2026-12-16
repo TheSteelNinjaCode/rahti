@@ -21,6 +21,17 @@ project was last upgraded with and the tool's own, with the `file:line` of
 every place the project uses the construct; see "Scaffold CLI" in
 `configuration-and-tooling.md`.
 
+## 0.3.2
+
+### Added
+
+- `cargo rahti status --visit` now supports `--browser-session` (with `--wait`
+  and `--revoke-session`) for zero-credential, in-browser approved local dev
+  session handoff, and `--screenshot` (with `--full-page` and `--viewport`)
+  to capture PNGs of painted pages under `.rahti/screenshots/`. See
+  "Visiting Pages" and "Visual Verification (`--screenshot`)" in
+  `diagnostics.md`.
+
 ## 0.3.1
 
 ### Added
