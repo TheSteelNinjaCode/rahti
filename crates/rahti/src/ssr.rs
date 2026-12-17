@@ -17,6 +17,7 @@
 
 use std::future::Future;
 
+use super::definition::Uses;
 use axum::http::HeaderMap;
 
 #[cfg(test)]
@@ -179,13 +180,13 @@ fn needs_sanitize(html: &str) -> bool {
 #[cfg(test)]
 pub(crate) fn sanitize(html: &str) -> String {
     let mut out = String::with_capacity(html.len());
-    sanitize_into(html, &mut out);
+    sanitize_into(html, &Uses::new(), &mut out);
     out
 }
 
 /// Same as [`sanitize`], appending directly into `out` to avoid an extra
 /// full-page allocation.
-pub(crate) fn sanitize_into(html: &str, out: &mut String) {
+pub(crate) fn sanitize_into(html: &str, uses: &Uses, out: &mut String) {
     if !needs_sanitize(html) {
         out.push_str(html);
         return;
@@ -337,7 +338,14 @@ pub(crate) fn sanitize_into(html: &str, out: &mut String) {
                 } else {
                     attr_src
                 };
-                let attrs = parse_attrs(attrs_clean);
+                let mut attrs = parse_attrs(attrs_clean);
+                if is_custom
+                    && !self_closing
+                    && let Some((_, definition)) = uses.iter().find(|(tag, _)| *tag == name)
+                    && definition.compose.is_none()
+                {
+                    project_wrapper_class(definition.template, &mut attrs);
+                }
 
                 // Emit sanitized opening tag.
                 out.push('<');
@@ -382,6 +390,54 @@ fn has_pp_prefix(bytes: &[u8]) -> bool {
         i = at + 1;
     }
     false
+}
+
+/// Until mount the custom element itself wraps the children. Give it the
+/// same server-computed class as a div directly wrapping the default slot.
+/// Only forward a compiler-generated string prop, retaining its original
+/// quoting and escaping. Never evaluate expressions or forward arbitrary
+/// attributes (in particular styles or handlers).
+fn project_wrapper_class(template: &str, attrs: &mut Vec<ParsedAttr<'_>>) {
+    if !template.starts_with("<div ") {
+        return;
+    }
+    let Some(end) = find_tag_end(template, 0) else {
+        return;
+    };
+    if !template[end..].starts_with("<slot></slot>") {
+        return;
+    }
+    let root = parse_attrs(&template[4..end - 1]);
+    let Some((class, _)) = root
+        .iter()
+        .find(|a| a.name_eq("class"))
+        .and_then(|a| a.value)
+    else {
+        return;
+    };
+    let Some(index) = class
+        .strip_prefix("{pp.props.rahtiValue")
+        .and_then(|s| s.strip_suffix('}'))
+    else {
+        return;
+    };
+    if index.is_empty() || !index.bytes().all(|b| b.is_ascii_digit()) {
+        return;
+    }
+    let Some(prop) = attrs.iter().position(|a| {
+        a.name.strip_prefix("rahti-value") == Some(index)
+            && matches!(a.value, Some((value, Some(_))) if !contains_binding(value))
+    }) else {
+        return;
+    };
+    attrs[prop].name = "class";
+    if let Some(old) = attrs
+        .iter()
+        .enumerate()
+        .position(|(i, a)| i != prop && a.name_eq("class"))
+    {
+        attrs.remove(old);
+    }
 }
 
 struct ParsedAttr<'a> {

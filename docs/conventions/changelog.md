@@ -21,6 +21,13 @@ project was last upgraded with and the tool's own, with the `file:line` of
 every place the project uses the construct; see "Scaffold CLI" in
 `configuration-and-tooling.md`.
 
+## 0.3.5
+
+### Changed
+
+- Full page loads now apply a slotted wrapper's server-computed class before
+  PulsePoint mounts, keeping flex layouts such as sidebars in place.
+
 ## 0.3.4
 
 ### Changed

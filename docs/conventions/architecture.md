@@ -606,6 +606,7 @@ The current implementation covers:
   route's templates (root layout, nested layouts, page) and the definition of
   every client component they place, written in one pass; the root layout's
   `<head>` is served as written;
+- first-paint layout classes from server-computed div wrappers around a default slot,
 - multiple root layouts, told apart by the first route file of the next
   description, and the full browser load PulsePoint performs when a
   navigation crosses two of them;

@@ -261,22 +261,23 @@ fn write_placed_ssr(entries: &[Entry], out: &mut String) {
         return;
     };
     let html = first.html.as_str();
+    let uses = first.html.uses();
     if rest.is_empty() {
-        super::ssr::sanitize_into(html, out);
+        super::ssr::sanitize_into(html, uses, out);
         return;
     }
     if let Some(pos) = super::document::find(html, SLOT) {
         let before = &html[..pos];
         let after = &html[pos + SLOT.len()..];
         if !before.is_empty() {
-            super::ssr::sanitize_into(before, out);
+            super::ssr::sanitize_into(before, uses, out);
         }
         write_placed_ssr(rest, out);
         if !after.is_empty() {
-            super::ssr::sanitize_into(after, out);
+            super::ssr::sanitize_into(after, uses, out);
         }
     } else {
-        super::ssr::sanitize_into(html, out);
+        super::ssr::sanitize_into(html, uses, out);
     }
 }
 

@@ -577,6 +577,13 @@ it, and a `<script>` belongs to a file. The same holds for a helper's
 
 ### Client components
 
+On a full load, the component tag initially wraps its children. If the
+definition starts with a `div` whose first child is the default slot and
+whose class comes directly from a compiler-generated Rust value, Rahti
+puts that resolved class on the tag for the first paint. This keeps layouts
+such as a flex sidebar in place until PulsePoint mounts the wrapper.
+The server does not evaluate JavaScript expressions.
+
 A client component is sent to the browser once, as its definition, and the
 runtime renders every instance of it there. `html!` writes the definition
 and, wherever the component is placed, its tag: `x-` and the function's name

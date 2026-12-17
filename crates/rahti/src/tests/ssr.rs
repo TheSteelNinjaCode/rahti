@@ -67,3 +67,25 @@ fn strips_element_spread_and_dynamic_href() {
     let input = r#"<a href="{url}" {...rest} class="link">Read</a>"#;
     assert_eq!(sanitize(input), r#"<a class="link">Read</a>"#);
 }
+
+#[test]
+fn projects_only_resolved_wrapper_classes_on_document_hosts() {
+    use crate::definition::Definition;
+    let mut uses = Uses::new();
+    uses.tag("x-panel", || &Definition {
+        key: "panel.rs#Panel",
+        template: r#"<div style="{pp.props.rahtiValue0}" class="{pp.props.rahtiValue1}"><slot></slot><script pp-script="s"></script></div>"#,
+        imports: &[],
+        compose: None,
+    });
+    let mut out = String::new();
+    sanitize_into(
+        r#"<x-panel class="extra" rahti-value0="color:red" rahti-value1="flex extra &quot;safe&quot;">Text</x-panel><x-panel class="fallback" rahti-value1="{dynamic}"></x-panel>"#,
+        &uses,
+        &mut out,
+    );
+    assert_eq!(
+        out,
+        r#"<x-panel rahti-value0="color:red" class="flex extra &quot;safe&quot;">Text</x-panel><x-panel class="fallback"></x-panel>"#
+    );
+}
