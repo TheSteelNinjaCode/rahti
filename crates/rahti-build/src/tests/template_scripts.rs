@@ -810,3 +810,20 @@ fn a_component_with_no_script_is_typed_and_checked_by_its_props() {
         page.text
     );
 }
+
+#[test]
+fn route_types_distinguish_pages_layouts_and_reusable_components() {
+    assert_eq!(
+        route_type("src/app/(shop)/[team]/[...parts]/page.rs"),
+        r#", {"team": string; "parts": readonly [string, ...string[]]}"#
+    );
+    assert_eq!(
+        route_type("src/app/[[...rest]]/page.rs"),
+        r#", {"rest"?: readonly [string, ...string[]]}"#
+    );
+    assert_eq!(
+        route_type("src/app/[id]/layout.rs"),
+        r#", {"id": string} & PulsePoint.RouteParams"#
+    );
+    assert_eq!(route_type("src/components/menu.rs"), "");
+}

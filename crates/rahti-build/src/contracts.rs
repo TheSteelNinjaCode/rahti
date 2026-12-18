@@ -13,6 +13,7 @@ use syn::{FnArg, Item, Pat, ReturnType, Type};
 pub struct Inventory {
     pub contracts: Value,
     pub context: Value,
+    pub(crate) references: crate::context::references::References,
     /// File to `{ "Name<T>": "body" }`: the declarations a contract in that
     /// file names. A name is unique within its file, not across files.
     pub types: Value,
@@ -102,6 +103,7 @@ pub fn inventory(
             lines.push_str(&format!("T\t{file}\t{head}\t{body}\n"));
         }
     }
+    let mut references = crate::context::references::References::default();
     let mut context = json!({"version":1,"files":{}});
     for file in entries
         .iter()
@@ -137,6 +139,12 @@ pub fn inventory(
             );
         }
         context["files"][file] = crate::context::source(file, &parsed, &imports, &mut scope);
+        let url = entries
+            .iter()
+            .find(|e| e.kind == Kind::Page && e.page_cache && e.file == *file)
+            .and_then(|e| e.urls.first())
+            .map(String::as_str);
+        context["files"][file]["references"] = json!(references.sites(&parsed, url));
     }
 
     // Every struct the module generated beside the routes can name, with its
@@ -152,6 +160,7 @@ pub fn inventory(
         }
     }
     Inventory {
+        references,
         context,
         contracts: Value::Array(contracts),
         types: Value::Object(types),

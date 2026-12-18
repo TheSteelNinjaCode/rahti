@@ -6,7 +6,7 @@
 //! development the diagnostics client. Each piece knows where it goes; none
 //! of them copies the document to get there. They are collected as
 //! [`Insertion`]s against the document as the layout rendered it, and
-//! [`assemble`] writes them into the document's own buffer.
+//! [`assemble_body`] writes them alongside the body in one buffer.
 
 use std::borrow::Cow;
 
@@ -63,35 +63,51 @@ impl Insertion {
 /// opening tag appear in reverse, the later one nearer the tag. A piece that
 /// follows an anchor is written ahead of one that precedes the next anchor at
 /// the same offset — an empty `<head></head>` holds both, in that order.
-pub(crate) fn assemble(mut html: String, insertions: Vec<Insertion>) -> String {
-    if insertions.is_empty() {
-        return html;
-    }
+#[cfg(test)]
+pub(crate) fn assemble(html: String, insertions: Vec<Insertion>) -> String {
+    assemble_body(&html, insertions, html.len(), 0, |_| {})
+}
 
-    let mut order: Vec<(usize, &Insertion)> = insertions.iter().enumerate().collect();
-    order.sort_by_key(|(index, insertion)| {
-        let index = *index as isize;
-        match insertion.side {
-            Side::After => (insertion.at, 0, -index),
-            Side::Before => (insertion.at, 1, index),
+// Stable order for closing anchors, reverse order at opening anchors.
+// The plan is normally two or three pieces, so sort it in its own storage.
+fn order(plan: &mut [Insertion]) {
+    plan.sort_by_key(|piece| (piece.at, piece.side == Side::Before));
+    for group in plan.chunk_by_mut(|a, b| a.at == b.at && a.side == b.side) {
+        if group[0].side == Side::After {
+            group.reverse();
         }
-    });
-
-    // Advance through the shell so each insertion moves only its original
-    // tail. The body can be much larger than the shell and must not be moved
-    // again when the metadata and preloads go in.
-    let added: usize = insertions
-        .iter()
-        .map(|insertion| insertion.text.len())
-        .sum();
-    let end = html.len();
-    html.reserve(added);
-    let mut written = 0;
-    for (_, insertion) in order {
-        html.insert_str(insertion.at.min(end) + written, &insertion.text);
-        written += insertion.text.len();
     }
-    html
+}
+
+/// The body is the last insertion after its opening anchor. Stream it into
+/// the final buffer between the two halves of the shell. Offsets always
+/// refer to the original shell, even when the body is empty.
+pub(crate) fn assemble_body(
+    shell: &str,
+    mut plan: Vec<Insertion>,
+    at: usize,
+    estimate: usize,
+    write: impl FnOnce(&mut String),
+) -> String {
+    order(&mut plan);
+    let extra: usize = plan.iter().map(|piece| piece.text.len()).sum();
+    let mut out = String::with_capacity(shell.len() + extra + estimate);
+    let mut cursor = 0;
+    let split = plan.partition_point(|piece| piece.at < at);
+    let mut append = |out: &mut String, pieces: &[Insertion], end: usize| {
+        for piece in pieces {
+            let offset = piece.at.min(end);
+            out.push_str(&shell[cursor..offset]);
+            out.push_str(&piece.text);
+            cursor = offset;
+        }
+        out.push_str(&shell[cursor..end]);
+        cursor = end;
+    };
+    append(&mut out, &plan[..split], at);
+    write(&mut out);
+    append(&mut out, &plan[split..], shell.len());
+    out
 }
 
 /// Where `needle` first starts in `html`.

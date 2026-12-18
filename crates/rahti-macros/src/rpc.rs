@@ -249,6 +249,8 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> Result<TokenStream, Error
         #[doc = #doc]
         #[doc(hidden)]
         pub async fn #shim(__req: ::rahti::axum::extract::Request) -> ::rahti::RpcResponse {
+            #[cfg(debug_assertions)]
+            ::rahti::database_metrics::rpc(#wire_name);
             #check_auth
             // What the request's layers put in its extensions, readable in
             // the function with `rahti::rpc_extension`.

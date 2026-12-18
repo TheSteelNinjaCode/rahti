@@ -14,7 +14,9 @@
 //! description, `<script type="application/json" pp-app>`, in one pass.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::marker::PhantomData;
+use std::sync::{LazyLock, OnceLock};
 
 use serde::Serialize;
 
@@ -40,6 +42,110 @@ pub struct Definition {
     pub compose: Option<fn() -> Html>,
 }
 
+/// Only compiler-generated definitions have build-stable import functions.
+#[doc(hidden)]
+pub struct RegisteredDefinition(pub &'static Definition);
+inventory::collect!(RegisteredDefinition);
+
+static DEFINITIONS: LazyLock<HashMap<usize, OnceLock<PreparedDefinition>>> = LazyLock::new(|| {
+    inventory::iter::<RegisteredDefinition>
+        .into_iter()
+        .filter(|item| item.0.compose.is_none())
+        .map(|item| (std::ptr::from_ref(item.0).addr(), OnceLock::new()))
+        .collect()
+});
+
+// Use the same sorted, unambiguous keys both when emitting the registry
+// and when deciding which entries the browser can supply. A name shared by
+// linked crates stays inline, as does any server-composed definition.
+static SHARED: LazyLock<std::collections::BTreeMap<&'static str, &'static Definition>> =
+    LazyLock::new(|| {
+        let mut by_key = std::collections::BTreeMap::new();
+        for registered in inventory::iter::<RegisteredDefinition> {
+            let definition = registered.0;
+            by_key
+                .entry(definition.key)
+                .and_modify(|slot| *slot = None)
+                .or_insert(Some(definition));
+        }
+        by_key
+            .into_iter()
+            .filter_map(|(key, value)| value.filter(|d| d.compose.is_none()).map(|d| (key, d)))
+            .collect()
+    });
+
+pub(crate) fn registry_json() -> String {
+    let mut bytes = vec![b'{'];
+    for definition in SHARED.values() {
+        if bytes.len() > 1 {
+            bytes.push(b',');
+        }
+        bytes.extend_from_slice(&definition.prepared().expect("registered definition").bytes);
+    }
+    bytes.push(b'}');
+    String::from_utf8(bytes).expect("compiled templates are UTF-8")
+}
+
+/// Only direct edges are resolved here. A recursive import never initializes
+/// another definition's storage while this one is being filled.
+pub(crate) struct PreparedDefinition {
+    bytes: Vec<u8>,
+    imports: Vec<&'static Definition>,
+    projection: OnceLock<Option<String>>,
+}
+
+impl Definition {
+    pub(crate) fn projection(&self) -> Option<&str> {
+        self.prepared()?
+            .projection
+            .get_or_init(|| {
+                if !self.imports.is_empty() {
+                    return None;
+                }
+                crate::ssr::leaf_projection(self.template)
+            })
+            .as_deref()
+    }
+
+    fn prepared(&self) -> Option<&'static PreparedDefinition> {
+        let storage = DEFINITIONS.get(&std::ptr::from_ref(self).addr())?;
+        Some(storage.get_or_init(|| {
+            let mut bytes = Vec::with_capacity(self.template.len() + 32);
+            let mut imports = Vec::with_capacity(self.imports.len());
+            json_string(self.key, &mut bytes);
+            write_template(
+                self.template,
+                self.imports.iter().map(|(tag, made)| (*tag, made())),
+                &mut bytes,
+                &mut imports,
+            );
+            PreparedDefinition {
+                bytes,
+                imports,
+                projection: OnceLock::new(),
+            }
+        }))
+    }
+}
+
+impl PreparedDefinition {
+    pub(crate) fn for_markup(text: &str, uses: &Uses) -> Self {
+        let mut bytes = Vec::with_capacity(text.len() + 32);
+        let mut imports = Vec::new();
+        write_template(text, uses.iter(), &mut bytes, &mut imports);
+        Self {
+            bytes,
+            imports,
+            projection: OnceLock::new(),
+        }
+    }
+
+    fn append(&self, out: &mut Vec<u8>, pending: &mut Vec<&'static Definition>) {
+        out.extend_from_slice(&self.bytes);
+        pending.extend_from_slice(&self.imports);
+    }
+}
+
 /// A tag a template writes, `x-card`, and the definition it names.
 pub type Import = (&'static str, fn() -> &'static Definition);
 
@@ -60,6 +166,10 @@ impl std::fmt::Debug for Uses {
 }
 
 impl Uses {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     pub const fn new() -> Self {
         Uses(Vec::new())
     }
@@ -149,7 +259,17 @@ pub(crate) fn route_shared_tag(
         }
         if !seen.contains(&definition.key) {
             seen.push(definition.key);
-            pending.extend(definition.imports.iter().map(|(tag, made)| (*tag, made())));
+            if let Some(prepared) = definition.prepared() {
+                pending.extend(
+                    definition
+                        .imports
+                        .iter()
+                        .zip(&prepared.imports)
+                        .map(|((tag, _), child)| (*tag, *child)),
+                );
+            } else {
+                pending.extend(definition.imports.iter().map(|(tag, made)| (*tag, made())));
+            }
         }
     }
     None
@@ -410,6 +530,8 @@ impl<T: TagLiteral<L>, L> TagLiteral<L> for Option<T> {
     label = "a tag names a component, a `#[component]` function returning `Html`"
 )]
 pub trait Required {
+    #[doc(hidden)]
+    const FIXED: bool = false;
     /// Each required prop, by the parameter's Rust name, and its refusal.
     const PROPS: &'static [(&'static str, &'static str)];
 }
@@ -681,7 +803,12 @@ pub(crate) struct Entry {
 
 /// Write the description of a route: `entries` from the root layout to the
 /// page, every definition their tags reach once, and the loading markup.
-pub(crate) fn write_description(entries: &[Entry], loading: Option<&str>, document: &mut String) {
+pub(crate) fn write_description(
+    entries: &[Entry],
+    loading: Option<&str>,
+    params: Option<&str>,
+    document: &mut String,
+) {
     // Only composition discovers imports while writing. Keep those for
     // development diagnostics without running a server component twice.
     let mut composed = Uses::new();
@@ -693,6 +820,7 @@ pub(crate) fn write_description(entries: &[Entry], loading: Option<&str>, docume
     out.reserve(room + room / 16 + 128);
     out.extend_from_slice(b"<script type=\"application/json\" pp-app>{\"components\":{");
     let mut written: Vec<&'static str> = Vec::new();
+    let mut registry = None;
     let mut first = true;
     let mut pending: Vec<&'static Definition> = Vec::new();
     for (index, entry) in entries.iter().enumerate() {
@@ -701,42 +829,55 @@ pub(crate) fn write_description(entries: &[Entry], loading: Option<&str>, docume
         }
         first = false;
         json_string(&key_of(entry, index), out);
-        out.extend_from_slice(b":{\"template\":");
-        json_string(entry.html.as_str(), out);
-        out.extend_from_slice(b",\"imports\":{");
-        write_imports(entry.html.uses().iter(), out, &mut pending);
-        out.extend_from_slice(b"}}");
+        write_markup(&entry.html, out, &mut pending);
     }
     while let Some(definition) = pending.pop() {
         if written.contains(&definition.key) {
             continue;
         }
         written.push(definition.key);
+        if crate::assets::active_prefix().is_some()
+            && SHARED
+                .get(definition.key)
+                .is_some_and(|shared| std::ptr::eq(*shared, definition))
+            && let Some(prepared) = definition.prepared()
+        {
+            // A shared parent can still import a request-composed child.
+            pending.extend_from_slice(&prepared.imports);
+            registry = Some(crate::client::module().etag.as_bytes());
+            continue;
+        }
         out.push(b',');
-        json_string(definition.key, out);
-        out.extend_from_slice(b":{\"template\":");
         if let Some(compose) = definition.compose {
+            json_string(definition.key, out);
             let html = compose();
             if crate::dev::enabled() {
                 composed.join(html.uses());
             }
-            json_string(html.as_str(), out);
-            out.extend_from_slice(b",\"imports\":{");
-            write_imports(html.uses().iter(), out, &mut pending);
+            write_markup(&html, out, &mut pending);
+        } else if let Some(prepared) = definition.prepared() {
+            prepared.append(out, &mut pending);
         } else {
-            json_string(definition.template, out);
-            out.extend_from_slice(b",\"imports\":{");
-            let imports = definition.imports.iter().map(|(tag, made)| (*tag, made()));
-            write_imports(imports, out, &mut pending);
+            json_string(definition.key, out);
+            write_template(
+                definition.template,
+                definition.imports.iter().map(|(tag, made)| (*tag, made())),
+                out,
+                &mut pending,
+            );
         }
-        out.extend_from_slice(b"}}");
     }
     if crate::dev::enabled()
         && let Some((tag, first, second)) = route_shared_tag(entries, &composed)
     {
         report_shared_tag(tag, first, second);
     }
-    out.extend_from_slice(b"},\"route\":[");
+    out.push(b'}');
+    if let Some(version) = registry {
+        out.extend_from_slice(b",\"registry\":");
+        out.extend_from_slice(version);
+    }
+    out.extend_from_slice(b",\"route\":[");
     for (index, entry) in entries.iter().enumerate() {
         if index > 0 {
             out.push(b',');
@@ -746,6 +887,10 @@ pub(crate) fn write_description(entries: &[Entry], loading: Option<&str>, docume
         out.push(b'}');
     }
     out.push(b']');
+    if let Some(params) = params {
+        out.extend_from_slice(br#","params":"#);
+        out.extend_from_slice(params.as_bytes());
+    }
     if let Some(loading) = loading {
         out.extend_from_slice(b",\"loading\":");
         out.extend_from_slice(loading.as_bytes());
@@ -762,6 +907,47 @@ fn key_of(entry: &Entry, index: usize) -> std::borrow::Cow<'static, str> {
     } else {
         std::borrow::Cow::Borrowed(entry.key)
     }
+}
+
+fn write_markup(html: &Html, out: &mut Vec<u8>, pending: &mut Vec<&'static Definition>) {
+    if let Some(value) = html.prepared() {
+        if let Some((id, suffix)) = value.wire() {
+            if crate::ssr::negotiated(Some(id)) {
+                out.extend_from_slice(br#":{"plan":["#);
+                json_string(id, out);
+                out.extend_from_slice(br#"],"values":[],"imports":{"#);
+                write_imports(html.uses().iter(), out, pending);
+                out.extend_from_slice(b"}}");
+            } else {
+                value.json().append(out, pending);
+                out.pop();
+                out.extend_from_slice(suffix.as_bytes());
+            }
+        } else {
+            value.json().append(out, pending);
+        }
+    } else if let Some(segments) = html.segments() {
+        out.extend_from_slice(b":{");
+        segments.wire(html.as_str(), out);
+        out.extend_from_slice(br#","imports":{"#);
+        write_imports(html.uses().iter(), out, pending);
+        out.extend_from_slice(b"}}");
+    } else {
+        write_template(html.as_str(), html.uses().iter(), out, pending);
+    }
+}
+
+fn write_template<'a>(
+    text: &str,
+    imports: impl Iterator<Item = (&'a str, &'static Definition)>,
+    out: &mut Vec<u8>,
+    pending: &mut Vec<&'static Definition>,
+) {
+    out.extend_from_slice(b":{\"template\":");
+    json_string(text, out);
+    out.extend_from_slice(b",\"imports\":{");
+    write_imports(imports, out, pending);
+    out.extend_from_slice(b"}}");
 }
 
 fn write_imports<'a>(
@@ -805,57 +991,103 @@ static CLASS: [u8; 256] = {
 /// starts a comment and is written `\u003c!`. Every other `</` is left as it
 /// is.
 ///
-/// Markup is dense with `"`, so this runs once per template on every page.
-/// A byte's class is one table load; a `\\` goes before a quote, which then
-/// starts the next run: one copy and one push each.
+/// A backslash precedes each quote. The quote starts the next copied run.
 pub(crate) fn json_string(text: &str, written: &mut Vec<u8>) {
     let bytes = text.as_bytes();
     written.reserve(bytes.len() + bytes.len() / 8 + 2);
     written.push(b'"');
+    json_contents(text, written);
+    written.push(b'"');
+}
+
+pub(crate) fn json_contents(text: &str, written: &mut Vec<u8>) {
+    let bytes = text.as_bytes();
     let mut from = 0;
     let mut at = 0;
+    // Locate possible escapes in blocks. The scalar writer sees the full suffix,
+    // including any script terminator that crosses the block boundary.
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    while let Some(block) = bytes[at..].first_chunk::<19>() {
+        let mut mask = json_candidates(block);
+        while mask != 0 {
+            let index = at + mask.trailing_zeros() as usize;
+            escape_at(bytes, index, &mut from, written);
+            mask &= mask - 1;
+        }
+        at += 16;
+    }
     while at < bytes.len() {
-        match CLASS[bytes[at] as usize] {
-            COPY => {}
-            QUOTE => {
-                written.extend_from_slice(&bytes[from..at]);
-                written.push(b'\\');
-                from = at;
-            }
-            OPEN => {
-                let next = &bytes[at + 1..];
-                if next.first() == Some(&b'!') {
-                    written.extend_from_slice(&bytes[from..at]);
-                    written.extend_from_slice(b"\\u003c");
-                    from = at + 1;
-                } else if next.len() >= 7
-                    && next[0] == b'/'
-                    && next[1..7].eq_ignore_ascii_case(b"script")
-                {
-                    written.extend_from_slice(&bytes[from..=at]);
-                    written.push(b'\\');
-                    from = at + 1;
-                }
-            }
-            _ => {
-                written.extend_from_slice(&bytes[from..at]);
-                let byte = bytes[at];
-                match byte {
-                    b'\n' => written.extend_from_slice(b"\\n"),
-                    b'\r' => written.extend_from_slice(b"\\r"),
-                    b'\t' => written.extend_from_slice(b"\\t"),
-                    _ => {
-                        const HEX: &[u8; 16] = b"0123456789abcdef";
-                        written.extend_from_slice(b"\\u00");
-                        written.push(HEX[usize::from(byte >> 4)]);
-                        written.push(HEX[usize::from(byte & 15)]);
-                    }
-                }
-                from = at + 1;
-            }
+        if CLASS[bytes[at] as usize] != COPY {
+            escape_at(bytes, at, &mut from, written);
         }
         at += 1;
     }
     written.extend_from_slice(&bytes[from..]);
-    written.push(b'"');
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[inline]
+fn json_candidates(block: &[u8; 19]) -> u32 {
+    use std::arch::x86_64::*;
+    // SAFETY: SSE2 is enabled and each unaligned 16-byte load ends within the 19-byte array.
+    unsafe {
+        let data = _mm_loadu_si128(block.as_ptr().cast());
+        let eq = |byte: u8| _mm_cmpeq_epi8(data, _mm_set1_epi8(byte as i8));
+        let control = _mm_cmpeq_epi8(_mm_min_epu8(data, _mm_set1_epi8(31)), data);
+        let quotes = _mm_or_si128(eq(b'"'), eq(b'\\'));
+        // Only <! and </script can require special handling at a '<'.
+        // Filter common tags using the '!' or the 'c' three bytes ahead.
+        let next = _mm_loadu_si128(block.as_ptr().add(1).cast());
+        let fourth = _mm_loadu_si128(block.as_ptr().add(3).cast());
+        let comment = _mm_cmpeq_epi8(next, _mm_set1_epi8(b'!' as i8));
+        let script = _mm_cmpeq_epi8(
+            _mm_or_si128(fourth, _mm_set1_epi8(32)),
+            _mm_set1_epi8(b'c' as i8),
+        );
+        let open = _mm_and_si128(eq(b'<'), _mm_or_si128(comment, script));
+        _mm_movemask_epi8(_mm_or_si128(quotes, _mm_or_si128(control, open))) as u32
+    }
+}
+
+#[inline]
+fn escape_at(bytes: &[u8], at: usize, from: &mut usize, written: &mut Vec<u8>) {
+    match CLASS[bytes[at] as usize] {
+        COPY => {}
+        QUOTE => {
+            written.extend_from_slice(&bytes[*from..at]);
+            written.push(b'\\');
+            *from = at;
+        }
+        OPEN => {
+            let next = &bytes[at + 1..];
+            if next.first() == Some(&b'!') {
+                written.extend_from_slice(&bytes[*from..at]);
+                written.extend_from_slice(b"\\u003c");
+                *from = at + 1;
+            } else if next.len() >= 7
+                && next[0] == b'/'
+                && next[1..7].eq_ignore_ascii_case(b"script")
+            {
+                written.extend_from_slice(&bytes[*from..=at]);
+                written.push(b'\\');
+                *from = at + 1;
+            }
+        }
+        _ => {
+            written.extend_from_slice(&bytes[*from..at]);
+            let byte = bytes[at];
+            match byte {
+                b'\n' => written.extend_from_slice(b"\\n"),
+                b'\r' => written.extend_from_slice(b"\\r"),
+                b'\t' => written.extend_from_slice(b"\\t"),
+                _ => {
+                    const HEX: &[u8; 16] = b"0123456789abcdef";
+                    written.extend_from_slice(b"\\u00");
+                    written.push(HEX[usize::from(byte >> 4)]);
+                    written.push(HEX[usize::from(byte & 15)]);
+                }
+            }
+            *from = at + 1;
+        }
+    }
 }

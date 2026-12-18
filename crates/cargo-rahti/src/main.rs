@@ -11,6 +11,7 @@ mod baseline;
 mod changes;
 mod check;
 mod clean;
+mod database;
 mod dev_server;
 mod fmt;
 mod generate;
@@ -118,6 +119,16 @@ const COMMANDS: &[(&str, Command)] = &[
     ("test", |args| finish(visit::probe::run("test", args))),
     ("context", |args| finish(agent::query("context", args))),
     ("inspect", |args| finish(agent::query("inspect", args))),
+    ("db", |args| finish(database::run(args))),
+    ("capabilities", |args| {
+        finish(agent::query("capabilities", args))
+    }),
+    ("budget", |args| finish(agent::query("budget", args))),
+    ("task", |args| finish(agent::query("task", args))),
+    ("impact", |args| finish(agent::query("impact", args))),
+    ("verification", |args| {
+        finish(agent::query("verification", args))
+    }),
     ("diagnose", |args| finish(agent::query("diagnose", args))),
     ("docs", |args| finish(docs(args))),
     ("explain", |args| finish(explain(args))),
@@ -293,7 +304,16 @@ USAGE:
     cargo rahti profile <path> [--share] [--repro] [--trace] [--server] [--steps <json>] [--cycles N] [--timeout-ms N]
     cargo rahti test --journeys <file.json> [--trace] [--share] [--repro] [--minimize]
     cargo rahti context <path> | brief <path> | exercise | history [--project <dir>] [--json]
-    cargo rahti inspect <file|component|rpc|socket|job> <name> [--project <dir>] [--json]
+    cargo rahti inspect <file|component|rpc|socket|job|table> <name> [--project <dir>] [--json]
+    cargo rahti db verify | contention | snapshot | compare | history [--json]
+    cargo rahti db compare-plans <postgres|mysql> <before.json> <after.json> [--json]
+    cargo rahti db plan <postgres|mysql> [--json]
+    cargo rahti db explain <table> <column>... [--json]
+    cargo rahti capabilities [--project <dir>] [--json]
+    cargo rahti task <keywords...> [--project <dir>] [--json]
+    cargo rahti budget <pattern> <mode> <metric=maximum>... [--project <dir>] [--json]
+    cargo rahti impact <project-relative-file> [--project <dir>] [--json]
+    cargo rahti verification [--project <dir>] [--json]
     cargo rahti diagnose [--project <dir>] [--json]
     cargo rahti docs [words...] [--in <document>] [--json]
     cargo rahti explain [code] [--json]
@@ -301,6 +321,8 @@ USAGE:
     cargo rahti generate page <route> [--rpc <name>]
     cargo rahti generate component <Name> [--field]
     cargo rahti generate job <name> [--params name:Type,...]
+    cargo rahti generate table <name> <field:type[:nullable][:unique]>...
+    cargo rahti generate db-probe
     cargo rahti generate job-store
     cargo rahti generate session-store
     cargo rahti generate native-routes
@@ -432,6 +454,30 @@ STRESS, PROFILE, TEST:
     and selector/text assertions. Journeys are an array of path/steps objects.
     Results are JSON. A failed assertion or timeout exits nonzero.
 
+TASK:
+    Rank up to eight route contexts by exact words in paths and symbols.
+    Use route, table, component or RPC names. No application code runs.
+
+BUDGET:
+    Compare the latest measurements for document, navigation or rpc:<name>.
+    Page metrics are lastMs, medianMs and lastBytes. Database sample metrics
+    are queries, failures, duplicateReads, maxDistinctReads, sumMs, slowestMs,
+    elapsedMs and returnedRows. Missing metrics and excesses fail the check.
+
+CAPABILITIES:
+    Report supported queries, tool version and manifest compatibility.
+    Works before cargo check. Check the connected MCP server separately.
+
+IMPACT:
+    Give an indexed source file with forward slashes, relative to the project.
+    Follow candidate dependencies to routes, jobs and test filters. Indirect
+    calls may be missed. Run cargo check first to update the manifest.
+
+VERIFICATION:
+    List route patterns, test references, callable guards, performance
+    evidence and pages without a current observed paint. This only reads
+    evidence. Choose safe concrete URLs before running status --visit.
+
 CONTEXT, INSPECT, DIAGNOSE:
     Read the last cargo check manifest. Context joins one URL to its layouts,
     components, script bindings, contracts and browser evidence. Inspect
@@ -479,6 +525,14 @@ CLEAN:
     --all                Run `cargo clean`: remove target/ whole. The running
                          server keeps running, and the next build is a full one.
 
+DB:
+    compare-plans compares two saved plans from the same engine.
+    plan reads a JSON execution plan from standard input without connecting.
+    verify and explain run the application migrations on a fresh SQLite test file.
+    explain plans an equality lookup with bound placeholders. contention exercises
+    a test pool and concurrent writers. snapshot saves current development
+    measurements, compare checks the last snapshot, history reads saved reports.
+
 GENERATE:
     page <route> [--rpc <name>]
                        Add src/app/<route>/page.rs. With --rpc, the page has
@@ -497,6 +551,10 @@ GENERATE:
                        is where it becomes a component.
     job <name>         Add a #[job] to src/jobs.rs, declare the module, and
                        start the workers. Types default to String.
+    table <name> <field:type[:nullable][:unique]>...
+                       Generate an entity, create migration and round-trip test.
+                       Types: string, text, i32, i64, bool, f64. id is automatic.
+    db-probe           Install isolated SQLite verification and planning tests.
     job-store          Keep jobs in the application's database: an adapter, a
                        table and a migration. Needs a project with a database.
     session-store      Record each session as a row, so a session can be

@@ -47,6 +47,42 @@ A source file is one under `src/`, `Cargo.toml`, `rahti.config.json`, `.env`
 or `build.rs`. The test suite, `src/tests/` and `src/tests.rs`, is compiled
 into no server, so an edit there leaves the server current.
 
+### Database performance
+
+Read the `database` section of route context for candidate source locations
+and observed samples (database.md "Database query evidence"). The latest
+sample can add advisory notes to status, check and
+`diagnose.performanceFindings`. None changes the exit code.
+
+| Note | Evidence and next check |
+| --- | --- |
+| `db-pool-wait` | Explicit acquisition failed or reached 100 ms. Compare pool availability and connection setup. |
+| `db-long-transaction` | Explicit transaction failed or reached 500 ms. Review its scope, dependencies and overlapping work. |
+| `db-failure` | At least one failed callback. Check for errors converted to empty results. |
+| `db-slow-query` | One callback took at least 100 ms. Repeat with comparable data and inspect the plan. |
+| `db-duplicate` | A SELECT and its binds appear to repeat. Check freshness, authorization and transactions. |
+| `db-n-plus-one` | One SELECT has at least five distinct bind sets. Increase the parent count to check for linear growth, then compare a batch or join. |
+
+Compare one operation at a time. An explicit refresh and the page load
+have separate samples. There is no cross-request duplicate inference.
+
+### Performance budgets
+
+After exercising an operation on the current development server, use
+`cargo rahti budget /orders rpc:list queries=2 duplicateReads=0 failures=0 --json`.
+MCP context accepts `{"kind":"budget","target":"/orders rpc:list queries=2"}`.
+The CLI exits nonzero for an exceeded or unavailable metric. MCP returns
+`ok` and individual checks for a valid request. Stale builds require a refresh.
+
+Use the manifest pattern, including placeholders, and the exact mode.
+Document and navigation performance expose `lastMs`, `medianMs` and
+`lastBytes`. Successful untruncated database samples expose `queries`,
+`duplicateReads`, `maxDistinctReads`, `failures`, `returnedRows` when
+reported, `sumMs`, `slowestMs` and `elapsedMs` (whole measured scope).
+Limits are inclusive, finite and nonnegative. This checks existing evidence
+and sends no requests. Each metric uses its own latest matching sample.
+Control traffic and keep inputs, fixture sizes and cache state comparable.
+
 ### Route performance
 
 Run `cargo rahti context /orders/7` after a full load and after following a
@@ -324,6 +360,22 @@ each with its `path`, an `outcome` of `painted`, `no-frame`, `redirected`
 with `to`, `status` with `status`, or `failed` with a `reason`, and its route's `errors` and
 `warnings`; `needsUrl`; and `signedIn`, each step's `path` and `rpc`.
 
+For a private page without a current frame, read `note[private-visit]`.
+Its `routes` are patterns. Choose a safe concrete URL. The note offers
+both local session methods and `signInCandidates` with source locations
+and payload types. Check the contract against the test fixture. A name
+match cannot establish that an RPC starts a session. The tool never chooses
+a registration call, supplies values or runs the suggested command itself.
+
+A successful sign-in step alone cannot establish private page coverage.
+Check `visit.pages[].authenticatedPaint` in the same `status --visit --json`
+result. It is true only for a painted private page after explicit sign-in
+or session handoff, with a direct 2xx navigation to the requested location
+and a current policy on the same server boot. A redirect, a public page or
+missing navigation evidence leaves it absent. Review any browser errors
+separately. A later status report tracks frame coverage without retaining
+the authentication method or a session.
+
 The visit starts with no session, so a private page answers with a redirect
 to the sign-in page. There are two ways to reach private pages on a local
 development server:
@@ -344,7 +396,9 @@ development server:
    written to the report, which records only the path and the rpc. The session
    lives in the visit's own browser profile and is removed with it. A sign-in
    that fails stops the visit before any page is opened, naming the rpc and the
-   status it answered.
+   status it answered. For 401 check that this server has the intended
+   seeded fixture. For 400 or 422 check the required RPC parameters.
+   Use the approval flow below when test credentials are unavailable.
 
 2. **Browser session handoff (`--browser-session`)**: when no seeded test
    account fits — OAuth, passkeys, 2FA, or a developer already signed in in

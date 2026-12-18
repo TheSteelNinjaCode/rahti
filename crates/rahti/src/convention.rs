@@ -104,8 +104,62 @@ where
     H: PageFunction<T>,
     T: 'static,
 {
-    let _ = file;
-    axum::routing::get(page)
+    let router = axum::routing::get(page);
+    if file.contains('[') {
+        router.layer(axum::middleware::from_fn(capture_params))
+    } else {
+        router
+    }
+}
+
+/// JSON for the route description. Only a dynamic page pays for this layer.
+#[derive(Clone)]
+pub(crate) struct RouteParams(pub(crate) String);
+
+async fn capture_params(
+    matched: axum::extract::MatchedPath,
+    original: axum::extract::OriginalUri,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let Ok(params) = route_params(matched.as_str(), original.path()) else {
+        return (StatusCode::BAD_REQUEST, "Invalid UTF-8 in route parameter").into_response();
+    };
+    let mut response = next.run(request).await;
+    if let Some(params) = params {
+        response.extensions_mut().insert(params);
+    }
+    response
+}
+
+// Follow axum's matched pattern. Split before decoding so a literal %2F
+// stays inside its segment, including in a catch-all.
+fn route_params(pattern: &str, path: &str) -> Result<Option<RouteParams>, std::str::Utf8Error> {
+    fn decode(raw: &str) -> Result<String, std::str::Utf8Error> {
+        percent_encoding::percent_decode_str(raw)
+            .decode_utf8()
+            .map(|s| s.into_owned())
+    }
+    let mut params = serde_json::Map::new();
+    let mut segments = path.split('/');
+    for segment in pattern.split('/') {
+        let Some(name) = segment.strip_prefix('{').and_then(|s| s.strip_suffix('}')) else {
+            segments.next();
+            continue;
+        };
+        if let Some(key) = name.strip_prefix('*') {
+            let tail = segments.map(decode).collect::<Result<Vec<_>, _>>()?;
+            params.insert(key.to_owned(), tail.into());
+            break;
+        }
+        if let Some(value) = segments.next() {
+            params.insert(name.to_owned(), decode(value)?.into());
+        }
+    }
+    Ok((!params.is_empty()).then(|| {
+        let json = serde_json::Value::Object(params).to_string();
+        RouteParams(json.replace('<', r"\u003c"))
+    }))
 }
 
 /// A method function of a `route.rs` the router can serve.

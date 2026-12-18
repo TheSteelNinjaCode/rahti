@@ -5,6 +5,7 @@
 //! the module declared and the workers started. Each one is additive and
 //! refuses rather than overwrites.
 
+mod table;
 use crate::templates;
 use serde_json::Value;
 use std::fs;
@@ -45,6 +46,10 @@ cargo rahti generate <what>
                        input, an error, and the caller's value and change.
     job <name> [--params name:Type,...]
                        Add a #[job] to src/jobs.rs.
+    table <name> <field:type[:nullable][:unique]>...
+                       Generate an entity, create migration and round-trip test.
+                       Types: string, text, i32, i64, bool, f64. id is automatic.
+    db-probe           Install isolated SQLite verification and planning tests.
     job-store          Keep jobs and schedule marks in the application's database.
     session-store      Record each session as a row, so sessions can be revoked.
     native-routes      Start a route tree, with its own root layout, for each
@@ -93,6 +98,10 @@ pub(crate) const WRITES: &[(&str, Write)] = &[
     ("job", |root, args| match args {
         [name, rest @ ..] => Some(job(root, name, rest)),
         [] => None,
+    }),
+    ("table", |root, args| Some(table::generate(root, args))),
+    ("db-probe", |root, args| {
+        args.is_empty().then(|| table::probe(root))
     }),
     ("job-store", |root, args| {
         args.is_empty().then(|| job_store(root))

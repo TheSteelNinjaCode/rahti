@@ -89,3 +89,22 @@ fn an_open_tag_is_found_by_its_name_and_not_by_a_longer_one() {
     assert_eq!(open_tag_end("<head lang=\"en\">x", "<head"), Some(16));
     assert_eq!(open_tag_end("<header></header>", "<head"), None);
 }
+
+#[test]
+fn body_shares_the_final_buffer_with_tied_anchors_and_unicode() {
+    let shell = "<head></head><body></body>";
+    let at = shell.find("</body>").unwrap();
+    let result = assemble_body(
+        shell,
+        vec![
+            Insertion::before(at, "tail"),
+            Insertion::after(at, "other"),
+            Insertion::before(6, "title"),
+            Insertion::after(6, "preload"),
+        ],
+        at,
+        1,
+        |out| out.push('🦀'),
+    );
+    assert_eq!(result, "<head>preloadtitle</head><body>🦀othertail</body>");
+}

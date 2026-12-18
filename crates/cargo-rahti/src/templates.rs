@@ -73,8 +73,8 @@ pub const JSCONFIG: &str = r#"{
 /// does — a published crate cannot read a file outside its own directory —
 /// and a test holds each one byte-identical to its canonical original.
 ///
-/// These thirty are unconditional. The two that depend on a scaffold choice —
-/// `database.md` and `websockets.md` — are below, written only when the
+/// These guides are unconditional. The guides that depend on a scaffold choice —
+/// `database.md`, `websockets.md` and `a2a.md` — are written only when the
 /// choice was made: a guide that documents a feature the project does not
 /// have teaches an agent to reach for it.
 ///
@@ -83,7 +83,11 @@ pub const JSCONFIG: &str = r#"{
 /// by installing a separate tool, and the document is what tells the reader
 /// that the option exists and what it costs. Withholding it would leave
 /// somebody reaching for a Tauri tutorial and wiring the framework up by hand.
-pub const CORE_DOCS: [(&str, &str); 29] = [
+pub const CORE_DOCS: [(&str, &str); 30] = [
+    (
+        "application-design.md",
+        include_str!("../assets/docs/application-design.md"),
+    ),
     ("routing.md", include_str!("../assets/docs/routing.md")),
     (
         "rendering-and-components.md",
@@ -1271,6 +1275,21 @@ pub async fn connect_to(url: &str) -> Result<(), sea_orm::DbErr> {
     options.min_connections(1);
 
     let connection = Database::connect(options).await?;
+    #[cfg(debug_assertions)]
+    let connection = {
+        let mut connection = connection;
+        if rahti::database_metrics::enable() {
+            connection.set_metric_callback(|info| {
+                rahti::database_metrics::record(
+                    &info.statement.sql,
+                    &info.statement.values,
+                    info.elapsed,
+                    info.failed,
+                );
+            });
+        }
+        connection
+    };
 
     // SQLite: write-ahead logging, so reads go on while a write commits. The
     // default rollback journal makes every reader wait behind each commit,
@@ -1484,7 +1503,11 @@ pub async fn not_found() -> Html {{
 
 /// `src/tests/mod.rs` — one collector for the application's test areas.
 pub fn tests_mod_rs(db: bool) -> String {
-    let database = if db { "mod database;\n" } else { "" };
+    let database = if db {
+        "mod database;\nmod db_probe;\n"
+    } else {
+        ""
+    };
 
     format!(
         r#"//! This application, driven through its generated router.
@@ -1738,6 +1761,8 @@ async fn an_unknown_rpc_name_is_refused() {
 "#,
     )
 }
+
+pub const DB_PROBE: &str = include_str!("../assets/db_probe.rs");
 
 /// `src/tests/database.rs` — generated only when the project has a database.
 pub fn database_tests_rs() -> String {
@@ -2000,31 +2025,25 @@ pub fn agents_md(name: &str, db: bool, ws: bool, a2a: bool) -> String {
     let mut out = String::new();
     out.push_str(&format!("# {name} — Agent Guide\n\n"));
     out.push_str(
-        "Rahti routes Rust pages under `src/app/`. PulsePoint renders the server's `html!` description.\n\
-         Look up Rahti conventions before editing.\n\n\
+        "Rahti routes Rust pages under `src/app/`. PulsePoint renders the server's `html!` description. Look up conventions before editing.\n\n\
          ## The loop\n\n\
          1. **Look it up.** `cargo rahti docs <words>` searches `docs/conventions/`.\n\
-         \x20  After `cargo check`, use `cargo rahti context /path` for contracts, browser evidence, `serverCalls` and `performance`.\n\
-         \x20  Compare document and navigation times. Check repeated reads and payloads (`cargo rahti docs route performance`).\n\
+         \x20  After `cargo check`, use `cargo rahti impact <file>` for affected routes and tests, `cargo rahti verification` for gaps and `cargo rahti context /path` for contracts, browser evidence, `serverCalls` and `performance`.\n\
+         \x20  Compare document and navigation times and inspect database.samples and database.candidates. Use `cargo rahti inspect table <name>` for declarations and usages. Check repeated reads and payloads (`cargo rahti docs route performance`).\n\
          \x20  Keep authorization live. Scope cached data by user and inputs and invalidate on writes.\n\
          \x20  Use `cargo rahti diagnose` for gaps and `cargo rahti docs local browser exercises` for tests.\n\
-         2. **Edit**, then **`cargo rahti check`**: formatting (`cargo rahti fmt`\n\
-         \x20  fixes it), the build (a warning fails), the tests, script types and\n\
-         \x20  client code written twice, as one verdict. Each problem has a\n\
-         \x20  `file:line`, a code and a next step; `--json` too. Repeat until `OK`.\n\
-         3. **A `RAHTI_…` code** in an error: `cargo rahti explain <CODE>` shows what\n\
-         \x20  it means, the wrong form and the right one.\n\
+         2. **Edit**, then **`cargo rahti check`** until `OK`. It checks formatting (`cargo rahti fmt` fixes it),\n\
+         \x20  build warnings, tests, script types and duplicate client code. Use `--json` for structured findings.\n\
+         3. **`cargo rahti explain <CODE>`** explains a `RAHTI_…` error and shows the incorrect and correct forms.\n\
          4. **Apply it.** `cargo rahti restart`, full-load each changed route in a\n\
          \x20  page that is shown, then `cargo rahti status`, which exits 0 when nothing\n\
          \x20  failed. `note[untested]` routes were never opened, `note[no-frame]` ones not painted:\n\
          \x20  `cargo rahti status --visit` loads both. Never start a second server or force-kill one.\n\
-         5. **Report** what you applied and saw: \"Restarted, loaded `/notes`, added\n\
-         \x20  a note; check OK, browser clean.\" With no browser, say so.\n\n\
+         5. **Report** the change, routes exercised, check and browser results. Say if no browser was available.\n\n\
          Start new work from a generator: `cargo rahti generate page <route> [--rpc <name>]`,\n\
          `cargo rahti generate component <Name> [--field]`, `cargo rahti generate job <name>`.\n\n\
          ## One page, one file\n\n\
-         Markup, client script, server data and the rpc it calls live together.\n\
-         This file compiles, type-checks and needs no cast:\n\n\
+         Markup, client script, server data and the rpc it calls live together. This example type-checks without casts.\n\n\
          ```rust\n",
     );
     out.push_str(GUIDE_PAGE);
@@ -2064,6 +2083,10 @@ pub fn agents_md(name: &str, db: bool, ws: bool, a2a: bool) -> String {
          11. Dead code is deleted, never `#[allow(dead_code)]`. Secrets live in the\n\
          \x20   ignored `.env`, never in `rahti.config.json` or a committed file.\n\n\
          Every rule, in full and numbered, is `docs/conventions/rules.md`.\n\n\
+         ## Application design recommendations (optional)\n\n\
+         Follow user preferences and existing patterns. For growing lists, consider fetching one batch at a time.\n\
+         Prefer pagination for tables and lookup, Load more or infinite scroll for browsing. Adapt layout to available space.\n\
+         Small fixed lists can load in full. See `docs/conventions/application-design.md`.\n\n\
          ## Read this when doing that\n\n\
          `cargo rahti docs` searches `docs/conventions/`, including installed add-on guides\n\
          for `rahti-icons` and `rahti-ui`. Their manifests live at the project root.\n\n\
@@ -2077,7 +2100,7 @@ pub fn agents_md(name: &str, db: bool, ws: bool, a2a: bool) -> String {
          | Sign-in, private routes, who may do what | `authentication.md`, `authorization.md` |\n",
     );
     if db {
-        out.push_str("| A table, a migration, a query, a database test | `database.md` |\n");
+        out.push_str("| Tables, migrations, `cargo rahti db verify`, plans, snapshots and generation | `database.md` |\n");
     }
     if ws {
         out.push_str("| `#[socket]` and `pp.socket` | `websockets.md` |\n");

@@ -114,7 +114,7 @@ pub(crate) fn is_exporting() -> bool {
     EXPORTING.load(Ordering::Relaxed)
 }
 
-fn active_prefix() -> Option<&'static str> {
+pub(crate) fn active_prefix() -> Option<&'static str> {
     if is_exporting() {
         return None;
     }

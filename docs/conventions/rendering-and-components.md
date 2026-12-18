@@ -550,6 +550,57 @@ Both are written the same way and called the same way, `<Card … />`. A
 component becomes a client component the moment its template gains a
 `<script>` or reads `pp.props`, and nothing else is written differently.
 
+### Reusing fixed markup
+
+Rahti prepares fixed markup on first use in release builds. For example,
+
+```rust
+#[component]
+pub fn Logo() -> Html {
+    html! { <strong>"Store"</strong> }
+}
+
+pub fn heading(name: &str) -> Html {
+    html! { <header><Logo /><span>@{name}</span></header> }
+}
+```
+
+The logo can be shared while each call escapes the current name. The
+compiler recognizes fixed markup and eligible argument-free tags. A Rust
+statement, computed value or omitted parameter with a default can do work
+on every call. An empty argument list alone does not establish reuse.
+Debug builds keep these placements live for template patches.
+
+Browser bindings and event handlers can appear in prepared markup. Each
+instance still owns its browser state. Rahti prepares the JSON of an
+immutable client definition with its direct imports once per process.
+A definition that composes server calls still runs those calls for the
+response. A fixed page can also reuse its initial HTML projection.
+
+For eligible mixed templates the release compiler separates fixed runs
+from one to four Rust text or whole-attribute writes. In the heading above,
+the logo and surrounding markup can be prepared once. Each call still
+evaluates the name in source order and escapes it through `Render`.
+The shared plan contains only fixed markup, its imports, JSON-escaped
+bytes and eligible first-paint HTML. Request values stay in the current
+response. JavaScript bindings still belong to PulsePoint.
+
+Eligible server tags with props and explicit children can carry their
+plans into the parent. Rahti combines their fixed runs and adjusts the
+positions of their values. Each parent placement remembers one child
+structure. A different branch renders normally. The parent still calls
+the component function and any default or request-dependent Rust logic.
+
+The combined plan holds up to four dynamic writes in 65,535 bytes of
+markup. Spreads, script data, opaque child HTML, changed literal ranges
+and larger compositions keep the full template path. Parser-sensitive
+boundaries can still use prepared JSON while the initial HTML goes
+through the complete sanitizer. See "Visibility-based hydration" in
+`pulsepoint.md` for delaying a projected component’s browser work.
+
+This optimization needs no page cache policy and does not skip the
+route handler, access checks or request-specific data.
+
 ### Server components
 
 A server component runs in Rust when its tag is rendered: any Rust works in
@@ -577,8 +628,22 @@ it, and a `<script>` belongs to a file. The same holds for a helper's
 
 ### Client components
 
-On a full load, the component tag initially wraps its children. If the
-definition starts with a `div` whose first child is the default slot and
+On a full load, the component tag initially wraps its children. For an
+empty tag with a fixed leaf definition, Rahti can also project a safe
+initial view inside the tag. Eligible markup includes ordinary text,
+containers and explicit `type="button"` buttons. Slots, nested components,
+loops, resource loads and input controls stay on the normal mount path.
+The runtime owns the `pp-ssr` marker. Matching elements can retain their
+identity while each host receives fresh props and independent state.
+
+In a versioned production build, immutable client templates and their
+import maps are part of the public client module. Treat their literal
+content like browser JavaScript, including on private routes. Keep private
+values in authorized server responses. Server composition, per-instance
+props and route data stay in the route response. Development and static
+export provide inline definitions for self-contained route descriptions.
+
+If the definition starts with a `div` whose first child is the default slot and
 whose class comes directly from a compiler-generated Rust value, Rahti
 puts that resolved class on the tag for the first paint. This keeps layouts
 such as a flex sidebar in place until PulsePoint mounts the wrapper.

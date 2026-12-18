@@ -241,6 +241,14 @@ Every setter that changes a value requests a render.
   the state they set is drawn together. A handler that needs every event
   accumulates into a `pp.ref` and publishes the buffer to state.
 
+## Progressive loading
+
+Fetching a batch at a time can reduce the initial payload. Appending each
+batch still grows the list whose bindings run on the next render. For long
+sessions, measure after several batches. If updates slow down, consider
+replacing the current page or rendering just the visible rows with a small
+buffer. See `application-design.md` for pagination and infinite scroll.
+
 ## Keyed Rows Are Reconciled Per Row
 
 A `<template pp-for>` keeps each row's nodes by its `key`. A render of the

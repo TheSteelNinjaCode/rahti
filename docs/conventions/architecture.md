@@ -60,7 +60,12 @@ src/lib.rs::initialize_application
 
 The server runtime exports:
 
-- `Html`, `Render`, and `RenderJs`;
+- `Html`, `Render`, and `RenderJs`. A fixed placement can share its markup,
+  import list, script-safe JSON and final page SSR projection. The compiler
+  registers client definitions for lazy serialization by identity. Each
+  prepared definition records direct imports so recursive edges stay finite.
+  The response writer still selects reachable definitions and composes
+  request-dependent server calls once per response.
 - `Metadata`, `Page`, and `Robots`: static and request-specific route
   metadata (see `metadata-and-seo.md`);
 - `load_env`: the process's one `.env` reader;
@@ -113,7 +118,8 @@ The server runtime exports:
   deliberate short circuits inside framework security boundaries;
 - `observability`: production request ids, JSONL request/application events,
   fixed-cardinality process metrics, and framework-owned liveness/readiness
-  probes with concurrent dependency checks;
+  probes with concurrent dependency checks. Only navigation requests carry
+  the negotiated plan header in their response future;
 - `jobs`: typed `#[job]` handlers registered at link time, one installed queue
   in memory or over a `JobStore`, explicit backpressure, retry/backoff and
   attempt timeouts, leased claiming, a store conformance test, request-origin
@@ -591,6 +597,12 @@ The current implementation covers:
   a redirect to an exported page written as a redirect document, and every
   other redirect, private routes, non-HTML responses, failures, and
   server-dependent browser calls named with their reason in the build report;
+- shared layouts keep their DOM across app navigations. `pp.pathname()` follows
+  the current path without query or fragment. `pp.searchParams()` exposes a
+  read-only query snapshot. `pp.params()` reads the matched segments from
+  the route description with types inferred from the route directories.
+  History restores named scroll
+  panes including positions at the origin.
 - nested layouts, nearest error boundaries, root 404, and unwrapped API routes;
 - typed static and request-specific metadata inherited from root layout through
   nested layouts to the page, including titles and templates, descriptions,
@@ -603,9 +615,31 @@ The current implementation covers:
 - a page served with browser-safe server-rendered HTML in `<body>`
   (`<!--pp-ssr-->…<!--/pp-ssr-->`, omitted on `X-PP-Navigation: true` SPA
   fetches) beside one `<script type="application/json" pp-app>` holding the
-  route's templates (root layout, nested layouts, page) and the definition of
-  every client component they place, written in one pass; the root layout's
-  `<head>` is served as written;
+  route's templates and inline definitions. In a versioned production build
+  the client module supplies immutable definitions by import key. PulsePoint
+  resolves only the reachable graph. The root layout's `<head>` is served as written.
+- compiler-generated plans for mixed templates with one to four dynamic
+  text or attribute writes. Ordinary templates need 192 literal bytes or
+  a fixed tag, with exceptions for single-value components and nested
+  placements. A parent joins eligible child plans by identity with a
+  single cached structure per placement. Four
+  16-bit offsets into the current HTML buffer locate request values.
+  Route serialization reuses fixed JSON bytes and the initial page reuses
+  projections where the sanitizer can handle each run independently.
+- versioned browser plans for at least 160 fixed bytes. A full template
+  supplies UTF-16 lengths and a 128-bit prefix of a SHA-256 digest of the
+  asset prefix and length-delimited runs. Matching navigation sends the
+  template values only. Explicit page caches retain complete templates.
+- opt-in `data-rahti-hydrate="visible"` wrappers around projected client
+  leaves. An intersection or early interaction activates each instance.
+- direct assembly of the server projection and route JSON in the response
+  buffer. The JSON writer uses SSE2 on x86-64 to locate possible escapes
+  and applies the same escaping rules on every target. Adjacent
+  byte-identical empty projected hosts share the work of
+  sanitizing their markup within a single response.
+- selective hydration of compatible layout and page DOM, including projected
+  leaf component bodies. The runtime adopts elements during native connection
+  and builds missing or incompatible nodes from the trusted template.
 - first-paint layout classes from server-computed div wrappers around a default slot,
 - multiple root layouts, told apart by the first route file of the next
   description, and the full browser load PulsePoint performs when a
@@ -649,7 +683,15 @@ The current implementation covers:
 - an optional SeaORM database: a scaffold choice of backend, generated module
   wiring for `src/models/` and a generated `Migrator` for `src/migrations/`,
   and a process-wide connection reached without handler state — the framework
-  itself depends on no ORM;
+  itself depends on no ORM. The application forwards development metrics
+  to bounded per-operation summaries. Agent context includes static query
+  candidates, measured samples and advisory database findings. The build
+  indexes model declarations, relation attributes, migration builders and
+  direct table usages for CLI and MCP table inspection. Database tooling
+  generates entities, migrations and tests, checks isolated SQLite schemas
+  and plans, summarizes saved PostgreSQL and MySQL plans, compares bounded
+  snapshots, counts reported rows and times explicit pool and transaction
+  futures. Browser traces flag rapid repeats of the same RPC in one step.
 - authentication as a signed session cookie, stateless or recorded in an
   application-owned store for sign-out and per-account revocation, plus an app-owned route
   policy: public-first or private-first, subtree-covering route scopes,
@@ -852,13 +894,20 @@ The current implementation covers:
   function and the error a `pp.rpc` call throws are typed by the script
   check, so neither is cast;
 - a short scaffold guide: `AGENTS.md` is the command loop, one page in one
-  file, the eleven rules broken most often and a reading index, and the
+  file, the eleven rules broken most often, optional collection design
+  guidance in `application-design.md` and a reading index, and the
   complete rules are the project's `docs/conventions/rules.md`;
 - browser tests through `rahti::browser`, behind the `browser-test` cargo
   feature: the installed Chrome, Chromium or Edge driven headless over the
   DevTools protocol against the application's own router;
 - agent context from the generated manifest, test references and browser
   evidence through `context`, `inspect`, `diagnose` and MCP, including
+  private-page sign-in candidates and authenticated visit confirmation,
+  task ranking, runtime session classifications, cache dependency hints,
+  explicit performance budgets, linked browser RPC and database timelines,
+  saved execution plan comparisons, transport-aware capability discovery,
+  reverse file impact and route
+  verification plans with test filters, callable guards and paint gaps,
   direct awaited helper locations, development page timings by pattern and
   mode, document size, advisory performance findings, component declarations,
   Rust calls and candidate references, script

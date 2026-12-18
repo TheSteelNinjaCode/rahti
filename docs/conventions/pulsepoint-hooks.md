@@ -22,6 +22,9 @@ render:
 | `pp.imperativeHandle(ref, create, deps?)` | — | Methods a component offers on a ref its caller passes, and on its own element |
 | `pp.context(token)` | value | The nearest provided value of a context |
 | `pp.errorBoundary()` | `[error, reset]` | Catch render and effect failures below and in this component |
+| `pp.searchParams()` | read-only query | Use `get("q") ?? ""` for a single value and `getAll("tag")` for repeated keys. |
+| `pp.params()` | read-only route parameters | Read decoded values for the current route. See [navigation](pulsepoint-navigation.md) for inferred types. |
+| `pp.pathname()` | string | Current URL path without query or fragment. Updates in a shared layout when the route changes. |
 | `pp.id()` | string | A stable, DOM-safe unique id for `id`/`for`/`aria-*` |
 | `pp.props` | object | The component's props, read where they are used |
 
@@ -56,7 +59,7 @@ Rules that hold for every hook:
 
 ## Hooks
 
-A script's `pp` holds the ten hooks and four utilities above. A web API is
+A script's `pp` holds the thirteen hooks and four utilities above. A web API is
 used directly — `fetch`, `setTimeout`, `document`. The ten do the work of
 React's other hooks too, and `html!` answers any other `pp.name` with what
 to write (`RAHTI_UNKNOWN_HOOK`):

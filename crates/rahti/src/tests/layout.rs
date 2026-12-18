@@ -124,9 +124,10 @@ async fn the_root_layout_writes_the_document_and_the_route() {
 #[tokio::test]
 async fn spa_navigation_omits_the_ssr_layer() {
     let once = apply_layout(inner, page("<p>hello</p>")).await;
-    let document =
-        crate::ssr::scope_navigation(async { body_of(apply_root_layout(shell, once).await).await })
-            .await;
+    let document = crate::ssr::scope_navigation(None, async {
+        body_of(apply_root_layout(shell, once).await).await
+    })
+    .await;
 
     assert!(ssr_of(&document).is_none(), "{document}");
     let app = description(&document);
@@ -381,5 +382,92 @@ fn a_plain_body_places_each_template_in_the_slot_above_it() {
             entry("c", "<p>x</p>"),
         ]),
         "<main><section><p>x</p><slot /></section></main>"
+    );
+}
+
+#[tokio::test]
+async fn dynamic_page_params_are_decoded_once_and_safe_inside_the_description() {
+    use axum::http::Request;
+    use tower::ServiceExt;
+    async fn show() -> Html {
+        Html::from_raw("<p>ok</p>".to_owned())
+    }
+    let router = axum::Router::new()
+        .route(
+            "/files/{id}/{*parts}",
+            crate::convention::page("src/app/files/[id]/[...parts]/page.rs", show),
+        )
+        .route(
+            "/files",
+            crate::convention::page("src/app/files/[[...parts]]/page.rs", show),
+        )
+        .layer(axum::middleware::map_response(|response| {
+            apply_root_layout(shell, response)
+        }));
+    for (url, expected) in [
+        (
+            "/files/a%2Fb/%3C%2Fscript%3E/%252F/%C3%A9?q=ignored",
+            serde_json::json!({"id":"a/b","parts":["</script>","%2F","é"]}),
+        ),
+        ("/files", serde_json::Value::Null),
+    ] {
+        let res = router
+            .clone()
+            .oneshot(Request::builder().uri(url).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(description(&body_of(res).await)["params"], expected);
+    }
+    let invalid = router
+        .oneshot(
+            Request::builder()
+                .uri("/files/%ff/a")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn prepared_page_reuses_safe_projection_and_respects_body_replacement() {
+    use crate::html::PreparedMarkup;
+    use std::sync::OnceLock;
+    static STORAGE: OnceLock<PreparedMarkup> = OnceLock::new();
+    let markup = r#"<p pp-onclick="{go()}">Hello {name}</p>"#;
+    let page = Html::__prepare(&STORAGE, || {
+        Html::from_raw(markup.into()).__route("test/page.rs")
+    });
+    let repeated = Html::__prepare(&STORAGE, || panic!("rendered twice"));
+    let value = page.prepared().unwrap();
+    let doc = body_of(apply_root_layout(shell, page.into_response()).await).await;
+    assert_eq!(
+        description(&doc)["components"]["test/page.rs"]["template"],
+        markup
+    );
+    assert!(ssr_of(&doc).unwrap().contains("<p>Hello </p>"));
+    assert!(!ssr_of(&doc).unwrap().contains("onclick"));
+    let nav = crate::ssr::scope_navigation(
+        None,
+        apply_root_layout(shell, repeated.clone().into_response()),
+    )
+    .await;
+    let nav = body_of(nav).await;
+    assert_eq!(description(&nav), description(&doc));
+    assert!(ssr_of(&nav).is_none());
+    assert!(std::ptr::eq(
+        value.json(),
+        repeated.prepared().unwrap().json()
+    ));
+    let changed = repeated
+        .into_response()
+        .map(|_| Body::from("<p>changed</p>"));
+    let changed = body_of(apply_root_layout(shell, changed).await).await;
+    assert!(ssr_of(&changed).unwrap().contains("<p>changed</p>"));
+    assert_eq!(
+        description(&changed)["components"]["test/page.rs"]["template"],
+        "<p>changed</p>"
     );
 }

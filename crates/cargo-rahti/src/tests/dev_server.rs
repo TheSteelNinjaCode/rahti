@@ -1407,6 +1407,14 @@ fn a_visit_sent_to_sign_in_says_how_to_sign_in() {
 }
 
 #[test]
+fn visit_distinguishes_authenticated_paint_from_sign_in_alone() {
+    let mut v = json!({"pages":[{"path":"/private","outcome":"painted"}],"signedIn":[{"path":"/signin","rpc":"login"}]});
+    assert!(!describe_visit(&v).contains("authenticated session"));
+    v["pages"][0]["authenticatedPaint"] = json!(true);
+    assert!(describe_visit(&v).contains("painted with an authenticated session"));
+}
+
+#[test]
 fn status_options_parses_browser_session_screenshot_and_viewport() {
     let parsed = status_options(&[
         "--visit",

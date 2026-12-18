@@ -741,12 +741,21 @@ fn wire_tests(root: &Path, plan: &Plan, dry_run: bool, wiring: &mut Wiring) -> R
     if !plan.writes(TESTS_MOD) {
         match fs::read_to_string(root.join(TESTS_MOD)) {
             // `None` when the collector already declares it.
-            Ok(collector) => {
-                if let Some(amended) = crate::generate::with_test_module(&collector, "browser") {
-                    write(TESTS_MOD, amended)?;
-                    wiring
-                        .tests
-                        .push((TESTS_MOD.to_string(), "`mod browser;`".to_string()));
+            Ok(mut collector) => {
+                for module in ["browser", "db_probe"] {
+                    if module == "db_probe"
+                        && !plan.writes("src/tests/db_probe.rs")
+                        && !root.join("src/tests/db_probe.rs").is_file()
+                    {
+                        continue;
+                    }
+                    if let Some(amended) = crate::generate::with_test_module(&collector, module) {
+                        collector = amended;
+                        write(TESTS_MOD, collector.clone())?;
+                        wiring
+                            .tests
+                            .push((TESTS_MOD.to_string(), format!("`mod {module};`")));
+                    }
                 }
             }
             Err(_) => wiring.manual.push(Manual {

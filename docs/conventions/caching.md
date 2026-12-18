@@ -114,8 +114,8 @@ dependency, credentials, connection policy, and startup failure behavior.
 ## Page Caching
 
 A page opts into caching its finished HTML document — the root layout's
-`<head>` with its metadata, and the body's route description with every
-template and component definition in it — with one exact export in its
+`<head>` with its metadata, and the body's route description with the
+applicable registry version — with one exact export in its
 `page.rs`:
 
 ```rust
@@ -160,7 +160,13 @@ RPCs, API `route.rs` responses, streams, and uploads are never page-cached.
 Development mode and `cargo rahti build --static` also render directly. This
 keeps live diagnostics and static output truthful.
 
-The key contains the request host and complete path plus query string, so
+The key includes the installed asset version when present and distinguishes
+full documents from PulsePoint navigation responses. The page cache
+suppresses browser-specific plan negotiation while rendering, so one
+browser's template hints cannot make another browser's entry incomplete.
+Negotiated navigation responses outside the page cache are private and
+carry `no-store`.
+It contains the request host and complete path plus query string, so
 `/products?page=1` and `/products?page=2` are different entries. It does not
 contain arbitrary cookies, locale headers, or application-defined request
 state. A page that varies on any of those values must not export `cache()`.
@@ -217,6 +223,18 @@ Page-cache reads, writes, and decoding fail open: Rahti logs a `page-cache`
 warning and renders the request. Revalidation is different because callers
 need to know whether stale content was invalidated; its functions return a
 `CacheResult<()>` that application code must handle.
+
+## Inspecting cache dependencies
+
+After `cargo check`, inspect `cargo rahti impact src/app/orders/page.rs --json`
+for potential cache consumers. The build groups matching literal keys, tags
+and page paths by type and opaque build-local number. Use `references` to
+locate each operation. A `cache` edge follows a writer, removal or revalidation
+to candidate consumers. A clear can reach every indexed reader and cached
+page. Dynamic references have a null number. Only direct recognizable
+`cache::` calls and array tags in page policy functions are indexed.
+Aliases, helper indirection, custom stores, dynamic paths and macros can
+escape the index. Review them manually. A match cannot prove freshness.
 
 ## Cache Safety
 

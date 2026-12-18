@@ -350,3 +350,48 @@ fn only_a_response_with_a_location_is_a_redirect() {
     );
     assert_eq!(redirect_target(&response(StatusCode::OK, Some("/x"))), None);
 }
+
+#[tokio::test]
+async fn navigation_plans_and_request_ids_are_scoped_to_their_own_requests() {
+    let _serial = TESTS.lock().await;
+    const PLAN: &str = "0123456789abcdef0123456789abcdef";
+    for enabled in [true, false] {
+        let state = test_state(
+            Observability::default()
+                .enabled(enabled)
+                .request_logs(false),
+        );
+        let router = Router::new()
+            .route(
+                "/",
+                get(|| async {
+                    tokio::task::yield_now().await;
+                    let nav = crate::ssr::is_navigation();
+                    format!(
+                        "{nav}:{}:{}",
+                        crate::ssr::negotiated(Some(PLAN)),
+                        request_id().is_some()
+                    )
+                }),
+            )
+            .layer(layer(state));
+        for (nav, expected) in [("true", true), ("false", false)] {
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::get("/")
+                        .header("x-pp-navigation", nav)
+                        .header("x-pp-plans", PLAN)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.headers().contains_key(REQUEST_ID_HEADER), enabled);
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(body, format!("{expected}:{expected}:{enabled}"));
+            assert!(!crate::ssr::is_navigation());
+            assert!(request_id().is_none());
+        }
+    }
+}

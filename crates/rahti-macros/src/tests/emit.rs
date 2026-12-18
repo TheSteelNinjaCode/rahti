@@ -110,8 +110,9 @@ fn a_component_tag_calls_through_its_companion() {
     assert!(out.contains("count : (n)"), "{out}");
     assert!(out.contains("Default :: default ()"), "{out}");
     assert!(out.contains("clippy :: needless_update"), "{out}");
-    // What the component's markup uses goes up with this template's.
-    assert!(out.contains(":: rahti :: client :: used (&"), "{out}");
+    // The nested writer carries child imports and its prepared plan.
+    assert!(out.contains("__rahti_nested . write"), "{out}");
+    assert!(out.contains("& mut __rahti_uses"), "{out}");
 }
 
 #[test]
@@ -479,4 +480,23 @@ fn static_markup_is_written_through_the_template_record_in_a_debug_build() {
     );
     assert!(!out.contains("late :"), "{out}");
     assert!(STATICS.take().is_empty());
+}
+
+#[test]
+fn segmented_plans_keep_dynamic_expressions_out_of_shared_initializers() {
+    let mixed = code(
+        r#"<main><Logo /><p>@{request_name()}</p><a href=@{url()}>"Go"</a></main>"#,
+        PAGE,
+    );
+    assert!(mixed.contains("SegmentPlan"), "{mixed}");
+    assert_eq!(mixed.matches("request_name ()").count(), 1);
+    assert_eq!(mixed.matches("url ()").count(), 1);
+    for src in [
+        r#"<p>@{name}</p>"#,
+        r#"<main><Logo />@{a}@{b}@{c}@{d}@{e}</main>"#,
+        r#"<main><Logo label=@{name} />@{a}@{b}@{c}@{d}</main>"#,
+        r#"<main><Logo /><p @{..attrs}>@{name}</p></main>"#,
+    ] {
+        assert!(!code(src, PAGE).contains("SegmentPlan"), "{src}");
+    }
 }

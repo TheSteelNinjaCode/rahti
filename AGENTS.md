@@ -64,6 +64,13 @@ Read this file first, then only the documents the change touches.
 When documentation and code disagree, verify the behavior in source and tests,
 fix the documentation in the same change, and call out the mismatch.
 
+## Application design recommendations (optional)
+
+Follow user preferences and existing patterns. For growing lists, consider
+fetching one batch at a time. Prefer pagination for tables and lookup,
+Load more or infinite scroll for browsing. Adapt layout to available space.
+Small fixed lists can load in full. See `docs/conventions/application-design.md`.
+
 ## Non-Negotiable Conventions
 
 1. Never edit a generated file by hand: `src/routes.rs`, every `mod.rs` under

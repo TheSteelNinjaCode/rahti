@@ -225,3 +225,9 @@ fn a_module_name_is_a_rust_identifier() {
 }
 
 // ----------------------------------------------------------- component ids
+
+#[test]
+#[should_panic(expected = "duplicate route parameter `id`")]
+fn parameter_names_must_be_distinct_across_a_route() {
+    urls(&["[id]", "(nested)", "[...id]"]);
+}

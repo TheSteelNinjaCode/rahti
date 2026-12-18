@@ -133,9 +133,16 @@ fn a_patch_replaces_text_and_the_next_one_starts_from_what_was_compiled() {
     );
 }
 
+#[cfg(not(debug_assertions))]
+#[test]
+fn release_rendering_has_no_patch_tracking() {
+    assert_eq!(routes_rendering("src/tests/hot_reach_card.rs"), None);
+}
+
 /// The routes an edit to a file can reach are the paths its templates have
 /// rendered for, and none for a file no request has rendered: no page has
 /// shown it.
+#[cfg(debug_assertions)]
 #[test]
 fn the_routes_a_file_reaches_are_the_paths_it_rendered_for() {
     rendered_for("/hot-reach/todo", "src/tests/hot_reach_card.rs");

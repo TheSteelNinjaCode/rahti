@@ -427,7 +427,7 @@ fn check_module_name(name: &str, path: &Path) -> String {
 }
 
 /// `NodeCard` as `node_card`, and `HTTPStatus` as `http_status`.
-fn snake_case(name: &str) -> String {
+pub(crate) fn snake_case(name: &str) -> String {
     let chars: Vec<char> = name.chars().collect();
     let mut out = String::with_capacity(name.len() + 4);
     for (index, &c) in chars.iter().enumerate() {

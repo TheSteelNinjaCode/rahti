@@ -24,7 +24,7 @@ use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 
 use super::definition::{Entry, write_description};
-use super::document::{Insertion, assemble, open_tag_end, rfind};
+use super::document::{Insertion, assemble_body, open_tag_end, rfind};
 use super::html::{Html, PageBody, Template};
 use super::metadata::{Metadata, ResolvedMetadata};
 
@@ -116,7 +116,7 @@ pub fn root_document_metadata(route: Vec<Html>, metadata: Metadata) -> Response 
     let entries: Vec<Entry> = route.map(entry).collect();
     // A page like any other: HTML, and marked so the layers that act on a
     // page (the CSRF token among them) act on this one.
-    Html::from_raw(document(root, entries, metadata, false)).into_response()
+    Html::from_raw(document(root, entries, metadata, false, None)).into_response()
 }
 
 fn entry(html: Html) -> Entry {
@@ -153,8 +153,8 @@ async fn wrap(
         }
     };
 
-    let text = match String::from_utf8(bytes.into()) {
-        Ok(text) => text,
+    let html = match Template::restore(parts.extensions.remove::<Template>(), bytes) {
+        Ok(html) => html,
         Err(_) => {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -163,12 +163,8 @@ async fn wrap(
                 .into_response();
         }
     };
-
-    // The template below this layout is the next entry of the route.
-    let template = parts.extensions.remove::<Template>();
-    let (uses, file) = template.map_or((Default::default(), ""), |t| (t.uses, t.file));
     let mut route = parts.extensions.remove::<Route>().unwrap_or_default();
-    route.0.push(entry(Html::from_parts(text, uses, file)));
+    route.0.push(entry(html));
 
     let rendered = layout(slot());
     parts.headers.remove(header::CONTENT_LENGTH);
@@ -182,7 +178,24 @@ async fn wrap(
         route.0.reverse();
         let plain = parts.extensions.remove::<PlainDocument>().is_some();
         let start = crate::dev::enabled().then(std::time::Instant::now);
-        let body = document(rendered, route.0, metadata, plain);
+        let params = parts.extensions.remove::<crate::convention::RouteParams>();
+        if crate::ssr::negotiated(None) {
+            parts.headers.append(
+                header::CACHE_CONTROL,
+                axum::http::HeaderValue::from_static("private, no-store"),
+            );
+            parts.headers.append(
+                header::VARY,
+                axum::http::HeaderValue::from_static("X-PP-Navigation, X-PP-Plans"),
+            );
+        }
+        let body = document(
+            rendered,
+            route.0,
+            metadata,
+            plain,
+            params.as_ref().map(|p| p.0.as_str()),
+        );
         if let Some(start) = start {
             parts.extensions.insert(crate::dev::performance::Document {
                 assembly: start.elapsed(),
@@ -194,10 +207,10 @@ async fn wrap(
 
     // The marker stays so any outer layout in the chain still recognises
     // this as a page.
-    let (text, uses, file) = rendered.into_parts();
-    parts.extensions.insert(Template { uses, file });
+    let (body, template) = Template::split(rendered);
+    parts.extensions.insert(template);
     parts.extensions.insert(route);
-    Response::from_parts(parts, Body::from(text))
+    Response::from_parts(parts, body)
 }
 
 /// The document a root layout renders, with the route's description for a
@@ -209,49 +222,57 @@ async fn wrap(
 /// What the framework adds is decided against that shell and written into
 /// it in one pass: the module preloads, the metadata tags, the description,
 /// and in development the diagnostics client.
-fn document(root: Html, below: Vec<Entry>, metadata: Metadata, plain: bool) -> String {
+fn document(
+    root: Html,
+    below: Vec<Entry>,
+    metadata: Metadata,
+    plain: bool,
+    params: Option<&str>,
+) -> String {
     let (text, uses, file) = root.into_parts();
     let (shell, body, at) = split_body(text);
-    let mut entries = Vec::with_capacity(below.len() + 1);
-    entries.push(Entry {
-        key: file,
-        html: Html::from_parts(body, uses, file),
-    });
-    entries.extend(below);
+    // Reuse the route stack the layout layers already populated.
+    let mut entries = below;
+    entries.insert(
+        0,
+        Entry {
+            key: file,
+            html: Html::from_parts(body, uses, file),
+        },
+    );
 
-    let description = if plain {
-        placed(&entries)
-    } else if !super::ssr::is_navigation() {
-        let total_html: usize = entries.iter().map(|e| e.html.as_str().len()).sum();
-        // Reserve for both copies and the escapes in the JSON copy.
-        let mut description = String::with_capacity(total_html * 2 + total_html / 8 + 512);
-        let start_len = description.len();
-        description.push_str(super::ssr::SSR_START);
-        let body_start = description.len();
-        write_placed_ssr(&entries, &mut description);
-        if description.len() == body_start {
-            description.truncate(start_len);
-        } else {
-            description.push_str(super::ssr::SSR_END);
-        }
-        write_description(&entries, super::loading::description(), &mut description);
-        description
-    } else {
-        let total_html: usize = entries.iter().map(|e| e.html.as_str().len()).sum();
-        let mut description = String::with_capacity(total_html + total_html / 8 + 512);
-        write_description(&entries, super::loading::description(), &mut description);
-        description
-    };
-
-    let mut plan = Vec::with_capacity(4);
+    let mut plan = Vec::new();
     if let Some(links) = super::preload::links_for(&shell) {
         plan.push(head_placement(&shell, links));
     }
     super::metadata::insertions(&shell, metadata, &mut plan);
-    plan.push(Insertion::after(at, description));
-    // Last before `</body>`, after anything else placed there.
     plan.extend(super::dev::insertion(&shell));
-    assemble(shell, plan)
+
+    let ssr = !plain && !super::ssr::is_navigation();
+    let total: usize = entries.iter().map(|e| e.html.as_str().len()).sum();
+    let estimate = if plain {
+        total
+    } else {
+        total + total / 8 + 512 + if ssr { total } else { 0 }
+    };
+    assemble_body(&shell, plan, at, estimate, |out| {
+        if plain {
+            out.push_str(&placed(&entries));
+            return;
+        }
+        if ssr {
+            let start = out.len();
+            out.push_str(super::ssr::SSR_START);
+            let body_start = out.len();
+            write_placed_ssr(&entries, out);
+            if out.len() == body_start {
+                out.truncate(start);
+            } else {
+                out.push_str(super::ssr::SSR_END);
+            }
+        }
+        write_description(&entries, super::loading::description(), params, out);
+    })
 }
 
 /// Stitch `entries` (outermost layout first, page last) directly into `out` as
@@ -263,7 +284,15 @@ fn write_placed_ssr(entries: &[Entry], out: &mut String) {
     let html = first.html.as_str();
     let uses = first.html.uses();
     if rest.is_empty() {
-        super::ssr::sanitize_into(html, uses, out);
+        if let Some(value) = first.html.prepared() {
+            out.push_str(value.ssr());
+        } else if !first
+            .html
+            .segments()
+            .is_some_and(|parts| parts.ssr(html, out))
+        {
+            super::ssr::sanitize_into(html, uses, out);
+        }
         return;
     }
     if let Some(pos) = super::document::find(html, SLOT) {

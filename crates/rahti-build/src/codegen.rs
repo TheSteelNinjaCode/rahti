@@ -1338,8 +1338,9 @@ pub fn manifest_json(manifest: &Manifest) -> String {
             out.push_str(&format!("    \"backend\": \"{}\",\n", db.backend.label()));
             out.push_str(&format!("    \"models\": [{}],\n", list(&scan.models)));
             out.push_str(&format!(
-                "    \"migrations\": [{}]\n",
-                list(&scan.migrations)
+                "    \"migrations\": [{}],\n    \"catalog\": {}\n",
+                list(&scan.migrations),
+                scan.catalog
             ));
             out.push_str("  },\n");
         }

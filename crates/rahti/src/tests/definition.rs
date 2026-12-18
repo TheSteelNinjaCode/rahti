@@ -255,7 +255,7 @@ fn a_description_lists_the_route_and_every_definition_it_reaches_once() {
         },
     ];
     let mut out = String::new();
-    write_description(&entries, None, &mut out);
+    write_description(&entries, None, None, &mut out);
 
     let json = out
         .strip_prefix(r#"<script type="application/json" pp-app>"#)
@@ -308,6 +308,7 @@ fn a_description_carries_the_loading_list_and_names_markup_no_file_wrote() {
     write_description(
         &entries,
         Some(r#"[{"path":"/","markup":"<p>…<\/p>"}]"#),
+        None,
         &mut out,
     );
     let json = &out[r#"<script type="application/json" pp-app>"#.len()..out.len() - 9];
@@ -416,4 +417,85 @@ fn a_route_finds_a_shared_tag_across_its_files_and_definitions() {
         route_shared_tag(&through_a_definition, &Uses::new()).expect("a definition");
     assert_eq!(tag, "x-row");
     assert_ne!(first.key, second.key);
+}
+
+#[test]
+fn recursive_imports_are_prepared_once_and_server_composition_stays_live() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    static EDGES: AtomicUsize = AtomicUsize::new(0);
+    static FIXED: Definition = Definition {
+        key: "fixed",
+        template: "<!-- </ScRiPt> \"\n",
+        imports: &[
+            ("x-self", || &FIXED),
+            ("x-live", || {
+                EDGES.fetch_add(1, Ordering::SeqCst);
+                &LIVE
+            }),
+        ],
+        compose: None,
+    };
+    inventory::submit! { RegisteredDefinition(&FIXED) }
+    static LIVE: Definition = Definition {
+        key: "live",
+        template: "",
+        imports: &[],
+        compose: Some(|| {
+            Html::from_raw(format!("<p>{}</p>", CALLS.fetch_add(1, Ordering::SeqCst)))
+        }),
+    };
+    let mut uses = Uses::new();
+    uses.tag("x-fixed", || &FIXED);
+    let entries = [Entry {
+        key: "page",
+        html: Html::__using("<x-fixed></x-fixed>".into(), uses),
+    }];
+    for i in 0..2 {
+        let mut doc = String::new();
+        write_description(&entries, None, None, &mut doc);
+        let json = doc
+            .split_once("pp-app>")
+            .unwrap()
+            .1
+            .strip_suffix("</script>")
+            .unwrap();
+        assert!(!json.to_ascii_lowercase().contains("</script"));
+        assert!(!json.contains("<!"));
+        let data: serde_json::Value = serde_json::from_str(json).unwrap();
+        assert_eq!(data["components"]["fixed"]["template"], FIXED.template);
+        assert_eq!(
+            data["components"]["live"]["template"],
+            format!("<p>{i}</p>")
+        );
+        assert_eq!(json.matches("\"fixed\":{\"template\"").count(), 1);
+    }
+    assert_eq!(EDGES.load(Ordering::SeqCst), 1);
+    assert!(LIVE.prepared().is_none());
+}
+
+#[test]
+fn description_escapes_match_the_scalar_writer_across_block_boundaries() {
+    let controls: String = (0..32).map(char::from).collect();
+    let unicode = "普通の文字列".repeat(4);
+    for offset in 0..32 {
+        for sample in [
+            controls.as_str(),
+            "<!----></sCrIpT>é🦀",
+            r#"<span class="foo">\</span></script"#,
+            "<</Script</scr<!<",
+            unicode.as_str(),
+        ] {
+            let text = format!("{}{sample}{}", "a".repeat(offset), "z".repeat(20));
+            let mut expected = Vec::new();
+            let mut from = 0;
+            for at in 0..text.len() {
+                escape_at(text.as_bytes(), at, &mut from, &mut expected);
+            }
+            expected.extend_from_slice(&text.as_bytes()[from..]);
+            let mut actual = Vec::new();
+            json_contents(&text, &mut actual);
+            assert_eq!(actual, expected, "offset {offset}, {sample:?}");
+        }
+    }
 }

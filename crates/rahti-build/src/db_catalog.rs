@@ -1,0 +1,420 @@
+//! Best-effort source evidence. Never load the application's database or run a migration.
+use crate::{components::snake_case, db::Scan, scanner::Entry};
+use quote::ToTokens;
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::Path,
+};
+use syn::{
+    Attribute, Expr, Item, Meta, Token, Type,
+    punctuated::Punctuated,
+    visit::{self, Visit},
+};
+
+#[cfg(test)]
+#[path = "tests/db_catalog.rs"]
+mod tests;
+
+fn literal(expr: &Expr) -> Option<String> {
+    if let Expr::Lit(l) = expr
+        && let syn::Lit::Str(s) = &l.lit
+    {
+        Some(s.value())
+    } else {
+        None
+    }
+}
+
+fn flags(attrs: &[Attribute]) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for attr in attrs.iter().filter(|a| a.path().is_ident("sea_orm")) {
+        let Ok(meta) = attr.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated) else {
+            continue;
+        };
+        for part in meta {
+            let Some(key) = part.path().get_ident() else {
+                continue;
+            };
+            match &part {
+                Meta::Path(_) => {
+                    out.insert(key.to_string(), String::new());
+                }
+                Meta::NameValue(n) if let Some(v) = literal(&n.value) => {
+                    out.insert(key.to_string(), v);
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+fn model(file: &str, ast: &syn::File) -> Option<Value> {
+    let module = Path::new(file).file_stem()?.to_str()?;
+    let mut relations = Vec::new();
+    let mut table = None;
+    for item in &ast.items {
+        match item {
+            Item::Struct(s) if s.ident == "Model" => {
+                let attrs = flags(&s.attrs);
+                let name = attrs.get("table_name")?;
+                let mut columns = Vec::new();
+                for field in &s.fields {
+                    let Some(id) = &field.ident else { continue };
+                    let a = flags(&field.attrs);
+                    if a.contains_key("ignore") {
+                        continue;
+                    }
+                    let optional = matches!(&field.ty,Type::Path(p) if p.path.segments.last().is_some_and(|s|s.ident=="Option"));
+                    let rust = id.to_string();
+                    let column = a
+                        .get("column_name")
+                        .map(String::as_str)
+                        .unwrap_or(rust.trim_start_matches("r#"));
+                    columns.push(json!({"name":column,"field":rust,"rustType":field.ty.to_token_stream().to_string(),
+                        "line":id.span().start().line,"optional":optional,"primaryKey":a.contains_key("primary_key"),
+                        "unique":a.contains_key("unique"),"indexed":a.contains_key("indexed")}));
+                }
+                table = Some(
+                    json!({"name":name,"schema":attrs.get("schema_name"),"module":module,"file":file,"columns":columns,
+                    "migrations":[],"readers":[],"writers":[]}),
+                );
+            }
+            Item::Enum(e) if e.ident == "Relation" => {
+                for variant in &e.variants {
+                    let a = flags(&variant.attrs);
+                    for kind in ["belongs_to", "has_one", "has_many"] {
+                        if let Some(target) = a.get(kind) {
+                            relations.push(json!({"name":variant.ident.to_string(),"kind":kind,"target":target,
+                                "from":a.get("from"),"to":a.get("to"),"line":variant.ident.span().start().line}));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut table = table?;
+    table["relations"] = json!(relations);
+    Some(table)
+}
+
+fn chain(mut expr: &Expr) -> (&Expr, Vec<&syn::ExprMethodCall>) {
+    let mut calls = Vec::new();
+    while let Expr::MethodCall(call) = expr {
+        calls.push(call);
+        expr = &call.receiver;
+    }
+    calls.reverse();
+    (expr, calls)
+}
+
+fn identifier(expr: &Expr, table: bool) -> Option<String> {
+    if let Expr::Path(p) = expr {
+        let mut segments = p.path.segments.iter().rev();
+        let last = &segments.next()?.ident;
+        let id = if table && last == "Table" {
+            &segments.next()?.ident
+        } else {
+            last
+        };
+        Some(snake_case(&id.to_string()))
+    } else {
+        literal(expr)
+    }
+}
+
+struct Migration<'a> {
+    file: &'a str,
+    tables: &'a mut [Value],
+    gaps: &'a mut BTreeSet<String>,
+}
+
+impl<'a> Visit<'a> for Migration<'_> {
+    fn visit_expr_method_call(&mut self, call: &'a syn::ExprMethodCall) {
+        let kind = call.method.to_string();
+        if matches!(
+            kind.as_str(),
+            "create_table"
+                | "create_index"
+                | "alter_table"
+                | "drop_index"
+                | "drop_table"
+                | "rename_table"
+                | "execute"
+                | "execute_unprepared"
+        ) {
+            let line = call.method.span().start().line;
+            let mut name = None;
+            let mut index = None;
+            let mut columns = Vec::new();
+            let mut unique = false;
+            let mut unresolved = false;
+            if let Some(builder) = call.args.first() {
+                for part in chain(builder).1 {
+                    let arg = part.args.first();
+                    match part.method.to_string().as_str() {
+                        "table" => name = arg.and_then(|a| identifier(a, true)),
+                        "name" => index = arg.and_then(literal),
+                        "unique" => unique = true,
+                        "col" if let Some(arg) = arg => {
+                            let (base, mods) = chain(arg);
+                            let (column, helper) = if let Expr::Call(f) = base
+                                && let Expr::Path(p) = &*f.func
+                            {
+                                (
+                                    f.args.first().and_then(|x| identifier(x, false)),
+                                    p.path.segments.last().map(|s| s.ident.to_string()),
+                                )
+                            } else {
+                                (identifier(base, false), None)
+                            };
+                            if let Some(column) = column {
+                                columns.push(json!({"name":column,"helper":helper,
+                                    "unique":mods.iter().any(|m|m.method=="unique_key"),
+                                    "primaryKey":helper.as_deref()==Some("pk_auto")||mods.iter().any(|m|m.method=="primary_key")}));
+                            } else {
+                                unresolved = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let mut matched = false;
+            if name.is_some()
+                && self
+                    .tables
+                    .iter()
+                    .filter(|t| t["name"].as_str() == name.as_deref())
+                    .count()
+                    > 1
+            {
+                self.gaps
+                    .insert(format!("{}:{line} ambiguous table name", self.file));
+                return;
+            }
+            for table in self
+                .tables
+                .iter_mut()
+                .filter(|t| name.is_some() && t["name"].as_str() == name.as_deref())
+            {
+                table["migrations"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"file":self.file,"line":line,
+                    "operation":kind,"index":index,"unique":unique,"columns":columns}));
+                matched = true;
+            }
+            if !matched || unresolved || !matches!(kind.as_str(), "create_table" | "create_index") {
+                self.gaps
+                    .insert(format!("{}:{line} review {kind} manually", self.file));
+            }
+        }
+        visit::visit_expr_method_call(self, call);
+    }
+}
+
+struct Usage<'a> {
+    file: &'a str,
+    routes: &'a [String],
+    tables: &'a mut [Value],
+    imports: BTreeMap<String, Vec<String>>,
+    locals: BTreeMap<String, String>,
+    function: String,
+}
+
+impl Usage<'_> {
+    fn path(&self, path: &syn::Path) -> Vec<String> {
+        let mut names = path.segments.iter().map(|s| s.ident.to_string());
+        let Some(first) = names.next() else {
+            return Vec::new();
+        };
+        let mut full = self
+            .imports
+            .get(&first)
+            .cloned()
+            .unwrap_or_else(|| vec![first]);
+        full.extend(names);
+        full
+    }
+
+    fn module(&self, path: &syn::Path) -> Option<String> {
+        let names = self.path(path);
+        match names.as_slice() {
+            [root, models, module, ty]
+                if root == "crate"
+                    && models == "models"
+                    && matches!(ty.as_str(), "Entity" | "ActiveModel") =>
+            {
+                Some(module.clone())
+            }
+            [models, module, ty]
+                if models == "models" && matches!(ty.as_str(), "Entity" | "ActiveModel") =>
+            {
+                Some(module.clone())
+            }
+            [local] => self.locals.get(local).cloned(),
+            _ => None,
+        }
+    }
+
+    fn source(&self, expr: &Expr) -> Option<String> {
+        match expr {
+            Expr::Struct(s) => self.module(&s.path),
+            Expr::Path(p) => self.module(&p.path),
+            Expr::Call(c) if let Expr::Path(p) = &*c.func => {
+                let mut path = p.path.clone();
+                path.segments.pop();
+                path.segments.pop_punct();
+                self.module(&path)
+            }
+            _ => None,
+        }
+    }
+}
+
+impl<'a> Visit<'a> for Usage<'_> {
+    fn visit_item_fn(&mut self, item: &'a syn::ItemFn) {
+        self.function = item.sig.ident.to_string();
+        self.visit_block(&item.block);
+    }
+    fn visit_impl_item_fn(&mut self, item: &'a syn::ImplItemFn) {
+        self.function = item.sig.ident.to_string();
+        self.visit_block(&item.block);
+    }
+    fn visit_block(&mut self, block: &'a syn::Block) {
+        let outer = self.locals.clone();
+        let mut named = Vec::new();
+        for stmt in &block.stmts {
+            if let syn::Stmt::Item(Item::Use(u)) = stmt {
+                crate::shapes::imports(&u.tree, &mut vec![], &mut named, &mut vec![]);
+            }
+        }
+        let parent = (!named.is_empty()).then(|| self.imports.clone());
+        self.imports.extend(named);
+        visit::visit_block(self, block);
+        if let Some(imports) = parent {
+            self.imports = imports;
+        }
+        self.locals = outer;
+    }
+    fn visit_local(&mut self, local: &'a syn::Local) {
+        visit::visit_local(self, local);
+        let (pat, typed) = match &local.pat {
+            syn::Pat::Type(t) if let Type::Path(p) = &*t.ty => (&*t.pat, self.module(&p.path)),
+            pat => (pat, None),
+        };
+        if let syn::Pat::Ident(id) = pat {
+            let key = id.ident.to_string();
+            let inferred = typed.or_else(|| {
+                local
+                    .init
+                    .as_ref()
+                    .and_then(|i| self.source(chain(&i.expr).0))
+            });
+            self.locals.remove(&key);
+            if let Some(module) = inferred {
+                self.locals.insert(key, module);
+            }
+        }
+    }
+    fn visit_expr_await(&mut self, expr: &'a syn::ExprAwait) {
+        visit::visit_expr_await(self, expr);
+        let (base, parts) = chain(&expr.base);
+        let Some(call) = parts.last() else { return };
+        let method = call.method.to_string();
+        let kind = match method.as_str() {
+            "all" | "one" | "count" | "exists" | "stream" | "fetch_page" => "readers",
+            "exec"
+            | "exec_without_returning"
+            | "exec_with_returning"
+            | "insert"
+            | "save"
+            | "update"
+            | "delete" => "writers",
+            _ => return,
+        };
+        let Some(module) = self.source(base) else {
+            return;
+        };
+        if let Some(table) = self.tables.iter_mut().find(|t| t["module"] == module) {
+            table[kind].as_array_mut().unwrap().push(
+                json!({"file":self.file,"line":call.method.span().start().line,
+                "function":self.function,"method":method,"routes":self.routes}),
+            );
+        }
+    }
+}
+
+fn parse(file: &str, gaps: &mut BTreeSet<String>) -> Option<syn::File> {
+    let ast = fs::read_to_string(file)
+        .ok()
+        .and_then(|src| syn::parse_file(&src).ok());
+    if ast.is_none() {
+        gaps.insert(format!("{file}: source unavailable"));
+    }
+    ast
+}
+
+pub(crate) fn build(scan: &Scan, entries: &[Entry], files: BTreeSet<&str>) -> Value {
+    let mut gaps = BTreeSet::new();
+    let mut tables = Vec::new();
+    for file in &scan.models {
+        if let Some(ast) = parse(file, &mut gaps) {
+            if let Some(table) = model(file, &ast) {
+                tables.push(table);
+            } else {
+                gaps.insert(format!("{file}: no literal Model table_name"));
+            }
+        }
+    }
+    for file in &scan.migrations {
+        if let Some(ast) = parse(file, &mut gaps) {
+            let mut migration = Migration {
+                file,
+                tables: &mut tables,
+                gaps: &mut gaps,
+            };
+            for item in &ast.items {
+                if let Item::Impl(i) = item {
+                    for part in &i.items {
+                        if let syn::ImplItem::Fn(f) = part
+                            && f.sig.ident == "up"
+                        {
+                            migration.visit_block(&f.block);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for file in files {
+        let Some(ast) = parse(file, &mut gaps) else {
+            continue;
+        };
+        let mut named = Vec::new();
+        for item in &ast.items {
+            if let Item::Use(u) = item {
+                crate::shapes::imports(&u.tree, &mut vec![], &mut named, &mut vec![]);
+            }
+        }
+        let routes = entries
+            .iter()
+            .find(|e| e.file == file)
+            .map_or(&[][..], |e| &e.urls);
+        let mut usage = Usage {
+            file,
+            routes,
+            tables: &mut tables,
+            imports: named.into_iter().collect(),
+            locals: BTreeMap::new(),
+            function: String::new(),
+        };
+        usage.visit_file(&ast);
+    }
+    json!({"coverage":"partial","source":"Rust declarations and direct call candidates",
+        "tables":tables,"gaps":gaps})
+}

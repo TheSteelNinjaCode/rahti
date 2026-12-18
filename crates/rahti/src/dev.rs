@@ -59,6 +59,8 @@ use tokio_stream::{Stream, StreamExt};
 
 use crate::document::Insertion;
 
+#[path = "dev_database.rs"]
+pub mod database;
 #[path = "dev_performance.rs"]
 pub(crate) mod performance;
 
@@ -321,6 +323,74 @@ pub(crate) fn retire() {
     }
 }
 
+// A literal exception below a parameter may affect only some URLs. Never classify
+// a whole pattern by testing a fabricated identifier against the session guard.
+fn uniform_policy(
+    settings: &crate::auth::AuthSettings,
+    pattern: &str,
+    localized: bool,
+) -> Option<&'static str> {
+    let path = if localized {
+        ["/{locale}", "/{lang}"]
+            .iter()
+            .find_map(|prefix| {
+                let suffix = pattern.strip_prefix(prefix)?;
+                if suffix.is_empty() {
+                    Some("/")
+                } else {
+                    suffix.starts_with('/').then_some(suffix)
+                }
+            })
+            .unwrap_or(pattern)
+    } else {
+        pattern
+    };
+    if path.contains('{') {
+        let scopes = if settings.all_private {
+            &settings.public_routes
+        } else {
+            &settings.private_routes
+        };
+        for scope in settings.auth_routes.iter().chain(scopes) {
+            for (rule, segment) in scope
+                .trim()
+                .split('/')
+                .filter(|s| !s.is_empty())
+                .zip(path.split('/').filter(|s| !s.is_empty()))
+            {
+                if rule.starts_with(['[', '{']) || segment.starts_with('{') {
+                    return None;
+                }
+                if rule != segment {
+                    break;
+                }
+            }
+        }
+    }
+    Some(if settings.is_auth_route(path) {
+        "sign-in"
+    } else if settings.is_private_route(path) {
+        "private"
+    } else {
+        "public"
+    })
+}
+
+fn page_policies() -> Vec<Value> {
+    let settings = crate::auth::settings();
+    let manifest = written();
+    manifest
+        .routes
+        .iter()
+        .map(|(url, _)| url)
+        .chain(&manifest.apis)
+        .filter_map(|url| {
+            let policy = uniform_policy(&settings, url, manifest.localized)?;
+            Some(json!({"pattern":url,"policy":policy}))
+        })
+        .collect()
+}
+
 async fn status(headers: HeaderMap) -> Response {
     if !authorized(&headers) {
         return StatusCode::UNAUTHORIZED.into_response();
@@ -337,6 +407,8 @@ async fn status(headers: HeaderMap) -> Response {
         "allocations": crate::memory::sample(),
         "devSession": session::summary(),
         "performance": performance::report(),
+        "database": database::report(),
+        "pagePolicies":page_policies(),
     }))
     .into_response()
 }
@@ -474,6 +546,7 @@ async fn template_patch(
                 "routes": patch["file"].as_str().and_then(crate::hot::routes_rendering),
             }));
             performance::clear();
+            database::clear();
             let _ = tx.send(Signal::Reload);
             StatusCode::RESET_CONTENT.into_response()
         }
@@ -1042,6 +1115,8 @@ fn named_key(text: &str) -> Option<String> {
 /// rendered from.
 #[derive(Debug, Default)]
 struct Written {
+    apis: Vec<String>,
+    localized: bool,
     /// Each page's URL pattern, with its `page.rs` and then its layouts.
     routes: Vec<(String, Vec<String>)>,
 }
@@ -1085,7 +1160,13 @@ fn written_from_manifest(json: &str) -> Written {
             .into_iter()
             .flatten()
     };
+    written.localized = manifest["i18n"].is_object();
     for route in items("routes") {
+        if route["kind"] == "route"
+            && let Some(url) = route["url"].as_str()
+        {
+            written.apis.push(url.to_owned());
+        }
         let (Some("page"), Some(url), Some(file)) = (
             route.get("kind").and_then(Value::as_str),
             route.get("url").and_then(Value::as_str),

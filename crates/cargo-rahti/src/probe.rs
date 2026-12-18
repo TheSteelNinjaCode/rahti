@@ -332,6 +332,13 @@ fn exercise(base: &str, mut spec: Value, profile: bool, status: &Value) -> Resul
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or(Value::Null);
         report["trace"] = t.report(&manifest);
+        let current = rahti_build::dev_server::status(std::path::Path::new("."));
+        if current["boot"].is_string()
+            && current["boot"] == status["boot"]
+            && current["stale"] == false
+        {
+            trace::correlate(&mut report["trace"], &current["database"]);
+        }
     }
     Ok(report)
 }

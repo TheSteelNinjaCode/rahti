@@ -1414,6 +1414,8 @@ async fn attempt_once(
     let future = CURRENT_JOB.scope(context, async {
         (registered.handler)(envelope.payload.clone()).await
     });
+    #[cfg(debug_assertions)]
+    let future = crate::database_metrics::track(&envelope.name, "job", future);
     let result = timeout(
         registered.policy.attempt_timeout,
         AssertUnwindSafe(future).catch_unwind(),

@@ -32,11 +32,11 @@ struct ContextRequest {
     #[schemars(description = "Project alias from list_projects, default main. Never a path.")]
     project: Option<String>,
     #[schemars(
-        description = "route (default), brief, file, component, rpc, socket, job, diagnose, exercise or history (local stdio) or summary"
+        description = "capabilities, task, budget, verification, impact, route (default), brief, file, component, rpc, socket, job, table, diagnose, database-history, exercise or history (local stdio) or summary"
     )]
     kind: Option<String>,
     #[schemars(
-        description = "Concrete route such as /orders/7, route pattern, or exact symbol name. Omit for diagnose, exercise, history or summary."
+        description = "Concrete route such as /orders/7, route pattern, or exact symbol name. Use a project-relative file for impact. Omit for capabilities, verification, diagnose, exercise, history or summary."
     )]
     target: Option<String>,
 }
@@ -120,7 +120,20 @@ impl RahtiMcp {
         let kind = request.kind.as_deref().unwrap_or("route");
         let target = request.target.as_deref();
         let mut result = match (kind, target) {
+            ("task", Some(query)) => {
+                rahti_build::context::task(project.root(), &project.manifest()?, query)?
+            }
+            ("budget", Some(query)) => rahti_build::context::budget(
+                project.root(),
+                &project.manifest()?,
+                &query.split_whitespace().collect::<Vec<_>>(),
+            )?,
+            ("capabilities", None) => project.capabilities(),
+            ("verification", None) | ("impact", Some(_)) => {
+                rahti_build::context::verification(project.root(), &project.manifest()?, target)?
+            }
             ("summary", None) => project.summary()?,
+            ("database-history", None) => project.database_history()?,
             ("exercise" | "history", None) => project.exercise(kind == "history")?,
             ("brief", Some(path)) => rahti_build::context::brief(&rahti_build::context::route(
                 &project.manifest()?,
@@ -133,12 +146,12 @@ impl RahtiMcp {
             ("route", Some(path)) => {
                 rahti_build::context::route_at(project.root(), &project.manifest()?, path)?
             }
-            ("file" | "component" | "rpc" | "job" | "socket", Some(name)) => {
+            ("file" | "component" | "rpc" | "job" | "socket" | "table", Some(name)) => {
                 rahti_build::context::inspect(&project.manifest()?, kind, name)?
             }
             _ => {
                 return Err(
-                    "Specify a declaration or route, or omit target for summary, exercise and diagnose."
+                    "Check kind capabilities without a target for supported queries. Use a project-relative file for impact."
                         .into(),
                 );
             }
@@ -166,7 +179,7 @@ impl RahtiMcp {
     }
 
     #[tool(
-        description = "Inspect one route with layouts, components, script bindings, RPC and socket contracts, awaited serverCalls, measured page performance and browser evidence, or one named declaration. Use kind diagnose for missing evidence and performance findings. Use brief for a compact route index. Local stdio exposes exercise for the last shared summary and history for comparisons. Project is an alias from list_projects."
+        description = "Use task with route or symbol keywords, budget with a target like /orders document queries=2. Use kind capabilities to discover support, impact with a source file for affected routes and verification without a target for all routes. Inspect one route with layouts, components, script bindings, RPC and socket contracts, awaited serverCalls, page performance, database candidates, observed query counts, durations and browser evidence, or one named declaration. Use kind table for schema and usage evidence. Use kind diagnose for missing evidence and performance findings. Use brief for a compact route index. Local stdio exposes database-history for explicit snapshots, exercise for the last shared summary and history for comparisons. Project is an alias from list_projects."
     )]
     fn context(
         &self,
@@ -227,7 +240,9 @@ impl RahtiMcp {
         Ok(Json(self.project.browser_status()))
     }
 
-    #[tool(description = "List configured SeaORM backend, model files, and migration files")]
+    #[tool(
+        description = "List SeaORM backend, model and migration files, declared tables, relations, indexes and direct usage candidates"
+    )]
     fn list_database_artifacts(&self) -> Result<Json<Value>, ErrorData> {
         Self::tool_result(self.project.database_artifacts())
     }
@@ -339,6 +354,57 @@ impl ServerHandler for RahtiMcp {
 mod tests {
     use super::*;
     use rmcp::{ServiceExt, model::ReadResourceRequestParams};
+
+    #[cfg(feature = "stdio")]
+    #[test]
+    fn context_projects_are_explicit_and_do_not_switch_the_default() {
+        let fixture = project::test_project();
+        let project = fixture.project.clone();
+        let mut server = RahtiMcp::new(project.clone());
+        assert!(server.add_project("main".into(), project.clone()).is_err());
+        assert!(
+            server
+                .add_project("../app".into(), project.clone())
+                .is_err()
+        );
+        server
+            .add_project("example".into(), project.clone())
+            .unwrap();
+        assert!(server.add_project("example".into(), project).is_err());
+        let request = |alias: Option<&str>| ContextRequest {
+            project: alias.map(str::to_owned),
+            kind: Some("rpc".into()),
+            target: Some("rename".into()),
+        };
+        assert!(server.lookup(request(Some("../app"))).is_err());
+        let answer = server.lookup(request(Some("example"))).unwrap();
+        assert_eq!(answer["project"], "example");
+        assert_eq!(answer["matches"][0]["name"], "rename");
+        assert_eq!(server.lookup(request(None)).unwrap()["project"], "main");
+        let query = |kind: &str, target: Option<&str>| {
+            server.lookup(ContextRequest {
+                project: Some("example".into()),
+                kind: Some(kind.into()),
+                target: target.map(str::to_owned),
+            })
+        };
+        let c = query("capabilities", None).unwrap();
+        assert_eq!(c["transport"], "stdio-local");
+        assert!(
+            c["queries"]
+                .as_array()
+                .unwrap()
+                .contains(&serde_json::json!("database-history"))
+        );
+        let task = query("task", Some("account rename")).unwrap();
+        assert_eq!(task["routes"][0]["pattern"], "/account");
+        assert!(query("budget", None).is_err());
+        assert!(query("impact", None).is_err());
+        assert!(query("verification", Some("file")).is_err());
+        let report = query("impact", Some("src/app/account/page.rs")).unwrap();
+        assert_eq!(report["routes"][0]["pattern"], "/account");
+        assert_eq!(report["project"], "example");
+    }
 
     #[test]
     fn advertises_read_only_tools_and_resources() {

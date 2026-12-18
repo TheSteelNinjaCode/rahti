@@ -282,6 +282,10 @@ fn published_names(text: &str, out: &mut BTreeSet<String>) {
 /// Every template script under `src/`, in file order.
 pub fn collect(root: &Path) -> Vec<Script> {
     let contracts = fs::read_to_string(root.join(crate::script_check::CONTRACTS_PATH)).ok();
+    // A newer CLI can check an older application whose bundled runtime
+    // declarations only accept the three original type arguments.
+    let typed_routes = fs::read_to_string(root.join("public/js/pp.d.ts"))
+        .is_ok_and(|source| source.contains("export type RouteParams ="));
     let mut files = Vec::new();
     rust_files(&root.join("src"), &mut files);
     files.sort();
@@ -344,6 +348,11 @@ pub fn collect(root: &Path) -> Vec<Script> {
     let mut scripts = Vec::new();
     for (path, file, found, markup, contexts) in read {
         let mut values = Values {
+            route: if typed_routes {
+                route_type(&file)
+            } else {
+                String::new()
+            },
             markup: &markup,
             contexts: &contexts,
             declared: &declared,
@@ -445,6 +454,7 @@ pub(crate) fn literals(tokens: TokenStream, out: &mut Vec<Literal>) {
 
 /// What a file's server values are read with.
 struct Values<'a, 'b> {
+    route: String,
     /// The file written for each component that declares its `Props`, by
     /// the file it is declared in and its name.
     declared: &'a HashMap<(String, String), String>,
@@ -487,6 +497,35 @@ fn closing(characters: &[char], at: usize) -> usize {
     end
 }
 
+/// Pages know their exact parameter names. A shared layout also sees
+/// captures belonging to descendants. Reusable components can run anywhere.
+fn route_type(file: &str) -> String {
+    use crate::route::{Segment, parse_segment};
+    let page = file.ends_with("/page.rs");
+    if !page && !file.ends_with("/layout.rs") {
+        return String::new();
+    }
+    let mut fields = Vec::new();
+    for dir in file.split('/') {
+        let (name, ty) = match parse_segment(dir) {
+            Segment::Dynamic(name) => (name, ": string"),
+            Segment::CatchAll(name) => (name, ": readonly [string, ...string[]]"),
+            Segment::OptionalCatchAll(name) => (name, "?: readonly [string, ...string[]]"),
+            _ => continue,
+        };
+        fields.push(format!("{}{ty}", serde_json::Value::String(name)));
+    }
+    if !page && fields.is_empty() {
+        return String::new();
+    }
+    let extra = if page {
+        ""
+    } else {
+        " & PulsePoint.RouteParams"
+    };
+    format!(", {{{}}}{extra}", fields.join("; "))
+}
+
 /// The file for one script, or `None` for a body that is not a raw string
 /// (which `html!` refuses) or that opts out with `// @ts-nocheck`.
 fn project(
@@ -522,17 +561,22 @@ fn project(
                 .any(|head| head.split('<').next() == Some("Props"))
         })
         .cloned();
+    let route = &values.route;
     let runtime = match contracts {
+        None if !route.is_empty() => format!(
+            "PulsePoint.ComponentRuntime<Record<string, any>, PulsePoint.RpcContracts, PulsePoint.SocketContracts{route}>"
+        ),
         // Before the first build there are no contracts to name.
         None => "PulsePoint.ComponentRuntime".to_string(),
         Some(_) => format!(
-            "PulsePoint.ComponentRuntime<{}, Rahti.RpcsOf<{}>, Rahti.Sockets>",
+            "PulsePoint.ComponentRuntime<{}, Rahti.RpcsOf<{}>, Rahti.Sockets{}>",
             match (&exported, &parameters) {
                 (Some(_), _) => "Props".to_string(),
                 (None, Some(parameters)) => parameters.clone(),
                 (None, None) => "Record<string, any>".to_string(),
             },
-            serde_json::Value::String(file.to_string())
+            serde_json::Value::String(file.to_string()),
+            route
         ),
     };
     let expressions = server_values(body);

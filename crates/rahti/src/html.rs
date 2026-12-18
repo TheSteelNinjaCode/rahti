@@ -1,10 +1,12 @@
 //! The HTML value type and the escaping rules around it.
 
+use std::sync::OnceLock;
+
 use axum::http::{HeaderValue, header};
 use axum::response::{IntoResponse, Response};
 
 use crate::attrs::Presence;
-use crate::definition::Uses;
+use crate::definition::{PreparedDefinition, Uses};
 
 #[cfg(test)]
 #[path = "tests/html.rs"]
@@ -22,20 +24,80 @@ mod tests;
 /// route file's template, the file. Neither is part of the value.
 #[derive(Clone, Default)]
 pub struct Html {
+    content: Content,
+    file: &'static str,
+}
+
+#[derive(Clone)]
+enum Content {
+    Owned(String, Uses),
+    Mixed(String, Segments),
+    Fixed(&'static PreparedMarkup),
+}
+
+impl Default for Content {
+    fn default() -> Self {
+        Self::Owned(String::new(), Uses::new())
+    }
+}
+
+mod segments;
+pub(crate) use segments::Segments;
+pub use segments::{Nested, SegmentPlan};
+
+/// One immutable placement, shared by all requests for this build.
+#[doc(hidden)]
+pub struct PreparedMarkup {
     text: String,
     uses: Uses,
     file: &'static str,
+    json: OnceLock<PreparedDefinition>,
+    wire: OnceLock<(String, String)>,
+    ssr: OnceLock<String>,
+}
+
+impl PreparedMarkup {
+    fn html(&'static self) -> Html {
+        Html {
+            content: Content::Fixed(self),
+            file: self.file,
+        }
+    }
+
+    pub(crate) fn json(&self) -> &PreparedDefinition {
+        self.json
+            .get_or_init(|| PreparedDefinition::for_markup(&self.text, &self.uses))
+    }
+
+    pub(crate) fn wire(&self) -> Option<&(String, String)> {
+        let prefix = crate::assets::active_prefix()?;
+        (160..=65535).contains(&self.text.len()).then(|| {
+            self.wire.get_or_init(|| {
+                let id = segments::plan_id(prefix, [self.text.as_bytes()]);
+                let suffix = format!(r#","plan":["{id}",{}]}}"#, self.text.encode_utf16().count());
+                (id, suffix)
+            })
+        })
+    }
+
+    pub(crate) fn ssr(&self) -> &str {
+        self.ssr.get_or_init(|| {
+            let mut out = String::new();
+            crate::ssr::sanitize_into(&self.text, &self.uses, &mut out);
+            out
+        })
+    }
 }
 
 impl std::fmt::Debug for Html {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_tuple("Html").field(&self.text).finish()
+        f.debug_tuple("Html").field(&self.as_str()).finish()
     }
 }
 
 impl PartialEq for Html {
     fn eq(&self, other: &Self) -> bool {
-        self.text == other.text
+        self.as_str() == other.as_str()
     }
 }
 
@@ -48,8 +110,7 @@ impl Html {
     /// has escaped every interpolated value.
     pub fn from_raw(raw: String) -> Self {
         Html {
-            text: raw,
-            uses: Uses::new(),
+            content: Content::Owned(raw, Uses::new()),
             file: "",
         }
     }
@@ -58,9 +119,64 @@ impl Html {
     #[doc(hidden)]
     pub fn __using(raw: String, uses: Uses) -> Self {
         Html {
-            text: raw,
-            uses,
+            content: Content::Owned(raw, uses),
             file: "",
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn __segmented(
+        text: String,
+        uses: Uses,
+        plan: Option<&'static SegmentPlan>,
+        ends: [usize; 4],
+    ) -> Self {
+        if let Some(plan) = plan
+            && uses.is_empty()
+        {
+            if let Some(parts) = plan.bind(&text, ends) {
+                return Self {
+                    content: Content::Mixed(text, parts),
+                    file: "",
+                };
+            }
+            return Self::__using(text, plan.uses.clone());
+        }
+        Self::__using(text, uses)
+    }
+
+    pub(crate) fn segments(&self) -> Option<&Segments> {
+        match &self.content {
+            Content::Mixed(_, parts) => Some(parts),
+            _ => None,
+        }
+    }
+
+    /// Generated only for a placement with no request-dependent operations.
+    #[doc(hidden)]
+    pub fn __prepare(
+        storage: &'static OnceLock<PreparedMarkup>,
+        render: impl FnOnce() -> Html,
+    ) -> Self {
+        storage
+            .get_or_init(|| {
+                let (text, uses, file) = render().into_parts();
+                PreparedMarkup {
+                    text,
+                    uses,
+                    file,
+                    json: OnceLock::new(),
+                    wire: OnceLock::new(),
+                    ssr: OnceLock::new(),
+                }
+            })
+            .html()
+    }
+
+    pub(crate) fn prepared(&self) -> Option<&'static PreparedMarkup> {
+        match self.content {
+            Content::Owned(..) | Content::Mixed(..) => None,
+            Content::Fixed(value) => Some(value),
         }
     }
 
@@ -94,7 +210,7 @@ impl Html {
     /// wraps them in.
     pub fn concat<I: IntoIterator<Item = Html>>(parts: I) -> Self {
         let mut parts = parts.into_iter();
-        let Some(mut first) = parts.next() else {
+        let Some(first) = parts.next() else {
             return Html::empty();
         };
         // A list's rows are about the same size, so the first one and the
@@ -104,16 +220,17 @@ impl Html {
         // is added, where room for exact copies of the first had the buffer
         // fill near the end and double.
         let (remaining, _) = parts.size_hint();
-        let rest = first.text.len().saturating_mul(remaining);
-        first.text.reserve(rest.saturating_add(rest / 8));
+        let (mut text, mut uses, mut file) = first.into_parts();
+        let rest = text.len().saturating_mul(remaining);
+        text.reserve(rest.saturating_add(rest / 8));
         for part in parts {
-            first.text.push_str(&part.text);
-            first.uses.join(&part.uses);
-            if first.file.is_empty() {
-                first.file = part.file;
+            text.push_str(part.as_str());
+            uses.join(part.uses());
+            if file.is_empty() {
+                file = part.file;
             }
         }
-        first
+        Html::from_parts(text, uses, file)
     }
 
     /// Escape a string and wrap the result, for markup built by hand.
@@ -124,20 +241,27 @@ impl Html {
     }
 
     pub fn as_str(&self) -> &str {
-        &self.text
+        match &self.content {
+            Content::Owned(text, _) | Content::Mixed(text, _) => text,
+            Content::Fixed(value) => &value.text,
+        }
     }
 
     pub fn into_string(self) -> String {
-        self.text
+        self.into_parts().0
     }
 
     pub fn is_empty(&self) -> bool {
-        self.text.is_empty()
+        self.as_str().is_empty()
     }
 
     /// The client components this markup's tags name.
     pub(crate) fn uses(&self) -> &Uses {
-        &self.uses
+        match &self.content {
+            Content::Owned(_, uses) => uses,
+            Content::Mixed(_, parts) => &parts.plan.uses,
+            Content::Fixed(value) => &value.uses,
+        }
     }
 
     /// The route file this is the template of, or `""`.
@@ -147,21 +271,80 @@ impl Html {
 
     /// Text, uses and file, apart.
     pub(crate) fn into_parts(self) -> (String, Uses, &'static str) {
-        (self.text, self.uses, self.file)
+        match self.content {
+            Content::Owned(text, uses) => (text, uses, self.file),
+            Content::Mixed(text, parts) => (text, parts.plan.uses.clone(), self.file),
+            Content::Fixed(value) => (value.text.clone(), value.uses.clone(), self.file),
+        }
     }
 
     /// Markup put back together from [`Html::into_parts`].
     pub(crate) fn from_parts(text: String, uses: Uses, file: &'static str) -> Self {
-        Html { text, uses, file }
+        Html {
+            content: Content::Owned(text, uses),
+            file,
+        }
     }
 }
 
 /// What a page response carries beside its text, for the layouts that wrap
 /// it: the client components it names and the route file it is.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(crate) struct Template {
-    pub(crate) uses: Uses,
-    pub(crate) file: &'static str,
+    file: &'static str,
+    source: Source,
+}
+
+#[derive(Clone)]
+enum Source {
+    Owned(Uses),
+    Mixed(Segments),
+    Fixed(&'static PreparedMarkup),
+}
+
+impl Template {
+    pub(crate) fn split(html: Html) -> (axum::body::Body, Self) {
+        let (body, source) = match html.content {
+            Content::Owned(text, uses) => (text.into(), Source::Owned(uses)),
+            Content::Mixed(text, parts) => (text.into(), Source::Mixed(parts)),
+            Content::Fixed(value) => (value.text.as_str().into(), Source::Fixed(value)),
+        };
+        (
+            body,
+            Self {
+                file: html.file,
+                source,
+            },
+        )
+    }
+
+    pub(crate) fn restore(
+        template: Option<Self>,
+        bytes: axum::body::Bytes,
+    ) -> Result<Html, std::string::FromUtf8Error> {
+        let Some(Self { file, source }) = template else {
+            return String::from_utf8(bytes.into()).map(Html::from_raw);
+        };
+        // A layer can replace the response while retaining extensions.
+        let content = match source {
+            Source::Fixed(value) if std::ptr::eq(value.text.as_bytes(), bytes.as_ref()) => {
+                Content::Fixed(value)
+            }
+            Source::Fixed(value) => {
+                Content::Owned(String::from_utf8(bytes.into())?, value.uses.clone())
+            }
+            Source::Owned(uses) => Content::Owned(String::from_utf8(bytes.into())?, uses),
+            Source::Mixed(parts) => {
+                let text = String::from_utf8(bytes.into())?;
+                if parts.matches(&text) {
+                    Content::Mixed(text, parts)
+                } else {
+                    Content::Owned(text, parts.plan.uses.clone())
+                }
+            }
+        };
+        Ok(Html { content, file })
+    }
 }
 
 /// Marks a response whose body is a page fragment a layout may wrap.
@@ -174,14 +357,14 @@ pub struct PageBody;
 
 impl IntoResponse for Html {
     fn into_response(self) -> Response {
-        let (text, uses, file) = self.into_parts();
-        let mut res = text.into_response();
+        let (body, template) = Template::split(self);
+        let mut res = Response::new(body);
         res.headers_mut().insert(
             header::CONTENT_TYPE,
             HeaderValue::from_static("text/html; charset=utf-8"),
         );
         res.extensions_mut().insert(PageBody);
-        res.extensions_mut().insert(Template { uses, file });
+        res.extensions_mut().insert(template);
         res
     }
 }
@@ -218,6 +401,11 @@ pub trait Render {
     /// Write into element content.
     fn render_into(&self, out: &mut String);
 
+    #[doc(hidden)]
+    fn __rahti_markup(&self) -> Option<&Html> {
+        None
+    }
+
     /// Write into a double-quoted attribute value. Defaults to the text
     /// rules plus `"`.
     fn render_attr_into(&self, out: &mut String) {
@@ -250,15 +438,19 @@ pub trait Render {
 }
 
 impl Render for Html {
+    fn __rahti_markup(&self) -> Option<&Html> {
+        Some(self)
+    }
+
     /// Already escaped — passes through, which is what makes `@{children}` and
     /// nested components compose.
     fn render_into(&self, out: &mut String) {
-        reserve_for_markup(out, self.text.len());
-        out.push_str(&self.text);
+        reserve_for_markup(out, self.as_str().len());
+        out.push_str(self.as_str());
     }
 
     fn uses(&self) -> Option<&Uses> {
-        Some(&self.uses)
+        Some(Html::uses(self))
     }
 }
 

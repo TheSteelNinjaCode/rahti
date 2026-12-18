@@ -4,11 +4,31 @@ Rahti does not have a database layer. It has a place to put one, and wiring
 that keeps it from drifting.
 
 The database is [SeaORM 2](https://www.sea-ql.org/SeaORM/), and it is the
-*application's* dependency. `rahti` does not depend on it, `rahti-macros`
-does not know it exists, and `rahti-build` generates the module files without
-reading a line of SeaORM code. Nothing in this document can be assumed to
-happen magically: if it is not listed under "What the build generates", the
-application wrote it.
+*application's* dependency. Neither `rahti` nor `rahti-macros`
+depends on SeaORM. `rahti-build` wires the module files by filename
+and reads Rust declarations separately for agent context. The application
+owns the connection, entities, queries and migrations.
+
+## Paginated queries
+
+For a growing list, consider limiting the query before calling `.all()`.
+For example, with a numeric `Id` column and a validated `page_size: u64`,
+the next batch after `last_id` can use the same order as the first.
+
+```rust
+use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect};
+
+let rows = Entity::find()
+    .filter(Column::Id.gt(last_id))
+    .order_by_asc(Column::Id)
+    .limit(page_size)
+    .all(conn)
+    .await?;
+```
+
+Omit the cursor filter on the first request. Keep any authorization and
+search filters on every request. See `application-design.md` for page sizes
+and how to decide whether more rows exist.
 
 ## Turning It On
 
@@ -286,7 +306,7 @@ an `#[rpc]` return `Model` directly, so there is no second struct to keep in
 step with the table.
 
 **The entity does not create the table.** Nothing is checked against the
-database at startup and nothing is read at build time — an entity that
+live database at startup or build time. An entity that
 disagrees with the schema compiles cleanly and fails on the first query. The
 migration is the schema; the entity is how Rust talks to it.
 
@@ -438,9 +458,245 @@ async fn the_invoice_table_round_trips() {
   is still the only way to say otherwise, and a database is a poor reason to
   say it.
 
+## Database query evidence
+
+After a build, open the page, exercise its RPCs, then read
+`cargo rahti context /orders --json` or MCP route context. The `database`
+object separates static `candidates` from measured `samples`. A candidate
+names a file, function, line and awaited method. `inLoop` marks lexical loop nesting. An entity module is a
+source hint. `allWithoutLimit` means the visible chain has no explicit
+`.limit()`. Helpers, aliases, raw SQL and dynamically built filters can
+hide work or bounds. The index covers inspected route files, including
+branches and RPCs that might never run. Never infer a query count from it.
+
+The application owns the metric callback. To instrument a custom
+`src/db.rs`, install it after connecting, before sharing the connection.
+If a callback is already installed, forward from it instead of replacing it.
+
+```rust
+#[cfg(debug_assertions)]
+let connection = {
+    let mut connection = connection;
+    if rahti::database_metrics::enable() {
+        connection.set_metric_callback(|info| {
+            rahti::database_metrics::record(
+                &info.statement.sql,
+                &info.statement.values,
+                info.elapsed,
+                info.failed,
+            );
+        });
+    }
+    connection
+};
+```
+
+In a debug build with development enabled, each manifest page pattern
+has separate document, navigation, POST and dispatched RPC samples.
+A registered job handler has its own group in the server report under
+`cargo rahti diagnose --json`. Request work includes middleware and
+layouts. Worker polling, detached tasks, cancelled handlers and work
+after response creation can be absent. The server keeps the last completed
+sample and count for up to 128 groups in memory. Restarting or applying
+a template patch clears them. Missing instrumentation or samples mean
+unknown. Zero means no observed callbacks, with partial coverage.
+
+- Check `last.httpStatus` on requests. A redirect to sign-in can have
+  zero queries without running the page. Jobs have no HTTP status.
+- `last.queries`, `failures`, `sumMs` and `slowestMs` describe completed
+  callbacks. Timings can overlap and exclude pool acquisition on the
+  SQLx SQLite path. Unprepared SQL can bypass the callback. These figures
+  cannot establish row counts, engine time or lock waits.
+- To locate a callback in a traced RPC, wrap the awaited operation with
+  `rahti::database_metrics::at_site(async { invoice::Entity::find().all(db()).await }).await`.
+  The timeline's `site` identifies the wrapper's Rust file and line. Place
+  the wrapper around one query for precise attribution. See testing.md
+  "Runtime dependency traces". Unwrapped operations can lack a site.
+- To report result sizes, call `rahti::database_metrics::record_rows(rows.len())`
+  once per successful read inside a measurement scope. `returnedRows` sums
+  only those lengths. Zero means an empty reported result. An absent field
+  means no lengths were reported. Compare equivalent instrumentation.
+- `groups` lists up to eight statement shapes by cumulative duration.
+  `firstQuery` is the execution ordinal within that sample only.
+  Grouping compares exact SQL text. Only counts, timings, ordinals and
+  operation categories are reported. No SQL, bind values, hashes or rows
+  are saved. Detail covers the first 512 callbacks, statements up to
+  16 KiB and bind debug output up to 4 KiB. Check `truncated`.
+- Successful statements starting with SELECT are compared using temporary
+  keyed hashes of SQL and formatted binds. A non-SELECT or failed callback
+  resets read comparison. `duplicateReads` counts repeated pairs and
+  `maxDistinctReads` is the largest number of different bind sets for
+  one SELECT in such a run. Transaction boundaries, volatile functions,
+  and concurrent writes can make repeated reads necessary.
+
+For a deterministic test, seed a file database first. Measure only the
+operation under test, with the callback installed and development enabled.
+
+```rust
+let (rows, sample) = rahti::database_metrics::measure(
+    invoice::Entity::find().all(crate::db::db())
+).await;
+let rows = rows.expect("read invoices");
+assert_eq!(sample.queries, 1);
+assert_eq!(sample.failures, 0);
+```
+
+Repeat with increasing input sizes. Check identical results and ordering
+before comparing counts. Compare runs on the same backend, authorization
+scope and cache state. See diagnostics.md "Database performance".
+
+## Generate a table
+
+In a database project, run these commands at the application root.
+
+```text
+cargo rahti generate table invoice reference:string:unique amount:i64 paid:bool note:text:nullable
+cargo check
+cargo test --lib table_invoice
+cargo rahti inspect table invoice --json
+cargo rahti db verify --json
+```
+
+The generator writes a flat entity, a dated create migration with a down
+method, and a round-trip test registered in the test collector. The id
+is an auto-incrementing i32. Use snake_case names and the types string,
+text, i32, i64, f64 or bool. Use nullable for Option and unique for a
+single-column constraint. Choose string for a unique string. The generator
+refuses duplicate fields, existing files, migration order conflicts and
+paths outside the project. Check for a differently named model of the same
+table first. It leaves serialization, foreign keys, relations, public wire
+types and application validation to the author. Review the migration before
+applying it to any persistent database.
+
+## Isolated verification and query plans
+
+The test module `src/tests/db_probe.rs` belongs to the application. If it is
+absent, run `cargo rahti generate db-probe`. The CLI runs the filtered
+library test using the project's dependencies and its own Migrator on
+a new SQLite file. This executes application Rust and migrations, so use
+a trusted project whose migrations use the supplied connection. The probe
+does not start the application or read DATABASE_URL. Tests use SQLite even
+when the application uses Postgres or MySQL. Read engine and
+configuredBackend separately. A backend-specific migration can fail here.
+
+- `cargo rahti db verify --json` compares model declarations with the
+  migrated tables and shows SQLite column and index metadata. It exits
+  nonzero for detected differences in tables, columns, primary key membership,
+  non-key nullability, supported type families and missing declared indexes
+  or uniqueness. Inspect gaps for unknown Rust types or ambiguous schemas.
+  No detected difference proves only the checks performed. This does not
+  check deployed schema, key order, defaults, every constraint or exact
+  numeric precision. Deliberate extra tables or columns also need review.
+- `cargo rahti db explain invoice reference --json` plans a synthetic
+  SELECT of all columns with bound equality predicates for the supplied
+  identifiers (one to sixteen). For a scan the probe creates a candidate
+  index in the requested column order, prepares the plan again in the
+  same transaction and rolls back. Compare plan with candidate.plan.
+  A search on an empty test table says nothing about selectivity, latency
+  or the cost of writes. Repeat with representative data before adding
+  an index. The CLI accepts no SQL or bind values.
+- `cargo rahti db plan postgres --json` and `cargo rahti db plan mysql --json`
+  read a saved JSON EXPLAIN plan from standard input. Supply a PostgreSQL
+  Plan or a MySQL query_block. The offline summary reports recognized
+  operation types, simple table and index identifiers, available estimates,
+  actual rows and loops. It omits predicate strings. The parser accepts
+  up to 1 MiB and 512 operations. No connection is opened.
+
+Use `cargo rahti db compare-plans postgres before.json after.json --json`
+or substitute `mysql` for saved plans from the same workload. Each regular
+file has the same limits as standard input. `scanDelta` counts recognized
+scans after minus before. PostgreSQL plans with execution statistics can
+flag estimates differing by at least tenfold (larger count at least ten,
+denominator floored at one) and repeated loops. MySQL can report rows
+produced per join and filtered percentages. These are engine estimates or
+observations from the supplied plan. Measure actual latency separately.
+
+## Comparing database runs
+
+Exercise the route or RPC, then run `cargo rahti db snapshot --json` on
+the current instrumented development server. Repeat the operation after
+editing and restarting, then run `cargo rahti db compare --json`.
+Comparison reads the latest snapshot without replacing it. A new snapshot
+also records its comparison. `cargo rahti db history --json` or local
+stdio MCP context kind `database-history` reads the saved reports.
+
+The snapshot contains the last sample per operation, not an average.
+The backend, route pattern, mode (including RPC name) and HTTP status must
+match. A null comparison means no match. `newSample: false` means no new
+completion was seen on this boot. Delta is current minus baseline.
+Check increases in queries, duplicate reads and failures first. Keep input,
+account, cache state, engine and fixture sizes comparable. A patch resets
+in-memory counts, so take a fresh sample after restarting when uncertain.
+Local history is bounded to 12 snapshots and 256 KiB in
+`.rahti/database-history.json`, separate from browser exercises.
+It contains numeric evidence and operation labels, never SQL or arguments.
+
+## Pool waits and transactions
+
+`cargo rahti db contention --json` measures a synthetic pool wait by holding
+both connections and releasing one after 25 ms. It then overlaps two
+SQLite writers on a scratch table and rolls back both. Compare acquisition
+and transaction durations separately. The deliberate delay is part of the
+test. These timings cannot establish production lock waits.
+
+For actual application measurements, wrap a pool acquisition or the whole
+transaction future explicitly. These wrappers forward the result unchanged
+and collect timing within the current measurement scope.
+
+```rust
+let connection = rahti::database_metrics::acquire(pool.acquire()).await?;
+drop(connection);
+let result = rahti::database_metrics::transaction(async {
+    let tx = db.begin().await?;
+    // Perform the work through tx.
+    tx.commit().await
+}).await;
+```
+
+The pool is the application's SQLx pool. Import sea_orm::TransactionTrait
+for begin. Include commit or rollback in the future. The optional acquisition
+and transactions fields record completed, failed and cancelled operations,
+cumulative and maximum completed time, and peak overlap in this scope.
+A missing field means unmeasured. Acquisition includes setup and driver
+checks. Transaction time can include waiting, execution and application
+work. Do not add these times to query durations. An error result counts as
+a failure even when deliberately rolling back for a business rule.
+
+## Table inspection
+
+Run `cargo check` after editing a model, migration or query. Then use
+`cargo rahti inspect table invoice --json` or MCP `context` with
+`{"kind":"table","target":"invoice"}`. Use the literal database table
+name. The result keeps every match across schemas. MCP
+`list_database_artifacts` includes the complete source catalog.
+
+| Field | What an agent can check |
+| --- | --- |
+| `columns` | Rust field, declared type, column rename, direct Option, primary key, unique and indexed flags. Ignored fields are omitted. |
+| `relations` | Literal belongs_to, has_one and has_many declarations on Relation variants, with source and target columns when given. |
+| `migrations` | Locations inside up, recognized column helpers and explicit create_index calls in declaration order. Check the ordered columns of a composite index before proposing another. |
+| `readers` and `writers` | Direct awaited calls with file, function, line, terminal method and the route patterns declared by that file. |
+| `gaps` | Catalog-wide unresolved source and migration operations that need manual inspection. |
+
+The catalog describes Rust source. It never connects to a database or runs
+migrations. Compare the entity and migration independently. A field flag
+does not prove a constraint exists. Later alterations, conditional code,
+custom identifiers, raw SQL and helper-built statements can change the
+schema. Verify it in an isolated test database before relying on it.
+
+Both route context views include `database.tables` with candidate read and
+write site counts for route files, components and resolved direct awaited
+helpers. Count executions with `database.samples`. The usage index covers
+routes, components, job files and Rust files read during contract analysis.
+It recognizes explicit model imports, aliases, simple local bindings and
+typed ActiveModel values. Dynamic dispatch, wildcard imports, joins, macros,
+hooks and indirect helpers can be missed. An empty list cannot prove that
+a table is unused. A static site is never matched to a runtime query by
+position or assumed to be reachable by every caller.
+
 ## The Manifest
 
-`.rahti/manifest.json` reports what is wired in:
+`.rahti/manifest.json` reports what is wired in. Alongside the following fields, `db.catalog` contains the table evidence above:
 
 ```json
 "db": {
@@ -467,4 +723,4 @@ files are there"; this answers "what did the build actually wire up".
 | `unresolved import sea_orm` | The config has a `db` object and `Cargo.toml` does not have the dependency. Run `cargo rahti upgrade`, which adds it. |
 | `… is a directory, and src/models is flat` | An entity in a subdirectory. Move it up. |
 | A migration file exists but never runs | It cannot — the `Migrator` is generated from the directory. Check the file is `.rs`, is not `mod.rs`, and does not start with `.`. |
-| An entity compiles but every query fails | The entity and the schema disagree. Nothing checks them against each other; read the migration. |
+| An entity compiles but every query fails | Run `cargo rahti db verify` to compare the model with the migrated test schema. Check the deployed schema separately. |

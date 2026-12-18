@@ -1175,6 +1175,9 @@ pp.imperativeHandle(box, () => ({}), []);
 const Theme = pp.createContext(\"light\");
 const theme = pp.context(Theme);
 const boundary = pp.errorBoundary();
+const path = pp.pathname();
+const query = pp.searchParams();
+const params = pp.params();
 const id = pp.id();
 const label = pp.props.label;
 async function go() { await pp.rpc(\"save\", {}); pp.redirect(\"/\"); pp.socket(\"live\"); }

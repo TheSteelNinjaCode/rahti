@@ -556,6 +556,41 @@ fn the_block_picks_the_line_within_one_file() {
 /// written in the page: the block the runtime names has no such code, so the
 /// route the page was on picks the place, and never another route's file.
 #[test]
+fn session_policy_keeps_parameter_exceptions_unknown_and_normalizes_locales() {
+    let mut settings = crate::auth::settings().as_ref().clone();
+    settings.all_private = false;
+    settings.auth_routes = vec!["/signin".into()];
+    settings.private_routes = vec!["/orders".into(), "/notes/42".into()];
+    assert_eq!(
+        uniform_policy(&settings, "/orders/{id}", false),
+        Some("private")
+    );
+    assert_eq!(uniform_policy(&settings, "/notes/{id}", false), None);
+    assert_eq!(
+        uniform_policy(&settings, "/docs/{*slug}", false),
+        Some("public")
+    );
+    assert_eq!(
+        uniform_policy(&settings, "/{lang}/signin", true),
+        Some("sign-in")
+    );
+    assert_eq!(
+        uniform_policy(&settings, "/{locale}/orders/{id}", true),
+        Some("private")
+    );
+    settings.all_private = true;
+    settings.public_routes = vec!["/api/open".into()];
+    assert_eq!(uniform_policy(&settings, "/api/{name}", false), None);
+    assert_eq!(
+        uniform_policy(&settings, "/api/open", false),
+        Some("public")
+    );
+    let manifest = written_from_manifest(r#"{"routes":[{"kind":"route","url":"/api/open"}]}"#);
+    assert_eq!(manifest.apis, vec!["/api/open"]);
+    assert!(manifest.routes.is_empty());
+}
+
+#[test]
 fn the_route_picks_the_place_when_the_block_has_none() {
     let written = written_from_manifest(
         r#"{

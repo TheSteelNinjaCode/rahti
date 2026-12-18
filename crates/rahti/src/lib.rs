@@ -77,6 +77,7 @@ pub use attrs::{AttrList, Attributes, Attrs, Presence, attribute};
 pub use auth::layer as auth_guard;
 /// Brotli or gzip over every response the generated router sends.
 pub use compression::layer as compression;
+pub use dev::database as database_metrics;
 pub use dev::{DEV_ENV, revalidate, routes as dev_routes};
 /// `.env` into the process environment, once. Called by `AuthSettings::from_env`
 /// and by the application's `db::connect`, so a project reaches its variables

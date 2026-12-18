@@ -578,9 +578,9 @@ total!({sum(1, 2)})",
     },
     Entry {
         code: "RAHTI_UNKNOWN_HOOK",
-        meaning: "A script's `pp` holds ten hooks (`state`, `memo`, `effect`, \
+        meaning: "A script's `pp` holds thirteen hooks (`state`, `memo`, `effect`, \
                   `layoutEffect`, `ref`, `imperativeHandle`, `context`, `errorBoundary`, \
-                  `id`, `props`) and four utilities (`createContext`, `redirect`, `rpc`, \
+                  `pathname`, `searchParams`, `params`, `id`, `props`) and four utilities (`createContext`, `redirect`, `rpc`, \
                   `socket`). A web API is used directly. A callback is a plain function, \
                   reducer-style updates are `pp.state` with a function, and a modal or a \
                   menu is a native `<dialog>` or popover; the refusal says what `pp` \

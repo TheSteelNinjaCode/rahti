@@ -86,13 +86,20 @@ declare namespace PulsePoint {
       <T>(initialValue?: null): RefObject<T>;
       <T>(initialValue: T): ValueRef<OpenState<T>>;
   };
-  export type ComponentHooksAPI<Props extends Record<string, any> = Record<string, any>> = {
+  export type RouteParams = Readonly<Record<string, string | readonly string[] | undefined>>;
+  export type SearchParams = Readonly<Pick<URLSearchParams, "size" | "get" | "getAll" | "has" | "keys" | "values" | "entries" | "toString" | typeof Symbol.iterator> & {
+      forEach(callback: (value: string, key: string, params: SearchParams) => void, thisArg?: unknown): void;
+  }>;
+  export type ComponentHooksAPI<Props extends Record<string, any> = Record<string, any>, Params extends RouteParams = RouteParams> = {
       state: StateHook;
       effect(cb: () => void | (() => void), deps?: any[]): void;
       layoutEffect(cb: () => void | (() => void), deps?: any[]): void;
       ref: RefHook;
       memo<T>(factory: () => T, deps?: any[]): T;
       context<T>(context: PPContext<T>): T;
+      pathname(): string;
+      searchParams(): SearchParams;
+      params(): Readonly<Params>;
       id(): string;
       /**
        * What was thrown, or `null`. Open like a caught value: `error?.message`
@@ -263,7 +270,7 @@ declare namespace PulsePoint {
    * The `pp` a component's own script receives: the hooks and the page-level
    * runtime, and nothing else — a member this type does not name does not exist.
    */
-  export type ComponentRuntime<Props extends Record<string, any> = Record<string, any>, Rpcs extends RpcContracts = RpcContracts, Sockets extends SocketContracts = SocketContracts> = ComponentHooksAPI<Props> & RuntimeUtilityAPI<Rpcs, Sockets>;
+  export type ComponentRuntime<Props extends Record<string, any> = Record<string, any>, Rpcs extends RpcContracts = RpcContracts, Sockets extends SocketContracts = SocketContracts, Params extends RouteParams = RouteParams> = ComponentHooksAPI<Props, Params> & RuntimeUtilityAPI<Rpcs, Sockets>;
 
 }
 

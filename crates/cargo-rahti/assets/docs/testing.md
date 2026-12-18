@@ -235,8 +235,9 @@ application's with `crate::install_policies()` before it ends.
 A page's response is its `<head>`, served as the root layout writes it, and
 a body containing server-rendered HTML wrapped in `<!--pp-ssr-->…<!--/pp-ssr-->`
 followed by `<script type="application/json" pp-app>`: the description the
-runtime hydrates in the browser. It lists every template the route reaches, as
-JSON text, under `components`, keyed by a route file's path
+runtime hydrates in the browser. The `components` object holds inline templates.
+Versioned responses can resolve imported keys from the client module
+identified by `registry`. Inline entries are keyed by a route file's path
 (`src/app/dashboard/page.rs`) or a client component's `file#Function`
 (`src/components/card.rs#Card`), and the route itself under `route`, root
 layout first and page last. A router test reads the head, SSR HTML, and the
@@ -811,6 +812,15 @@ the recorder. A release registry contains no recorder hooks. The trace is
 returned in JSON. Only an explicitly shared summary is persisted. The ordinary stress
 `--trace` reports per-client progress separately.
 
+- With `profile --trace` or a traced journey, the temporary recorder marks
+  same-origin RPC fetches. A debug development server returns an opaque
+  `X-Rahti-Trace` identifier. The CLI joins matching RPC names and tokens
+  within the same current boot. Read `trace.linkedRpcs` and the request's
+  `server.sample` and `server.timeline`. The server retains up to 24 marked
+  responses and the first 32 observed database callbacks per response.
+  Check `omitted` and `instrumented`. Missing links are unknown. The timeline
+  has offsets from the server scope start, separate from the browser clock.
+  The shared summary retains the linked count and omits the tokens and events.
 - Read `trace.documents` in order. A full navigation starts another
   document. A same-document transition keeps the same time origin.
   `registered` indicates whether the development registry reached the
@@ -823,6 +833,11 @@ returned in JSON. Only an explicitly shared summary is persisted. The ordinary s
 - `sequence` identifies one execution within a document. `parent` and
   request `initiator` identify an active synchronous caller when observed.
   An asynchronous handoff may have no active caller.
+- `possibleRefetchOf` links to the previous RPC number when the same method
+  starts again within 500 ms in one document and step. `possibleRefetches`
+  counts those links. Check arguments and intent in source, then compare
+  `database.samples`. Polling, retries, writes and distinct arguments can
+  all trigger this hint. It never compares payloads or suppresses calls.
 - `responseReads` joins a scope name to a request’s `rpc` number by
   identity of a decoded JSON object or array. The recorder follows up to
   512 fields per response, including array elements. Check `identityTruncated`.

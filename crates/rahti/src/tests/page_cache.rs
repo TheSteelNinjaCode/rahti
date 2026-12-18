@@ -99,6 +99,41 @@ async fn a_complete_page_is_reused_after_the_first_render() {
 }
 
 #[tokio::test]
+async fn navigation_and_document_have_independent_cache_entries() {
+    let store = Arc::new(MemoryStore::with_capacity(16));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let app = app(PageCache::seconds(60), store, calls.clone(), false);
+    let mut variants = Vec::new();
+    for (mode, status, body) in [
+        ("true", "MISS", "<p>1</p>"),
+        ("false", "MISS", "<p>2</p>"),
+        ("1", "HIT", "<p>1</p>"),
+        ("false", "HIT", "<p>2</p>"),
+    ] {
+        let req = Request::builder()
+            .uri("/")
+            .header("X-PP-Navigation", mode)
+            .body(Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(cache_status(&response), status);
+        variants.push(
+            response
+                .extensions()
+                .get::<KeptPage>()
+                .unwrap()
+                .page
+                .clone(),
+        );
+        assert_eq!(to_bytes(response.into_body(), 1024).await.unwrap(), body);
+    }
+    assert_ne!(variants[0], variants[1]);
+    assert_eq!(variants[0], variants[2]);
+    assert_eq!(variants[1], variants[3]);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
 async fn query_variants_do_not_share_a_cached_response() {
     let store: Arc<dyn CacheStore> = Arc::new(MemoryStore::with_capacity(16));
     let calls = Arc::new(AtomicUsize::new(0));
@@ -166,7 +201,7 @@ async fn a_corrupt_page_is_removed_and_replaced() {
     let store: Arc<dyn CacheStore> = Arc::new(MemoryStore::with_capacity(16));
     let calls = Arc::new(AtomicUsize::new(0));
     let policy = PageCache::seconds(60);
-    let key = page_key(store.as_ref(), &policy, "", "/", "/")
+    let key = page_key(store.as_ref(), &policy, "", "/", "/", false)
         .await
         .unwrap();
     let corrupt = StoredPage {

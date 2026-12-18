@@ -1,6 +1,6 @@
 //! The names client code reads off `pp`.
 //!
-//! A script's `pp` holds ten hooks and four utilities, and nothing else: a
+//! A script's `pp` holds thirteen hooks and four utilities, and nothing else: a
 //! name off that list is `undefined` in the browser, and is refused where it
 //! is written with what `pp` offers for the same work.
 
@@ -15,7 +15,7 @@ use oxc_span::SourceType;
 use crate::Code;
 
 /// The hooks a script calls off `pp`.
-pub const HOOKS: [&str; 10] = [
+pub const HOOKS: [&str; 13] = [
     "state",
     "memo",
     "effect",
@@ -24,6 +24,9 @@ pub const HOOKS: [&str; 10] = [
     "imperativeHandle",
     "context",
     "errorBoundary",
+    "pathname",
+    "searchParams",
+    "params",
     "id",
     "props",
 ];

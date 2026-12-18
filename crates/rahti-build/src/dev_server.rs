@@ -347,6 +347,17 @@ impl Problem {
 /// route forward across a restart as `carried` records, and such a route is
 /// `unresolved` until it loads under this boot.
 pub fn browser_report(root: &Path, boot: Option<&str>) -> Value {
+    browser_with_manifest(root, boot, &read_manifest(root))
+}
+
+fn read_manifest(root: &Path) -> Value {
+    fs::read(root.join(".rahti/manifest.json"))
+        .ok()
+        .and_then(|data| serde_json::from_slice(&data).ok())
+        .unwrap_or_default()
+}
+
+fn browser_with_manifest(root: &Path, boot: Option<&str>, manifest: &Value) -> Value {
     let text = fs::read_to_string(root.join(LOG_PATH)).unwrap_or_default();
 
     let mut routes: BTreeMap<String, RouteSeen> = BTreeMap::new();
@@ -587,7 +598,7 @@ pub fn browser_report(root: &Path, boot: Option<&str>) -> Value {
         })
         .collect();
 
-    let pages = manifest_pages(root);
+    let pages = manifest_pages(manifest);
     // A path that is no page of the application now, and that reported
     // nothing, is a route since deleted or a URL nothing serves.
     if let Some(pages) = &pages {
@@ -758,9 +769,7 @@ fn coverage(
 }
 
 /// The URL pattern of every page in the build manifest.
-fn manifest_pages(root: &Path) -> Option<Vec<String>> {
-    let text = fs::read_to_string(root.join(".rahti/manifest.json")).ok()?;
-    let manifest: Value = serde_json::from_str(&text).ok()?;
+fn manifest_pages(manifest: &Value) -> Option<Vec<String>> {
     Some(
         manifest
             .get("routes")?
@@ -1036,6 +1045,78 @@ fn performance_notes(samples: &Value) -> Vec<Value> {
     notes
 }
 
+fn database_notes(db: &Value) -> Vec<Value> {
+    let mut notes = Vec::new();
+    for sample in db["samples"].as_array().into_iter().flatten() {
+        let (Some(route), Some(mode)) = (sample["route"].as_str(), sample["mode"].as_str()) else {
+            continue;
+        };
+        let last = &sample["last"];
+        let mut note = |code: &str, message: String, next: &str| {
+            notes.push(json!({"code":code,"route":route,"mode":mode,
+                "message":format!("{route} ({mode}) {message}"),"next":next}));
+        };
+        for (field, code, threshold, next) in [
+            (
+                "acquisition",
+                "db-pool-wait",
+                100.,
+                "Inspect connection setup, pool size and concurrent borrowers.",
+            ),
+            (
+                "transactions",
+                "db-long-transaction",
+                500.,
+                "Inspect transaction scope and independent work held inside it.",
+            ),
+        ] {
+            let timing = &last[field];
+            let slow = timing["slowestMs"].as_f64().unwrap_or_default();
+            let errors = timing["failures"].as_u64().unwrap_or_default();
+            if slow >= threshold || errors > 0 {
+                note(
+                    code,
+                    format!("{field} reached {slow:.1} ms with {errors} failure(s)."),
+                    next,
+                );
+            }
+        }
+        let failures = last["failures"].as_u64().unwrap_or_default();
+        if failures > 0 {
+            note(
+                "db-failure",
+                format!("{failures} failed database operations."),
+                "Inspect error handling even if the response succeeded.",
+            );
+        }
+        let slow = last["slowestMs"].as_f64().unwrap_or_default();
+        if slow >= 100. {
+            note(
+                "db-slow-query",
+                format!("Slowest observed query took {slow:.1} ms."),
+                "Repeat with comparable inputs and inspect the query plan.",
+            );
+        }
+        let repeats = last["duplicateReads"].as_u64().unwrap_or_default();
+        if repeats > 0 {
+            note(
+                "db-duplicate",
+                format!("{repeats} possible repeated reads."),
+                "Check transactions, freshness and authorization before reusing results.",
+            );
+        }
+        let distinct = last["maxDistinctReads"].as_u64().unwrap_or_default();
+        if distinct >= 5 {
+            note(
+                "db-n-plus-one",
+                format!("One SELECT had {distinct} different parameter sets."),
+                "Vary the parent count and compare query growth before batching.",
+            );
+        }
+    }
+    notes
+}
+
 /// Everything an agent needs to decide its next step, with no secrets in it.
 ///
 /// `ok` is the verdict `cargo rahti status` exits with, and `failures` is why
@@ -1065,14 +1146,17 @@ pub fn status(root: &Path) -> Value {
     let live = settled(&info, live);
     let (changed, patched) = unpatched(root, changed_since(root, info.started_at_ms), &live);
     let stale = !changed.is_empty();
-    let browser = browser_report(root, Some(&info.boot));
+    let manifest = read_manifest(root);
+    let browser = browser_with_manifest(root, Some(&info.boot), &manifest);
     let server_errs = server_errors(root, Some(&info.boot));
     let performance = live
         .get("performance")
         .filter(|p| p.is_array())
         .cloned()
         .unwrap_or_else(|| json!([]));
-    let performance_notes = performance_notes(&performance);
+    let mut performance_notes = performance_notes(&performance);
+    let database = live.get("database").unwrap_or(&Value::Null);
+    performance_notes.extend(database_notes(database));
     notes.extend(performance_notes.iter().cloned());
     notes.extend(browser["notes"].as_array().into_iter().flatten().cloned());
     let mut report = json!({
@@ -1087,6 +1171,8 @@ pub fn status(root: &Path) -> Value {
         "build": failed_build(&live),
         "browser": browser,
         "performance": performance,
+        "pagePolicies":live.get("pagePolicies"),
+        "database": database,
         "performanceNotes": performance_notes,
         "serverErrors": server_errs,
         "jobs": live.get("jobs"),
@@ -1142,6 +1228,12 @@ pub fn status(root: &Path) -> Value {
         _ => "The server is running the current source. Load the affected routes to verify them.",
     };
     report["next"] = json!(next);
+    if let Some(note) = crate::context::private_visit::pending(&manifest, &report) {
+        if report["ok"] == true {
+            report["next"] = json!(format!("{next} {}", note["next"].as_str().unwrap()));
+        }
+        report["notes"].as_array_mut().unwrap().push(note);
+    }
     report
 }
 

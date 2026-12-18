@@ -19,6 +19,7 @@ mod contracts;
 pub mod conventions;
 mod css;
 mod db;
+mod db_catalog;
 pub mod dev_server;
 pub mod duplicates;
 pub mod exercises;
@@ -251,7 +252,7 @@ pub fn run() {
     // Only when the project configured one. An app with no `db` object never
     // has these directories created, never has a module generated, and never
     // learns that SeaORM exists.
-    let database = config.db.as_ref().map(db::scan);
+    let mut database = config.db.as_ref().map(db::scan);
 
     // A component's rpcs are reached by name from any page, so the names are
     // the app's rather than one file's — checked here, where both scans are in
@@ -311,10 +312,50 @@ pub fn run() {
         ROUTES_PATH,
         &components.files,
     );
+    // API handlers, jobs and indexed local helpers can invalidate a page without rendering it.
+    for file in jobs
+        .watched
+        .iter()
+        .chain(&contracts.read)
+        .chain(scan.entries.iter().map(|e| &e.file))
+    {
+        if file.starts_with("src/")
+            && file.ends_with(".rs")
+            && file != ROUTES_PATH
+            && !file.starts_with("src/tests/")
+            && contracts.context["files"][file].is_null()
+            && let Ok(source) = std::fs::read_to_string(file)
+            && (source.contains("cache") || source.contains("authorization"))
+            && let Ok(parsed) = syn::parse_file(&source)
+        {
+            let sites = contracts.references.sites(&parsed, None);
+            if !sites.is_empty() {
+                contracts.context["files"][file] = serde_json::json!({"references":sites});
+            }
+        }
+    }
     // A response type usually lives outside the app directory, in a file the
     // scan does not watch: the manifest describes it, so it reruns the build.
     for path in &contracts.read {
         println!("cargo:rerun-if-changed={path}");
+    }
+    if let Some(db) = &mut database {
+        let files = scan
+            .entries
+            .iter()
+            .map(|e| &e.file)
+            .chain(&components.files)
+            .chain(&jobs.watched)
+            .chain(&contracts.read)
+            .map(String::as_str)
+            .filter(|f| {
+                f.ends_with(".rs")
+                    && *f != ROUTES_PATH
+                    && !f.starts_with("src/tests/")
+                    && !db.migrations.iter().any(|m| m == f)
+            })
+            .collect();
+        db.catalog = db_catalog::build(db, &scan.entries, files);
     }
     let (declarations, socket_types) = client_types::generate(
         &contracts.contracts,

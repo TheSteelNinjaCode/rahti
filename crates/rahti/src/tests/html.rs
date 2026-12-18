@@ -429,3 +429,135 @@ fn concat_of_many_rows_holds_every_row() {
     assert!(joined.as_str().ends_with("<li>49</li>"));
     assert_eq!(joined.as_str().matches("<li>").count(), 50);
 }
+
+#[test]
+fn segmented_markup_matches_flat_json_and_ssr_and_drops_stale_offsets() {
+    static PLAN: OnceLock<SegmentPlan> = OnceLock::new();
+    let plan = PLAN.get_or_init(|| {
+        SegmentPlan::new(
+            [
+                Html::from_raw(r#"<p class="note">"#.into()),
+                Html::from_raw(r#"</p><button pp-onclick="{go()}">Go</button>"#.into()),
+            ],
+            false,
+        )
+    });
+    for name in ["", "Lin 🦀", "\"\\\r\n\u{1}", "</ScRiPt><!--{evil}"] {
+        let mut raw = String::new();
+        let mut uses = Uses::new();
+        let mut joined = false;
+        plan.append(0, &mut raw, &mut uses, &mut joined);
+        name.render_into(&mut raw);
+        let end = raw.len();
+        plan.append(1, &mut raw, &mut uses, &mut joined);
+        let html = Html::__segmented(raw.clone(), uses, Some(plan), [end, 0, 0, 0]);
+        let parts = html.segments().unwrap();
+        let mut json = vec![b'"'];
+        parts.json(&raw, &mut json);
+        json.push(b'"');
+        let mut expected = Vec::new();
+        crate::definition::json_string(&raw, &mut expected);
+        assert_eq!(json, expected);
+        let mut projected = String::new();
+        assert!(parts.ssr(&raw, &mut projected));
+        assert_eq!(projected, crate::ssr::sanitize(&raw));
+        let (_, template) = Template::split(html);
+        let changed = raw.replace("note", "edit");
+        let result = Template::restore(Some(template), changed.clone().into()).unwrap();
+        assert!(result.segments().is_none());
+        assert_eq!(result.as_str(), changed);
+    }
+}
+
+#[test]
+fn segmented_boundaries_reject_raw_children_and_split_script_terminators() {
+    for (left, value, right) in [
+        ("<p>", "<strong>raw</strong>", "</p>"),
+        ("<p>", "{binding}", "</p>"),
+        ("</Sc", "ri", "pt>"),
+        ("<", "", "!--"),
+    ] {
+        let plan = Box::leak(Box::new(SegmentPlan::new(
+            [Html::from_raw(left.into()), Html::from_raw(right.into())],
+            false,
+        )));
+        let raw = format!("{left}{value}{right}");
+        let html = Html::__segmented(
+            raw,
+            Uses::new(),
+            Some(plan),
+            [left.len() + value.len(), 0, 0, 0],
+        );
+        assert!(html.segments().is_none());
+    }
+}
+
+#[test]
+fn table_context_keeps_the_whole_ssr_pass() {
+    static PLAN: OnceLock<SegmentPlan> = OnceLock::new();
+    let plan = PLAN.get_or_init(|| {
+        SegmentPlan::new(
+            [
+                Html::from_raw("<table><tr><td>".into()),
+                Html::from_raw("</td></tr></table>".into()),
+            ],
+            false,
+        )
+    });
+    let raw = "<table><tr><td>1</td></tr></table>";
+    let html = Html::__segmented(
+        raw.into(),
+        Uses::new(),
+        Some(plan),
+        [raw.find("</td>").unwrap(), 0, 0, 0],
+    );
+    assert!(!html.segments().unwrap().ssr(raw, &mut String::new()));
+}
+
+#[test]
+fn nested_plans_reuse_only_matching_children_and_rebase_unicode_offsets() {
+    static PARENT: OnceLock<SegmentPlan> = OnceLock::new();
+    static A: OnceLock<SegmentPlan> = OnceLock::new();
+    static B: OnceLock<SegmentPlan> = OnceLock::new();
+    let parent = PARENT.get_or_init(|| {
+        SegmentPlan::new(
+            ["<p>", "/", "</p>"].map(|s| Html::from_raw(s.into())),
+            false,
+        )
+    });
+    for (slot, tag, value, reusable) in [
+        (&A, "b", "🦀", true),
+        (&B, "i", "other", false),
+        (&A, "b", "Lin", true),
+    ] {
+        let child = slot.get_or_init(|| {
+            SegmentPlan::new(
+                [
+                    Html::from_raw(format!("<{tag}>")),
+                    Html::from_raw(format!("</{tag}>")),
+                ],
+                false,
+            )
+        });
+        let inner = Html::__segmented(
+            format!("<{tag}>{value}</{tag}>"),
+            Uses::new(),
+            Some(child),
+            [3 + value.len(), 0, 0, 0],
+        );
+        let mut parts = Nested::default();
+        let mut text = String::from("<p>é/");
+        let mut uses = Uses::new();
+        parts.write(1, &inner, &mut text, &mut uses);
+        let end = text.len();
+        text.push_str("</p>");
+        let result = parts.finish(text, uses, Some(parent), [5, end, 0, 0]);
+        assert_eq!(result.segments().is_some(), reusable);
+        assert_eq!(result.as_str(), format!("<p>é/<{tag}>{value}</{tag}></p>"));
+        if let Some(parts) = result.segments() {
+            let mut json = Vec::new();
+            parts.json(result.as_str(), &mut json);
+            assert_eq!(json, result.as_str().as_bytes());
+        }
+    }
+}

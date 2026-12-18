@@ -124,9 +124,19 @@ pub fn folder_path(dirs: &[String]) -> String {
 pub fn to_urls(dirs: &[String]) -> Vec<String> {
     let mut urls = vec![String::new()];
     let mut saw_catch_all: Option<&str> = None;
+    let mut captures = std::collections::HashSet::new();
 
     for dir in dirs {
         let segment = parse_segment(dir);
+        if let Segment::Dynamic(name) | Segment::CatchAll(name) | Segment::OptionalCatchAll(name) =
+            &segment
+            && !captures.insert(name.clone())
+        {
+            panic!(
+                "rahti: duplicate route parameter `{name}` in `{}`. Give each dynamic segment a distinct name.",
+                dirs.join("/")
+            );
+        }
         if let Some(catch_all) = saw_catch_all
             && !matches!(segment, Segment::Group)
         {

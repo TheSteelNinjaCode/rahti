@@ -668,3 +668,21 @@ fn a_client_component_whose_script_types_its_props_itself_is_refused() {
         assert_eq!(refusal(item), None, "{item}");
     }
 }
+
+#[test]
+fn placement_reuse_requires_a_proven_body_and_no_omitted_defaults() {
+    for src in [
+        "fn Badge() -> Html { record(); html! { <p /> } }",
+        "fn Badge() -> Html { html! { <p>@{current_user()}</p> } }",
+        "fn Badge(_value: String) -> Html { html! { <p /> } }",
+        "fn Badge() -> Html { html! { <p>@{current_user()}<script>r##\"\"##</script></p> } }",
+    ] {
+        assert!(
+            expanded(src).contains("const FIXED : bool = false"),
+            "{src}"
+        );
+    }
+    assert!(
+        expanded("fn Badge() -> Html { html! { <p /> } }").contains("const FIXED : bool = true")
+    );
+}

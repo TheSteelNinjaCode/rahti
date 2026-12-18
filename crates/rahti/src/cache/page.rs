@@ -84,6 +84,10 @@ pub async fn middleware(State(policy): State<PageCache>, request: Request, next:
     if crate::dev::enabled() || crate::static_export::static_output().is_some() {
         return next.run(request).await;
     }
+    // Cached pages must remain usable by every browser sharing this key.
+    if crate::ssr::negotiated(None) {
+        return crate::ssr::scope_navigation(None, serve(policy, request, next, store())).await;
+    }
     serve(policy, request, next, store()).await
 }
 
@@ -113,7 +117,8 @@ async fn serve(
         .map(|value| value.as_str())
         .unwrap_or(&path)
         .to_string();
-    let key = match page_key(cache.as_ref(), &policy, &host, &uri, &path).await {
+    let navigation = crate::ssr::is_navigation_request(request.headers());
+    let key = match page_key(cache.as_ref(), &policy, &host, &uri, &path, navigation).await {
         Ok(key) => key,
         Err(error) => {
             cache_warning("read page generations", &error);
@@ -125,7 +130,9 @@ async fn serve(
     // the key names this version of it.
     let kept = |mut response: Response, key: &str| {
         response.extensions_mut().insert(KeptPage {
-            page: format!("{host}{uri}").into(),
+            // Compression evicts previous versions of the same page. Keep
+            // both representations hot when clients alternate between them.
+            page: format!("{navigation}\n{host}{uri}").into(),
             version: key.into(),
         });
         response
@@ -186,8 +193,19 @@ async fn page_key(
     host: &str,
     uri: &str,
     path: &str,
+    navigation: bool,
 ) -> CacheResult<String> {
-    let mut material = String::new();
+    // Full loads and navigation fetches have different response bodies.
+    let mut material = String::from(if navigation {
+        "navigation\n"
+    } else {
+        "document\n"
+    });
+    // A stored document can reference only the assets it was built with.
+    if let Some(prefix) = crate::assets::active_prefix() {
+        material.push_str(prefix);
+        material.push('\n');
+    }
     material.push_str(host);
     material.push('\n');
     material.push_str(uri);

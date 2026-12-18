@@ -353,8 +353,10 @@ and a reverse proxy in front of the application may leave compression off.
 The application entry `public/js/main.js`:
 
 1. imports `./pp-reactive-v2.min.js`;
-2. imports `../_rahti/client.js`, the client registry — every binding,
-   handler and component script `html!` compiled — before anything mounts;
+2. imports `../_rahti/client.js` before mounting. It registers every compiled
+   binding, handler and component script and, in production, the shared
+   immutable client templates. A change to the registry changes the asset
+   version.
 3. for a Tailwind project, imports `./tailwind-merge.mjs` and assigns its
    `twMerge` export to `globalThis.twMerge`;
 4. imports `./app.js`, the application's own modules;
@@ -645,6 +647,11 @@ Use `--json` for compact output, or omit it for indented JSON. Each accepts
 `--project <directory>`, which applies to that invocation only.
 
 ```text
+cargo rahti capabilities --json
+cargo rahti task orders invoice --json
+cargo rahti budget /orders document queries=3 lastMs=200 --json
+cargo rahti impact src/components/order_card.rs --json
+cargo rahti verification --json
 cargo rahti context brief /orders/7 --json
 cargo rahti context /orders/7 --json
 cargo rahti inspect file src/app/orders/[id]/page.rs
@@ -652,8 +659,61 @@ cargo rahti inspect component OrderCard
 cargo rahti inspect rpc save_order
 cargo rahti inspect socket updates
 cargo rahti inspect job send_receipt
+cargo rahti inspect table invoice
 cargo rahti diagnose
 ```
+
+Use `capabilities` to check the tool version, transport and supported queries.
+MCP exposes the same report through `context` with `{"kind":"capabilities"}`.
+Check the connected server itself. If it rejects discovery, consult its
+advertised tools and use the project CLI for missing queries. The tool
+version alone cannot identify a development build. Discovery works before
+the first build. Check `manifest.supported`, `manifest.stale` and
+`manifest.databaseCatalog` separately. A supported query can lack evidence.
+History is local to the CLI and stdio. CLI query names describe capabilities,
+for example `database-history` corresponds to `cargo rahti db history`.
+
+Use `task` with up to 512 bytes of keywords to rank up to eight candidate
+routes. It counts distinct case-insensitive words shared with route patterns,
+files, component names, RPCs, sockets and table names. The query is local.
+Use exact names and check `totalMatches`. A zero count gives no assurance
+about indirect dependencies. MCP accepts `{"kind":"task","target":"orders invoice"}`.
+Check each route's `recommendations` for performance findings, cache and
+guard reviews, literal test references and missing browser evidence.
+These are inspection steps. The tool never changes the application.
+
+Use `impact` before changing an indexed file. Supply its exact manifest name
+with forward slashes. In MCP use `{"kind":"impact","target":"src/components/order_card.rs"}`.
+Follow `edges` from dependency to caller through indexed component references,
+awaited helpers, migrations, models, readers and writers. `via` identifies
+matching files in each route context, including applicable layouts, errors
+and loading files. Jobs are selected by file. The graph is conservative
+within a file and can miss macros, indirect calls, global policies and
+dynamic SQL. Unknown targets fail. An empty result cannot prove isolation.
+
+Use `verification` without a target for all route patterns, including APIs.
+MCP accepts `{"kind":"verification"}`. Both reports combine candidate test
+references, callable auth flags, page-cache declarations, page timings and
+database evidence. A current development server supplies `sessionPolicy`
+(public, private or sign-in) for pages and API routes from installed settings.
+A localized root is removed as in the guard. Missing or stale evidence and
+patterns with potentially different rules across URLs remain unknown. `references` includes
+candidate authorization calls, cache operations and source locations.
+Resource decisions depend on the actual caller and object. Review policy
+and resource authorization separately. Run a selected `testFilters` name
+with `cargo test --lib <name>` and confirm which tests ran. Review
+`withoutTestReference` manually. Check `manifestStale` and server freshness
+before relying on observations. For `withoutCurrentPaint`, choose safe
+concrete URLs, check sign-in requirements and use `cargo rahti status --visit`.
+An unpainted private page has a `private-visit` recommendation. Route and
+brief context expose the same instructions as `privateVisit`. Public JSON
+page RPCs named sign_in, signin, log_in, login or authenticate on installed
+sign-in routes are candidates. A unique candidate supplies the suggested
+step and payload shape. Resolve ambiguous or custom flows manually.
+See diagnostics.md "Visiting Pages" for test accounts, browser approval
+and the per-visit `authenticatedPaint` confirmation.
+A frame in one matching visit establishes neither branch coverage nor success.
+Review browser problems and run the normal checks. These queries run no tests.
 
 Start with `brief` for owning files, symbol locations, auth flags,
 contract gaps, browser counts and server freshness. Use the full route
@@ -669,6 +729,10 @@ A concrete path scopes visits to that URL. A pattern collects matching
 visits using the same static, dynamic and catch-all precedence as status.
 An empty visit list proves nothing. Open the real URL with
 `cargo rahti status --visit /orders/7`.
+
+For database applications, `database.tables` gives candidate usage counts.
+Inspect a table by name for columns, declared relations, migration evidence
+and direct call sites. See "Table inspection" in `database.md`.
 
 Both route views include `performance` grouped by page pattern. See
 "Route performance" in `diagnostics.md`. The full view also lists
@@ -791,10 +855,9 @@ document. Configuration is returned with secret-like keys redacted.
 The stdio process is local tooling, not an application request. It never reads
 `.env`, never receives or reuses the browser's signed session cookie, and
 cannot call an authenticated RPC or open an authenticated socket as the user.
-It is authentication-aware only in the useful sense: it reports the generated
-`#[rpc(auth)]` and `#[socket(auth)]` requirements. Private route policy remains
-unknown to build tooling because the application installs that ordinary Rust
-policy at runtime.
+It reports generated callable guards and can read the running development
+server's route session classifications. Neither supplies credentials
+or establishes authorization for a particular resource.
 
 The opted-in application also mounts Streamable HTTP at `/mcp/`. `/mcp`
 answers every supported method with a relative `307` redirect so an edge proxy
@@ -1402,13 +1465,24 @@ cargo rahti stress <rpc|socket> <name> [options]
 cargo rahti profile <path> [options]
 cargo rahti test --journeys <file.json> [--trace] [--share] [--repro] [--minimize]
 cargo rahti context <path> | brief <path> | exercise | history [--project <dir>] [--json]
-cargo rahti inspect <file|component|rpc|socket|job> <name> [--project <dir>] [--json]
+cargo rahti inspect <file|component|rpc|socket|job|table> <name> [--project <dir>] [--json]
+cargo rahti db verify | contention | snapshot | compare | history [--json]
+cargo rahti db explain <table> <column>... [--json]
+cargo rahti db plan <postgres|mysql> [--json]
+cargo rahti db compare-plans <postgres|mysql> <before.json> <after.json> [--json]
+cargo rahti capabilities [--project <dir>] [--json]
+cargo rahti impact <file> [--project <dir>] [--json]
+cargo rahti verification [--project <dir>] [--json]
+cargo rahti task <keywords...> [--project <dir>] [--json]
+cargo rahti budget <pattern> <mode> <metric=maximum>... [--project <dir>] [--json]
 cargo rahti diagnose [--project <dir>] [--json]
 cargo rahti docs [words...] [--in <document>] [--json]
 cargo rahti explain [<CODE>] [--json]
 cargo rahti generate page <route> [--rpc <name>]
 cargo rahti generate component <Name> [--field]
 cargo rahti generate job <name> [--params name:Type,...]
+cargo rahti generate table <name> <field:type[:nullable][:unique]>...
+cargo rahti generate db-probe
 cargo rahti generate job-store
 cargo rahti generate session-store
 cargo rahti generate native-routes
@@ -1440,7 +1514,8 @@ Each command has one job, and no two do the same one:
 The order for an edit is `check`, `restart`, load the routes, `status`. A project `<name>` is ASCII letters, digits, `-`
 and `_`, and does not start with a digit. `generate job` and
 `generate job-store` are covered in `background-jobs.md`, and
-`generate session-store` in `authentication.md`.
+`generate session-store` in `authentication.md`. See `database.md` for table
+generation, isolated SQLite checks, offline plans and database history.
 
 `cargo rahti generate component <Name>` writes
 `src/components/<name>.rs` with a server `#[component]` that takes typed

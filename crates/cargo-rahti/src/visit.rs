@@ -177,6 +177,7 @@ pub(crate) struct PageVisit {
     pub path: String,
     pub outcome: Outcome,
     pub screenshot: Option<String>,
+    pub direct_success: bool,
 }
 
 /// Deterministic `.png` filename for a visited route path, stored under
@@ -247,7 +248,11 @@ pub(crate) fn visit_with(
         } else {
             None
         };
+        let direct_success = outcome == Outcome::Painted
+            && (!config.sign_in.is_empty() || config.redeem_path.is_some())
+            && browser.direct_load(&format!("{base}{path}"));
         visited.push(PageVisit {
+            direct_success,
             path: path.clone(),
             outcome,
             screenshot,
@@ -513,12 +518,38 @@ impl Browser {
         outcome
     }
 
+    // Confirm the final location and the direct response after the page has settled.
+    fn direct_load(&mut self, url: &str) -> bool {
+        let expected = serde_json::to_string(url).unwrap();
+        let expression = format!(
+            "(() => {{ const n = performance.getEntriesByType('navigation')[0]; \
+             return location.href === new URL({expected}).href && n?.redirectCount === 0 \
+             && n.responseStatus >= 200 && n.responseStatus < 300; }})()"
+        );
+        self.evaluate(&expression, Duration::from_secs(5)).ok() == Some(Value::Bool(true))
+    }
+
     /// Open the sign-in page and call its rpc. Only the rpc's name, the path
     /// and an HTTP status ever leave this function: never the values.
     fn sign_in(&mut self, base: &str, step: &SignIn) -> Result<(), String> {
         let SignIn { path, rpc, args } = step;
         self.load(&format!("{base}{path}"))
             .map_err(|why| format!("signing in: {path} did not load: {why}"))?;
+        if self
+            .evaluate(
+                &format!(
+                    "location.origin === new URL({}).origin",
+                    serde_json::to_string(base).unwrap()
+                ),
+                Duration::from_secs(5),
+            )
+            .ok()
+            != Some(Value::Bool(true))
+        {
+            return Err(
+                "Sign-in page did not stay on the local server. No test values were sent.".into(),
+            );
+        }
         let name = serde_json::to_string(rpc).unwrap_or_default();
         // -1: the call threw without an HTTP status, as when the page has no
         // `pp` or no such rpc.
@@ -531,10 +562,25 @@ impl Browser {
             .map_err(|_| format!("signing in: `{rpc}` on {path} did not answer"))?;
         match answered.as_i64() {
             Some(0) => Ok(()),
-            Some(status) if status > 0 => Err(format!(
-                "signing in failed: `{rpc}` on {path} answered HTTP {status}, so no page was \
-                 visited. Check the test account's values against the seed."
-            )),
+            Some(status) if status > 0 => {
+                let next = match status {
+                    400 | 422 => {
+                        "Inspect the RPC payload schema and required fields with cargo rahti inspect rpc."
+                    }
+                    401 => {
+                        "Verify that the test account is seeded in this server's database. Use --browser-session with approval if no seed is available."
+                    }
+                    403 => {
+                        "Check the test account's access and the sign-in flow. Use --browser-session for approved multi-step access."
+                    }
+                    429 => "Wait for the rate limit to reset before another test.",
+                    500..=599 => "Inspect cargo rahti diagnose for server and database failures.",
+                    _ => "Check the local sign-in path and RPC contract.",
+                };
+                Err(format!(
+                    "signing in failed: `{rpc}` on {path} answered HTTP {status}, so no page was visited. {next}"
+                ))
+            }
             _ => Err(format!(
                 "signing in failed: `{rpc}` on {path} could not be called, so no page was \
                  visited. Is `{rpc}` an `#[rpc]` of that page?"

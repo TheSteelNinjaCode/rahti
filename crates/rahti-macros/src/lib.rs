@@ -381,10 +381,19 @@ fn expand(mut parsed: Parsed, file: &str) -> Result<TokenStream, parse::Error> {
     }
     let mut ops = parsed.ops;
     template::share_repeated(&mut ops);
-    let mut block = emit(ops);
+    let fixed = fixed_placement(&ops);
+    let mut block =
+        if let Some(condition) = segment_condition(&ops, parsed.forced_component.is_some()) {
+            emit_segments(ops, condition)
+        } else {
+            emit(ops)
+        };
     // A route file's template is an entry of the route, named by its file.
     if kind == Kind::Route {
         block = quote! { (#block).__route(#owner) };
+    }
+    if let Some(condition) = fixed {
+        block = prepare(block, condition);
     }
     let record = template_record();
     Ok(quote! {{ #record #registrations #block }})
@@ -432,6 +441,7 @@ fn definition(
             static __RAHTI_DEFINITION: ::rahti::client::Definition = ::rahti::client::Definition {
                 key: #key, template: #template, imports: &[], compose: None,
             };
+            ::rahti::inventory::submit! { ::rahti::client::RegisteredDefinition(&__RAHTI_DEFINITION) }
             &__RAHTI_DEFINITION
         });
     }
@@ -447,6 +457,7 @@ fn definition(
             imports: if __RAHTI_MIXED { &[] } else { &[#(#imports),*] },
             compose: if __RAHTI_MIXED { Some(|| #composed) } else { None },
         };
+        ::rahti::inventory::submit! { ::rahti::client::RegisteredDefinition(&__RAHTI_DEFINITION) }
         &__RAHTI_DEFINITION
     })
 }
@@ -551,6 +562,164 @@ fn prop_span(prop: &parse::ClientProp) -> proc_macro2::Span {
 fn tag_item(tag: &parse::ClientTag) -> Option<proc_macro2::Ident> {
     let name = template::tag_component(&tag.name)?;
     Some(proc_macro2::Ident::new(&name, tag.span))
+}
+
+/// The absence of arguments at the call site alone is insufficient:
+/// omitted props can run arbitrary Default implementations.
+fn fixed_placement(ops: &[Op]) -> Option<TokenStream> {
+    let mut names = Vec::new();
+    for op in ops {
+        match op {
+            Op::Static(_) => {}
+            Op::Component(call)
+                if call.props.is_empty() && call.client.is_empty() && call.children.is_none() =>
+            {
+                names.push(&call.name)
+            }
+            _ => return None,
+        }
+    }
+    Some(quote! { true #(&& <#names as ::rahti::client::Required>::FIXED)* })
+}
+
+fn prepare(block: TokenStream, condition: TokenStream) -> TokenStream {
+    quote! {{
+        let __rahti_render = || #block;
+        if !cfg!(debug_assertions) && #condition {
+            static STORAGE: ::std::sync::OnceLock<::rahti::client::PreparedMarkup> = ::std::sync::OnceLock::new();
+            ::rahti::Html::__prepare(&STORAGE, __rahti_render)
+        } else {
+            __rahti_render()
+        }
+    }}
+}
+
+// Keep the plan inline for up to four values. Short literal runs are
+// cheaper to write directly. A tag can only enter the shared initializer
+// after its generated companion proves that it performs no request work.
+fn segment_condition(ops: &[Op], component: bool) -> Option<TokenStream> {
+    if matches!(ops, [Op::Component(_)]) {
+        return None;
+    }
+    let mut nested = false;
+    let mut values = 0;
+    let mut bytes = 0;
+    let mut names = Vec::new();
+    for op in ops {
+        match op {
+            Op::Static(s) => bytes += s.len(),
+            Op::Text(_) | Op::Attr { .. } => values += 1,
+            Op::Component(call)
+                if call.props.is_empty() && call.client.is_empty() && call.children.is_none() =>
+            {
+                names.push(&call.name);
+            }
+            Op::Children if !component => return None,
+            Op::Children | Op::Component(_) => {
+                nested = true;
+                values += 1;
+            }
+            _ => return None,
+        }
+    }
+    if !(1..=4).contains(&values)
+        || (!nested && names.is_empty() && bytes < 192 && !(component && values == 1))
+    {
+        return None;
+    }
+    Some(quote! { true #(&& <#names as ::rahti::client::Required>::FIXED)* })
+}
+
+// Emit the normal operations once, retaining the cuts between complete
+// dynamic writes. Only static operations can appear in the initializer.
+// Keep the same hot-template indices and the same Rust expression sites.
+fn emit_segments(ops: Vec<Op>, condition: TokenStream) -> TokenStream {
+    let mut emitter = Emitter::default();
+    let mut runs = Vec::new();
+    let mut values = Vec::new();
+    let mut attributes = false;
+    let mut nested = false;
+    for op in ops {
+        let child = matches!(&op, Op::Children)
+            || matches!(&op, Op::Component(c)
+            if !c.props.is_empty() || !c.client.is_empty() || c.children.is_some());
+        if child || matches!(op, Op::Text(_) | Op::Attr { .. }) {
+            attributes |= matches!(op, Op::Attr { .. });
+            emitter.flush();
+            runs.push(std::mem::take(&mut emitter.body));
+            if child {
+                nested = true;
+                let index = values.len();
+                let call = match op {
+                    Op::Component(call) => component_call(call),
+                    Op::Children => quote! { children },
+                    _ => unreachable!(),
+                };
+                values.push(quote! {
+                    __rahti_nested.write(#index, &#call, &mut __rahti, &mut __rahti_uses);
+                });
+            } else {
+                emitter.op(op);
+                values.push(std::mem::take(&mut emitter.body));
+            }
+        } else {
+            emitter.op(op);
+        }
+    }
+    emitter.flush();
+    runs.push(emitter.body);
+    let hint = emitter.statics + emitter.values * 24;
+    let mut writes = TokenStream::new();
+    for (index, run) in runs.iter().enumerate() {
+        writes.extend(quote! {
+            if let Some(plan) = __rahti_plan {
+                plan.append(#index, &mut __rahti, &mut __rahti_uses, &mut __rahti_joined);
+            } else {
+                #run
+            }
+        });
+        if let Some(value) = values.get(index) {
+            writes.extend(quote! {
+                #value
+                __rahti_ends[#index] = __rahti.len();
+            });
+        }
+    }
+    let (start, finish) = if nested {
+        (
+            quote! { let mut __rahti_nested = ::rahti::client::Nested::default(); },
+            quote! { __rahti_nested.finish(__rahti, __rahti_uses, __rahti_plan, __rahti_ends) },
+        )
+    } else {
+        (
+            quote! {},
+            quote! { ::rahti::Html::__segmented(__rahti, __rahti_uses, __rahti_plan, __rahti_ends) },
+        )
+    };
+    quote! {{
+        #start
+        let __rahti_plan = if !cfg!(debug_assertions) && #condition {
+            static __RAHTI_SEGMENT_PLAN: ::std::sync::OnceLock<::rahti::client::SegmentPlan> = ::std::sync::OnceLock::new();
+            Some(__RAHTI_SEGMENT_PLAN.get_or_init(|| ::rahti::client::SegmentPlan::new([
+                #({
+                    let mut __rahti = ::std::string::String::new();
+                    let mut __rahti_uses = ::rahti::client::Uses::new();
+                    #runs
+                    ::rahti::Html::__using(__rahti, __rahti_uses)
+                }),*
+            ], #attributes)))
+        } else {
+            None
+        };
+        let mut __rahti = ::std::string::String::with_capacity(
+            __rahti_plan.map_or(#hint, |plan| plan.capacity())
+        );
+        let mut __rahti_uses = ::rahti::client::Uses::new();
+        let mut __rahti_joined = false;
+        let mut __rahti_ends = [0usize; 4];
+        #writes
+        #finish
+    }}
 }
 
 /// The code a server or route template renders with.
@@ -711,7 +880,13 @@ impl Emitter {
             }),
             Op::Component(call) => {
                 self.uses = true;
-                let call = component_call(call);
+                let fixed =
+                    call.props.is_empty() && call.client.is_empty() && call.children.is_none();
+                let name = call.name.clone();
+                let mut call = component_call(call);
+                if fixed {
+                    call = prepare(call, quote! { <#name as ::rahti::client::Required>::FIXED });
+                }
                 self.body.extend(quote! {
                     ::rahti::Render::render_into(
                         ::rahti::client::used(&#call, &mut __rahti_uses),
@@ -845,7 +1020,11 @@ fn component_call(call: parse::ComponentCall) -> TokenStream {
         }
     }
     if let Some(children) = call.children {
-        let block = emit(children);
+        let block = if let Some(condition) = segment_condition(&children, true) {
+            emit_segments(children, condition)
+        } else {
+            emit(children)
+        };
         let field = proc_macro2::Ident::new("children", name.span());
         passed.push("children".to_string());
         fields.extend(quote! { #field: #block, });

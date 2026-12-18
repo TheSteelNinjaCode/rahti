@@ -7,14 +7,47 @@ request on the server, runs the route's Rust, and serves a document whose
 `<head>` is written as it stands and whose body carries browser-safe
 server-rendered HTML (`<!--pp-ssr-->…<!--/pp-ssr-->`, omitted on SPA
 navigation fetches) beside the route's description:
-`<script type="application/json" pp-app>`, holding the templates of its root
-layout, nested layouts and page, and the definition of every client component
-they place. The browser paints the server-rendered HTML immediately; when
-PulsePoint loads, it reads the description, defines each client component as
-a custom element, runs the scripts, tracks hook state, applies bindings, and
-atomically swaps the live component tree into place without a blank flash.
+`<script type="application/json" pp-app>`, holding the route templates,
+their imports and any inline definitions. A versioned production response
+can name a `registry` matching the client module. PulsePoint resolves the
+reachable imports before comparing layouts. A navigation with a missing
+definition or different registry version requests a full document.
+
+The browser paints the initial HTML immediately. During mount PulsePoint
+uses the matching elements in that range, restores binding and event
+metadata from the compiled templates and creates fresh component hosts.
+It builds missing or incompatible nodes locally. Scripts, custom elements
+and parser-sensitive markup follow the runtime's normal construction path.
 Client-only `{…}` bindings, `<template pp-for>` lists, SPA navigation, and
 RPC calls run once JavaScript mounts.
+
+### Visibility-based hydration
+
+Use `data-rahti-hydrate="visible"` on a native wrapper around a client
+component whose script can wait. For example, given an eligible
+`DetailsCounter` with a projected button, write
+
+```rust
+html! {
+    <section data-rahti-hydrate="visible">
+        <DetailsCounter />
+    </section>
+}
+```
+
+On initial load PulsePoint displays the projected HTML and observes
+the first projected element of each eligible leaf under the wrapper.
+It mounts that instance when the element intersects the viewport or
+on early interaction such as pointer down, focus, key down or a click.
+The observer and capture listeners are removed on activation or removal.
+Other content, SPA mounts without a projection, and browsers without
+`IntersectionObserver` use the ordinary mount path.
+
+Effects, refs, subscriptions and browser-only bindings in the deferred
+component wait too. Keep UI that must start immediately outside the
+wrapper. This delays execution, not the download of the client module.
+
+### Runtime asset
 
 The runtime is a prebuilt asset. There is no JavaScript build step: an
 application ships
@@ -353,9 +386,9 @@ spreads the object its tag is given.
 
 ### Hooks
 
-A script's `pp` holds ten hooks: `pp.state`, `pp.memo`, `pp.effect`,
+A script's `pp` holds thirteen hooks: `pp.state`, `pp.memo`, `pp.effect`,
 `pp.layoutEffect`, `pp.ref`, `pp.imperativeHandle`, `pp.context`,
-`pp.errorBoundary`, `pp.id`, and the `pp.props` bag. Each one, with an
+`pp.errorBoundary`, `pp.pathname`, `pp.searchParams`, `pp.params`, `pp.id`, and the `pp.props` bag. Each one, with an
 example, and what to write for a hook React has and PulsePoint does not, is
 in `pulsepoint-hooks.md`. A hook outside the list is refused at compile time
 (`RAHTI_UNKNOWN_HOOK`).
@@ -392,7 +425,7 @@ debug assertion; dropped in release).
 
 ### Coming from React
 
-The ten hooks do the work of React's whole list. A stable callback is a
+The thirteen hooks do the work of React's whole list. A stable callback is a
 plain function, reducer-style updates and pending or optimistic values are
 `pp.state`, an outside store is `pp.effect` with `pp.state`, and a modal or
 a menu is a native `<dialog>` or `popover`: "Hooks" in `pulsepoint-hooks.md`
@@ -429,9 +462,8 @@ an effect.
 The runtime renders a route from its description. Each route file, the root
 layout, every nested layout and the page, is one template Rahti wrote for
 this request, mounted whole, so a route file's template is one element
-(`RAHTI_ONE_ROOT`) and its script is that file's scope. Every route file is
-torn down and mounted again on a navigation, so a layout's state lasts until
-the next navigation; see `pulsepoint-navigation.md`.
+(`RAHTI_ONE_ROOT`) and its script is that file's scope. Matching shared layouts stay mounted
+across SPA navigation, including their state. See `pulsepoint-navigation.md`.
 
 A client component is the other kind of scope. Its definition, a template
 that is the same for every instance, is sent once and the runtime defines a

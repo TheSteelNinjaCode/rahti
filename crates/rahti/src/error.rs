@@ -300,12 +300,10 @@ pub async fn apply_error(
     if super::dev::enabled() && status.is_server_error() {
         parts.extensions.insert(super::layout::PlainDocument);
     }
-    let (text, uses, file) = body.into_parts();
-    parts
-        .extensions
-        .insert(super::html::Template { uses, file });
+    let (body, template) = super::html::Template::split(body);
+    parts.extensions.insert(template);
 
-    let mut res = axum::response::Response::from_parts(parts, axum::body::Body::from(text));
+    let mut res = axum::response::Response::from_parts(parts, body);
     res.headers_mut().insert(
         axum::http::header::CONTENT_TYPE,
         axum::http::HeaderValue::from_static("text/html; charset=utf-8"),

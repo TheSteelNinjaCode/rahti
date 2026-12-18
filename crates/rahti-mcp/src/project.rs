@@ -60,6 +60,15 @@ impl Project {
         )
     }
 
+    pub(crate) fn capabilities(&self) -> Value {
+        context::capabilities(
+            &self.root,
+            self.manifest().ok().as_ref(),
+            self.transport,
+            env!("CARGO_PKG_VERSION"),
+        )
+    }
+
     pub fn config(&self) -> Result<Value, String> {
         let mut config = self.read_json(CONFIG_FILE)?;
         redact_secrets(&mut config);
@@ -72,7 +81,11 @@ impl Project {
 
     pub fn summary(&self) -> Result<Value, String> {
         let config = self.config()?;
-        let manifest = self.manifest()?;
+        let mut manifest = self.manifest()?;
+        // Keep the summary compact. Detailed evidence is available by table.
+        if let Some(db) = manifest.get_mut("db").and_then(Value::as_object_mut) {
+            db.remove("catalog");
+        }
         Ok(json!({
             "projectRoot": self.expose_root.then(|| self.root.display().to_string()),
             "createdWith": config.get("createdWith"),
@@ -221,6 +234,13 @@ impl Project {
 
     pub fn jobs(&self) -> Result<Value, String> {
         Ok(Value::Array(array(&self.manifest()?, "jobs").to_vec()))
+    }
+
+    pub fn database_history(&self) -> Result<Value, String> {
+        if self.transport != "stdio-local" {
+            return Err("Database history is available on local stdio only.".into());
+        }
+        rahti_build::exercises::database_history(&self.root)
     }
 
     pub fn exercise(&self, history: bool) -> Result<Value, String> {
@@ -528,6 +548,7 @@ mod tests {
     fn exercise_reports_require_local_stdio() {
         let fixture = test_project();
         let project = Project::open_http(&fixture.root).unwrap();
+        assert!(project.database_history().unwrap_err().contains("stdio"));
         assert!(project.exercise(true).unwrap_err().contains("stdio"));
     }
 

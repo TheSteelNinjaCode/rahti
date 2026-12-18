@@ -43,6 +43,12 @@ pub(crate) fn query(command: &str, args: &[&str]) -> Result<(), String> {
             .ok_or_else(|| format!("{} has no rahti.config.json", start.display()))?
     };
     let mut value = match (command, positional.as_slice()) {
+        ("capabilities", []) => {
+            let manifest = std::fs::read(path.join(".rahti/manifest.json"))
+                .ok()
+                .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+            context::capabilities(&path, manifest.as_ref(), "cli", env!("CARGO_PKG_VERSION"))
+        }
         ("context", ["history"]) => rahti_build::exercises::history(&path)?,
         ("context", ["exercise"]) => rahti_build::exercises::latest(&path)?,
         _ => {
@@ -62,6 +68,12 @@ pub(crate) fn query(command: &str, args: &[&str]) -> Result<(), String> {
                     context::route_at(&path, &m, url)?
                 }
                 ("inspect", [kind, name]) => context::inspect(&m, kind, name)?,
+                ("task", [..]) if !positional.is_empty() => {
+                    context::task(&path, &m, &positional.join(" "))?
+                }
+                ("budget", [_, _, _, ..]) => context::budget(&path, &m, &positional)?,
+                ("impact", [file]) => context::verification(&path, &m, Some(file))?,
+                ("verification", []) => context::verification(&path, &m, None)?,
                 ("diagnose", []) => context::diagnose(&m, &dev_server::status(&path))?,
                 _ => return Err(super::help_for(command)),
             };
@@ -76,6 +88,9 @@ pub(crate) fn query(command: &str, args: &[&str]) -> Result<(), String> {
         println!("{value}")
     } else {
         println!("{value:#}")
+    }
+    if command == "budget" && value["ok"] == false {
+        return Err("Performance budget failed. Inspect checks and sample availability.".into());
     }
     Ok(())
 }

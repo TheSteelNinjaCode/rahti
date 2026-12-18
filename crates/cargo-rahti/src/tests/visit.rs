@@ -235,6 +235,7 @@ fn a_visit_signs_in_through_the_pages_rpc() {
         refused.contains("`sign_in` on /signin answered HTTP 422"),
         "{refused}"
     );
+    assert!(refused.contains("payload schema"));
     assert!(!refused.contains("not-ada-secret"), "{refused}");
 }
 
@@ -315,6 +316,7 @@ fn visit_with_redeems_session_and_screenshots_only_painted_pages() {
     )
     .unwrap();
     assert_eq!(unauth[0].outcome, Outcome::Redirected("/signin".into()));
+    assert!(!unauth[0].direct_success);
     assert_eq!(unauth[0].screenshot, None);
     assert!(!dir.join("chat.png").exists());
 
@@ -331,6 +333,7 @@ fn visit_with_redeems_session_and_screenshots_only_painted_pages() {
     )
     .unwrap();
     assert_eq!(authed[0].outcome, Outcome::Painted);
+    assert!(authed[0].direct_success);
     assert_eq!(
         authed[0].screenshot.as_deref(),
         Some(".rahti/screenshots/chat.png")

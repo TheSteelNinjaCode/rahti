@@ -88,7 +88,7 @@ fn settle(paths: &[PathBuf]) -> Result<Vec<String>, String> {
 
 /// Run rustfmt over the project, or over the Rust files under `paths`.
 /// Writes them, or with `check` returns the files it would change.
-fn rustfmt(paths: &[PathBuf], check: bool) -> Result<Vec<String>, String> {
+pub(crate) fn rustfmt(paths: &[PathBuf], check: bool) -> Result<Vec<String>, String> {
     let mut command;
     if paths.is_empty() {
         // The component module list is what rustfmt resolves, and it names a

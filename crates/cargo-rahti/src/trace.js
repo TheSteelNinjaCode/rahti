@@ -163,7 +163,7 @@
             initiator: active?.sequence};
         outstanding.add(item);
         requests.push(item);
-        const result = Reflect.apply(fetch, this, arguments);
+        const result = Reflect.apply(fetch, this, [url, {...options, headers: {...options.headers, "X-Rahti-Trace": "1"}}]);
         result.then(response => {
             pendingScripts.push(item);
             item.headersMs = now();
@@ -194,6 +194,8 @@
                 });
             }
             item.status = response.status;
+            const traceId = response.headers.get("X-Rahti-Trace");
+            if (traceId && /^[0-9a-f]{16}$/.test(traceId)) item.traceId = traceId;
             const id = response.headers.get("X-Request-Id");
             if (id && /^[a-zA-Z0-9_.:-]{1,128}$/.test(id)) item.requestId = id;
         }, () => { item.failed = true; outstanding.delete(item); });

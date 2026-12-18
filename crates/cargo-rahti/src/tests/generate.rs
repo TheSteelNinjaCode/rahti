@@ -210,6 +210,7 @@ fn the_shipped_store_is_the_one_this_workspace_proves() {
         ("src/a2a_agent.rs", templates::A2A_AGENT),
         ("src/session_store.rs", templates::SESSION_STORE_RS),
         ("src/db.rs", templates::DB_RS),
+        ("src/tests/db_probe.rs", templates::DB_PROBE),
         ("src/models/session.rs", templates::MODEL_SESSION_RS),
         (
             "src/migrations/m20261129_000002_create_session.rs",
@@ -744,4 +745,44 @@ fn the_generated_components_are_the_ones_this_workspace_proves() {
             "{file} has drifted"
         );
     }
+}
+
+#[test]
+fn table_generation_validates_names_and_never_overwrites() {
+    let root = project(
+        "table-creation",
+        r#"{"db":{"backend":"sqlite","models":"src/entities","migrations":"src/schema"}}"#,
+    );
+    fs::create_dir_all(root.join("src/tests")).unwrap();
+    fs::write(root.join("src/tests/mod.rs"), "mod pages;\n").unwrap();
+    assert!(table::generate(&root, &["invoice", "reference:string"]).is_err());
+    table::probe(&root).unwrap();
+    for args in [
+        &["../invoice", "field:i32"][..],
+        &["invoice", "id:i32"],
+        &["invoice", "price:unknown"],
+        &["invoice", "paid:bool", "paid:bool"],
+        &["invoice", "gen:i32"],
+        &["invoice", "note:text:unique"],
+    ] {
+        assert!(table::generate(&root, args).is_err());
+    }
+    assert!(!root.join("src/entities/invoice.rs").exists());
+    let fields = [
+        "invoice",
+        "reference:string:unique",
+        "paid:bool",
+        "note:text:nullable",
+    ];
+    table::generate(&root, &fields).unwrap();
+    let source = fs::read_to_string(root.join("src/entities/invoice.rs")).unwrap();
+    assert!(source.contains("pub note: Option<String>"));
+    assert!(source.contains("#[sea_orm(unique)]"));
+    assert!(table::generate(&root, &fields).is_err());
+    assert_eq!(fs::read_dir(root.join("src/schema")).unwrap().count(), 1);
+    assert!(
+        fs::read_to_string(root.join("src/tests/mod.rs"))
+            .unwrap()
+            .contains("mod table_invoice;")
+    );
 }

@@ -1027,7 +1027,7 @@ fn property(name: &str) -> String {
 
 // ----- `use` declarations ------------------------------------------------
 
-fn imports(
+pub(crate) fn imports(
     tree: &UseTree,
     prefix: &mut Vec<String>,
     named: &mut Vec<(String, Vec<String>)>,

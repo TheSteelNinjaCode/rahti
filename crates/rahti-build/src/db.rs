@@ -40,6 +40,7 @@ mod tests;
 
 /// The generated module files, plus what the manifest and cargo need.
 pub struct Scan {
+    pub catalog: serde_json::Value,
     /// `(path, contents)` for each generated `mod.rs`.
     pub modules: Vec<(String, String)>,
     /// Every entity file found, crate-root-relative, for the manifest.
@@ -91,6 +92,7 @@ fn scan_into(db: &Db, models_home: &str, migrations_home: &str) -> Scan {
     ];
 
     Scan {
+        catalog: serde_json::Value::Null,
         modules,
         models: models.into_iter().map(|(_, file)| file).collect(),
         migrations: migrations.into_iter().map(|(_, file)| file).collect(),

@@ -124,7 +124,20 @@ pub fn expand(attr: TokenStream, item: TokenStream, file: &str) -> Result<TokenS
     rebuilt.set_span(body.span());
 
     let signature: TokenStream = toks[..body_index].iter().cloned().collect();
-    let companion = companion(&toks[..body_index], &name)?;
+    // Only a direct, literal html! body has no Rust work to preserve.
+    // A zero-argument helper can still read a session or perform a write.
+    let direct = matches!(body.stream().into_iter().collect::<Vec<_>>().as_slice(),
+        [TokenTree::Ident(id), TokenTree::Punct(mark), TokenTree::Group(_)]
+        if id == "html" && mark.as_char() == '!');
+    let fixed = direct
+        && returned.len() == 1
+        && rahti_js::template::parse(returned[0].1.stream()).is_ok_and(|parsed| {
+            parsed
+                .ops
+                .iter()
+                .all(|op| matches!(op, rahti_js::template::Op::Static(_)))
+        });
+    let companion = companion(&toks[..body_index], &name, fixed)?;
     let body = TokenTree::Group(rebuilt);
     let ident = proc_macro2::Ident::new(&name, toks[fn_idx + 1].span());
     let types: Vec<proc_macro2::Ident> = (0..parameters(&toks[..body_index], fn_idx, &name)?.len())
@@ -392,7 +405,12 @@ fn client_component(
     } else {
         TokenStream::new()
     };
-    let companion = companion(signature, name)?;
+    // A browser tag with no instance values can be placed once. Its
+    // definition (including any server composition) is resolved separately.
+    let fixed = statements.is_empty()
+        && values.computed.is_empty()
+        && values.nested.iter().all(|call| !call.instance);
+    let companion = companion(signature, name, fixed)?;
     let signature: TokenStream = signature.iter().cloned().collect();
     Ok(quote! {
         #refused
@@ -528,7 +546,7 @@ fn token_named(tokens: TokenStream, name: &str) -> Option<Span> {
 /// call site will omit. `&str`, `bool`, numbers, `String`, `Option<T>` and
 /// `Html` all are; a prop that genuinely has no sensible default belongs in
 /// an `Option`.
-fn companion(signature: &[TokenTree], name: &str) -> Result<TokenStream, Error> {
+fn companion(signature: &[TokenTree], name: &str, fixed: bool) -> Result<TokenStream, Error> {
     let fn_idx = signature
         .iter()
         .position(|tt| matches!(tt, TokenTree::Ident(id) if id == "fn"))
@@ -538,6 +556,7 @@ fn companion(signature: &[TokenTree], name: &str) -> Result<TokenStream, Error> 
 
     let vis = visibility(&signature[..fn_idx]);
     let typed = typed_parameters(signature, fn_idx, name)?;
+    let fixed = fixed && typed.is_empty();
     let params: Vec<proc_macro2::Ident> = typed.iter().map(|(param, _)| param.clone()).collect();
     let types: Vec<proc_macro2::Ident> = (0..params.len())
         .map(|i| quote::format_ident!("__RahtiP{i}"))
@@ -612,6 +631,7 @@ fn companion(signature: &[TokenTree], name: &str) -> Result<TokenStream, Error> 
         }
         #[doc(hidden)]
         impl<#(#types,)*> ::rahti::client::Required for #ident<#(#types,)*> {
+            const FIXED: bool = #fixed;
             const PROPS: &'static [(&'static str, &'static str)] = &[#(#required),*];
         }
     })

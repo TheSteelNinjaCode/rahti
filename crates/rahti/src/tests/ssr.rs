@@ -89,3 +89,76 @@ fn projects_only_resolved_wrapper_classes_on_document_hosts() {
         r#"<x-panel rahti-value0="color:red" class="flex extra &quot;safe&quot;">Text</x-panel><x-panel class="fallback"></x-panel>"#
     );
 }
+
+#[test]
+fn leaf_projections_are_inert_and_exclude_slots_resources_and_forms() {
+    assert_eq!(leaf_projection(r#"<button type="button" pp-onclick="{go()}">Open {count}<script pp-script="init"></script></button>"#).unwrap(), r#"<button type="button">Open </button>"#);
+    for markup in [
+        "<slot />",
+        "<div><slot /></div>",
+        "<form></form>",
+        "<button>Submit</button>",
+        "<img src=\"/a\">",
+        "<x-child></x-child>",
+        "<input>",
+        "<template pp-for=\"x in xs\"></template>",
+        "<style>p{color:red}</style>",
+    ] {
+        assert!(leaf_projection(markup).is_none(), "{markup}");
+    }
+}
+
+#[test]
+fn projection_runs_stop_at_changes_in_props_children_and_parser_context() {
+    use crate::definition::{Definition, RegisteredDefinition};
+    static LEAF: Definition = Definition {
+        key: "tests/ssr.rs#Leaf",
+        template: "<span>Ready</span>",
+        imports: &[],
+        compose: None,
+    };
+    inventory::submit! { RegisteredDefinition(&LEAF) }
+    let mut uses = Uses::new();
+    uses.tag("x-leaf", || &LEAF);
+    let host = r#"<x-leaf label="Ada" pp-ref="{el}"></x-leaf>"#;
+    let view = r#"<x-leaf label="Ada" pp-ssr><span>Ready</span></x-leaf>"#;
+    let mut out = String::from("prefix");
+    sanitize_into(
+        &format!(
+            r#"{host}{host}{host}<x-leaf label="Lin"></x-leaf><x-leaf>slot</x-leaf><table>{host}</table>é"#
+        ),
+        &uses,
+        &mut out,
+    );
+    assert_eq!(
+        out,
+        format!(
+            r#"prefix{view}{view}{view}<x-leaf label="Lin" pp-ssr><span>Ready</span></x-leaf><x-leaf>slot</x-leaf><table></table>é"#
+        )
+    );
+}
+
+#[tokio::test]
+async fn plan_hints_are_bounded_exact_and_request_local() {
+    let a = "a".repeat(32);
+    let b = "b".repeat(32);
+    let mut headers = HeaderMap::new();
+    for invalid in [String::new(), "z".repeat(32), a.repeat(5), format!("{a},")] {
+        headers.insert("x-pp-plans", invalid.parse().unwrap());
+        assert!(known_plans(&headers).is_none());
+    }
+    headers.insert("x-pp-plans", format!("{a},{b}").parse().unwrap());
+    scope_navigation(known_plans(&headers), async {
+        assert!(negotiated(Some(&b)));
+        assert!(!negotiated(Some("a")));
+        scope_navigation(None, async {
+            assert!(is_navigation());
+            assert!(!negotiated(None));
+        })
+        .await;
+        assert!(negotiated(Some(&a)));
+    })
+    .await;
+    assert!(!is_navigation());
+    assert!(!negotiated(None));
+}

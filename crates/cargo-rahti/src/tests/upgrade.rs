@@ -944,3 +944,19 @@ fn a_suite_that_never_calls_open_is_not_given_it() {
     assert!(wiring.manual.is_empty());
     assert_eq!(support, "pub(super) async fn setup() {}\n");
 }
+
+#[test]
+fn an_edited_test_collector_keeps_its_modules_and_gains_the_database_probe() {
+    let root = project_with(&[("src/tests/mod.rs", "mod browser;\nmod custom;\n")]);
+    let plan = Plan {
+        added: vec!["src/tests/db_probe.rs".into()],
+        ..Plan::default()
+    };
+    let mut wiring = Wiring::default();
+    wire_tests(&root, &plan, false, &mut wiring).unwrap();
+    wire_tests(&root, &plan, false, &mut wiring).unwrap();
+    assert_eq!(
+        fs::read_to_string(root.join(TESTS_MOD)).unwrap(),
+        "mod browser;\nmod custom;\nmod db_probe;\n"
+    );
+}

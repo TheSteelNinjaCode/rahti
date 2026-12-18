@@ -23,9 +23,12 @@ use axum::routing::get;
 
 use crate::html::RenderJs;
 
+#[doc(hidden)]
+pub use crate::html::{Nested, PreparedMarkup, SegmentPlan};
+
 pub use crate::definition::{
     Callback, ClientComponent, Definition, FromBinding, Import, Nests, Prop, PropValue,
-    RendersOnServer, Required, TagLiteral, TakesClientCode, ToProp, Uses,
+    RegisteredDefinition, RendersOnServer, Required, TagLiteral, TakesClientCode, ToProp, Uses,
     a_tag_may_leave_out_this_prop_so_its_type_has_a_default, definition_of, fragment,
     nested_definition, nests, optional_prop, prop, render_tag, renders_in_colgroup,
     renders_in_optgroup, renders_in_select, renders_while_loading, require, takes_client_code,
@@ -193,9 +196,24 @@ fn build_placed<'a>(entries: impl IntoIterator<Item = &'a ClientCode>) -> (Modul
         .map(|key| serde_json::to_string(key).expect("a string always serializes"))
         .collect();
     source.push_str(&format!("  propsOnly: [{}],\n", keys.join(", ")));
-    source.push_str("});\n");
-
+    // The asset version covers both compiled behavior and immutable UI.
+    // Hash before inserting the version itself. Keep diagnostic line numbers
+    // stable by appending the table after the generated functions.
+    let components = if crate::dev::enabled() {
+        String::new()
+    } else {
+        crate::definition::registry_json()
+    };
+    if components.len() > 2 {
+        source.push_str("  components: ");
+        source.push_str(&components);
+        source.push_str(",\n");
+    }
     let etag = format!("\"{:016x}\"", fnv1a64(&source));
+    if components.len() > 2 {
+        source.push_str(&format!("  registry: {etag},\n"));
+    }
+    source.push_str("});\n");
     (Module { source, etag }, placed)
 }
 

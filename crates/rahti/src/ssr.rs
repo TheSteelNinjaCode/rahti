@@ -32,7 +32,7 @@ pub(crate) const SSR_END: &str = "<!--/pp-ssr-->";
 const NAV_HEADER: &str = "x-pp-navigation";
 
 tokio::task_local! {
-    static SPA_NAVIGATION: bool;
+    static SPA_NAVIGATION: Option<axum::http::HeaderValue>;
 }
 
 /// Whether `headers` came from a PulsePoint SPA navigation fetch.
@@ -45,13 +45,44 @@ pub(crate) fn is_navigation_request(headers: &HeaderMap) -> bool {
 
 /// Run `future` marked as an SPA navigation request so root-layout assembly
 /// can omit the SSR HTML layer and send only the `pp-app` description.
-pub(crate) async fn scope_navigation<F: Future>(future: F) -> F::Output {
-    SPA_NAVIGATION.scope(true, future).await
+pub(crate) async fn scope_navigation<F: Future>(
+    plans: Option<axum::http::HeaderValue>,
+    future: F,
+) -> F::Output {
+    SPA_NAVIGATION.scope(plans, future).await
+}
+
+pub(crate) fn known_plans(headers: &HeaderMap) -> Option<axum::http::HeaderValue> {
+    let value = headers.get("x-pp-plans")?;
+    if value.len() > 131
+        || !value
+            .as_bytes()
+            .split(|b| *b == b',')
+            .all(|id| id.len() == 32 && id.iter().all(u8::is_ascii_hexdigit))
+    {
+        return None;
+    }
+    Some(value.clone())
+}
+
+pub(crate) fn negotiated(id: Option<&str>) -> bool {
+    SPA_NAVIGATION
+        .try_with(|plans| {
+            plans.as_ref().is_some_and(|plans| {
+                id.is_none_or(|id| {
+                    plans
+                        .as_bytes()
+                        .split(|b| *b == b',')
+                        .any(|value| value == id.as_bytes())
+                })
+            })
+        })
+        .unwrap_or(false)
 }
 
 /// Whether the current request is a PulsePoint SPA navigation fetch.
 pub(crate) fn is_navigation() -> bool {
-    SPA_NAVIGATION.try_with(|active| *active).unwrap_or(false)
+    SPA_NAVIGATION.try_with(|_| ()).is_ok()
 }
 
 /// Attributes that trigger immediate browser validation warnings, resource
@@ -128,7 +159,7 @@ fn starts_with_ascii_ci(s: &str, prefix: &str) -> bool {
 /// Fast SIMD check: `sanitize_into` only ever transforms `{…}` bindings,
 /// `pp-*` attributes, `<x-…>` custom elements, or `<slot>` tags. When none of
 /// those appear, the HTML can be copied verbatim in one slice.
-fn needs_sanitize(html: &str) -> bool {
+pub(crate) fn needs_sanitize(html: &str) -> bool {
     let bytes = html.as_bytes();
     if memchr::memchr(b'{', bytes).is_some() {
         return true;
@@ -339,14 +370,23 @@ pub(crate) fn sanitize_into(html: &str, uses: &Uses, out: &mut String) {
                     attr_src
                 };
                 let mut attrs = parse_attrs(attrs_clean);
+                let mut projection = None;
                 if is_custom
                     && !self_closing
                     && let Some((_, definition)) = uses.iter().find(|(tag, _)| *tag == name)
                     && definition.compose.is_none()
                 {
                     project_wrapper_class(definition.template, &mut attrs);
+                    if html[tag_end..]
+                        .strip_prefix("</")
+                        .and_then(|s| s.strip_prefix(name))
+                        .is_some_and(|s| s.starts_with('>'))
+                    {
+                        projection = definition.projection();
+                    }
                 }
 
+                let start = out.len();
                 // Emit sanitized opening tag.
                 out.push('<');
                 out.push_str(name);
@@ -356,7 +396,25 @@ pub(crate) fn sanitize_into(html: &str, uses: &Uses, out: &mut String) {
                 if self_closing {
                     out.push_str(" /");
                 }
-                out.push('>');
+                if let Some(view) = projection {
+                    out.push_str(" pp-ssr>");
+                    out.push_str(view);
+                    // Projection requires an exact empty host. Consume its
+                    // matching close here. Identical adjacent hosts share
+                    // these sanitized bytes, never state or request data.
+                    let end = tag_end + name.len() + 3;
+                    out.push_str(&html[tag_end..end]);
+                    let host = &html[i..end];
+                    let projected = start..out.len();
+                    i = end;
+                    while html[i..].starts_with(host) {
+                        out.extend_from_within(projected.clone());
+                        i += host.len();
+                    }
+                    continue;
+                } else {
+                    out.push('>');
+                }
                 i = tag_end;
                 continue;
             }
@@ -377,7 +435,103 @@ pub(crate) fn sanitize_into(html: &str, uses: &Uses, out: &mut String) {
     }
 }
 
-fn has_pp_prefix(bytes: &[u8]) -> bool {
+// A text cut must be outside every tag. Reject markup whose interpretation
+// can depend on parser state carried across cuts.
+pub(crate) fn independent_run(mut text: &str) -> bool {
+    let mut hosts = 0usize;
+    while let Some(start) = text.find('<') {
+        if text[..start].contains(['{', '}']) {
+            return false;
+        }
+        let Some(end) = find_tag_end(text, start) else {
+            return false;
+        };
+        let tag = tag_name(text[start + 1..end - 1].trim_start_matches('/'));
+        if tag.starts_with(['!', '?'])
+            || is_parser_restricted_container(tag)
+            || ["script", "style", "template", "slot"]
+                .iter()
+                .any(|s| tag.eq_ignore_ascii_case(s))
+        {
+            return false;
+        }
+        if starts_with_ascii_ci(tag, "x-") {
+            if text[start..].starts_with("</") {
+                let Some(depth) = hosts.checked_sub(1) else {
+                    return false;
+                };
+                hosts = depth;
+            } else {
+                hosts += 1;
+            }
+        }
+        text = &text[end..];
+    }
+    hosts == 0 && !text.contains(['{', '}'])
+}
+
+/// Only project ordinary leaf markup. A slot needs its writer, a nested
+/// component needs its own definition, and resources and form controls
+/// must not be activated before the browser evaluates their bindings.
+pub(crate) fn leaf_projection(template: &str) -> Option<String> {
+    let mut markup = String::with_capacity(template.len());
+    sanitize_into(template, &Uses::new(), &mut markup);
+    if markup.is_empty() {
+        return None;
+    }
+    let mut cursor = 0;
+    while let Some(offset) = markup[cursor..].find('<') {
+        let start = cursor + offset;
+        cursor = find_tag_end(&markup, start)?;
+        let inner = &markup[start + 1..cursor - 1];
+        let inner = inner.strip_prefix('/').unwrap_or(inner);
+        let name = tag_name(inner);
+        if !matches!(
+            name,
+            "div"
+                | "span"
+                | "strong"
+                | "em"
+                | "p"
+                | "b"
+                | "i"
+                | "small"
+                | "section"
+                | "article"
+                | "header"
+                | "footer"
+                | "h1"
+                | "h2"
+                | "h3"
+                | "h4"
+                | "h5"
+                | "h6"
+                | "button"
+                | "ul"
+                | "ol"
+                | "li"
+                | "br"
+                | "code"
+                | "pre"
+        ) {
+            return None;
+        }
+        if name == "button"
+            && !markup[start..].starts_with("</")
+            && !parse_attrs(&inner[name.len()..]).iter().any(|attr| {
+                attr.name_eq("type")
+                    && attr
+                        .value
+                        .is_some_and(|(v, _)| v.eq_ignore_ascii_case("button"))
+            })
+        {
+            return None;
+        }
+    }
+    (!template.contains("<slot") && !template.contains("<template")).then_some(markup)
+}
+
+pub(crate) fn has_pp_prefix(bytes: &[u8]) -> bool {
     let mut i = 0;
     while let Some(pos) = memchr::memchr2(b'p', b'P', &bytes[i..]) {
         let at = i + pos;

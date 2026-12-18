@@ -1055,6 +1055,7 @@ pub fn run_status(args: &[&str]) -> Result<(), String> {
             .iter()
             .map(|entry| (entry.path.clone(), entry.outcome.clone()))
             .collect();
+        let visit_boot = report["boot"].clone();
         // What the pages reported is read back as any load's is.
         report = status_report(&root);
         let mut visit = visit_report(&pages, &needs_url);
@@ -1068,7 +1069,7 @@ pub fn run_status(args: &[&str]) -> Result<(), String> {
                 }
             }
         }
-        if options.browser_session {
+        if options.browser_session && !open.is_empty() {
             visit["browserSession"] = json!(true);
         }
         // What signed in, never with what.
@@ -1076,9 +1077,29 @@ pub fn run_status(args: &[&str]) -> Result<(), String> {
             options
                 .sign_in
                 .iter()
+                .filter(|_| !open.is_empty())
                 .map(|step| json!({ "path": step.path, "rpc": step.rpc }))
                 .collect::<Vec<_>>()
         );
+        if visit_boot.is_string()
+            && report["boot"] == visit_boot
+            && page_visits.iter().any(|p| p.direct_success)
+            && let Ok(data) = std::fs::read(root.join(".rahti/manifest.json"))
+            && let Ok(manifest) = serde_json::from_slice::<Value>(&data)
+        {
+            for (item, page) in visit["pages"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .zip(&page_visits)
+            {
+                if page.direct_success
+                    && rahti_build::context::private_page(&manifest, &report, &page.path)
+                {
+                    item["authenticatedPaint"] = json!(true);
+                }
+            }
+        }
         count_errors(&mut visit, &report);
         judge_visit(&mut report, &visit, !options.paths.is_empty());
         report["visit"] = visit.clone();
@@ -1504,6 +1525,9 @@ pub(crate) fn describe_visit(visit: &Value) -> String {
                 ""
             };
             let said = match page["outcome"].as_str() {
+                Some("painted") if page["authenticatedPaint"] == true => {
+                    format!("painted with an authenticated session{shot}{reported}")
+                }
                 Some("painted") => format!("painted{shot}{reported}"),
                 Some("status") => format!(
                     "answered HTTP {}, so the page asked for was not rendered{no_shot}{reported}",

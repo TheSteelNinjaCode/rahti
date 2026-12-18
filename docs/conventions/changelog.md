@@ -21,6 +21,59 @@ project was last upgraded with and the tool's own, with the `file:line` of
 every place the project uses the construct; see "Scaffold CLI" in
 `configuration-and-tooling.md`.
 
+## 0.3.6
+
+### Added
+
+- Agent guides suggest bounded queries, pagination and progressive loading
+  for growing collections. Layout and interaction choices remain optional.
+- Missing private page paints surface sign-in RPC candidates and local
+  session options. Browser visits identify confirmed authenticated paints
+  and suggest recovery steps for failed sign-ins.
+- Agents can rank task candidates, trace cache invalidation and callable
+  guards, check live page session policies, set measurement budgets, link
+  browser RPCs to server and database events, and compare saved plans.
+- CLI and MCP expose capability discovery, file impact and route verification
+  plans. Exact manifest pattern lookups distinguish catch-all routes from
+  single-parameter routes at the same level.
+- Database projects can generate a table with a round-trip test, compare
+  migrated SQLite schemas, try indexes on a scratch database, inspect saved
+  PostgreSQL and MySQL plans, compare query snapshots and measure pool
+  acquisition and transaction overlap. Samples support explicit result
+  counts and browser traces link possible repeated RPC fetches.
+- `inspect table` and MCP table context expose declared columns, relations,
+  migration index evidence and direct reader and writer candidates.
+- Development database samples for pages, RPCs and jobs, query candidates
+  in CLI and MCP context, advisory slow, repeated, failed and possible N+1
+  query findings, and isolated query-count measurements for tests.
+
+- Nested components can share a combined rendering plan. Navigation can
+  send just the current template values when PulsePoint holds the fixed
+  pieces. Projected leaves under `data-rahti-hydrate="visible"` can wait
+  for visibility or interaction before mounting.
+- Release builds prepare fixed sections of eligible mixed templates once,
+  including their JSON escaping and safe initial HTML. Dynamic text and
+  attributes retain their evaluation order and escaping.
+- Versioned production assets carry immutable client component templates.
+  Full documents and SPA navigation responses reference them by import key.
+  PulsePoint reuses compatible server-rendered elements, including projected
+  leaf components, and builds mismatches locally.
+
+### Changed
+
+- Ordinary requests keep navigation plan state out of the response future.
+  Request logs and development timings share one copy of the request URI.
+  On x86-64 with SSE2, page descriptions scan 16 bytes at a time for JSON
+  escapes while preserving the same script-safe output.
+- Pages write their initial markup and route description into the final
+  document buffer. Adjacent identical empty client tags with a projected
+  leaf reuse the same sanitized markup within that render.
+- Release builds reuse fixed markup and eligible page projections. Rahti
+  prepares immutable client definitions and their direct imports once per
+  process. Rust values and server composition still run for each render.
+- Page caching separates full documents and PulsePoint navigation responses
+  so a navigation cannot remove the initial HTML from a later full load.
+
 ## 0.3.5
 
 ### Changed

@@ -62,6 +62,23 @@ router.
   `pp:navigation:error`, with the failure in `event.detail.error`, and then
   loads the target with a normal browser navigation.
 
+## Reusing route templates
+
+A versioned production document can include a plan identifier and lengths
+for a fixed or mixed template. PulsePoint keeps up to eight sets of fixed
+pieces in memory. It advertises up to four identifiers in `X-PP-Plans`
+on navigation. A match lets the server send only the current escaped
+values for that template, alongside its imports and the route description.
+The browser reconstructs the template before comparing layouts or mounting.
+The rest of the response still carries the document shell, metadata and
+any entries that need full templates.
+
+The identifier covers the asset version and fixed pieces. Unknown or
+malformed hints get full templates. A missing browser plan or inconsistent
+value count triggers a full page load. Authorization and dynamic page
+logic remain server responsibilities. Routes with explicit page caching
+keep self-contained descriptions. No application code sets this header.
+
 ## `pp.redirect(url)`
 
 After mount, `pp.redirect(url)` navigates through the SPA path for a
@@ -124,6 +141,56 @@ pp.effect(() => {
     return () => window.removeEventListener("popstate", popped);
 }, [open]);
 ```
+
+## Active links in shared layouts
+
+Read `const path = pp.pathname();` at the top of a layout or component
+script. A link can bind `aria-current={path === "/docs" ? "page" : null}`.
+The hook follows successful app navigations, including Back and Forward.
+It returns the browser pathname without the query or fragment. Changing
+only the query leaves the value unchanged. Direct calls to
+`history.pushState` or `history.replaceState` do not notify the router.
+
+## Query strings and dynamic segments
+
+Call the hooks at the top level of the component script. They take no
+arguments. A shared layout updates when a snapshot it reads changes.
+A new query alone leaves the route parameters unchanged.
+
+For `src/app/teams/[team]/[[...parts]]/page.rs` at
+`/teams/red/a/b?tag=one&tag=two` the script can read both sources.
+
+```rust
+html! {
+    <main>
+        <h1>{team}</h1>
+        <p>{folder}</p>
+        <p>{tags.join(", ")}</p>
+        <script>r##"
+            const { team, parts } = pp.params();
+            const folder = parts?.join("/") ?? "Home";
+            const query = pp.searchParams();
+            const tags = query.getAll("tag");
+        "##</script>
+    </main>
+}
+```
+
+- `team` is the decoded string `"red"`. Required catch-alls such as
+  `[...parts]` yield a nonempty read-only string array. An optional
+  catch-all has no property at its base URL. A static page gets an empty object.
+  An encoded slash stays inside its segment. Do not decode a second time.
+- Page scripts know their route keys. A layout knows its enclosing segments.
+  For other keys in a layout or reusable component, narrow the value with
+  `typeof value === "string"` or check for an array. Run `cargo rahti check`
+  for wrong names, arguments, mutations and unguarded optional values.
+- `query.get("tag")` returns the first value. Missing keys give `null`,
+  empty values give `""`, and `getAll` preserves repeated values in order.
+  The query view supports iteration, `size`, `has`, `forEach` and `toString`.
+  To edit a query, use `new URLSearchParams(query.toString())`, edit the copy,
+  and navigate with a link or `pp.redirect`. Raw history writes do not notify hooks.
+- Use Rust `Path` and `Query` extractors for server-side input. Validate
+  values and enforce authorization on the server.
 
 ## Scroll
 

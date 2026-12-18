@@ -1027,6 +1027,10 @@ fn every_project_carries_its_own_documentation() {
     assert!(readme.contains("cargo test"));
     assert!(!readme.contains("docs/conventions/database.md"));
     assert!(ledger.contains_key("AGENTS.md"));
+    let guide = tree.read("AGENTS.md");
+    assert!(guide.contains("## Application design recommendations (optional)"));
+    assert!(guide.contains("docs/conventions/application-design.md"));
+    assert!(ledger.contains_key("docs/conventions/application-design.md"));
     assert!(ledger.contains_key("CLAUDE.md"));
     assert_eq!(tree.read("CLAUDE.md"), "@AGENTS.md\n");
 
@@ -1048,6 +1052,52 @@ fn the_home_page_passes_the_script_check_before_the_first_rust_build() {
     let report = rahti_build::script_check::run(&tree.0);
     assert_eq!(report["templateScripts"], 1, "{report}");
     assert_eq!(report["status"], "passed", "{report}");
+}
+
+#[test]
+fn route_hooks_are_checked_at_their_rust_source_before_a_build() {
+    let tree = Tree::new("route-hooks");
+    scaffold(&tree, false);
+    if rahti_build::script_check::find_tsc(&tree.0).is_none() {
+        return;
+    }
+    let file = "src/app/teams/[team]/[[...parts]]/page.rs";
+    let path = tree.0.join(file);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(
+        &path,
+        r###"pub async fn page() -> Html {
+    html! {
+        <main><script>r##"
+            const params = pp.params();
+            const query = pp.searchParams();
+            params.team.toUpperCase();
+            params.parts?.join("/");
+            query.getAll("tag").join(",");
+            params.teem;
+            params.team = "x";
+            params.parts.join("/");
+            params.parts?.push("bad");
+            query.set("a", "b");
+            query.get("q").trim();
+            pp.params("id");
+            pp.searchParams(1);
+        "##</script></main>
+    }
+}"###,
+    )
+    .unwrap();
+    let report = rahti_build::script_check::run(&tree.0);
+    let errors = report["errors"].as_array().unwrap();
+    assert_eq!(errors.len(), 8, "{report}");
+    for line in 9..=16 {
+        assert!(
+            errors
+                .iter()
+                .any(|error| error["file"] == file && error["line"] == line),
+            "{report}"
+        );
+    }
 }
 
 /// The guide must only ever name documents the project actually has: a table

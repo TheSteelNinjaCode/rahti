@@ -398,7 +398,14 @@ where
     }
 
     fn call(&mut self, mut request: Request) -> Self::Future {
+        #[cfg(debug_assertions)]
+        let database = crate::database_metrics::request(&request);
         let spa_nav = crate::ssr::is_navigation_request(request.headers());
+        let plans = if spa_nav {
+            crate::ssr::known_plans(request.headers())
+        } else {
+            None
+        };
         let state = self.state;
         let policy = &state.0.policy;
         if !policy.enabled {
@@ -407,9 +414,11 @@ where
                 let uri = request.uri().clone();
                 let started = Instant::now();
                 let response = self.inner.call(request);
+                #[cfg(debug_assertions)]
+                let response = crate::database_metrics::observe(database, response);
                 return Box::pin(async move {
                     let response = if spa_nav {
-                        crate::ssr::scope_navigation(response).await?
+                        crate::ssr::scope_navigation(plans, response).await?
                     } else {
                         response.await?
                     };
@@ -418,51 +427,46 @@ where
                 });
             }
             let response = self.inner.call(request);
+            #[cfg(debug_assertions)]
+            let response = crate::database_metrics::observe(database, response);
             if spa_nav {
-                return Box::pin(crate::ssr::scope_navigation(response));
+                return Box::pin(crate::ssr::scope_navigation(plans, response));
             }
             return Box::pin(response);
         }
 
         let request_id = choose_request_id(request.headers().get(REQUEST_ID), policy);
-        let header = request_id.0.clone();
-        request.headers_mut().insert(REQUEST_ID, header.clone());
+        request
+            .headers_mut()
+            .insert(REQUEST_ID, request_id.0.clone());
         request.extensions_mut().insert(request_id.clone());
 
         let observed = should_observe(state, &mut request);
         // The record names the request, which the inner service consumes.
         // A method and a URI are small or reference-counted, so keeping them
         // copies no text.
-        let named = (observed && policy.request_logs)
-            .then(|| (request.method().clone(), request.uri().clone()));
-        // Development with observability on still tells `cargo rahti status`
-        // where a page's URL was redirected.
-        let redirected = (crate::dev::enabled() && request.method() == Method::GET)
-            .then(|| request.uri().clone());
+        let log = observed && policy.request_logs;
+        let track_page = crate::dev::enabled() && request.method() == Method::GET;
+        let named = (log || track_page).then(|| (request.method().clone(), request.uri().clone()));
         let started = Instant::now();
         let active = observed.then(ActiveRequest::start);
         let response = self.inner.call(request);
+        #[cfg(debug_assertions)]
+        let response = crate::database_metrics::observe(database, response);
 
-        Box::pin(async move {
+        let response = CURRENT_REQUEST_ID.scope(request_id.clone(), response);
+        let observed_response = async move {
             let _active = active;
-            let mut response = if spa_nav {
-                crate::ssr::scope_navigation(CURRENT_REQUEST_ID.scope(request_id.clone(), response))
-                    .await?
-            } else {
-                CURRENT_REQUEST_ID
-                    .scope(request_id.clone(), response)
-                    .await?
-            };
+            let mut response = response.await?;
             let elapsed = started.elapsed();
-            response.headers_mut().insert(REQUEST_ID, header);
 
-            if let Some(uri) = &redirected {
+            if track_page && let Some((_, uri)) = &named {
                 note_page(uri, &response, spa_nav, elapsed);
             }
             if observed {
                 METRICS.finish(response.status(), elapsed, policy.slow_request);
             }
-            if let Some((method, uri)) = named {
+            if log && let Some((method, uri)) = named {
                 request_record(
                     policy,
                     &request_id,
@@ -472,8 +476,16 @@ where
                     elapsed,
                 );
             }
+            response.headers_mut().insert(REQUEST_ID, request_id.0);
             Ok(response)
-        })
+        };
+
+        // Only navigation needs storage for the negotiated plan header.
+        if spa_nav {
+            Box::pin(crate::ssr::scope_navigation(plans, observed_response))
+        } else {
+            Box::pin(observed_response)
+        }
     }
 }
 

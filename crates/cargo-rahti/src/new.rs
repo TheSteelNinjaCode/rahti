@@ -253,6 +253,7 @@ pub fn project_files(
         // No entity and no migration: a new project's database starts with
         // no tables, and `rahti-build` creates both directories.
         files.push(("src/db.rs".into(), t::DB_RS.into()));
+        files.push(("src/tests/db_probe.rs".into(), t::DB_PROBE.into()));
     }
 
     // A project starts formatted: `cargo rahti check` fails one whose

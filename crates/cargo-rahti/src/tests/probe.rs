@@ -207,8 +207,20 @@ fn reproduction_is_opt_in_bounded_and_keeps_the_original_failure() {
 }
 
 #[test]
+fn server_trace_joins_only_unique_matching_rpc_tokens() {
+    let mut report = json!({"documents":[{"requests":[{"traceId":"a","method":"list"},{"traceId":"b","method":"list"},{"traceId":"c","method":"list"},{"method":"list"}]}]});
+    let db = json!({"traces":[{"id":"a","mode":"rpc:list","timeline":[{}]},{"id":"b","mode":"rpc:other"},{"id":"c","mode":"rpc:list"},{"id":"c","mode":"rpc:list"}]});
+    trace::correlate(&mut report, &db);
+    assert_eq!(report["linkedRpcs"], 1);
+    assert_eq!(report["documents"][0]["requests"][0]["server"]["id"], "a");
+}
+
+#[test]
 fn traces_keep_duplicate_source_candidates_without_unrelated_sites() {
     let report = trace::test_report();
+    let doc = &report["documents"][0];
+    assert_eq!(doc["possibleRefetches"], 1);
+    assert_eq!(doc["requests"][2]["possibleRefetchOf"], 1);
     assert_eq!(report["sourceCandidates"].as_array().unwrap().len(), 2);
     assert_eq!(report["socketCandidates"][0]["name"], "echo");
     assert_eq!(report["socketCandidates"][0]["line"], 42);
