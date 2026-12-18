@@ -432,6 +432,12 @@ between the two fails on the first query.
 
 ## Browser Tests
 
+End a browser test with `browser.expect_no_errors().await.unwrap();`.
+It waits for outstanding requests and rendering to settle, then checks
+console errors and uncaught exceptions since launch. `browser.errors()`
+is an immediate snapshot of events received so far. For a delayed task
+or a long-lived connection, first wait for the result you expect.
+
 The router tests prove what the server sends: the head and the description.
 What PulsePoint then does with it — the page it mounts from the description,
 state, bindings, effects, the DOM a library builds, what a click or a key

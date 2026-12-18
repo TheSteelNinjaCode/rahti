@@ -41,3 +41,52 @@ fn offline_plans_report_access_paths_without_predicates() {
     assert!(plan("mysql", &pg[..]).is_err());
     assert!(plan("postgres", &b"{}"[..]).is_err());
 }
+
+#[test]
+fn postgres_verification_uses_a_named_database_and_real_key_columns() {
+    for name in [
+        "",
+        "postgres://user:pw@localhost/db",
+        "service=other",
+        "db\n",
+    ] {
+        assert!(!postgres_database(name));
+    }
+    assert!(postgres_database("test-db.1"));
+    let catalog = json!({"tables":[{"name":"T","columns":[
+        {"name":"key","primaryKey":true,"optional":false,"rustType":"i64"},
+        {"name":"data","primaryKey":false,"optional":true,"rustType":"Option<Vec<u8>>","unique":true}
+    ]}]});
+    let mut actual = json!({"engine":"postgres","tables":[{"name":"T","columns":[
+        {"name":"key","pk":1,"required":true,"type":"bigint"},
+        {"name":"data","pk":0,"required":false,"type":"bytea"}
+    ],"indexes":[{"unique":true,"partial":false,"columns":["data"]}]}]});
+    assert_eq!(verify(&catalog, &actual)["ok"], true);
+    actual["tables"][0]["indexes"][0]["partial"] = json!(true);
+    assert_eq!(
+        verify(&catalog, &actual)["differences"][0]["issue"],
+        "missing-unique"
+    );
+}
+
+#[test]
+fn postgres_types_distinguish_timestamps_and_integer_widths() {
+    assert_eq!(
+        compatible(
+            "Option < DateTime >",
+            "timestamp(3) without time zone",
+            true
+        ),
+        Some(true)
+    );
+    assert_eq!(
+        compatible("DateTime", "timestamp with time zone", true),
+        Some(false)
+    );
+    assert_eq!(
+        compatible("String", "character varying(48)", true),
+        Some(true)
+    );
+    assert_eq!(compatible("i32", "bigint", true), Some(false));
+    assert_eq!(compatible("i32", "interval", true), Some(false));
+}

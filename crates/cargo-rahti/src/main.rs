@@ -299,13 +299,14 @@ USAGE:
     cargo rahti restart [--build] [--timeout <seconds>]
     cargo rahti stop [--timeout <seconds>]
     cargo rahti status [--json] [--revoke-session] [--visit [path...] [--screenshot [--full-page]] [--viewport <WxH>] [--browser-session [--wait <seconds>] | --sign-in <path> <rpc> <json>...]]
-    cargo rahti check [--json]
+    cargo rahti check [--test <name-filter>] [--json]
     cargo rahti stress <rpc|socket> <name> [--share] [--repro] [--server] [--path /] [--args <json>] [--clients N] [--count N] [--frame <json>] [--replies N] [--expect <json>] [--trace] [--timeout-ms N]
     cargo rahti profile <path> [--share] [--repro] [--trace] [--server] [--steps <json>] [--cycles N] [--timeout-ms N]
     cargo rahti test --journeys <file.json> [--trace] [--share] [--repro] [--minimize]
     cargo rahti context <path> | brief <path> | exercise | history [--project <dir>] [--json]
     cargo rahti inspect <file|component|rpc|socket|job|table> <name> [--project <dir>] [--json]
     cargo rahti db verify | contention | snapshot | compare | history [--json]
+    cargo rahti db verify postgres [--json]
     cargo rahti db compare-plans <postgres|mysql> <before.json> <after.json> [--json]
     cargo rahti db plan <postgres|mysql> [--json]
     cargo rahti db explain <table> <column>... [--json]
@@ -439,6 +440,8 @@ CHECK:
     nothing: run `cargo rahti restart` next, and `cargo rahti status` to
     judge the server.
 
+    --test <name-filter> Run tests matching a Rust test name substring.
+                         A focused pass requires at least one passing test.
     --json               Print the report as JSON: `ok`, `steps`, and
                          `problems`, each with `step`, `severity`, `file`,
                          `line`, `column`, `code`, `message` and `next`.

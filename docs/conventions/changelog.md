@@ -21,6 +21,29 @@ project was last upgraded with and the tool's own, with the `file:line` of
 every place the project uses the construct; see "Scaffold CLI" in
 `configuration-and-tooling.md`.
 
+## 0.3.7
+
+### Added
+
+- The development workspace checks the demo's migrations, entities, session
+  and job stores on SQLite, PostgreSQL, MySQL and MariaDB. It reports query
+  measurements for page loads, navigation and CRUD RPCs on each engine. The test runner
+  stays in the development checkout.
+- `cargo rahti db verify postgres` compares model declarations with the
+  public schema of a PostgreSQL database selected through libpq.
+- `cargo rahti check --test <name-filter>` runs a focused test selection.
+- `Browser::expect_no_errors` waits for the page to settle before checking errors.
+- Rebuilt panes with matching ids and `data-preserve-scroll="true"` on both
+  pages keep their scroll offsets on app navigation.
+
+### Changed
+
+- Updated Rust dependencies, including Oxc 0.163 for JavaScript analysis
+  and windows-sys 0.101 for the CLI's process memory readings.
+- Rahti checks and database probes serialize access to test executables.
+- The SQLite probe's fixture test runs independently of application migrations.
+  Explicit schema verification and lookup plans still run the migrations.
+
 ## 0.3.6
 
 ### Added

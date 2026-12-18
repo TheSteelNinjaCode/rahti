@@ -93,6 +93,7 @@ pub(crate) struct Step {
 /// Everything the command found.
 #[derive(Debug, Default)]
 pub(crate) struct Report {
+    test_filter: Option<String>,
     pub steps: Vec<Step>,
     pub problems: Vec<Problem>,
     /// What a pass does not cover, said under the verdict; it never changes
@@ -165,20 +166,29 @@ impl Report {
                 })
             })
             .collect();
-        json!({
+        let mut report = json!({
             "ok": self.ok(),
             "caveat": self.caveat,
             "problemCount": self.problems.iter().filter(|p| p.fails()).count(),
             "noteCount": self.problems.iter().filter(|p| !p.fails()).count(),
             "steps": steps,
             "problems": self.problems.iter().map(Problem::json).collect::<Vec<_>>(),
-        })
+        });
+        if let Some(filter) = &self.test_filter {
+            report["testFilter"] = json!(filter);
+        }
+        report
     }
 
     /// The summary a person or an agent reads: one line per check, then
     /// every problem with its next step, then the verdict.
     pub(crate) fn describe(&self) -> String {
         let mut out = String::new();
+        if let Some(name) = &self.test_filter {
+            out.push_str(&format!(
+                "Test filter {name:?}. Run cargo rahti check for the complete suite.\n"
+            ));
+        }
         for step in &self.steps {
             let state = match &step.outcome {
                 Outcome::Passed if self.notes(step.name) > 0 => match self.notes(step.name) {
@@ -205,7 +215,11 @@ impl Report {
         out.push_str(&self.describe_problems());
         out.push('\n');
         if self.ok() {
-            out.push_str("OK: every check passed.\n");
+            out.push_str(if self.test_filter.is_some() {
+                "OK: focused check passed.\n"
+            } else {
+                "OK: every check passed.\n"
+            });
             // A pass says what it is about, as `status` does.
             if let Some(caveat) = &self.caveat {
                 out.push_str(&format!("{caveat}\n"));
@@ -457,14 +471,45 @@ fn declares(line: &str, name: &str) -> bool {
         .is_some_and(|after| matches!(after.trim_start().chars().next(), Some(';' | '{')))
 }
 
+fn check_options<'a>(args: &[&'a str]) -> Result<(bool, Option<&'a str>), String> {
+    let json = args.contains(&"--json");
+    let args = args
+        .strip_prefix(&["--json"])
+        .or_else(|| args.strip_suffix(&["--json"]))
+        .unwrap_or(args);
+    match args {
+        [] => Ok((json, None)),
+        ["--test", name] if !name.trim().is_empty() && !name.starts_with('-') => {
+            Ok((json, Some(*name)))
+        }
+        _ => Err("Usage: cargo rahti check [--test <name-filter>] [--json]".into()),
+    }
+}
+
+// Cargo releases its build lock before the test executable finishes. On
+// Windows a second check can then try to relink that still-running file.
+pub(crate) fn test_lock(root: &Path) -> Result<std::fs::File, String> {
+    let dir = root.join(".rahti");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let file = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join("tests.lock"))
+        .map_err(|e| e.to_string())?;
+    file.lock()
+        .map_err(|e| format!("cannot lock Rahti test run: {e}"))?;
+    Ok(file)
+}
+
 pub fn run(args: &[&str]) -> Result<(), String> {
-    let json_output = match args {
-        [] => false,
-        ["--json"] => true,
-        [other, ..] => return Err(format!("unknown option `{other}`")),
-    };
+    let (json_output, filter) = check_options(args)?;
     let root = project_root()?;
-    let mut report = Report::default();
+    let mut report = Report {
+        test_filter: filter.map(str::to_owned),
+        ..Report::default()
+    };
 
     // The build runs first and is reported second: its build script writes
     // the module lists rustfmt resolves, so a project that has never been
@@ -503,7 +548,7 @@ pub fn run(args: &[&str]) -> Result<(), String> {
 
     if built {
         progress("cargo test");
-        let (detail, mut problems) = test_problems(&root)?;
+        let (detail, mut problems) = test_problems(&root, filter)?;
         problems.extend(orphan_tests(&root));
         problems.extend(picker_notes(&root));
         report.finish("tests", detail, problems);
@@ -866,18 +911,14 @@ pub(crate) fn explain_code(text: &str) -> Option<&str> {
     rahti_build::explain::code_of(text)
 }
 
-fn test_problems(root: &Path) -> Result<(String, Vec<Problem>), String> {
+fn test_problems(root: &Path, filter: Option<&str>) -> Result<(String, Vec<Problem>), String> {
     // `--show-output` prints what a passing test wrote too, which is where a
     // skipped browser test and a render error say so.
+    let _lock = test_lock(root)?;
     let output = Command::new(cargo_program())
-        .args([
-            "test",
-            "--no-fail-fast",
-            "--color",
-            "never",
-            "--",
-            "--show-output",
-        ])
+        .args(["test", "--no-fail-fast", "--color", "never"])
+        .args(filter)
+        .args(["--", "--show-output"])
         .current_dir(root)
         .output()
         .map_err(|error| format!("cannot run `cargo test`: {error}"))?;
@@ -893,6 +934,21 @@ fn test_problems(root: &Path) -> Result<(String, Vec<Problem>), String> {
             code: "test".to_string(),
             message: last_lines(&String::from_utf8_lossy(&output.stderr), 12),
             next: "run `cargo test` and read its output".to_string(),
+        });
+    }
+    if let Some(name) = filter
+        && passed == 0
+        && problems.is_empty()
+    {
+        problems.push(Problem {
+            step: "tests",
+            severity: "error",
+            file: String::new(),
+            line: 0,
+            column: 0,
+            code: "test-filter".into(),
+            message: format!("No tests passed for filter {name:?}."),
+            next: "Check the name with cargo test -- --list.".into(),
         });
     }
     let skipped = skipped_browser_tests(&stdout);

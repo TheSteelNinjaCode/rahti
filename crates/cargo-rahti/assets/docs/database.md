@@ -568,10 +568,39 @@ table first. It leaves serialization, foreign keys, relations, public wire
 types and application validation to the author. Review the migration before
 applying it to any persistent database.
 
+## PostgreSQL schema verification
+
+Run `cargo check` to refresh the manifest, then `cargo rahti db verify postgres --json`
+from a PostgreSQL project. Install PostgreSQL 11+ client and server tools.
+Export a simple database name as `PGDATABASE`. Set `PGHOST`, `PGPORT` and
+`PGUSER` for your test server and use a libpq password file when needed.
+Use an account with permission to read the catalog. For example, in PowerShell,
+
+```powershell
+$env:PGHOST = "localhost"
+$env:PGDATABASE = "orders_test"
+cargo rahti db verify postgres --json
+```
+
+This explicit CLI command runs a fixed catalog query through `psql` in a
+read-only transaction. It does not load the application, read its .env,
+run migrations, query application rows or prompt for a password. The output
+contains schema names, columns and index metadata. The selected database is
+real (`isolated: false`). No connection string belongs in the command.
+
+The comparison covers ordinary and partitioned tables in public, excluding
+child partitions and seaql_migrations. It checks columns, primary key
+membership, nullability, common Rust type mappings, and declared indexes
+and uniqueness. Included index columns are excluded from keys. Look at
+`gaps` for ambiguous schemas, custom types and raw migration statements.
+A clean report cannot prove defaults, relationships, precise numeric limits,
+or other schemas. A difference exits nonzero.
+
 ## Isolated verification and query plans
 
 The test module `src/tests/db_probe.rs` belongs to the application. If it is
-absent, run `cargo rahti generate db-probe`. The CLI runs the filtered
+absent, run `cargo rahti generate db-probe`. The default fixture test uses an empty scratch database. For SQLite
+verification and lookup plans the CLI runs the filtered
 library test using the project's dependencies and its own Migrator on
 a new SQLite file. This executes application Rust and migrations, so use
 a trusted project whose migrations use the supplied connection. The probe

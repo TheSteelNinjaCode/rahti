@@ -102,6 +102,19 @@ fn literal_shapes_preserve_effective_values_and_value_spans() {
 }
 
 #[test]
+fn rpc_methods_preserve_key_order_and_computed_keys_stay_open() {
+    let calls = rpc_calls(
+        Code::Expression,
+        "pp.rpc('save', { id: 1, label() {}, id() {}, [field]() {} })",
+    );
+    assert_eq!(keys(&calls[0]), (vec!["label", "id"], true));
+    let Payload::Object { keys, .. } = &calls[0].payload else {
+        panic!()
+    };
+    assert!(keys.iter().all(|key| key.value == Literal::Unknown));
+}
+
+#[test]
 fn getters_are_not_their_expression_shapes() {
     let calls = rpc_calls(
         Code::Expression,
@@ -334,6 +347,17 @@ fn rpc_origin(origin: &Origin) -> (&str, Vec<&str>) {
         Origin::Rpc { rpc, steps } => (rpc.as_str(), fields(steps)),
         other => panic!("not an rpc origin: {other:?}"),
     }
+}
+
+#[test]
+fn skipped_state_bindings_do_not_shift_identifiers() {
+    let found = state_uses(
+        Code::Script,
+        "const [, setOnly] = pp.state(0); const [value, , other] = pp.state(1);",
+    );
+    assert_eq!(found.states.len(), 1);
+    assert_eq!(found.states[0].name, "value");
+    assert_eq!(found.states[0].setter, None);
 }
 
 #[test]

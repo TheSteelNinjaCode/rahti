@@ -206,7 +206,11 @@ it. A pane without one always starts at the top.
   the route: a sidebar in a section layout keeps its place across the pages
   of that section, and so does a pane written by a layout both routes share
   from the root down. A pane written by the page, or by a layout the next
-  route does not have, starts at the top.
+  route does not have, starts at the top by default.
+- A page that rebuilds a sidebar can keep its scroll on push. Write
+  `<nav id="dashboard-menu" data-preserve-scroll="true">` on both pages.
+  The id must match and both panes must opt in. This preserves both axes
+  without persisting state in storage. A full document load starts fresh.
 - Back and Forward put the window and every saved pane back where the entry
   left them.
 - A link to a `#hash`, and a navigation whose URL carries one, scroll the

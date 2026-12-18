@@ -1,4 +1,4 @@
-//! The application owns the driver. Only the local CLI runs the isolated test.
+//! Only the local CLI runs the isolated test or invokes psql for catalog metadata.
 use rahti_build::exercises;
 use serde_json::{Value, json};
 use std::{fs, path::Path, process::Command};
@@ -11,13 +11,39 @@ fn list<'a>(v: &'a Value, k: &str) -> &'a [Value] {
     v[k].as_array().map(Vec::as_slice).unwrap_or_default()
 }
 
-fn compatible(rust: &str, sql: &str) -> Option<bool> {
+fn compatible(rust: &str, sql: &str, postgres: bool) -> Option<bool> {
     let rust = rust.replace(' ', "");
     let rust = rust
         .strip_prefix("Option<")
         .and_then(|s| s.strip_suffix('>'))
         .unwrap_or(&rust);
     let sql = sql.to_ascii_uppercase();
+    if postgres {
+        let family = sql
+            .split_whitespace()
+            .map(|word| word.split('(').next().unwrap_or(word))
+            .collect::<Vec<_>>()
+            .join(" ");
+        if sql.ends_with("[]") {
+            return None;
+        }
+        return Some(match rust {
+            "String" => matches!(family.as_str(), "TEXT" | "CHARACTER" | "CHARACTER VARYING"),
+            "i16" => family == "SMALLINT",
+            "i32" => family == "INTEGER",
+            "i64" => family == "BIGINT",
+            "bool" => family == "BOOLEAN",
+            "f32" => family == "REAL",
+            "f64" => family == "DOUBLE PRECISION",
+            "Vec<u8>" => family == "BYTEA",
+            "DateTime" | "NaiveDateTime" => family == "TIMESTAMP WITHOUT TIME ZONE",
+            "DateTimeUtc" | "DateTimeWithTimeZone" => family == "TIMESTAMP WITH TIME ZONE",
+            "Date" => family == "DATE",
+            "Uuid" => family == "UUID",
+            "Json" => matches!(family.as_str(), "JSON" | "JSONB"),
+            _ => return None,
+        });
+    }
     Some(match rust {
         "String" => ["TEXT", "CHAR", "CLOB"].iter().any(|v| sql.contains(v)),
         "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" => sql.contains("INT"),
@@ -63,6 +89,7 @@ fn verify(catalog: &Value, actual: &Value) -> Value {
             match compatible(
                 column["rustType"].as_str().unwrap_or(""),
                 found["type"].as_str().unwrap_or(""),
+                actual["engine"] == "postgres",
             ) {
                 Some(false) => issue("type"),
                 None => gaps.push(json!({"table":name,"column":key,"reason":"unmapped Rust type"})),
@@ -135,6 +162,7 @@ fn probe(root: &Path, args: &[&str]) -> Result<Value, String> {
     if !root.join("src/tests/db_probe.rs").is_file() {
         return Err("Run cargo rahti generate db-probe in a database project first.".into());
     }
+    let _lock = crate::check::test_lock(root)?;
     let output = Command::new(crate::dev_server::cargo_program())
         .current_dir(root)
         .args([
@@ -149,7 +177,7 @@ fn probe(root: &Path, args: &[&str]) -> Result<Value, String> {
         .output()
         .map_err(|e| e.to_string())?;
     if !output.status.success() {
-        return Err("Isolated SQLite probe failed. Check identifiers and run cargo test --lib locally to inspect the build and migrations.".into());
+        return Err("Isolated SQLite probe failed. Check identifiers and migrations. For PostgreSQL-specific migrations use cargo rahti db verify postgres with PGDATABASE set.".into());
     }
     let observed: Value = String::from_utf8_lossy(&output.stdout)
         .lines()
@@ -158,14 +186,7 @@ fn probe(root: &Path, args: &[&str]) -> Result<Value, String> {
                 .and_then(|s| serde_json::from_str(s).ok())
         })
         .ok_or("Probe returned no evidence. Check the db_probe test module.")?;
-    let manifest: Value = serde_json::from_slice(
-        &fs::read(root.join(".rahti/manifest.json")).map_err(|e| e.to_string())?,
-    )
-    .map_err(|e| e.to_string())?;
-    let db = &manifest["db"];
-    if !db["catalog"]["tables"].is_array() {
-        return Err("Rebuild with a database-enabled Rahti build dependency.".into());
-    }
+    let db = database_manifest(root)?;
     let mut result = if args[0] == "verify" {
         verify(&db["catalog"], &observed)
     } else {
@@ -175,6 +196,70 @@ fn probe(root: &Path, args: &[&str]) -> Result<Value, String> {
     result["configuredBackend"] = db["backend"].clone();
     result["isolated"] = json!(true);
     Ok(result)
+}
+
+fn database_manifest(root: &Path) -> Result<Value, String> {
+    let manifest: Value = serde_json::from_slice(
+        &fs::read(root.join(".rahti/manifest.json"))
+            .map_err(|_| "Run cargo check first to build .rahti/manifest.json.")?,
+    )
+    .map_err(|e| e.to_string())?;
+    let db = &manifest["db"];
+    if !db["catalog"]["tables"].is_array() {
+        return Err("Rebuild with a database-enabled Rahti build dependency.".into());
+    }
+    Ok(manifest["db"].clone())
+}
+
+fn postgres_database(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 63
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.'))
+}
+
+// psql owns authentication. Never take a URL on the command line or read
+// the application's .env. No query text, credentials or server stderr in reports.
+fn verify_postgres(root: &Path) -> Result<Value, String> {
+    let db = database_manifest(root)?;
+    if db["backend"] != "postgres" {
+        return Err("PostgreSQL verification requires a postgres project manifest.".into());
+    }
+    let name = std::env::var("PGDATABASE").unwrap_or_default();
+    if !postgres_database(&name) {
+        return Err("Set PGDATABASE to a simple database name, not a URL. Configure the connection with libpq environment variables.".into());
+    }
+    let output = Command::new("psql")
+        .args([
+            "-X",
+            "-qAtw",
+            "-v",
+            "ON_ERROR_STOP=1",
+            "-c",
+            include_str!("postgres_catalog.sql"),
+        ])
+        .env("PGDATABASE", name)
+        .env("PGCONNECT_TIMEOUT", "5")
+        .env("PGCLIENTENCODING", "UTF8")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|_| "Cannot start psql. Install PostgreSQL client tools and check PATH.")?;
+    if !output.status.success() {
+        return Err("PostgreSQL catalog read failed. Check psql -X -w, connection settings and catalog permissions.".into());
+    }
+    let mut observed: Value = serde_json::from_slice(&output.stdout)
+        .map_err(|_| "Invalid PostgreSQL catalog response.")?;
+    if !observed["tables"].is_array() {
+        return Err("Missing PostgreSQL table metadata.".into());
+    }
+    observed["engine"] = json!("postgres");
+    let mut report = verify(&db["catalog"], &observed);
+    report["engine"] = json!("postgres");
+    report["configuredBackend"] = db["backend"].clone();
+    report["isolated"] = json!(false);
+    report["schema"] = json!("public");
+    Ok(report)
 }
 
 // Keep predicates, query text, literals and arbitrary plan properties out of reports.
@@ -297,6 +382,7 @@ pub fn run(args: &[&str]) -> Result<(), String> {
             before,
             after,
         ] => compare_plans(engine, before, after)?,
+        ["verify", "postgres"] => verify_postgres(root)?,
         ["plan", engine] => plan(engine, std::io::stdin().lock())?,
         ["snapshot"] => exercises::database_snapshot(root, true)?,
         ["compare"] => exercises::database_snapshot(root, false)?,

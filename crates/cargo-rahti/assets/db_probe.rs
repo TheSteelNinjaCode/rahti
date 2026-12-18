@@ -16,6 +16,16 @@ impl Drop for Scratch {
 }
 
 pub(super) async fn isolated<T>(run: impl AsyncFnOnce(&DatabaseConnection) -> T) -> T {
+    scratch(async |db| {
+        crate::migrations::Migrator::up(db, None).await.unwrap();
+        run(db).await
+    })
+    .await
+}
+
+// The probe's own fixture is portable. Application migrations may be
+// PostgreSQL-specific, so reserve them for explicit schema and lookup probes.
+async fn scratch<T>(run: impl AsyncFnOnce(&DatabaseConnection) -> T) -> T {
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -34,7 +44,6 @@ pub(super) async fn isolated<T>(run: impl AsyncFnOnce(&DatabaseConnection) -> T)
         .max_connections(2)
         .acquire_timeout(Duration::from_secs(10));
     let db = Database::connect(options).await.unwrap();
-    crate::migrations::Migrator::up(&db, None).await.unwrap();
     let result = run(&db).await;
     db.close().await.unwrap();
     drop(_scratch);
@@ -194,7 +203,7 @@ async fn contention(db: &DatabaseConnection) -> Value {
 #[tokio::test]
 async fn rahti_isolated_database_probe() {
     let Ok(input) = std::env::var("RAHTI_DB_PROBE") else {
-        isolated(async |db| {
+        scratch(async |db| {
             db.execute_unprepared("CREATE TABLE rahti_probe_fixture (lookup_value INTEGER)")
                 .await
                 .unwrap();

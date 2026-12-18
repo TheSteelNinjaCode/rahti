@@ -852,6 +852,19 @@ impl Browser {
         }
     }
 
+    /// Wait for requests and rendering to settle, then fail on any browser
+    /// error since launch. Unlike [`Browser::errors`], this drains browser
+    /// events before checking, including errors from deferred rendering.
+    pub async fn expect_no_errors(&mut self) -> BrowserResult<()> {
+        self.settle().await?;
+        let suffix = self.errors_suffix();
+        if suffix.is_empty() {
+            Ok(())
+        } else {
+            fail(format!("Browser check failed{suffix}"))
+        }
+    }
+
     /// Everything the console said, and every uncaught error, so far.
     pub fn console(&self) -> &[ConsoleEntry] {
         &self.console

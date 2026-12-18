@@ -124,15 +124,16 @@ fn literal(value: &Expression<'_>) -> Literal {
         Expression::NullLiteral(_) => Literal::Null,
         Expression::ArrayExpression(_) => Literal::Array,
         Expression::ObjectExpression(object)
-            if object.properties.iter().all(|property| match property {
-                ObjectPropertyKind::SpreadProperty(_) => false,
-                ObjectPropertyKind::ObjectProperty(property) => {
-                    !property.key.is_computed()
-                        && property
-                            .key
-                            .static_name()
-                            .is_some_and(|name| name != "toJSON" && name != "__proto__")
-                }
+            if object.properties.iter().all(|property| {
+                let key = match property {
+                    ObjectPropertyKind::SpreadProperty(_) => return false,
+                    ObjectPropertyKind::ObjectProperty(property) => &property.key,
+                    ObjectPropertyKind::MethodProperty(method) => &method.key,
+                };
+                !key.is_computed()
+                    && key
+                        .static_name()
+                        .is_some_and(|name| name != "toJSON" && name != "__proto__")
             }) =>
         {
             Literal::Object
@@ -431,42 +432,41 @@ impl<'a> Collector<'_, 'a> {
         open: &mut bool,
     ) {
         for property in &object.properties {
-            match property {
+            let (key, value, span) = match property {
                 ObjectPropertyKind::SpreadProperty(spread) => {
                     match self.object(&spread.argument, depth + 1) {
                         Some(spread) => self.keys(spread, true, depth + 1, keys, open),
                         None => *open = true,
                     }
+                    continue;
                 }
-                ObjectPropertyKind::ObjectProperty(property) if property.key.is_computed() => {
-                    *open = true
+                ObjectPropertyKind::ObjectProperty(property) => (
+                    &property.key,
+                    literal(&property.value),
+                    property.value.span(),
+                ),
+                ObjectPropertyKind::MethodProperty(method) => {
+                    (&method.key, Literal::Unknown, method.value.span())
                 }
-                ObjectPropertyKind::ObjectProperty(property) => match property
-                    .key
-                    .static_name()
-                    .as_ref()
-                    .and_then(|name| name.as_str())
-                {
-                    Some(name) => {
-                        // JSON object literals use the final property with a given name.
-                        keys.retain(|key: &Key| key.name != name);
-                        keys.push(Key {
-                            name: name.to_string(),
-                            span: self.range(property.key.span()),
-                            value: if property.method
-                                || property.kind != oxc_ast::ast::PropertyKind::Init
-                            {
-                                Literal::Unknown
-                            } else {
-                                literal(&property.value)
-                            },
-                            value_span: self.range(property.value.span()),
-                            followed,
-                        });
-                    }
-                    None => *open = true,
-                },
-            }
+            };
+            let name = key.static_name();
+            let Some(name) = name
+                .as_ref()
+                .and_then(|name| name.as_str())
+                .filter(|_| !key.is_computed())
+            else {
+                *open = true;
+                continue;
+            };
+            // JSON object literals use the final property with a given name.
+            keys.retain(|key: &Key| key.name != name);
+            keys.push(Key {
+                name: name.to_string(),
+                span: self.range(key.span()),
+                value,
+                value_span: self.range(span),
+                followed,
+            });
         }
     }
 }

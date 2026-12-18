@@ -26,9 +26,9 @@ use std::ops::Range;
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
-    Argument, BindingPattern, CallExpression, ChainElement, ComputedMemberExpression, Expression,
-    IdentifierReference, SimpleAssignmentTarget, StaticMemberExpression, UnaryExpression,
-    VariableDeclarator,
+    Argument, ArrayPatternElement, BindingPattern, CallExpression, ChainElement,
+    ComputedMemberExpression, Expression, IdentifierReference, SimpleAssignmentTarget,
+    StaticMemberExpression, UnaryExpression, VariableDeclarator,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_parser::Parser;
@@ -281,11 +281,11 @@ impl<'a> Visit<'a> for Declared<'_> {
             && is_pp_state(&call.callee)
             && let BindingPattern::ArrayPattern(pattern) = &declarator.id
             && pattern.rest.is_none()
-            && let Some(Some(BindingPattern::BindingIdentifier(value))) = pattern.elements.first()
+            && let Some(ArrayPatternElement::BindingIdentifier(value)) = pattern.elements.first()
             && let Some(value_symbol) = value.symbol_id.get()
         {
             let setter = match pattern.elements.get(1) {
-                Some(Some(BindingPattern::BindingIdentifier(setter))) => {
+                Some(ArrayPatternElement::BindingIdentifier(setter)) => {
                     setter.symbol_id.get().map(|symbol| (symbol, &setter.name))
                 }
                 _ => None,

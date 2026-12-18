@@ -932,7 +932,10 @@ fn every_project_starts_with_a_test_suite() {
         browser.contains("async fn the_home_page_runs_in_a_browser()"),
         "{browser}"
     );
-    assert!(browser.contains("browser.errors().is_empty()"), "{browser}");
+    assert!(
+        browser.contains("browser.expect_no_errors().await.unwrap()"),
+        "{browser}"
+    );
     for starter in ["#greeting", "Hello from Rust", "\"button\""] {
         assert!(
             !browser.contains(starter),

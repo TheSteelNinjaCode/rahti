@@ -1007,6 +1007,13 @@ a note, `stale`, whose next step is `cargo rahti restart`: `check` judges
 the source, and applying it is the step after. `cargo rahti status` is the
 command that fails on a stale server.
 
+During iteration, `cargo rahti check --test sidebar` passes a Rust test
+name substring to Cargo. The other checks still run. A filter matching no
+passing test fails. Text output labels a focused run and JSON reports
+`testFilter`. Run the unfiltered check before handing off a change.
+Checks and database probes in the same project wait for each other's
+test executable to exit before starting another Cargo test run.
+
 A pass says what it does not cover. When no server is running, or none of
 the page routes was loaded under the running one, the line after
 `OK: every check passed.` says that no page is verified in a browser, and
@@ -1460,12 +1467,13 @@ cargo rahti restart [--build] [--timeout <seconds>]
 cargo rahti stop [--timeout <seconds>]
 cargo rahti status [--json] [--visit [path...] [--sign-in <path> <rpc> <json>]...]
 cargo rahti clean [-n|--dry-run] [--older-than <days>] [--all]
-cargo rahti check [--json]
+cargo rahti check [--test <name-filter>] [--json]
 cargo rahti stress <rpc|socket> <name> [options]
 cargo rahti profile <path> [options]
 cargo rahti test --journeys <file.json> [--trace] [--share] [--repro] [--minimize]
 cargo rahti context <path> | brief <path> | exercise | history [--project <dir>] [--json]
 cargo rahti inspect <file|component|rpc|socket|job|table> <name> [--project <dir>] [--json]
+cargo rahti db verify postgres [--json]
 cargo rahti db verify | contention | snapshot | compare | history [--json]
 cargo rahti db explain <table> <column>... [--json]
 cargo rahti db plan <postgres|mysql> [--json]

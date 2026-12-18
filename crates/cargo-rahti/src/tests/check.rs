@@ -795,3 +795,35 @@ fn performance_evidence_is_advisory() {
     assert_eq!(issues[0].severity, "note");
     assert_eq!(issues[0].code, "slow-route");
 }
+
+#[test]
+fn focused_checks_require_a_filter_and_keep_json_optional() {
+    assert_eq!(check_options(&[]).unwrap(), (false, None));
+    assert_eq!(
+        check_options(&["--test", "app::sidebar", "--json"]).unwrap(),
+        (true, Some("app::sidebar"))
+    );
+    assert_eq!(
+        check_options(&["--json", "--test", "sidebar"]).unwrap(),
+        (true, Some("sidebar"))
+    );
+    for args in [
+        &["--test"][..],
+        &["--test", ""],
+        &["--test", "--help"],
+        &["--test", "x", "y"],
+    ] {
+        assert!(check_options(args).is_err());
+    }
+}
+
+#[test]
+fn focused_reports_never_claim_a_full_pass() {
+    let report = Report {
+        test_filter: Some("sidebar".into()),
+        ..Report::default()
+    };
+    assert_eq!(report.json()["testFilter"], "sidebar");
+    assert!(report.describe().contains("focused check passed"));
+    assert!(!report.describe().contains("every check passed"));
+}

@@ -142,8 +142,8 @@ async fn console_errors_are_collected() {
         .eval("setTimeout(() => { throw new Error('uncaught here'); }); null")
         .await
         .unwrap();
-    browser.pause(Duration::from_millis(200)).await;
-    let _: bool = browser.eval("true").await.unwrap();
+    let error = browser.expect_no_errors().await.unwrap_err().to_string();
+    assert!(error.contains("uncaught here"), "{error}");
     assert!(
         browser
             .errors()

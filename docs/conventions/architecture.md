@@ -410,9 +410,9 @@ file the tag is written in.
   `Cargo.lock` no longer names.
 - `cargo rahti clean [--dry-run] [--older-than <days>] [--all]` runs that
   sweep on request; `--all` is `cargo clean`.
-- `cargo rahti check [--json]` is one verdict: `cargo check` over every
+- `cargo rahti check [--test <name-filter>] [--json]` is one verdict: `cargo check` over every
   target with warnings as failures, the formatter in check mode,
-  `cargo test`, the script type-check, the search for a script function
+  `cargo test` (optionally filtered by test name), the script type-check, the search for a script function
   or a block of markup with its handlers written in more than one place,
   and what a running server's pages
   reported, as one list of problems, each with a file and line, a code and
@@ -602,7 +602,10 @@ The current implementation covers:
   read-only query snapshot. `pp.params()` reads the matched segments from
   the route description with types inferred from the route directories.
   History restores named scroll
-  panes including positions at the origin.
+  panes including positions at the origin. Rebuilt panes can opt into
+  preserving their offset on push with `data-preserve-scroll="true"`.
+- `Browser::expect_no_errors` waits for settling before checking console
+  errors and uncaught exceptions.
 - nested layouts, nearest error boundaries, root 404, and unwrapped API routes;
 - typed static and request-specific metadata inherited from root layout through
   nested layouts to the page, including titles and templates, descriptions,
@@ -689,7 +692,8 @@ The current implementation covers:
   indexes model declarations, relation attributes, migration builders and
   direct table usages for CLI and MCP table inspection. Database tooling
   generates entities, migrations and tests, checks isolated SQLite schemas
-  and plans, summarizes saved PostgreSQL and MySQL plans, compares bounded
+  and plans, verifies PostgreSQL public schema metadata through read-only
+  psql queries, summarizes saved PostgreSQL and MySQL plans, compares bounded
   snapshots, counts reported rows and times explicit pool and transaction
   futures. Browser traces flag rapid repeats of the same RPC in one step.
 - authentication as a signed session cookie, stateless or recorded in an

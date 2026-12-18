@@ -1678,7 +1678,7 @@ pub fn browser_tests_rs() -> String {
 //     browser.click("button[type=submit]").await.unwrap();
 //     browser.wait_for_text("li:last-child", "Write the report").await.unwrap();
 //
-// and end each with `browser.errors()` empty. See "Browser Tests" in
+// and end each with `browser.expect_no_errors().await.unwrap()`. See "Browser Tests" in
 // docs/conventions/testing.md.
 
 /// The home page loads, its scripts run and its bindings mount with nothing
@@ -1696,7 +1696,7 @@ async fn the_home_page_runs_in_a_browser() {
         .unwrap();
 
     // A script error, a failed request or a blocked script would be here.
-    assert!(browser.errors().is_empty(), "{:?}", browser.errors());
+    browser.expect_no_errors().await.unwrap();
 }
 "##,
     )
@@ -2033,7 +2033,7 @@ pub fn agents_md(name: &str, db: bool, ws: bool, a2a: bool) -> String {
          \x20  Keep authorization live. Scope cached data by user and inputs and invalidate on writes.\n\
          \x20  Use `cargo rahti diagnose` for gaps and `cargo rahti docs local browser exercises` for tests.\n\
          2. **Edit**, then **`cargo rahti check`** until `OK`. It checks formatting (`cargo rahti fmt` fixes it),\n\
-         \x20  build warnings, tests, script types and duplicate client code. Use `--json` for structured findings.\n\
+         \x20  build warnings, tests, script types and duplicate client code. Use `--json` for structured findings. During iteration, `cargo rahti check --test <name-filter>` narrows the test run.\n\
          3. **`cargo rahti explain <CODE>`** explains a `RAHTI_…` error and shows the incorrect and correct forms.\n\
          4. **Apply it.** `cargo rahti restart`, full-load each changed route in a\n\
          \x20  page that is shown, then `cargo rahti status`, which exits 0 when nothing\n\
@@ -2972,7 +2972,7 @@ pub fn rules_md(name: &str, db: bool, ws: bool, a2a: bool) -> String {
          does. What only a browser shows — a binding updating, a window\n\
          opening, a library's DOM surviving a re-render — gets a browser\n\
          test with `rahti::browser` (the `browser-test` feature, in\n\
-         `[dev-dependencies]`), ending with `browser.errors()` empty. See\n\
+         `[dev-dependencies]`), ending with `browser.expect_no_errors().await.unwrap()`. See\n\
          `docs/conventions/testing.md`."
             .to_string(),
     );
