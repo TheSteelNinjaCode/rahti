@@ -2246,7 +2246,11 @@ pub fn rules_md(name: &str, db: bool, ws: bool, a2a: bool) -> String {
 
     out.push_str(
         "## Native packaging for agents\n\n\
-         This applies once the project has a `native/` shell.\n\
+         This applies once the project has a `native/` shell. A shell generated\n\
+         before Rahti 0.3.8 is brought up to date with `cargo rahti native init`\n\
+         (after `cargo rahti upgrade`); `dev` refuses an older one. See \"A new\n\
+         application, and one from before 0.3.8\" in\n\
+         `docs/conventions/native-packaging.md`.\n\
          `cargo rahti native doctor --json` says whether it can build: `ready`, and\n\
          each finding's `advice`. `cargo rahti native icon <image>` replaces the\n\
          generated icons.\n\
@@ -2254,16 +2258,34 @@ pub fn rules_md(name: &str, db: bool, ws: bool, a2a: bool) -> String {
          builds for that device, installs the application and starts it.\n\
          `native/.rahti/build.json` records what the last build produced and its\n\
          warnings. See `docs/conventions/native-packaging.md`.\n\n\
-         Build and check a package's screens in the browser first: open\n\
+         To work on a package's screens, put the application on a device or in\n\
+         its window once, and then never rebuild for an edit:\n\
+         `cargo rahti native dev --target android --detach` (or\n\
+         `--target windows`) starts this project's development server, builds a\n\
+         shell that opens it, and ends. After that the loop is the web one: edit,\n\
+         `cargo rahti restart`, read `cargo rahti status` (the device's page\n\
+         reports there like a browser tab). Look with\n\
+         `cargo rahti native screenshot` (a PNG, and its path),\n\
+         `cargo rahti native open <path>` (another screen; write the path\n\
+         without a leading slash) and `cargo rahti native logs` (Android's log\n\
+         and crashes, or the window's output).\n\
+         `cargo rahti native status --json` has `dev.<target>.ready`, and\n\
+         `next` when something has to be restored. Run `dev` again only after\n\
+         changing `native/` or `rahti.native.json`. With no device and no\n\
+         emulator, `dev` and `cargo rahti native devices` say how to get one and\n\
+         install nothing; ask before installing, and meanwhile use the browser.\n\n\
+         With or without a device, a package's screens also open in a browser:\n\
          `/_native/android` at phone size, or `/_native/desktop` at desktop\n\
          size, and the dev client automatically simulates `window.rahtiNative`\n\
          for that platform (or pass `?rahti-native=android` / `windows` on any\n\
          route) and records each `invoke` and its payload as a `native` entry\n\
-         in `cargo rahti status`. Build for the emulator when the change touches\n\
-         what the operating system owns (the dialog or notification itself, the\n\
-         Back button, the status bar, pull to refresh, push, downloads, storage\n\
-         across a restart), when the user asks for a package, and once before\n\
-         reporting a native feature done. \"Build in a browser, prove on a\n\
+         in `cargo rahti status`. What the operating system owns (the dialog or\n\
+         notification itself, the Back button, the status bar, pull to refresh,\n\
+         push, downloads) is seen under `native dev` on a device. Build the\n\
+         package itself when the change touches what only a package has (the\n\
+         launch screen, storage across a restart, the embedded database), when\n\
+         the user asks for one, and once before reporting a native feature\n\
+         done. \"Build in a browser, prove on a\n\
          device\" in `docs/conventions/native-packaging.md` has the full list.\n\n\
          A package is an Android or a Windows application, not a web page, and\n\
          every screen under `src/native/android/` and `src/native/desktop/`\n\

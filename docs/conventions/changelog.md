@@ -21,6 +21,26 @@ project was last upgraded with and the tool's own, with the `file:line` of
 every place the project uses the construct; see "Scaffold CLI" in
 `configuration-and-tooling.md`.
 
+## 0.3.8
+
+### Added
+
+- `cargo rahti native dev --target android|windows --detach` runs the
+  application under the project's development server on a device or in a
+  window, so an edit is applied with `cargo rahti restart` and the page
+  reports in `cargo rahti status` without rebuilding a package.
+- `cargo rahti native status`, `devices`, `screenshot`, `open` and `logs`
+  report the device session, take a PNG, open another screen and read the
+  device's or window's log.
+- The scaffold's agent rules teach the device development loop.
+
+### Changed
+
+- A `native/` shell generated before 0.3.8 is refreshed with
+  `cargo rahti native init` after `cargo rahti upgrade`; `native dev`
+  refuses an older shell. See "A new application, and one from before
+  0.3.8" in `native-packaging.md`.
+
 ## 0.3.7
 
 ### Added

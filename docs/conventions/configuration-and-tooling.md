@@ -1766,9 +1766,14 @@ cargo install cargo-rahti-native
 cargo rahti native init --identifier com.example.myapp --windows --android
 cargo rahti native doctor [--target windows|android] [--release] [--json]
 cargo rahti native icon  <image> [--background <colour>]
-cargo rahti native dev   --target windows|android [--device <name>]
+cargo rahti native dev   --target windows|android [--device <name>] [--detach]
 cargo rahti native build --target windows
 cargo rahti native build --target android [--format apk|aab] [--debug] [--abi <abi>] [--device <serial>]
+cargo rahti native status [--wait] [--json]
+cargo rahti native devices [--json]
+cargo rahti native screenshot [--target windows|android] [--json]
+cargo rahti native open [<path>] [--target windows|android]
+cargo rahti native logs [--target windows|android] [--lines <n>]
 ```
 
 `cargo rahti native …` is forwarded by `cargo-rahti` to the installed helper;
@@ -1786,8 +1791,18 @@ line that installs it and installs nothing.
 - `doctor` checks only what the named target needs — every configured target
   when none is named — and installs nothing. Each failure names what is
   missing, why it is needed, and the command that supplies it.
-- `dev` and `build` run `doctor`'s checks first, then delegate to `cargo tauri`
-  from inside `native/`. Signing is read from `RAHTI_NATIVE_*` environment
+- `dev` runs the application under this project's own development server
+  (`cargo rahti restart`, then `cargo rahti dev`) and builds only a debug
+  shell that opens it: on an Android device through `adb reverse`, or in the
+  Windows window. An edit is applied as it is in a browser tab and never
+  rebuilds a package. `--detach` ends once the device or the window shows the
+  application; after it an edit is `cargo rahti restart`, and the page's
+  errors are in `cargo rahti status`.
+- `screenshot`, `open` and `logs` look at that device or window: a PNG, the
+  application restarted on another page, and what Android or the window's
+  process said. `status --json` says whether the session still holds.
+- `build` runs `doctor`'s checks first, then delegates to `cargo tauri` from
+  inside `native/`. Signing is read from `RAHTI_NATIVE_*` environment
   variables and translated for each platform's tooling; nothing about it is in
   a committed file. `build` prints the absolute path of every artifact.
 
