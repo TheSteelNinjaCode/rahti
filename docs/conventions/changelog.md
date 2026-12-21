@@ -21,6 +21,50 @@ project was last upgraded with and the tool's own, with the `file:line` of
 every place the project uses the construct; see "Scaffold CLI" in
 `configuration-and-tooling.md`.
 
+## 0.3.9
+
+### Added
+
+- A page can refuse CLI screenshots with `data-rahti-no-screenshot`.
+  Security reports flag stale manifests and match database sites to
+  RPC declarations by source file and function.
+- `cargo rahti security [table]` and MCP context kind `security` locate
+  declared guards and database access candidates using static metadata.
+  MCP masks additional credential keys. Framework crates that depend on
+  serde_json require at least 1.0.157.
+- `pp.redirect(url, { replace: true })` puts the next page in the place of
+  the history entry the reader is on, so Back passes a page that only
+  forwards. See "`pp.redirect(url)`" in `pulsepoint-navigation.md`.
+
+### Changed
+
+- A generator rescan refreshes manifest freshness evidence even when the
+  contracts are identical.
+- MCP status and route views summarize runtime evidence with route patterns,
+  counts and source sites. Detailed diagnostics stay in the local CLI.
+- MCP `recent_diagnostics` returns categories and known source locations
+  instead of raw log records. Local logs retain detailed diagnostics.
+- The PulsePoint bundle is smaller and mounts long lists faster. Every
+  message is said in full, in development and in production, as before.
+- A bound control shows its binding's value again after an edit no handler
+  took, `checked={…}` as `value={…}` does, and after its form's reset; a
+  handler that rewrites what is typed keeps the caret in place. See "Form
+  Controls" in `pulsepoint.md`.
+- A cleanup that runs because a dependency changed reads the props its
+  effect ran with; `pp.props` is the newest everywhere else. An error
+  boundary is given a thrown `null`, `0` or `""` as an `Error`. See
+  `pulsepoint-hooks.md`.
+- A navigation that starts while another is loading takes its place. See
+  "Loading Regions" in `pulsepoint-navigation.md`.
+
+### Fixed
+
+- Generator help flags print usage without writing a route, registering
+  tests or requiring a project.
+- A renderer refusal in forwarded children can name the writer, parent,
+  rejected binding and component calls. Conflicting textarea bindings
+  are diagnosed by `html!` as `RAHTI_UNRENDERABLE`.
+
 ## 0.3.8
 
 ### Added

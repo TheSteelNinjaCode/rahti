@@ -214,6 +214,7 @@ const CLIENT_TYPES_PATH: &str = ".rahti/contracts.d.ts";
 const DEFAULT_TAILWIND: &str = "4.3.3";
 
 pub fn run() {
+    let scan_started = std::time::SystemTime::now();
     // Without this, editing configuration leaves the route table stale and
     // you get a 404 with no explanation. The modules in this crate need no
     // such line: changing one rebuilds the build script itself, which cargo
@@ -377,7 +378,7 @@ pub fn run() {
         rpc_types: &contracts.types,
         context: &contracts.context,
     });
-    write_if_changed(MANIFEST_PATH, &manifest);
+    write_manifest(MANIFEST_PATH, &manifest, scan_started);
     write_if_changed(RPC_SHAPES_PATH, &contracts.shapes);
     write_if_changed(CLIENT_TYPES_PATH, &declarations);
 }
@@ -699,6 +700,23 @@ fn check_schema(value: &serde_json::Value) {
 pub fn write_component_modules() {
     for (path, contents) in components::scan(Path::new(components::COMPONENTS_DIR)).modules {
         write_if_changed(&path, &contents);
+    }
+}
+
+/// The manifest timestamp also records the last source scan. An unchanged
+/// contract can follow a real source edit. Only advance an older timestamp
+/// to the start of this scan, so subsequent edits still count as stale.
+fn write_manifest(path: &str, contents: &str, scan_started: std::time::SystemTime) {
+    write_if_changed(path, contents);
+    if fs::metadata(path)
+        .and_then(|m| m.modified())
+        .is_ok_and(|t| t < scan_started)
+    {
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .and_then(|f| f.set_modified(scan_started))
+            .unwrap_or_else(|e| panic!("rahti: cannot record manifest scan for {path}: {e}"));
     }
 }
 

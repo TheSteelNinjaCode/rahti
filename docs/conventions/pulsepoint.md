@@ -275,12 +275,13 @@ a binding, handler or script that does not parse as JavaScript is refused
 
 The runtime renders a block as one plan, and a block holding markup it has
 no plan for is not rendered at all: the page keeps what the server sent and
-the browser console says why. `html!` refuses each such shape where it is
-written, as `RAHTI_UNRENDERABLE`, so it never reaches a browser:
+the browser console says why. When the conflicting markup is visible in
+one template, `html!` reports these shapes as `RAHTI_UNRENDERABLE`.
 
 | Written | Write instead |
 | --- | --- |
 | `<frame src="…">` | `<iframe src="…">` |
+| `<textarea value={draft}>{label}</textarea>` or `<textarea>"Note "{draft}</textarea>` | use one binding, such as `<textarea value={draft}></textarea>` or `<textarea>{"Note " + draft}</textarea>` |
 | `<template pp-for="row in rows" class="r">` | `pp-for` alone on the `<template>`; the attribute on the element it repeats, `<li key={row.id} class="r">` |
 | `<template><p>{label}</p></template>`, a binding in a `<template>` with no `pp-for` | the markup without the `<template>`, a `pp-for` to repeat it, or `&#123;` for a literal brace; a `<template>` with no binding is kept as written |
 | text beside the elements of a provider at the top of a loop row, `<Theme.Provider value={row}>"Hi"<li>…</li></Theme.Provider>` | the text in an element, `<span>"Hi"</span>` |
@@ -1104,6 +1105,16 @@ the state, and an `oninput` (or `onchange`) handler sets the state from what
 the user typed. A `value` bound to `undefined` or `null` is an empty field.
 Give the state a defined initial value.
 
+A bound control is controlled. After an edit no handler took (a character
+the handler refused, a checkbox it left as it was) the control shows the
+binding's value again, whichever element's handler heard the event, the
+control's own or its form's. That holds for a field's text, a checkbox's or
+radio group's `checked`, and a `<select>`'s choice. After the form's reset
+(`form.reset()`, a reset button) each bound control shows its state again,
+and the others return to HTML's defaults: set the state too when the reset
+should empty a bound field. When a handler rewrites what is typed (upper
+case, digits only, a separator), the caret stays where the typing left it.
+
 A `<select>`'s choice is bound on the `<select>`, `value={choice}`. `selected`
 on an `<option>` is HTML's default selection, which the select's value
 replaces as soon as it is set, so `selected={…}` is refused
@@ -1514,7 +1525,9 @@ changes. See "Context" in `pulsepoint-hooks.md`.
 ## Runtime Utilities
 
 - `pp.mount()` mounts the document; `public/js/main.js` calls it.
-- `pp.redirect(url)` performs PulsePoint-aware navigation.
+- `pp.redirect(url)` performs PulsePoint-aware navigation;
+  `pp.redirect(url, { replace: true })` puts the next page in the place of
+  the history entry the reader is on. See `pulsepoint-navigation.md`.
 - `pp.rpc(name, data?, optionsOrAbort?)` calls Rahti. `name` is a string
   literal naming an `#[rpc]` in the same file, checked at compile time with
   the keys of an object-literal `data`; see "Compile-Time Call Checking" in
@@ -1967,6 +1980,15 @@ script receives, hooks included. See "Typed Contracts" in
 `rpc-and-uploads.md`.
 
 ## Reading a Runtime Message
+
+A client component can forward its children through a second client
+component, including inside a form. For example, a wrapper can write
+`<Panel open={pp.props.open}><form>@{children}</form></Panel>`.
+The caller still owns the bindings in the forwarded children. When the
+runtime cannot render them, the component that places them may be the
+one named first. Read `Parent` for its enclosing component, `Called from`
+for the next component up and `Writer` for the owner of the rejected
+content when known. Check `at` and `calledFrom` in the development log.
 
 The runtime reports what it could not do as a console line that starts
 `[PP-ERROR]` or `[PP-WARN]`, naming the component by its tag and its

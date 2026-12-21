@@ -438,6 +438,21 @@ impl Browser {
         dir: &Path,
         full_page: bool,
     ) -> Result<String, String> {
+        // A page can refuse capture without blocking a normal paint check.
+        let allowed = self.evaluate(
+            r#"(() => {
+                const blocked = root => !!root.querySelector("[data-rahti-no-screenshot]") ||
+                    Array.from(root.querySelectorAll("*")).some(el => el.shadowRoot && blocked(el.shadowRoot));
+                return !blocked(document);
+            })()"#,
+            LOAD_TIMEOUT,
+        ).map_err(|_| "Could not verify screenshot permission. No image captured.")?;
+        if allowed != true {
+            return Err(
+                "Page marked data-rahti-no-screenshot. Verify with --visit without --screenshot."
+                    .into(),
+            );
+        }
         let reply = self.command_within(
             "Page.captureScreenshot",
             json!({

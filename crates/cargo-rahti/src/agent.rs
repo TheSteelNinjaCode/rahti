@@ -74,16 +74,21 @@ pub(crate) fn query(command: &str, args: &[&str]) -> Result<(), String> {
                 ("budget", [_, _, _, ..]) => context::budget(&path, &m, &positional)?,
                 ("impact", [file]) => context::verification(&path, &m, Some(file))?,
                 ("verification", []) => context::verification(&path, &m, None)?,
+                ("security", [] | [_]) => {
+                    context::security_at(&path, &m, positional.first().copied())?
+                }
                 ("diagnose", []) => context::diagnose(&m, &dev_server::status(&path))?,
                 _ => return Err(super::help_for(command)),
             };
-            if dev_server::manifest_stale(&path) {
+            if command != "security" && dev_server::manifest_stale(&path) {
                 v["manifestStale"] = Value::Bool(true);
             }
             v
         }
     };
-    value["projectRoot"] = Value::String(path.display().to_string());
+    if command != "security" {
+        value["projectRoot"] = Value::String(path.display().to_string());
+    }
     if compact {
         println!("{value}")
     } else {

@@ -23,6 +23,38 @@ fn KeyedRows() -> Html {
     }
 }
 
+#[component]
+fn ListContainer(hidden: bool) -> Html {
+    html! {
+        <section hidden={pp.props.hidden}>
+            <KeyedRows />
+        </section>
+    }
+}
+
+#[test]
+fn render_sites_record_tag_and_binding_columns() {
+    let owner = <ListContainer as rahti::client::ClientComponent>::definition().key;
+    if !cfg!(debug_assertions) {
+        return;
+    }
+    let sites =
+        rahti::inventory::iter::<rahti::client::RenderSite>().filter(|site| site.owner == owner);
+    let source = include_str!("client_origins_nested.rs");
+    let mut count = 0;
+    for site in sites {
+        let line = source.lines().nth(site.line - 1).unwrap();
+        let at = &line[site.column - 1..];
+        match (site.tag, site.expression) {
+            (Some("x-keyed-rows"), None) => assert!(at.starts_with("KeyedRows"), "{at}"),
+            (None, Some("pp.props.hidden")) => assert!(at.starts_with("{pp.props.hidden}"), "{at}"),
+            _ => panic!("{site:?}"),
+        }
+        count += 1;
+    }
+    assert_eq!(count, 2);
+}
+
 fn recorded(kind: ClientKind, key_has: &str) -> &'static ClientOrigin {
     rahti::inventory::iter::<ClientOrigin>()
         .find(|origin| {

@@ -349,6 +349,36 @@ fn an_unchanged_file_is_left_alone() {
 }
 
 #[test]
+fn identical_contracts_record_a_rescan_and_keep_later_edits_stale() {
+    use std::time::{Duration, SystemTime};
+    let tree = Tree::new("rescan");
+    tree.file(MANIFEST_PATH, "{}")
+        .file("src/app/page.rs", "fn page() {}");
+    let path = tree.path().join(MANIFEST_PATH);
+    let stamp = |p: &Path, time| {
+        fs::File::options()
+            .write(true)
+            .open(p)
+            .unwrap()
+            .set_modified(time)
+            .unwrap()
+    };
+    let now = SystemTime::now();
+    stamp(&path, now - Duration::from_secs(60));
+    assert!(dev_server::manifest_stale(tree.path()));
+    write_manifest(path.to_str().unwrap(), "{}", now - Duration::from_secs(30));
+    assert!(dev_server::manifest_stale(tree.path()));
+    write_manifest(path.to_str().unwrap(), "{}", now + Duration::from_secs(2));
+    assert!(!dev_server::manifest_stale(tree.path()));
+    stamp(
+        &tree.path().join("src/app/page.rs"),
+        now + Duration::from_secs(5),
+    );
+    assert!(dev_server::manifest_stale(tree.path()));
+    assert_eq!(tree.read(MANIFEST_PATH), "{}");
+}
+
+#[test]
 fn a_change_is_written() {
     let tree = Tree::new("rewrite");
     let path = tree.path().join("routes.rs").to_string_lossy().to_string();

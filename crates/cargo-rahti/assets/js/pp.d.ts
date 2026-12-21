@@ -252,12 +252,17 @@ declare namespace PulsePoint {
       args: Sockets[Name]["args"],
       options?: RuntimeSocketOptions<Sockets[Name]["receive"]>
   ]) => RuntimeSocketHandle<Sockets[Name]["send"]>;
+  /** What `pp.redirect` takes after the URL. */
+  export type RedirectOptions = {
+      /** Put the page in the place of the history entry the reader is on, so Back passes it by. */
+      replace?: boolean;
+  };
   /** `pp.socket`: checked against `Sockets` when the page has a map of contracts. */
   export type SocketFunction<Sockets extends SocketContracts = SocketContracts> = string extends keyof Sockets ? UntypedSocket : TypedSocket<Sockets>;
   export type RuntimeUtilityAPI<Rpcs extends RpcContracts = RpcContracts, Sockets extends SocketContracts = SocketContracts> = {
       createContext<T>(defaultValue: T): PPContext<T>;
       mount(): void;
-      redirect(url: string): Promise<void>;
+      redirect(url: string, options?: RedirectOptions): Promise<void>;
       registerClient(registry: RuntimeClientRegistry): void;
       rpc: RpcFunction<Rpcs>;
       socket: SocketFunction<Sockets>;

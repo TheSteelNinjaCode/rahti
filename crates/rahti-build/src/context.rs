@@ -6,6 +6,8 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use syn::{FnArg, Item, Pat};
 
+mod security;
+pub use security::{diagnostic_sites, security, security_at, template_sites};
 mod advice;
 pub use advice::{budget, task};
 mod impact;
@@ -472,6 +474,12 @@ fn matching<'a>(m: &'a Value, path: &str) -> Option<&'a Value> {
         .collect();
     let best = crate::dev_server::best_page(&names, path)?;
     routes.iter().find(|r| r["url"] == best)
+}
+
+/// Resolve a browser observation without returning the concrete request.
+pub fn route_pattern<'a>(m: &'a Value, path: &str) -> Option<&'a str> {
+    let path = path.split(['?', '#']).next()?;
+    matching(m, path)?["url"].as_str()
 }
 
 /// A concrete URL selects a specific visit. A pattern selects all visits

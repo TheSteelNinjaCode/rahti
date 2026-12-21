@@ -101,7 +101,7 @@ percent-encoding = "2"
 # The rpc wire. Both already arrive with axum; named here because this crate
 # reads and writes the payload itself.
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = "1.0.157"
 subtle = { version = "2.6", optional = true }
 # The A2A client's transport: rustls with `aws-lc-rs`, the provider rustls
 # supports and reqwest installs. It compiles C, so this feature needs a C

@@ -135,6 +135,12 @@ pub fn loop_template_attribute(other: &str) -> String {
     )
 }
 
+pub fn textarea_binding(source: &str) -> String {
+    format!(
+        "rahti[RAHTI_UNRENDERABLE]: `<textarea>` with `{{{source}}}` needs one value. A text binding cannot share the control with a value attribute or other content.\n  Use `<textarea value={{{source}}}></textarea>` and combine any prefix or suffix in that expression."
+    )
+}
+
 /// A binding inside a `<template>` that is no loop.
 pub fn binding_in_inert_template() -> String {
     "rahti[RAHTI_UNRENDERABLE]: a `<template>` with no `pp-for` is inert: the runtime never reads into it, \

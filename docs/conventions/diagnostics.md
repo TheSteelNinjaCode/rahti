@@ -37,8 +37,8 @@ and warnings, how background jobs are doing, and whether the scripts in
 templates and in `public/js/` type-check. It then lists its notes, gives its
 verdict as `Result: ok, for the 3 of 17 page route(s) loaded under this boot`
 or `Result: FAILED: …`, and says what to do next.
-`--json` prints the same report as JSON, and MCP `server_status` and
-`browser_status` return it too. An `MCP:` line names each command `.mcp.json`
+`--json` prints the same report as JSON, and MCP returns a filtered summary
+(see configuration-and-tooling.md, "Model Context Protocol"). An `MCP:` line names each command `.mcp.json`
 starts that is not on `PATH`, and a `Build output:` line gives the size of
 cargo's build directories as the last restart or `cargo rahti clean` measured
 them; see "Build output" in `configuration-and-tooling.md`.
@@ -268,8 +268,13 @@ In `--json` each entry of `browser.problems` has:
   the runtime named starts writing client code on: its `<script>`, or
   without one its first binding. A report of duplicate keys has an `at` instead:
   the `key={…}` the block's rows are written with;
-- `calledFrom`: the places of the binding or handler that called into the
-  script line `at` names;
+- `calledFrom` lists where a binding or handler called the script line
+  named by `at`. For a component that was not rendered, compiled templates
+  can supply `file.rs:line:column` locations. In that case `at` names the
+  reported binding or, when no expression is reported, the nested tag.
+  `calledFrom` lists matching component calls from the inner tag out to
+  its parent's caller. Repeated calls can give several candidates. Rebuild
+  after a template patch to refresh the columns.
 - `frames`: the first stack frames that are the application's, without the
   minified runtime's;
 - `lastAtMs`: when it was last recorded.
@@ -294,7 +299,7 @@ records no error, because nothing threw.
 Each page therefore says whether it was shown. A `load` record carries
 `visibility`, the document's `visibilityState` at that moment, and a `frame`
 record follows once an animation frame has run. `cargo rahti status`,
-`status --json` and MCP `browser_status` give every loaded route its
+`status --json` give every loaded route its
 `visibility` and `animationFrame`, and add `note[no-frame]` for the routes
 whose last load has had no frame. `animationFrame: false` is the fact: the
 page was not painted. `visibility` is only what the page said about itself,
@@ -437,6 +442,14 @@ for the full scrollable height or `--viewport <WxH>` (default `1280x800`, e.g.
 ```text
 cargo rahti status --visit /chat --browser-session --screenshot --viewport 1280x800
 ```
+
+To refuse CLI capture, put `data-rahti-no-screenshot="true"` on a stable
+element of a sensitive page. The attribute's presence blocks the entire PNG,
+including full-page capture, and returns an error. A normal visit still
+checks paint. The CLI checks the top document and open shadow roots just
+before capture. Mark the outer host of an iframe or closed shadow root.
+This check cannot protect against content changing during capture, other
+capture tools or previously saved images. Use test data and keep PNGs local.
 
 Screenshots are captured **only** when the requested path paints without
 redirecting or returning an error status. A redirected private page records no
@@ -586,7 +599,7 @@ Fields:
   load;
   `native` is a call a page made through the simulated native bridge
   (`?rahti-native=android`, see `native-packaging.md`): its message is the
-  command and its payload. `cargo rahti status` and MCP `browser_status` list
+  command and its payload. `cargo rahti status` lists
   those calls under `native` and count none of them as a problem;
 - `message`: safely serialized console arguments or error reason;
 - `stack`: browser stack when available;

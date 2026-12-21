@@ -365,7 +365,10 @@ fn expand(mut parsed: Parsed, file: &str) -> Result<TokenStream, parse::Error> {
         Kind::Route => component::route_file(file),
         Kind::Server => String::new(),
     };
-    let registrations = register(&sources, block.as_deref(), &owner)?;
+    let mut registrations = register(&sources, block.as_deref(), &owner)?;
+    if let Some(path) = rpc_shapes::current_file() {
+        register_calls(&mut registrations, &parsed.ops, &path, &owner);
+    }
     locate_script_values(&mut parsed.ops);
     let probes = state_types::check(&sources)?;
     ask_about_seeds(&mut parsed.ops, &probes);
@@ -1288,6 +1291,49 @@ fn template_record() -> TokenStream {
     }
 }
 
+fn render_site(
+    file: &str,
+    owner: &str,
+    span: proc_macro2::Span,
+    name: &str,
+    tag: bool,
+) -> TokenStream {
+    let start = span.start();
+    let line = start.line;
+    let column = start.column + 1;
+    let fields = if tag {
+        quote! { tag: Some(#name), expression: None }
+    } else {
+        quote! { tag: None, expression: Some(#name) }
+    };
+    quote! {
+        #[cfg(debug_assertions)]
+        ::rahti::inventory::submit! {
+            ::rahti::client::RenderSite {
+                owner: #owner, file: #file, line: #line, column: #column, #fields
+            }
+        }
+    }
+}
+
+fn register_calls(out: &mut TokenStream, ops: &[Op], file: &str, owner: &str) {
+    for op in ops {
+        let (tag, span, children) = match op {
+            Op::Component(call) => (
+                template::component_tag(&call.name.to_string()),
+                call.name.span(),
+                &call.children,
+            ),
+            Op::ClientTag(tag) => (tag.name.clone(), tag.span, &tag.children),
+            _ => continue,
+        };
+        out.extend(render_site(file, owner, span, &tag, true));
+        if let Some(children) = children {
+            register_calls(out, children, file, owner);
+        }
+    }
+}
+
 /// Record where a piece of client code was written, for a build with debug
 /// assertions only: a development diagnostic names this `file.rs:line` when
 /// the code fails on a page, and a release build compiles none of it in.
@@ -1335,6 +1381,9 @@ fn register(
     for source in sources {
         if let Some(file) = &file {
             out.extend(origin(source, file, source.span.start().line, owner));
+            if source.kind == parse::ClientKind::Expression {
+                out.extend(render_site(file, owner, source.span, &source.key, false));
+            }
         }
         if !seen.insert((source.kind, source.key.clone())) {
             continue;

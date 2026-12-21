@@ -59,7 +59,7 @@ cargo rahti generate <what>
 ";
 
 pub fn run(args: &[&str]) -> Result<(), String> {
-    if matches!(args, [] | ["help" | "--help" | "-h", ..]) {
+    if matches!(args, [] | ["help", ..]) || args.iter().any(|arg| matches!(*arg, "--help" | "-h")) {
         print!("{USAGE}");
         return Ok(());
     }

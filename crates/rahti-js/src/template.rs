@@ -1978,6 +1978,10 @@ impl Parser {
                     .collect(),
             ));
         }
+        let textarea_value = name == "textarea"
+            && attrs
+                .iter()
+                .any(|attr| matches!(attr, TagAttr::Literal { name, .. } if name == "value"));
         emit_attributes(attrs, &mut markup, ops);
 
         let void = VOID.contains(&name.as_str());
@@ -2039,7 +2043,26 @@ impl Parser {
             if row_provider {
                 self.row_providers.push(self.depth);
             }
+            let body_start = ops.len();
             let nodes = self.nodes(ops);
+            if name == "textarea" && nodes.is_ok() {
+                // Each binding is its own static op. Ignore whitespace and
+                // leave conditional server output to the runtime.
+                let body = &self.client_code[bound_before..];
+                let mixed = ops[body_start..]
+                    .iter()
+                    .filter(|op| matches!(op, Op::Static(s) if !s.trim().is_empty()))
+                    .nth(1)
+                    .is_some();
+                if (textarea_value || mixed)
+                    && let Some(code) = body.iter().find(|code| code.text)
+                {
+                    return Err(Error {
+                        span: code.span,
+                        msg: crate::authoring::textarea_binding(&code.source),
+                    });
+                }
+            }
             if row_provider {
                 self.row_providers.pop();
             }

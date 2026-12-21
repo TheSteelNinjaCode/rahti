@@ -165,6 +165,10 @@ pub fn script(row: Row) -> Html {
     }
 }
 
+pub fn conflicting_values() -> Html {
+    html! { <div><form><textarea value={other}>{draft}</textarea></form></div> }
+}
+
 pub fn tags() -> Html {
     html! {
         <div>
@@ -308,6 +312,17 @@ fn lands_on(message: &str, line: &str, value: &str, width: usize) {
         found,
         "no `{message}` at `{value}` ({place:?}, {width} wide).\n\nrustc printed:\n{errors}"
     );
+}
+
+#[test]
+fn a_conflicting_textarea_points_to_its_text_binding() {
+    lands_on(
+        "RAHTI_UNRENDERABLE",
+        "<textarea value={other}>",
+        "{draft}",
+        7,
+    );
+    assert!(errors().contains("<textarea value={draft}></textarea>"));
 }
 
 /// A value in markup, in an attribute, and spread: the underline is the

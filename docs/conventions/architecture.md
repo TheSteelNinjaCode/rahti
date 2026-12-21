@@ -375,8 +375,7 @@ an extractor's pattern, a declared type, a call to a function of the crate
 with a declared return type or to one of the Rahti functions it lists, a
 `let Some(…) = … else`, a struct literal — and leaves every other value `any`, recording for each
 one the file, line and column of its read, the line its name is bound on,
-and which of those forms it is not, which `status`, `check` and MCP
-`server_status` list. `markup` writes each
+and which of those forms it is not, which `status` and `check` list. MCP lists source locations. `markup` writes each
 `{binding}`, handler and `pp-for` collection of a block as one line after
 its script, inside the loops it is written in, for the blocks whose scope
 `html!` itself treats as certain: those with exactly one script of their
@@ -394,6 +393,10 @@ file the tag is written in.
   source-sensitive bare text untouched. It runs rustfmt over the same
   files first, so it is the one formatting command.
 
+- MCP diagnostic summaries restrict output to categories and template
+  sites. CLI screenshot capture respects `data-rahti-no-screenshot`.
+- `cargo rahti security [table]` and MCP context kind `security` use the
+  same manifest projection for guards, database locations and unknowns.
 - `cargo rahti restart`, `stop` and `status` are the agent's apply step:
   build beside the running server, stop it gracefully, start a detached
   server from its own copy of the binary, print how long each phase took, and
@@ -506,7 +509,8 @@ test references, the public `llms.txt`, and a bounded tail of `.rahti/dev.log`; 
 the project or inherits a browser session. Generated RPC and socket auth
 metadata is visible to tools, while private route policy remains runtime-owned
 application code. Projects without the feature compile neither the HTTP
-transport nor its routes.
+transport nor its routes. MCP projects live observations onto known route
+patterns, source sites, failure codes and numeric measurements.
 
 ### `rahti-native`
 
@@ -817,8 +821,7 @@ The current implementation covers:
 - bounded build output: `cargo rahti restart` removes the cargo build
   variants of dependency versions an upgrade replaced, and the variants and
   incremental caches nothing has written for three days,
-  `cargo rahti clean` does so on request, and `status` and MCP
-  `server_status` report the measured size, with a `build-output` note past
+  `cargo rahti clean` does so on request, and `status` reports the measured size, with a `build-output` note past
   `buildOutput.warnAtGiB`;
 - a status verdict: `cargo rahti status` exits `0` exactly when nothing
   failed, and its report carries `ok`, `failures` and `notes`;
@@ -856,7 +859,7 @@ The current implementation covers:
 - browser-script type-checking: a `public/js/` script that starts with
   `// @ts-check` is checked against the scaffolded `jsconfig.json` and
   `public/js/pp.d.ts` by the installed TypeScript compiler, and its errors are
-  reported by `cargo rahti restart`, `status`, and MCP `server_status`;
+  reported by `cargo rahti restart` and `status`. MCP gives the count;
 - template-script type-checking: every template's `<script>`, with its
   block's bindings, handlers and `pp-for` rows, is written to `.rahti/check/`
   and checked by the same compiler against the file's `#[rpc]`s and the
@@ -878,7 +881,10 @@ The current implementation covers:
   attributes, and `style={cssText}` for a dynamic style;
 - `cargo rahti fmt` for Rust and authored `html!` markup, and
   `cargo rahti generate page`, `generate component`, `generate job`,
-  `generate job-store` and `generate session-store`;
+  `generate job-store` and `generate session-store`, with read-only help
+  at any argument position after `generate`;
+- debug locations for bindings and component calls in renderer failures,
+  including the writer of forwarded children when known;
 - client code written once: `cargo rahti check` reports a script function
   or a block of markup with its handlers written in more than one place
   (`RAHTI_DUPLICATE_CLIENT_CODE`), a

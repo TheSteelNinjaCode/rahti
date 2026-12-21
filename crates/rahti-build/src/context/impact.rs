@@ -30,6 +30,7 @@ pub fn capabilities(
         "job",
         "table",
         "diagnose",
+        "security",
     ];
     if transport != "cli" {
         queries.push("summary");

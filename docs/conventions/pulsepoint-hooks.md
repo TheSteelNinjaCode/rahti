@@ -41,6 +41,11 @@ Rules that hold for every hook:
 - Effects return a synchronous cleanup or nothing. A promise returned from an
   effect is ignored with a warning; start async work inside the effect and
   guard it with a `cancelled` flag.
+- `pp.props` is the newest props wherever it is read, also in a callback
+  that runs later. The one exception is a cleanup that runs because a
+  dependency changed: it reads the props its effect ran with, so
+  `return () => leave(pp.props.room)` leaves the room that
+  `join(pp.props.room)` joined.
 - Pass an explicit dependency array to `pp.effect`, `pp.layoutEffect` and
   `pp.memo`. Without one, an effect runs after every render. Dependencies
   compare by identity, so an object or function rebuilt each render belongs
@@ -564,6 +569,9 @@ html! {
   nearest boundary instead of only logging. Uncaught, it logs `[PP-ERROR]
   Template Expression Failed` and renders the binding empty.
 - The boundary holds the error until `reset()`.
+- `error` is what was thrown. A thrown `null`, `undefined`, `0` or `""` is
+  held as an `Error` that says so, with the value as its `cause`, so
+  `error ? … : …` always tells a failure.
 - A throw from a boundary's own render while it shows its fallback (it holds
   an error) is a broken fallback, not a new error to show: it goes to the next
   boundary up, as in React. Keep fallback markup simple and guarded

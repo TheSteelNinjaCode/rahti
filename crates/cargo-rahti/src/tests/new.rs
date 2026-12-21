@@ -1455,6 +1455,7 @@ fn the_guide_is_short_and_names_the_loop() {
     );
 
     for surface in [
+        "cargo rahti security [table] --json",
         "cargo rahti docs <words>",
         "cargo rahti check",
         "cargo rahti explain <CODE>",

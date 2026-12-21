@@ -419,6 +419,25 @@ fn origins() -> crate::client::Origins {
     )
 }
 
+#[test]
+fn nested_render_failure_locates_the_writer_and_both_calls() {
+    use crate::client::RenderSite;
+    inventory::submit! { RenderSite { owner: "form.rs#Form", tag: Some("x-dialog"), expression: None, file: "form.rs", line: 53, column: 7 } }
+    inventory::submit! { RenderSite { owner: "page.rs", tag: Some("x-form"), expression: None, file: "page.rs", line: 370, column: 12 } }
+    inventory::submit! { RenderSite { owner: "form.rs#Form", tag: None, expression: Some("draft"), file: "form.rs", line: 60, column: 18 } }
+    let message = "[PP-ERROR] Component <x-dialog> (dialog.rs#Dialog) was not rendered: its markup holds a <textarea> with {draft} and a value attribute: use one value binding. Parent <x-form> (form.rs#Form). Called from <pulse-route-0> (page.rs). Writer <x-form> (form.rs#Form).";
+    let entry = located(json!({"message":message, "expression":"draft"}));
+    assert_eq!(entry["at"], json!(["form.rs:60:18"]));
+    assert_eq!(entry["file"], "form.rs");
+    assert_eq!(
+        entry["calledFrom"],
+        json!(["form.rs:53:7", "page.rs:370:12"])
+    );
+    let entry = located(json!({"message":message}));
+    assert_eq!(entry["at"], json!(["form.rs:53:7"]));
+    assert_eq!(entry["calledFrom"], json!(["page.rs:370:12"]));
+}
+
 fn located(entry: Value) -> Value {
     located_in(entry, &Written::default())
 }

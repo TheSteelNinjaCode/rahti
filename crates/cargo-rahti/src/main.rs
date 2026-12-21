@@ -129,6 +129,7 @@ const COMMANDS: &[(&str, Command)] = &[
     ("verification", |args| {
         finish(agent::query("verification", args))
     }),
+    ("security", |args| finish(agent::query("security", args))),
     ("diagnose", |args| finish(agent::query("diagnose", args))),
     ("docs", |args| finish(docs(args))),
     ("explain", |args| finish(explain(args))),
@@ -315,6 +316,7 @@ USAGE:
     cargo rahti budget <pattern> <mode> <metric=maximum>... [--project <dir>] [--json]
     cargo rahti impact <project-relative-file> [--project <dir>] [--json]
     cargo rahti verification [--project <dir>] [--json]
+    cargo rahti security [table] [--project <dir>] [--json]
     cargo rahti diagnose [--project <dir>] [--json]
     cargo rahti docs [words...] [--in <document>] [--json]
     cargo rahti explain [code] [--json]
@@ -475,6 +477,11 @@ IMPACT:
     Give an indexed source file with forward slashes, relative to the project.
     Follow candidate dependencies to routes, jobs and test filters. Indirect
     calls may be missed. Run cargo check first to update the manifest.
+
+SECURITY:
+    Read static authentication declarations and database source locations.
+    Supply an exact table name to narrow the report. Review the unknowns
+    before making changes. This command does not verify access or run tests.
 
 VERIFICATION:
     List route patterns, test references, callable guards, performance

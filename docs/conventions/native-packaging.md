@@ -301,8 +301,8 @@ as the package would and a component that reads `platform` (Rahti UI's
 on for the tab across reloads and navigation; `?rahti-native=off` turns it off.
 
 Each `invoke` is recorded in `.rahti/dev.log` as a `native` entry with the
-command and its payload, listed by `cargo rahti status` and MCP
-`browser_status`, and then does what the page's own web fallback does:
+command and its payload, listed by `cargo rahti status` locally,
+and then does what the page's own web fallback does:
 `alert` and `confirm` are the browser's dialogs, `notify` is a browser
 `Notification`, `open_external` a new tab, `choose_file` a file input that
 answers with the file's name, `toast` the application's `window.toast`, `share`
@@ -441,10 +441,10 @@ tab:
 | Rust: an RPC, state, a route, `Cargo.toml` | The server is rebuilt on this machine and replaced; the page reloads when it is up. A compile error is shown over the page, and the old server keeps answering. |
 | `native/`, `rahti.native.json` | Run `dev` again: the shell is rebuilt and reinstalled. |
 
-The page has the real bridge. The shell grants its commands to
-`http://127.0.0.1:*`, which the forwarded address is, so `toast`, `share`,
-`haptic` and the rest do what they do in the package, and the simulated bridge
-stays out of the way.
+The page has the real bridge. The shell grants its commands to the one
+`http://127.0.0.1:<port>` origin its window opens on, which here is the
+forwarded address, so `toast`, `share`, `haptic` and the rest do what they do
+in the package, and the simulated bridge stays out of the way.
 
 Under `--detach`, the loop for whoever is not watching a terminal is:
 
@@ -836,7 +836,7 @@ directory, and cannot write to their installation directory at all.
 
 | | Windows | Android |
 | --- | --- | --- |
-| data | `%LOCALAPPDATA%\<identifier>` | internal files directory |
+| data | `%LOCALAPPDATA%\<identifier>` | the application's private data directory |
 | config | `%APPDATA%\<identifier>` | `<files>/config` |
 | cache | `%LOCALAPPDATA%\<identifier>\cache` | cache directory |
 
@@ -892,15 +892,33 @@ looks at the host path and so never depends on the machine that built it.
 Android refuses cleartext HTTP by default, and Tauri's generated project sets
 `usesCleartextTraffic="false"` for release builds — right for Tauri, which
 serves through an asset protocol, and wrong for Rahti, which serves itself over
-`http://127.0.0.1`.
+`http` on the loopback address.
 
 So `cargo rahti native` writes a network security config into the generated
 Android project and points the manifest at it. Cleartext stays refused for
-every host except the loopback addresses the embedded server binds — narrower
-than flipping the manifest flag, which would have permitted it everywhere.
+every host except `127.0.0.1` and the names under `localhost`, which are the
+loopback address — narrower than flipping the manifest flag, which would have
+permitted it everywhere.
 
 It is reapplied on every Android build, because `gen/android` is regenerated
 rather than reviewed.
+
+### Android and backups
+
+Android copies an application's data to the user's cloud account, and to their
+next phone, unless the application says otherwise, and Tauri's generated
+manifest does not say. For a Rahti package that data is the session key and
+the local database, and a copy of the key is the ability to sign a session.
+
+So `cargo rahti native` turns both off, on every Android build:
+`android:allowBackup="false"` in the manifest, which ends cloud backup and
+`adb backup`, and data extraction rules that exclude every storage domain,
+which is what stops a device-to-device transfer from Android 12 on. A new
+phone gets a new installation: a new key, an empty local database, and a
+sign-in. What has to follow the user lives on a server.
+
+Data extraction rules the application already names in its manifest are left
+as they are.
 
 ### Android and the status bar
 
@@ -1089,9 +1107,10 @@ application storage, per installation.
 
 - **Windows**: encrypted with DPAPI before it is written. The blob is readable
   by that user account on that machine and by nobody else.
-- **Android**: in the internal files directory, which is the platform's own
-  per-application sandbox. Keystore-backed encryption on top of that needs
-  Kotlin and a plugin, and this is not one.
+- **Android**: in the application's private data directory, which is the
+  platform's own per-application sandbox, and which the package keeps out of
+  backups and device transfers (see "Android and backups"). Keystore-backed
+  encryption on top of that needs Kotlin and a plugin, and this is not one.
 
 A key file that cannot be decrypted — a restored profile, a recreated account
 — is replaced rather than fatal. The user is signed out; the application opens.
@@ -1106,8 +1125,22 @@ session, an upload endpoint and a database, offered to all of them.
 
 - The listener binds `127.0.0.1` and there is no API to bind anything else.
 - The port is assigned by the operating system.
+- The pages are served from a host name that is the installation's own:
+  `http://app-<random>.localhost:<port>`. The name is generated on the device
+  at first launch and kept beside the session key, and a WebView resolves any
+  name under `localhost` to the loopback address by itself, so it is the same
+  socket. A cookie belongs to a host, not to a port: served from `127.0.0.1`,
+  a page that followed a link to another loopback port would send the session
+  to whatever program listens there. From its own host, a request to
+  `127.0.0.1` or `localhost` on any port carries none of them. The server
+  answers to that name only, and a request that names `127.0.0.1` gets a
+  bodyless 403.
+
+  The name is only as private as the pages keep it. Every response carries
+  `Referrer-Policy: no-referrer`, so a request to another site does not
+  include it; do not send `location.origin` anywhere yourself.
 - `security.loopbackToken` (on by default) mints a token per launch. The shell
-  opens `http://127.0.0.1:<port>/?__rahti_native=<token>`; the gate turns it
+  opens `http://app-<random>.localhost:<port>/?__rahti_native=<token>`; the gate turns it
   into an `HttpOnly; SameSite=Strict` cookie and redirects to the clean URL.
   Everything after that carries the cookie because browsers carry cookies —
   pages, assets, `pp.rpc`, streaming responses, multipart uploads and the
@@ -1126,7 +1159,7 @@ session, an upload endpoint and a database, offered to all of them.
 ### Content-Security-Policy
 
 Served by the embedded server as a response header, because that is the only
-policy a browser applies to a page on a `http://127.0.0.1` origin. `security.csp`
+policy a browser applies to a page served over `http`. `security.csp`
 is the value; the copy in `tauri.conf.json` covers the shell's own placeholder
 document.
 
@@ -1136,10 +1169,18 @@ needs and which run nothing), and requires Trusted Types with the single
 `pulsepoint` policy
 — the same policy a web deployment sends. PulsePoint runs only the client
 registry the application compiled, served from this origin, so injected markup
-cannot run script and cannot load an attacker's file. An XSS here would reach
-the native bridge, which is why the policy stays this strict: a `security.csp`
-whose `script-src` has `'unsafe-eval'` or `'unsafe-inline'` is refused when the
-configuration is read.
+cannot run script and cannot load an attacker's file. `form-action 'self'`
+keeps a form from posting to another origin, which `default-src` does not
+cover, and `connect-src` allows a socket to a name under `localhost` only.
+
+An XSS here would reach the native bridge, which is why the policy stays this
+strict. A `security.csp` that lets script run from anywhere but this origin is
+refused when the configuration is read: `'unsafe-eval'`, `'unsafe-inline'`,
+`*`, `http:`, `https:` or `data:` in `script-src`, `script-src-elem` or
+`script-src-attr`, or in `default-src` when no `script-src` is written, and a
+policy with neither `script-src` nor `default-src`. Directive names and
+keywords are read in any case, as a browser reads them. A named host
+(`https://cdn.example.com`) and `'wasm-unsafe-eval'` pass.
 
 ### The native command bridge
 
@@ -1172,6 +1213,16 @@ executables.
 A link to anywhere else opens in the user's browser and the window stays where
 it is. A privileged WebView that navigated to an external page would be running
 somebody else's HTML with the bridge attached.
+
+"Anywhere else" is any origin but the one this launch's server is on: scheme,
+host and port. Another port on `127.0.0.1` is another program on the machine,
+so the window does not show its pages, the bridge is not granted to it, and a
+request to it carries none of this application's cookies. The port is assigned at
+launch, which is why `capabilities/default.json` names no origin: it is the
+list of what a page may ask for, and the shell grants that list to its own
+origin once the port is known. A page's `window.open(...)` opens no second
+window: an ordinary web URL goes to the user's browser, and anything else
+does nothing.
 
 The bridge also handles authored `<a target="_blank">` links. A new WebView is
 not supported consistently on Android and can be discarded on desktop, so an
@@ -1450,7 +1501,9 @@ environment on Android — its documented flow is to add a `signingConfigs` bloc
 to the generated Gradle file by hand — so `cargo rahti native` does that wiring
 for you on every Android build, writing the key's details to
 `native/gen/android/keystore.properties`. That file is inside the generated
-directory the shell's `.gitignore` excludes, and is named there as well.
+directory the shell's `.gitignore` excludes, and is named there as well. It is
+there for the length of the build and removed when the build ends, whether it
+built or not.
 
 This matters because the failure is silent: passing a keystore and assuming
 Tauri picks it up produces a release that builds fine and is **unsigned**,

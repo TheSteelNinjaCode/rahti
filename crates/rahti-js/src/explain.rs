@@ -744,7 +744,8 @@ total!({sum(1, 2)})",
         code: "RAHTI_UNRENDERABLE",
         meaning: "The template holds markup the browser runtime cannot render, so the whole \
                   block would stay unrendered and only the browser console would say why. \
-                  Four shapes: a `<frame>` (write an `<iframe>`); a `<template pp-for>` \
+                  A `<textarea>` with a text binding and another value or mixed text (use \
+                  one value binding); a `<frame>` (write an `<iframe>`); a `<template pp-for>` \
                   carrying another attribute (put it on the element the loop repeats); a \
                   binding inside a `<template>` that is no loop (an inert template is never \
                   read); and text beside the elements of a provider at the top of a loop \

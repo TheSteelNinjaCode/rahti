@@ -437,8 +437,9 @@ without stopping the process.
 
 ## Observability
 
-During development, `cargo rahti status` and the MCP `server_status` tool report
+During development, `cargo rahti status` reports
 handlers, counters, stored counts, and the newest failures with their errors.
+MCP `server_status` exposes job counters and failure codes.
 `list_jobs` and `jobs` in `.rahti/manifest.json` give every job's parameters,
 policy, source location, and the exact call that enqueues it.
 

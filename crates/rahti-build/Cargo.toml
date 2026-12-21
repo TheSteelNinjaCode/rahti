@@ -13,7 +13,7 @@ rust-version.workspace = true
 # has to be as easy to generate as it is to parse — see the module docs in
 # `lib.rs`. Used through `Value`, not `derive`: every key is optional and
 # defaulted, which a struct would have to spell out twice.
-serde_json = "1"
+serde_json = "1.0.157"
 fluent-syntax = "0.12"
 unic-langid = "0.9"
 syn = { version = "3", features = ["full", "visit"] }

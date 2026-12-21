@@ -95,6 +95,21 @@ pub struct ClientOrigin {
 
 inventory::collect!(ClientOrigin);
 
+/// Debug locations for renderer reports. A call names the tag as written
+/// (including aliases), a binding names the code the runtime evaluated.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct RenderSite {
+    pub owner: &'static str,
+    pub tag: Option<&'static str>,
+    pub expression: Option<&'static str>,
+    pub file: &'static str,
+    pub line: usize,
+    pub column: usize,
+}
+
+inventory::collect!(RenderSite);
+
 /// The registry module and its validator.
 #[derive(Debug)]
 pub struct Module {

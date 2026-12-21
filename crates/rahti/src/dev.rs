@@ -780,6 +780,11 @@ async fn browser_log(body: Bytes) -> Response {
                 "rahti browser {level}: {}{component}{file}{url}{source}",
                 limit(message, 1000)
             );
+            if let Some(calls) = entry.get("calledFrom").and_then(Value::as_array) {
+                for site in calls.iter().filter_map(Value::as_str) {
+                    eprintln!("  called from {site}");
+                }
+            }
         }
         append_diagnostic(entry);
     }
@@ -1006,6 +1011,74 @@ fn locate(entry: &mut Map<String, Value>, origins: &crate::client::Origins, writ
     called_from.truncate(MAX_ORIGINS);
     if !called_from.is_empty() {
         entry.insert("calledFrom".into(), json!(called_from));
+    }
+    if text_of(entry, "message").contains(" was not rendered:") {
+        locate_render(entry);
+    }
+}
+
+/// A component may be unable to place children written several levels up.
+/// Resolve each edge against its own author, keeping repeated sites distinct.
+fn locate_render(entry: &mut Map<String, Value>) {
+    let message = text_of(entry, "message");
+    let tag_and_key = |prefix: &str| {
+        let (_, rest) = message.rsplit_once(prefix)?;
+        let (tag, rest) = rest.split_once("> (")?;
+        let (key, _) = rest.split_once(')')?;
+        Some((tag, key))
+    };
+    let Some((tag, component)) = tag_and_key("[PP-ERROR] Component <") else {
+        return;
+    };
+    let parent = tag_and_key(" Parent <");
+    let caller = tag_and_key(" Called from <");
+    let writer = tag_and_key(" Writer <").map_or(component, |(_, key)| key);
+    let expression = text_of(entry, "expression");
+    let patched = crate::hot::client_origins();
+    let sites = |owner: &str, tag: Option<&str>, expression: Option<&str>| {
+        let mut positions = inventory::iter::<crate::client::RenderSite>()
+            .filter(|s| s.owner == owner && s.tag == tag && s.expression == expression)
+            .filter(|s| !patched.iter().any(|(file, _)| file == s.file))
+            .map(|s| (s.file, s.line, s.column))
+            .collect::<Vec<_>>();
+        positions.sort_unstable();
+        positions.dedup();
+        positions
+            .into_iter()
+            .map(|(file, line, column)| format!("{file}:{line}:{column}"))
+            .collect::<Vec<_>>()
+    };
+    let mut at = sites(writer, None, Some(expression));
+    let mut calls = Vec::new();
+    if let Some((parent_tag, owner)) = parent {
+        let nested = sites(owner, Some(tag), None);
+        if at.is_empty() && expression.is_empty() {
+            at = nested;
+        } else {
+            calls = nested;
+        }
+        if let Some((_, outer)) = caller {
+            calls.extend(sites(outer, Some(parent_tag), None));
+        }
+    }
+    if let Some(first) = at.first() {
+        let file = file_of(file_of(first)).to_owned();
+        entry.insert("file".into(), json!(file));
+        entry.remove("blockAt");
+        entry.remove("atAmbiguous");
+        entry.remove("atOthers");
+        if at.len() > 1 {
+            entry.insert("atAmbiguous".into(), json!(true));
+        }
+        if at.len() > MAX_ORIGINS {
+            entry.insert("atOthers".into(), json!(at.len() - MAX_ORIGINS));
+            at.truncate(MAX_ORIGINS);
+        }
+        entry.insert("at".into(), json!(at));
+    }
+    if !calls.is_empty() {
+        calls.truncate(MAX_ORIGINS);
+        entry.insert("calledFrom".into(), json!(calls));
     }
 }
 

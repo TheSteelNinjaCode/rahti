@@ -2782,6 +2782,23 @@ fn a_callback_written_as_a_value_is_refused() {
 /// is written, and the forms it is mistaken for are not.
 #[test]
 fn markup_the_runtime_cannot_render_is_refused() {
+    for source in [
+        r#"<Dialog><form><textarea value={second}>{first}</textarea></form></Dialog>"#,
+        r#"<textarea>"label: "{first}</textarea>"#,
+        r#"<textarea>{first}{second}</textarea>"#,
+    ] {
+        let err = parse(template(source).unwrap())
+            .err()
+            .expect("conflicting values");
+        assert!(
+            err.msg.contains("RAHTI_UNRENDERABLE") && err.msg.contains("value={first}"),
+            "{}",
+            err.msg
+        );
+    }
+    parse_ok(r#"<textarea>{first}</textarea>"#);
+    parse_ok(r#"<textarea value={first}></textarea>"#);
+    parse_ok(r#"<Dialog><DialogContent><form>@{children}</form></DialogContent></Dialog>"#);
     let refused = [
         (r#"<main><frame src="/x"></frame></main>"#, "`<frame>`"),
         (

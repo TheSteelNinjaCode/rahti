@@ -284,6 +284,12 @@ fn visit_with_redeems_session_and_screenshots_only_painted_pages() {
                     "200 OK\r\nSet-Cookie: s=1; Path=/; HttpOnly; SameSite=Lax\r\nContent-Type: text/plain",
                     "ok",
                 );
+            } else if request.starts_with("GET /private ") {
+                reply(
+                    &mut stream,
+                    "200 OK\r\nContent-Type: text/html",
+                    "<!doctype html><main><div data-rahti-no-screenshot>private fixture</div></main>",
+                );
             } else if request.starts_with("GET /signin ") {
                 reply(
                     &mut stream,
@@ -319,6 +325,24 @@ fn visit_with_redeems_session_and_screenshots_only_painted_pages() {
     assert!(!unauth[0].direct_success);
     assert_eq!(unauth[0].screenshot, None);
     assert!(!dir.join("chat.png").exists());
+
+    let paths = ["/private".to_owned()];
+    let blocked = visit_with(
+        &base,
+        &paths,
+        &VisitConfig {
+            screenshot_dir: Some(&dir),
+            full_page: true,
+            ..VisitConfig::default()
+        },
+    )
+    .unwrap_err();
+    assert!(blocked.contains("data-rahti-no-screenshot"), "{blocked}");
+    assert!(!dir.join("private.png").exists());
+    assert_eq!(
+        visit_with(&base, &paths, &VisitConfig::default()).unwrap()[0].outcome,
+        Outcome::Painted
+    );
 
     // With a redeemed session, /chat paints and a valid PNG screenshot is saved.
     let authed = visit_with(

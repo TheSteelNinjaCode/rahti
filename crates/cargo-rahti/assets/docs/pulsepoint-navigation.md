@@ -93,6 +93,19 @@ async function save() {
 }
 ```
 
+`pp.redirect(url, { replace: true })` writes the next page over the history
+entry the reader is on instead of adding one, so Back passes the page that
+sent them on. Use it for a page that only forwards as it mounts, such as
+one that checks something and moves on:
+
+```javascript
+pp.effect(() => {
+    if (!draft) pp.redirect("/orders", { replace: true });
+}, []);
+```
+
+Without the option a redirect adds an entry, as a link does.
+
 ## History Entries a Page Owns
 
 Back and Forward to an entry whose path and query are those of the document
@@ -270,6 +283,11 @@ contain and which file covers which path are in "Loading Regions" in
 An application with no `loading.rs` lists none. A navigation then leaves the
 current page on screen, unchanged, until the response arrives. The same
 holds when no loading region covers the path being opened.
+
+A navigation that starts while another is on its way takes its place. The
+earlier request is aborted, and its answer, should it still come, adds no
+history entry and mounts no page. That holds for a second link, a
+`pp.redirect`, and Back or Forward alike.
 
 A wait inside a page — an rpc, a submit, a filter, an upload — is the owning
 component's state, a pending flag in `pp.state`, never a loading region.
