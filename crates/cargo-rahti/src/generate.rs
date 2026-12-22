@@ -6,6 +6,7 @@
 //! refuses rather than overwrites.
 
 mod data;
+mod iden;
 mod table;
 use crate::templates;
 use serde_json::Value;
@@ -51,7 +52,7 @@ cargo rahti generate <what>
                        Generate an entity, create migration and round-trip test.
                        Types: string, text, i32, i64, bool, f64. id is automatic.
     data <table> <file.json> --key <column> [--set <column>=<value>]...
-         [--skip <name,...>] [--link <key>=<table>.<column>]... [--lines <key,...>]
+         [--skip <name,...>] [--link <key>=<table>.<column>]... [--lines <key,...>] [--exact]
                        Load a JSON array of rows with a migration: checked
                        here, refused whole if a key is taken, reversible.
                        --link fills a linked table from the same file.

@@ -252,13 +252,14 @@ checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
 name = "cargo-rahti"
-version = "0.3.11"
+version = "0.3.12"
 dependencies = [
  "base64 0.23.1",
  "getrandom 0.4.4",
  "proc-macro2",
  "rahti",
  "rahti-build",
+ "serde",
  "serde_json",
  "tungstenite 0.30.0",
  "windows-sys 0.101.0",
@@ -782,6 +783,12 @@ checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
 dependencies = [
  "allocator-api2",
 ]
+
+[[package]]
+name = "heck"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
 name = "hmac"
@@ -1907,7 +1914,7 @@ checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
 
 [[package]]
 name = "rahti"
-version = "0.3.11"
+version = "0.3.12"
 dependencies = [
  "axum",
  "backtrace",
@@ -1943,9 +1950,10 @@ dependencies = [
 
 [[package]]
 name = "rahti-build"
-version = "0.3.11"
+version = "0.3.12"
 dependencies = [
  "fluent-syntax",
+ "heck",
  "proc-macro2",
  "quote",
  "rahti-js",
@@ -1956,7 +1964,7 @@ dependencies = [
 
 [[package]]
 name = "rahti-js"
-version = "0.3.11"
+version = "0.3.12"
 dependencies = [
  "oxc_allocator",
  "oxc_ast",
@@ -1971,7 +1979,7 @@ dependencies = [
 
 [[package]]
 name = "rahti-macros"
-version = "0.3.11"
+version = "0.3.12"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1980,7 +1988,7 @@ dependencies = [
 
 [[package]]
 name = "rahti-mcp"
-version = "0.3.11"
+version = "0.3.12"
 dependencies = [
  "axum",
  "rahti-build",

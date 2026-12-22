@@ -324,7 +324,7 @@ USAGE:
     cargo rahti generate component <Name> [--field]
     cargo rahti generate job <name> [--params name:Type,...]
     cargo rahti generate table <name> <field:type[:nullable][:unique]>...
-    cargo rahti generate data <table> <file.json> --key <column> [--set <column>=<value>]... [--skip <name,...>] [--link <key>=<table>.<column>]... [--lines <key,...>]
+    cargo rahti generate data <table> <file.json> --key <column> [--set <column>=<value>]... [--skip <name,...>] [--link <key>=<table>.<column>]... [--lines <key,...>] [--exact]
     cargo rahti generate db-probe
     cargo rahti generate job-store
     cargo rahti generate session-store
@@ -565,7 +565,7 @@ GENERATE:
                        Generate an entity, create migration and round-trip test.
                        Types: string, text, i32, i64, bool, f64. id is automatic.
     data <table> <file.json> --key <column> [--set <column>=<value>]...
-         [--skip <name,...>] [--link <key>=<table>.<column>]... [--lines <key,...>]
+         [--skip <name,...>] [--link <key>=<table>.<column>]... [--lines <key,...>] [--exact]
                        Load a JSON array of rows with a migration: checked
                        here, refused whole if a key is taken, reversible.
                        --link fills a linked table from the same file.

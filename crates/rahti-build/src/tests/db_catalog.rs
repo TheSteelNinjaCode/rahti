@@ -81,3 +81,80 @@ fn table_evidence_keeps_only_declarations_and_direct_call_sites() {
     assert!(!catalog.to_string().contains("secret raw SQL"));
     assert!(!catalog.to_string().contains("sensitive input"));
 }
+
+#[test]
+fn columns_have_the_names_seaorm_gives_them_and_relation_fields_are_none() {
+    let tree = Tree::new("catalog-names");
+    tree.file(
+        "item.rs",
+        r#"
+        #[sea_orm(table_name = "item", rename_all = "camelCase")]
+        struct Model {
+            #[sea_orm(primary_key)] id: i32,
+            long_name: String,
+            #[sea_orm(column_name = "kept_name")] other_name: String,
+            #[sea_orm(belongs_to, from = "group_ref", to = "id")]
+            group: HasOne<super::group::Entity>,
+            #[sea_orm(has_many)] parts: HasMany<super::part::Entity>,
+        }
+    "#,
+    );
+    tree.file(
+        "plain.rs",
+        r#"
+        #[sea_orm(table_name = "plain")]
+        struct Model { #[sea_orm(primary_key)] id: i32, type_: String, r#move: String }
+    "#,
+    );
+    let entities = entities(tree.path()).unwrap();
+    let names = |table: &str| -> Vec<String> {
+        let entity = entities.iter().find(|e| e["name"] == table).unwrap();
+        let columns = entity["columns"].as_array().unwrap();
+        columns
+            .iter()
+            .map(|c| c["name"].as_str().unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(names("item"), ["id", "longName", "kept_name"]);
+    assert_eq!(names("plain"), ["id", "type", "move"]);
+    let item = entities.iter().find(|e| e["name"] == "item").unwrap();
+    assert_eq!(item["relations"][0]["kind"], "belongs_to");
+    assert_eq!(item["relations"][0]["from"], "group_ref");
+    assert_eq!(item["relations"][1]["kind"], "has_many");
+}
+
+/// The names a run of SeaORM gives these fields.
+#[test]
+fn every_case_style_names_a_column_as_seaorm_does() {
+    for (style, field, column) in [
+        (Some("UPPERCASE"), "long_name", "LONGNAME"),
+        (Some("SCREAMING_SNAKE_CASE"), "address_1", "ADDRESS1"),
+        (Some("SCREAMING_SNAKE_CASE"), "long_name", "LONG_NAME"),
+        (Some("snake_case"), "address_1", "address1"),
+        (Some("kebab-case"), "address_1", "address1"),
+        (Some("camelCase"), "long_name", "longName"),
+        (None, "address_1", "address_1"),
+        (None, "userId", "user_id"),
+    ] {
+        assert_eq!(column_of(field, style), column, "{style:?} {field}");
+    }
+}
+
+#[test]
+fn only_a_lone_number_is_left_for_the_database_to_count() {
+    let numbered = |columns: &str| -> Vec<bool> {
+        let tree = Tree::new("catalog-keys");
+        tree.file(
+            "item.rs",
+            &format!("#[sea_orm(table_name = \"item\")] struct Model {{ {columns} }}"),
+        );
+        let item = entity(tree.path(), "item").unwrap();
+        let columns = item["columns"].as_array().unwrap();
+        columns.iter().map(|c| c["autoIncrement"] == true).collect()
+    };
+    let key = "#[sea_orm(primary_key)]";
+    assert_eq!(numbered(&format!("{key} id: i32, n: i32")), [true, false]);
+    assert_eq!(numbered(&format!("{key} id: String")), [false]);
+    assert_eq!(numbered(&format!("{key} id: Uuid")), [false]);
+    assert_eq!(numbered(&format!("{key} a: i32, {key} b: i32")), [false; 2]);
+}

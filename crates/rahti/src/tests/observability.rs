@@ -121,10 +121,7 @@ async fn health_is_live_and_readiness_reports_failed_and_timed_out_checks() {
         .request_logs(false)
         .readiness_timeout(Duration::from_millis(5))
         .with_readiness("database", || async { Err::<(), _>("connection refused") })
-        .with_readiness("queue", || async {
-            tokio::time::sleep(Duration::from_millis(25)).await;
-            Ok::<(), String>(())
-        });
+        .with_readiness("queue", std::future::pending::<Result<(), String>>);
     let state = test_state(policy);
     let app = routes(state);
 

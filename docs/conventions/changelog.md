@@ -21,6 +21,40 @@ project was last upgraded with and the tool's own, with the `file:line` of
 every place the project uses the construct; see "Scaffold CLI" in
 `configuration-and-tooling.md`.
 
+## 0.3.12
+
+### Changed
+
+- `cargo rahti generate data` takes text keys that differ only in capitals or
+  the spaces around them as the same row, and refuses them inside the file and
+  against the table. `--exact` loads both. A migration already generated is
+  not affected. See "Load a data file" in `database.md`.
+- It refuses before it writes what a database refuses when the migration runs:
+  a key given twice in one row, a blank key, a NUL character, text longer than
+  the entity's `column_type`, `--set` on a unique column, a key the database
+  does not number and the file does not give, and rows that share a unique key,
+  also one of several columns or one a link fills in.
+- Its migration also refuses a row the database takes as equal to one it holds,
+  such as `Leon` and `León` on MySQL. Rolling back removed both. Regenerate or
+  edit a load that has not run yet on a MySQL database that holds such rows.
+- `--skip <column>` leaves the column out when the file writes it in camelCase.
+- Numbers with a fraction are read from JSON as exactly the number written, in
+  a data file and in an rpc. The last digit of one with 16 or 17 digits could
+  be another.
+- It loads fewer rows to a statement when they are large, so they fit the
+  packet a MySQL server takes.
+- `--link` follows a relation to a column that is not the id. It adds rows that
+  have to name the loaded one also when a third table names both, and looks up
+  those that only may. The relation fields of SeaORM's
+  `HasOne`, `HasMany` and `BelongsTo` are read as relations, and an entity's
+  `rename_all` and names like `type_` as SeaORM names their columns, here and
+  in `cargo rahti db verify` and `inspect table`.
+- `cargo rahti generate table` and `generate data` keep a table or column name
+  with a single letter in it: the migration creates `x_y`, and not `xy`.
+- Migrations can be generated in the same second, and on a day that has one
+  named for the clock. Two files of one name, or one file for two tables, each
+  get a migration.
+
 ## 0.3.11
 
 ### Added

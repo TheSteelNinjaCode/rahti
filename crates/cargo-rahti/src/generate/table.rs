@@ -1,4 +1,5 @@
 //! Additive SeaORM scaffolding. Preflight every target before creating any.
+use super::iden::{enum_name, table_variant, variant};
 use super::{
     check_identifier, civil_date, database_config, db_dir, now_seconds, pascal, templates,
     with_test_module,
@@ -120,29 +121,41 @@ pub(super) fn install(
     Ok(())
 }
 
-/// The file name of a migration written now that does `what`. Refused when a
-/// migration that does the same exists, or one is named for a later moment
-/// and would be applied first.
+/// The file name of a migration written now that does `what`, named to run
+/// after the ones already there. Refused when one of them does the same, or
+/// is dated after today.
 pub(super) fn migration_file(migrations: &Path, what: &str) -> Result<String, String> {
     let now = now_seconds();
     let (y, m, d) = civil_date(now);
-    let date = format!("m{y:04}{m:02}{d:02}_{:06}_{what}.rs", now % 86400);
+    let day = format!("m{y:04}{m:02}{d:02}");
+    let mut moment = now % 86400;
     if migrations.is_dir() {
         for item in fs::read_dir(migrations).map_err(|e| e.to_string())? {
             let filename = item.map_err(|e| e.to_string())?.file_name();
             let filename = filename.to_string_lossy();
-            if filename.ends_with(&format!("_{what}.rs"))
-                || (filename.ends_with(".rs")
-                    && filename != "mod.rs"
-                    && filename.as_ref() >= date.as_str())
-            {
+            if filename.ends_with(&format!("_{what}.rs")) {
+                return Err(format!("{filename} already does this"));
+            }
+            if !filename.ends_with(".rs") || filename == "mod.rs" {
+                continue;
+            }
+            // Written this second, or named for the clock and not the count
+            // of seconds: `235900`.
+            let today = filename.strip_prefix(&format!("{day}_"));
+            let taken: Option<i64> =
+                today.and_then(|rest| rest.split(['_', '.']).next()?.parse().ok());
+            if let Some(taken) = taken.filter(|taken| *taken < 999_999) {
+                moment = moment.max(taken + 1);
+            } else if *filename > *day {
                 return Err(format!(
-                    "Review migration ordering or existing table in {filename}"
+                    "{filename} is dated after today, {}, and would run after this one. Review \
+                     the names of the migrations",
+                    &day[1..]
                 ));
             }
         }
     }
-    Ok(date)
+    Ok(format!("{day}_{moment:06}_{what}.rs"))
 }
 
 pub(super) fn probe(root: &Path) -> Result<(), String> {
@@ -178,10 +191,11 @@ pub(super) fn generate(root: &Path, args: &[&str]) -> Result<(), String> {
     if !tests.join("db_probe.rs").is_file() {
         return Err("Run cargo rahti generate db-probe first".into());
     }
-    let ty = pascal(table);
+    let ty = enum_name(table);
     let mut names = BTreeSet::from(["id"]);
     let mut members = String::new();
-    let mut variants = String::new();
+    let mut variants = table_variant(&ty, table);
+    variants.push_str("Id,\n");
     let mut columns = String::new();
     let mut seed = String::new();
     for spec in fields {
@@ -221,7 +235,7 @@ pub(super) fn generate(root: &Path, args: &[&str]) -> Result<(), String> {
         };
         members.push_str(&format!("pub {field}: {rust},\n"));
         let col = pascal(field);
-        variants.push_str(&format!("{col},\n"));
+        variants.push_str(&variant(&col, field));
         let suffix = if nullable { "_null" } else { "" };
         let key = if unique { ".unique_key()" } else { "" };
         columns.push_str(&format!(".col({helper}{suffix}({ty}::{col}){key})\n"));
@@ -268,7 +282,7 @@ manager.drop_table(Table::drop().table({ty}::Table).to_owned()).await
 }}
 
 #[derive(DeriveIden)]
-enum {ty} {{ Table, Id, {variants} }}
+enum {ty} {{ {variants} }}
 "#
     );
     let test = format!(

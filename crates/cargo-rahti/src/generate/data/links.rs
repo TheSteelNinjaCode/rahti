@@ -4,11 +4,11 @@
 //! entities say the rest. A table with a column for the loaded row's id takes
 //! the values as rows of its own. Any other is looked up, and the id found
 //! goes in the loaded row's own column or in the table that joins the two.
-use super::{Kind, Options, Row, kind_of, quoted, said, whole_number_or_text};
+use super::{Kind, Options, Row, fault, kind_of, quoted, said, same_in_all, whole_number_or_text};
 use crate::generate::{pascal, snake};
 use serde_json::Value;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, btree_map::Entry},
     path::Path,
 };
 
@@ -48,8 +48,11 @@ pub(super) struct Link {
     pub lines: bool,
     /// A row may leave the key out.
     pub optional: bool,
-    /// One row's values have to differ.
-    distinct: bool,
+    /// What the added rows may not share: the row they are linked to, their
+    /// value, or the two together.
+    single: BTreeSet<(bool, bool)>,
+    /// The most characters the entity says the column holds.
+    length: Option<u64>,
     pub lookup: Option<Lookup>,
     pub place: Place,
 }
@@ -92,6 +95,22 @@ impl Link {
     }
 }
 
+impl Rows {
+    /// The unique columns of `table`, by whether the parent and the value are
+    /// among them. The rest are the same in every row.
+    fn single(&self, table: &Value) -> BTreeSet<(bool, bool)> {
+        let given = |name: &String| {
+            [&self.parent, &self.column].contains(&name)
+                || self.rest.iter().any(|(rest, _)| rest == name)
+        };
+        super::unique_sets(table)
+            .into_iter()
+            .filter(|set| set.iter().all(given))
+            .map(|set| (set.contains(&self.parent), set.contains(&self.column)))
+            .collect()
+    }
+}
+
 fn text(value: &Value) -> &str {
     value.as_str().unwrap_or_default()
 }
@@ -124,41 +143,84 @@ pub(super) fn id(entity: &Value) -> Result<(String, Kind), String> {
     Ok((text(&only["name"]).to_string(), kind))
 }
 
-/// The columns of `from` that hold the id of a row of `to`: those of a
-/// `belongs_to` relation, and the one named after the table.
-fn pointers(from: &Value, to: &Value) -> BTreeSet<String> {
+/// The columns of `from` that point at a row of `to`, each with the column of
+/// `to` it holds: those of a `belongs_to` relation, and the one named after
+/// the table, which holds its id.
+fn pointers(from: &Value, to: &Value) -> BTreeMap<String, String> {
+    let id = id(to).map(|(name, _)| name).unwrap_or_default();
+    // A relation names a column by its variant, or by its field.
+    let column = |entity: &Value, written: &Value| -> Option<String> {
+        let name = text(written).rsplit("::").next()?.trim().to_string();
+        let found = all(entity).find(|c| {
+            let field = text(&c["field"]).trim_start_matches("r#");
+            field == name || pascal(field) == name
+        })?;
+        Some(text(&found["name"]).to_string())
+    };
     let relations = from["relations"].as_array().into_iter().flatten();
-    let mut found: BTreeSet<String> = relations
+    let mut found: BTreeMap<String, String> = relations
         .filter(|r| r["kind"] == "belongs_to")
         .filter(|r| {
             let path: Vec<&str> = text(&r["target"]).split("::").map(str::trim).collect();
             path.len() > 1 && path[path.len() - 2].trim_start_matches("r#") == to["module"]
         })
         .filter_map(|r| {
-            let variant = text(&r["from"]).rsplit("::").next()?.trim();
-            all(from).find(|c| pascal(text(&c["field"]).trim_start_matches("r#")) == variant)
+            let held = match r["to"].is_string() {
+                true => column(to, &r["to"])?,
+                false => id.clone(),
+            };
+            Some((column(from, &r["from"])?, held))
         })
-        .map(|c| text(&c["name"]).to_string())
         .collect();
     let usual = format!("{}_id", text(&to["name"]));
-    if named(from, &usual).is_some() {
-        found.insert(usual);
+    if !id.is_empty() && named(from, &usual).is_some() {
+        found.entry(usual).or_insert(id);
     }
     found
 }
 
+/// The column of `from` for the loaded row's id. One that holds another of
+/// its columns is not written.
+fn parent(from: &Value, main: &Value) -> Result<Option<String>, String> {
+    let Some((column, held)) = pointer(from, main, text(&main["name"]))? else {
+        return Ok(None);
+    };
+    if held != id(main)?.0 {
+        return Err(format!(
+            "`{}.{column}` holds the `{held}` of a `{}` and not its id. {BY_HAND}",
+            text(&from["name"]),
+            text(&main["name"])
+        ));
+    }
+    Ok(Some(column))
+}
+
 /// The pointer to use for `key`: the only one, or the one named after it.
-fn pointer(from: &Value, to: &Value, key: &str) -> Result<Option<String>, String> {
+fn pointer(from: &Value, to: &Value, key: &str) -> Result<Option<(String, String)>, String> {
     let found = pointers(from, to);
     let after = format!("{}_id", field_name(key));
-    if found.len() < 2 || found.contains(&after) {
-        return Ok(found.get(&after).or(found.first()).cloned());
+    if found.len() < 2 || found.contains_key(&after) {
+        let one = found.get_key_value(&after).or(found.first_key_value());
+        let Some((column, held)) = one else {
+            return Ok(None);
+        };
+        let kinds = [(from, column), (to, held)]
+            .map(|(entity, column)| named(entity, column).map_or(Err(String::new()), kind_of));
+        let [holds, held_kind] = kinds;
+        if (holds? == Kind::Text) != (held_kind? == Kind::Text) {
+            return Err(format!(
+                "`{}.{column}` cannot hold `{}.{held}`: one is text and the other a number",
+                text(&from["name"]),
+                text(&to["name"])
+            ));
+        }
+        return Ok(Some((column.clone(), held.clone())));
     }
     Err(format!(
         "`{}` points at `{}` from {}, and `{key}` could be any of them. {BY_HAND}",
         text(&from["name"]),
         text(&to["name"]),
-        quoted(found.iter().map(String::as_str))
+        quoted(found.keys().map(String::as_str))
     ))
 }
 
@@ -169,7 +231,8 @@ fn field_name(key: &str) -> String {
     let plain = key.replace(|c: char| !c.is_ascii_alphanumeric(), "_");
     let name = snake(&plain);
     let starts_well = name.starts_with(|c: char| c.is_ascii_lowercase());
-    if starts_well {
+    // Rust has no field of these names, not even a raw one.
+    if starts_well && !["crate", "self", "super"].contains(&name.as_str()) {
         name
     } else {
         format!("key_{}", name.trim_start_matches('_'))
@@ -211,17 +274,24 @@ fn rest<'a>(
         if used.contains(&name) {
             continue;
         }
+        let alone = all(entity).filter(|c| c["primaryKey"] == true).count() == 1;
+        let unique = column["unique"] == true || (alone && column["primaryKey"] == true);
         let full = format!("{table}.{name}");
         if let Some(value) = options.set.get(full.as_str()) {
             let kind = kind_of(column)?;
             let literal = kind
                 .literal(value)
                 .ok_or(format!("--set {full}={value} is not a {}", kind.rust()))?;
+            if unique {
+                return Err(same_in_all(&full));
+            }
             rest.push((name.to_string(), literal));
             settled.insert(full);
         } else if options.skip.contains(full.as_str()) {
             settled.insert(full);
-        } else if column["optional"] != true && column["autoIncrement"] != true {
+        } else if column["optional"] == true {
+            println!("note: nothing gives `{full}` a value, and it is left empty");
+        } else if column["autoIncrement"] != true {
             return Err(format!(
                 "`{table}` needs a `{name}`. Give every row the same one with --set \
                  {full}=<value>, or --skip {full} if the database has a default"
@@ -270,9 +340,38 @@ pub(super) fn resolve(
         let kind = kind_of(target_column)?;
         let lines = options.lines.contains(key);
         let (list, mut optional) = shape(rows, key)?;
-        let mut distinct = false;
+        let mut joins: Vec<&Value> = entities
+            .iter()
+            .filter(|e| e["name"] != main && e["name"] != table && !e["schema"].is_string())
+            .filter(|e| !pointers(e, entity).is_empty() && !pointers(e, &target).is_empty())
+            .collect();
+        // A table keyed by the pair is there to join them. One with a key of
+        // its own, a notification of a comment on a post, may be more.
+        let paired = |join: &&Value| {
+            let keyed = |found: BTreeMap<String, String>| {
+                found
+                    .keys()
+                    .any(|name| named(join, name).is_some_and(|c| c["primaryKey"] == true))
+            };
+            keyed(pointers(join, entity)) && keyed(pointers(join, &target))
+        };
+        let pair = joins.iter().any(paired);
+        if pair {
+            joins.retain(paired);
+        }
+        // A row that has to name its `main` row belongs to it, and is added. One
+        // that may is looked up when the tables have another way to meet.
+        let back = pointers(&target, entity);
+        let belongs = back
+            .keys()
+            .any(|name| named(&target, name).is_some_and(|c| c["optional"] != true));
+        let other_way = pair || !list && !pointers(entity, &target).is_empty();
+        let child = match belongs || !back.is_empty() && !other_way {
+            true => parent(&target, entity)?,
+            false => None,
+        };
 
-        let (lookup, place) = if let Some(parent) = pointer(&target, entity, main)? {
+        let (lookup, place) = if let Some(parent) = child {
             if parent == column {
                 return Err(format!(
                     "`{table}.{column}` holds the id of the `{main}` row. Name the column that \
@@ -289,7 +388,6 @@ pub(super) fn resolve(
                      list as lines of one text with --lines {key}"
                 ));
             }
-            distinct = list && (is_key(target_column) || target_column["unique"] == true);
             let rest = rest(&target, [&parent, column], options, &mut settled)?;
             let place = Rows {
                 table: table.to_string(),
@@ -305,23 +403,19 @@ pub(super) fn resolve(
                     kind.rust()
                 ));
             }
-            let (id, id_kind) = id(&target)?;
             let own = pointer(entity, &target, key)?;
-            let joins: Vec<&Value> = entities
-                .iter()
-                .filter(|e| e["name"] != main && e["name"] != table && !e["schema"].is_string())
-                .filter(|e| !pointers(e, entity).is_empty() && !pointers(e, &target).is_empty())
-                .collect();
+            let held;
             let place = match (own, joins.as_slice()) {
-                (Some(own), _) if !list => {
+                (Some((own, column)), _) if !list => {
+                    held = column;
                     optional = named(entity, &own).is_some_and(|c| c["optional"] == true);
                     Place::Column(own)
                 }
                 (_, [join]) => {
                     let missing = || format!("`{}` does not join them", text(&join["name"]));
-                    let parent = pointer(join, entity, main)?.ok_or_else(missing)?;
-                    let column = pointer(join, &target, key)?.ok_or_else(missing)?;
-                    distinct = true;
+                    let parent = parent(join, entity)?.ok_or_else(missing)?;
+                    let (column, of) = pointer(join, &target, key)?.ok_or_else(missing)?;
+                    held = of;
                     Place::Rows(Rows {
                         table: text(&join["name"]).to_string(),
                         rest: rest(join, [&parent, &column], options, &mut settled)?,
@@ -329,7 +423,7 @@ pub(super) fn resolve(
                         column,
                     })
                 }
-                (Some(own), []) => {
+                (Some((own, _)), []) => {
                     return Err(format!(
                         "`{key}` is a list, and `{main}` has room for one in `{own}`"
                     ));
@@ -347,10 +441,11 @@ pub(super) fn resolve(
                     ));
                 }
             };
+            let id_kind = named(&target, &held).map_or(Err(String::new()), kind_of)?;
             let lookup = Lookup {
                 table: table.to_string(),
                 column: column.to_string(),
-                id,
+                id: held,
                 id_kind,
             };
             (Some(lookup), place)
@@ -372,6 +467,20 @@ pub(super) fn resolve(
                 other.key
             ));
         }
+        let single = match &place {
+            Place::Rows(added) => {
+                let holder = match lookup {
+                    Some(_) => joins[0],
+                    None => &target,
+                };
+                let mut single = added.single(holder);
+                if lookup.is_some() {
+                    single.insert((true, true));
+                }
+                single
+            }
+            Place::Column(_) => BTreeSet::new(),
+        };
         links.push(Link {
             key: key.to_string(),
             field: field_name(key),
@@ -379,7 +488,8 @@ pub(super) fn resolve(
             list,
             lines,
             optional,
-            distinct,
+            single,
+            length: target_column["length"].as_u64(),
             lookup,
             place,
         });
@@ -397,9 +507,6 @@ pub(super) fn resolve(
             "{} is not a column of a table a --link adds rows to",
             quoted(stray)
         ));
-    }
-    if !links.is_empty() {
-        id(entity)?;
     }
     Ok(links)
 }
@@ -421,6 +528,9 @@ pub(super) fn not_lines(value: &Value) -> Option<String> {
     };
     values.iter().find_map(|value| match value.as_str() {
         None => Some(format!("holds {}, not a String", said(value))),
+        Some(line) if line.contains('\0') => {
+            Some(format!("holds {}, which has a NUL character", said(value)))
+        }
         Some(line) if line.contains(['\n', '\r']) => {
             Some(format!("holds {}, which is two lines", said(value)))
         }
@@ -433,6 +543,7 @@ pub(super) fn check(links: &[Link], rows: &[Row], problems: &mut Vec<String>) {
     for link in links {
         let key = &link.key;
         let mut without = 0;
+        let mut first: BTreeMap<(Option<usize>, Option<String>), usize> = BTreeMap::new();
         for (at, row) in rows.iter().enumerate().map(|(at, row)| (at + 1, row)) {
             let Some(value) = row.get(key).filter(|value| !value.is_null()) else {
                 if !link.optional {
@@ -446,16 +557,37 @@ pub(super) fn check(links: &[Link], rows: &[Row], problems: &mut Vec<String>) {
                 continue;
             }
             let one = std::slice::from_ref(value);
-            let mut seen: BTreeMap<String, ()> = BTreeMap::new();
             for value in value.as_array().map_or(one, Vec::as_slice) {
-                if !link.kind.holds(value) {
-                    problems.push(format!(
-                        "row {at}: `{key}` holds {}, not a {}",
-                        said(value),
-                        link.kind.rust()
-                    ));
-                } else if seen.insert(value.to_string(), ()).is_some() && link.distinct {
-                    problems.push(format!("row {at}: `{key}` holds {value} twice"));
+                if let Some(fault) = fault(link.kind, link.length, value) {
+                    problems.push(format!("row {at}: `{key}` holds {fault}"));
+                    continue;
+                }
+                for &(parent, own) in &link.single {
+                    let same = (parent.then_some(at), own.then(|| value.to_string()));
+                    let row = match first.entry(same) {
+                        Entry::Vacant(free) => {
+                            free.insert(at);
+                            continue;
+                        }
+                        Entry::Occupied(taken) => *taken.get(),
+                    };
+                    let table = match &link.place {
+                        Place::Rows(added) => &added.table,
+                        Place::Column(own) => own,
+                    };
+                    problems.push(match (row == at, own) {
+                        (true, true) => format!("row {at}: `{key}` holds {value} twice"),
+                        (false, true) => {
+                            format!("row {at}: `{key}` {value} is also in row {row}")
+                        }
+                        (true, false) => format!(
+                            "row {at}: `{key}` holds more than one, and `{table}` takes one"
+                        ),
+                        (false, false) => {
+                            format!("row {at}: `{key}` adds a second row, and `{table}` takes one")
+                        }
+                    });
+                    break;
                 }
             }
         }

@@ -16,6 +16,8 @@ rust-version.workspace = true
 serde_json = "1.0.157"
 fluent-syntax = "0.12"
 unic-langid = "0.9"
+# SeaORM names an entity's columns with it.
+heck = "0.5"
 syn = { version = "3", features = ["full", "visit"] }
 quote = "1"
 proc-macro2 = { version = "1", features = ["span-locations"] }

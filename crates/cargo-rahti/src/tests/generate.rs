@@ -1111,7 +1111,7 @@ pub enum Relation {
     root
 }
 
-const PLACE_ARGS: [&str; 18] = [
+const PLACE_ARGS: [&str; 19] = [
     "place",
     PLACES,
     "--key",
@@ -1130,6 +1130,7 @@ const PLACE_ARGS: [&str; 18] = [
     "tags,openingNotes",
     "--set",
     "place_language.added_at=7",
+    "--exact",
 ];
 
 /// The linked migration the demo suite runs on a real database is, to the
@@ -1286,4 +1287,390 @@ fn a_link_is_refused_with_what_the_tables_lack() {
         "{error}"
     );
     assert!(migrations_of(&root).is_empty());
+}
+
+/// `pocket` beside `Pocket` is a slip until the command says otherwise.
+#[test]
+fn keys_that_differ_only_in_capitals_are_refused_unless_meant() {
+    let root = data_project("data-capitals", "sqlite");
+    let row = |code: &str, name: &str| {
+        format!(r#"{{"isoCode":"{code}","name":"{name}","area":1,"active":true}}"#)
+    };
+    let rows = [row("Åx", "a"), row("b", "Same"), row("åX", "same")].join(",");
+    fs::write(root.join("capitals.json"), format!("[{rows}]")).unwrap();
+    let args = [
+        "country",
+        "capitals.json",
+        "--key",
+        "iso_code",
+        "--set",
+        "added_at=1",
+        "--set",
+        "type=x",
+    ];
+    let error = data::generate(&root, &args).unwrap_err();
+    let said = r#"row 3: `isoCode` "åX" is "Åx" of row 1, but for capitals or the spaces around it. --exact loads both"#;
+    assert!(error.contains(said), "{error}");
+    // The other unique column is the database's to judge, and only noted.
+    assert!(error.contains("has 1 problem(s)"), "{error}");
+    assert!(migrations_of(&root).is_empty());
+
+    data::generate(&root, &[&args[..], &["--exact"]].concat()).unwrap();
+    let source = fs::read_to_string(&migrations_of(&root)[0]).unwrap();
+    assert!(!source.contains("to_lowercase"), "{source}");
+
+    let rows = r#"[{"isoCode":"A","name":"a","area":1,"active":true,"id":1}]"#;
+    fs::write(root.join("numbers.json"), rows).unwrap();
+    let args = [
+        "country",
+        "numbers.json",
+        "--key",
+        "id",
+        "--set",
+        "added_at=1",
+        "--set",
+        "type=x",
+        "--exact",
+    ];
+    let error = data::generate(&root, &args).unwrap_err();
+    assert!(error.contains("`id` is a i32"), "{error}");
+}
+
+/// A project of these tables, each one's columns, and `rows` in `rows.json`.
+fn rows_project(name: &str, tables: &[(&str, &str)], rows: &str) -> std::path::PathBuf {
+    let root = data_project(name, "sqlite");
+    for (table, columns) in tables {
+        entity(&root, table, columns);
+    }
+    fs::write(root.join("rows.json"), rows).unwrap();
+    root
+}
+
+const ID: &str = "#[sea_orm(primary_key)] pub id: i32,";
+const HELD: &str = "#[sea_orm(primary_key, auto_increment = false)]";
+
+/// What a database would refuse only when the migration runs is refused here.
+#[test]
+fn a_data_file_is_refused_for_what_the_database_would_refuse() {
+    let columns = format!(
+        "{ID} #[sea_orm(column_type = \"String(StringLen::N(9))\")] pub name: String, \
+         #[sea_orm(unique)] pub slug: Option<String>,"
+    );
+    let word = format!("{ID} pub item_id: i32, #[sea_orm(unique)] pub word: String,");
+    let tables = [("item", columns.as_str()), ("word", word.as_str())];
+    let root = rows_project("data-database", &tables, "[]");
+    let refused = |rows: &str, args: &[&str]| {
+        fs::write(root.join("rows.json"), rows).unwrap();
+        let args = [&["item", "rows.json", "--key", "name"][..], args].concat();
+        data::generate(&root, &args).unwrap_err()
+    };
+    let slug = ["--skip", "slug"];
+    let error = refused(r#"[{"name":"a","name":"b"}]"#, &slug);
+    assert!(error.contains("`name` is given twice in a row"), "{error}");
+    let error = refused(r#"[{"name":"a"},{"name":" "}]"#, &slug);
+    assert!(error.contains("row 2: `name` is blank"), "{error}");
+    let error = refused(r#"[{"name":"pocket"},{"name":"Pocket "}]"#, &slug);
+    assert!(error.contains("row 2: `name` \"Pocket \" is"), "{error}");
+    let error = refused(r#"[{"name":"a\u0000b"}]"#, &slug);
+    assert!(error.contains("which has a NUL character"), "{error}");
+    let error = refused(r#"[{"name":"0123456789"}]"#, &slug);
+    assert!(
+        error.contains("is 10 characters, and the column holds 9"),
+        "{error}"
+    );
+    let two = r#"[{"name":"a"},{"name":"b"}]"#;
+    let error = refused(two, &["--set", "slug=x"]);
+    assert!(error.contains("`slug` is unique, and --set"), "{error}");
+    let error = refused(
+        r#"[{"name":"a","w":["x"]},{"name":"b","w":["x"]}]"#,
+        &["--skip", "slug", "--link", "w=word.word"],
+    );
+    assert!(
+        error.contains("row 2: `w` \"x\" is also in row 1"),
+        "{error}"
+    );
+    assert!(migrations_of(&root).is_empty());
+}
+
+/// A column or table named with a single letter, a sign or a leading digit
+/// keeps that name in the migration, and a negative value its sign.
+#[test]
+fn a_data_migration_spells_out_the_names_a_derive_would_change() {
+    let columns = format!(
+        "{ID} pub x_y: String, #[sea_orm(column_name = \"first-name\")] pub first: String, \
+         #[sea_orm(column_name = \"2fa\")] pub two: bool, pub rank: i32,"
+    );
+    let rows = r#"[{"x_y":"a","first":"b","two":true}]"#;
+    let root = rows_project("data-names", &[("a_b", columns.as_str())], rows);
+    let args = ["a_b", "rows.json", "--key", "x_y", "--set", "rank=-1"];
+    data::generate(&root, &args).unwrap();
+    let source = fs::read_to_string(&migrations_of(&root)[0]).unwrap();
+    for expected in [
+        "#[sea_orm(iden = \"a_b\")]\n    Table",
+        "#[sea_orm(iden = \"x_y\")]\n    XY",
+        "#[sea_orm(iden = \"first-name\")]\n    FirstName",
+        "#[sea_orm(iden = \"2fa\")]\n    N2fa",
+        "(-1i32).into()",
+    ] {
+        assert!(source.contains(expected), "{expected}\n{source}");
+    }
+    fs::write(root.join("src/tests/db_probe.rs"), "").unwrap();
+    table::generate(&root, &["c_d", "x_y:i32"]).unwrap();
+    let migrations = migrations_of(&root);
+    let table = migrations
+        .iter()
+        .find(|path| path.to_string_lossy().ends_with("create_c_d.rs"))
+        .unwrap();
+    let source = fs::read_to_string(table).unwrap();
+    for expected in ["(iden = \"c_d\")", "(iden = \"x_y\")"] {
+        assert!(source.contains(expected), "{source}");
+    }
+}
+
+/// A statement holds fewer rows when they are large, two files or tables of
+/// one name get a migration each, and the same load is not written twice.
+#[test]
+fn a_data_migration_fits_its_rows_and_has_a_name_of_its_own() {
+    let columns = format!("{ID} pub name: String,");
+    let tables = [("item", columns.as_str()), ("copy", columns.as_str())];
+    let long = "x".repeat(60_000);
+    let rows: Vec<_> = (0..30)
+        .map(|i| serde_json::json!({ "name": format!("{i}{long}") }))
+        .collect();
+    let rows = serde_json::to_string(&rows).unwrap();
+    let root = rows_project("data-sizes", &tables, &rows);
+    let load = |table: &str| data::generate(&root, &[table, "rows.json", "--key", "name"]);
+    load("item").unwrap();
+    let first = &migrations_of(&root)[0];
+    let source = fs::read_to_string(first).unwrap();
+    assert!(source.contains("const CHUNK: usize = 5;"), "{source}");
+    let error = load("item").unwrap_err();
+    assert!(
+        error.contains("already loads rows.json into `item`"),
+        "{error}"
+    );
+    // The next one runs after it, also when written in the same second or
+    // after one named for the clock.
+    let clock = first.to_string_lossy().replace("_load_rows.rs", "");
+    let clock = format!("{}_235959_load_rows.rs", clock.rsplit_once('_').unwrap().0);
+    fs::rename(first, &clock).unwrap();
+    load("copy").unwrap();
+    let last = migrations_of(&root)
+        .into_iter()
+        .find(|path| path.to_string_lossy().ends_with("load_copy_from_rows.rs"))
+        .unwrap();
+    assert!(last.to_string_lossy().contains("_235960_"), "{last:?}");
+    assert!(root.join("src/tests/load_copy_from_rows.rs").is_file());
+}
+
+/// A pointer holds the column its relation names, two tables that point at
+/// each other are looked up and not added to, and the kinds have to agree.
+#[test]
+fn a_link_follows_the_column_the_relation_names() {
+    let group = format!("{ID} #[sea_orm(unique)] pub code: String, pub name: String,");
+    let item = format!(
+        "{ID} pub name: String, pub group_code: String, \
+         #[sea_orm(belongs_to, from = \"group_code\", to = \"code\")] \
+         pub group: HasOne<super::group::Entity>,"
+    );
+    let rows = r#"[{"name":"a","group":"G"}]"#;
+    let tables = [("group", group.as_str()), ("item", item.as_str())];
+    let root = rows_project("data-natural", &tables, rows);
+    let args = [
+        "item",
+        "rows.json",
+        "--key",
+        "name",
+        "--link",
+        "group=group.name",
+    ];
+    data::generate(&root, &args).unwrap();
+    let source = fs::read_to_string(&migrations_of(&root)[0]).unwrap();
+    assert!(
+        source.contains("HashMap<String, String> = ids("),
+        "{source}"
+    );
+    assert!(source.contains(r#"["group", "name", "code"]"#), "{source}");
+
+    let group = format!("{ID} pub name: String, pub item_id: Option<i32>,");
+    let item = format!("{ID} pub name: String, pub group_id: i32,");
+    let tables = [("group", group.as_str()), ("item", item.as_str())];
+    let root = rows_project("data-mutual", &tables, rows);
+    data::generate(&root, &args).unwrap();
+    let source = fs::read_to_string(&migrations_of(&root)[0]).unwrap();
+    assert!(source.contains("Item::GroupId"), "{source}");
+    assert!(!source.contains("Group::ItemId"), "{source}");
+
+    let item = format!("{ID} pub name: String, pub group_id: String,");
+    let tables = [("group", group.as_str()), ("item", item.as_str())];
+    let root = rows_project("data-kinds", &tables, rows);
+    let error = data::generate(&root, &args).unwrap_err();
+    assert!(
+        error.contains("one is text and the other a number"),
+        "{error}"
+    );
+}
+
+/// Only rows of another table need the loaded row's id.
+#[test]
+fn a_table_with_a_key_of_two_columns_can_look_a_value_up() {
+    let spot = format!("{HELD} pub a: i32, {HELD} pub b: i32, pub zone_id: i32,");
+    let zone = format!("{ID} pub name: String,");
+    let rows = r#"[{"a":1,"b":1,"zone":"N"},{"a":2,"b":1,"zone":"N"}]"#;
+    let tables = [("spot", spot.as_str()), ("zone", zone.as_str())];
+    let root = rows_project("data-two-keys", &tables, rows);
+    let link = ["--key", "a", "--link", "zone=zone.name"];
+    data::generate(&root, &[&["spot", "rows.json"][..], &link].concat()).unwrap();
+    assert_eq!(migrations_of(&root).len(), 1);
+}
+
+/// What `generate data` answers for one table of `tables` and its file.
+fn load(name: &str, tables: &[(&str, &str)], rows: &str, args: &str) -> Result<String, String> {
+    let root = rows_project(name, tables, rows);
+    let args: Vec<&str> = args.split(' ').collect();
+    let args = [&args[..1], &["rows.json"], &args[1..]].concat();
+    data::generate(&root, &args)?;
+    Ok(fs::read_to_string(&migrations_of(&root)[0]).unwrap())
+}
+
+/// SeaORM leaves a lone numeric key to the database, and no other: a value
+/// for one of those is missing until the file or the command gives it.
+#[test]
+fn a_key_the_database_does_not_number_is_asked_for() {
+    let text = "#[sea_orm(primary_key)] pub id: String, pub name: String,";
+    let error = load(
+        "data-text-id",
+        &[("item", text)],
+        r#"[{"name":"a"}]"#,
+        "item --key name",
+    )
+    .unwrap_err();
+    assert!(error.contains("does not have: `id`"), "{error}");
+    let pair = "#[sea_orm(primary_key)] pub code: i32, #[sea_orm(primary_key)] pub rank: i32,";
+    let error = load(
+        "data-pair-id",
+        &[("step", pair)],
+        r#"[{"code":1}]"#,
+        "step --key code",
+    )
+    .unwrap_err();
+    assert!(error.contains("does not have: `rank`"), "{error}");
+    let item = format!("{ID} pub name: String,");
+    let word = "#[sea_orm(primary_key)] pub id: Uuid, pub item_id: i32, pub word: String,";
+    let error = load(
+        "data-child-id",
+        &[("item", &item), ("word", word)],
+        r#"[{"name":"a","w":["x"]}]"#,
+        "item --key name --link w=word.word",
+    )
+    .unwrap_err();
+    assert!(error.contains("`word` needs a `id`"), "{error}");
+}
+
+/// A column is left out by its own name when the file writes it another way.
+#[test]
+fn a_skipped_column_is_not_loaded_under_the_files_name_for_it() {
+    let item = format!("{ID} pub name: String, pub made_at: Option<i64>,");
+    let source = load(
+        "data-skip-column",
+        &[("item", &item)],
+        r#"[{"name":"a","madeAt":5}]"#,
+        "item --key name --skip made_at",
+    )
+    .unwrap();
+    assert!(!source.contains("MadeAt"), "{source}");
+}
+
+/// A row that has to name its parent is added to it. Another table that
+/// happens to name both does not join them, and a list is not one cover.
+#[test]
+fn a_row_that_belongs_to_the_loaded_one_is_added_and_not_looked_up() {
+    let post = format!("{ID} pub name: String, pub comment_id: Option<i32>,");
+    let comment = format!("{ID} pub post_id: i32, pub body: String,");
+    let notice = format!("{ID} pub post_id: i32, pub comment_id: i32, pub user_id: i32,");
+    let source = load(
+        "data-belongs",
+        &[("post", &post), ("comment", &comment), ("notice", &notice)],
+        r#"[{"name":"a","comments":["x","y"]}]"#,
+        "post --key name --link comments=comment.body",
+    )
+    .unwrap();
+    assert!(source.contains("is kept in `comment`"), "{source}");
+    assert!(!source.contains("notice"), "{source}");
+}
+
+/// The rows of the file and of the tables it fills keep every unique key,
+/// also one of several columns and one a link fills in.
+#[test]
+fn rows_that_share_a_unique_key_are_refused_by_number() {
+    let owner = format!("{ID} pub name: String,");
+    let profile = format!("{ID} pub name: String, #[sea_orm(unique)] pub owner_id: i32,");
+    let error = load(
+        "data-one-to-one",
+        &[("owner", &owner), ("profile", &profile)],
+        r#"[{"name":"a","owner":"x"},{"name":"b","owner":"x"}]"#,
+        "profile --key name --link owner=owner.name",
+    )
+    .unwrap_err();
+    assert!(error.contains("row 2: `owner` is also row 1"), "{error}");
+
+    let page = format!(
+        "{ID} pub name: String, #[sea_orm(unique_key = \"s\")] pub site: String, \
+         #[sea_orm(unique_key = \"s\")] pub slug: String,"
+    );
+    let error = load(
+        "data-group",
+        &[("page", &page)],
+        r#"[{"name":"a","site":"x","slug":"y"},{"name":"b","site":"x","slug":"z"},
+            {"name":"c","site":"x","slug":"y"}]"#,
+        "page --key name",
+    )
+    .unwrap_err();
+    assert!(
+        error.contains("row 3: `site`, `slug` are also row 1"),
+        "{error}"
+    );
+    assert!(error.contains("has 1 problem(s)"), "{error}");
+
+    let one = format!("{ID} #[sea_orm(unique)] pub owner_id: i32, pub tag_id: i32,");
+    let error = load(
+        "data-one-tag",
+        &[("owner", &owner), ("tag", &owner), ("owner_tag", &one)],
+        r#"[{"name":"a","tags":["x","y"]}]"#,
+        "owner --key name --link tags=tag.name",
+    )
+    .unwrap_err();
+    assert!(error.contains("and `owner_tag` takes one"), "{error}");
+
+    let step = format!("{HELD} pub owner_id: i32, {HELD} pub rank: i32, pub body: String,");
+    let error = load(
+        "data-ranked",
+        &[("owner", &owner), ("step", &step)],
+        r#"[{"name":"a","steps":["x","y"]}]"#,
+        "owner --key name --link steps=step.body --set step.rank=1",
+    )
+    .unwrap_err();
+    assert!(error.contains("and `step` takes one"), "{error}");
+}
+
+/// A key may have a name Rust cannot write, and a file has to be in the
+/// project to be compiled into it.
+#[test]
+fn a_reserved_key_is_renamed_and_a_file_outside_is_refused() {
+    let item = format!("{ID} pub name: String, pub crate_id: i32,");
+    let other = format!("{ID} pub name: String,");
+    let source = load(
+        "data-reserved",
+        &[("item", &item), ("crate", &other)],
+        r#"[{"name":"a","crate":"x"}]"#,
+        "item --key name --link crate=crate.name",
+    )
+    .unwrap();
+    assert!(source.contains("key_crate: String"), "{source}");
+
+    let root = rows_project("data-outside", &[("item", &other)], "[]");
+    for file in ["../rows.json", "C:/rows.json", "/rows.json"] {
+        let error = data::generate(&root, &["item", file, "--key", "name"]).unwrap_err();
+        assert!(error.contains("is outside the project"), "{error}");
+    }
 }

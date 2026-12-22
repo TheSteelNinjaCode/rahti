@@ -584,6 +584,13 @@ cargo test --lib load_countries
 one row from another: required, text or a whole number, and in the file. A
 key of the file is the column of that name, written `iso_code` or `isoCode`.
 
+Capitals and the spaces around it do not make a text key a different one:
+`Pocket` and `pocket ` are refused as the same row, inside the file and
+against the table, also on a database that would store both. A blank key is
+refused. Every other sign counts: `arrow-up` and `arrowup` are two rows. What
+the database itself takes as equal is refused against the table as well, such
+as `Leon` and `León` on MySQL.
+
 The whole file is checked before anything is written, and each problem names
 its row, counted from 1:
 
@@ -594,23 +601,31 @@ error: data/countries.json has 2 problem(s). Nothing written.
 ```
 
 It loads `String`, `i32`, `i64`, `f64` and `bool` columns, and the `Option` of
-each. Nothing is left out unnamed: a key with no column and a column with no
-value are both refused until the command says what to do with them.
+each. Text longer than the entity's `column_type` allows is refused; without
+one the command cannot know, and a MySQL `string` column holds 255
+characters. Nothing is left out unnamed: a key with no column and a required
+column with no value are both refused until the command says what to do with
+them, and an optional column left empty is named in a note.
 
 - `--set created_at=1700000000000` gives every row the same value. Repeat it
   for another column.
 - `--skip source,notes` leaves out keys of the file, or columns the database
   fills in by itself.
 - `--link` puts a key in the table it belongs to; see "Linked tables" below.
+- `--exact` loads text keys that differ only in that as two rows. Use it
+  when both are meant, or when the table is too large to read every key of:
+  without it the migration reads the whole key column once.
 
 The command writes a migration and a test of it, and both are yours to edit.
 The migration:
 
 - compiles the file into the program, so a deployment needs no data beside it;
-- refuses to run, naming the keys, when the table already holds one of them;
-- inserts in one transaction, a hundred rows to a statement, so a failure part
-  way leaves no row behind;
-- removes exactly the rows it added when it is rolled back;
+- refuses to run when the table already holds one of the keys, naming it as
+  the table and the file each write it;
+- inserts in one transaction, a hundred rows to a statement or fewer when they
+  are large, so a failure part way leaves no row behind;
+- removes the rows with the file's keys when it is rolled back, so make the
+  key a unique column where the application adds rows as well;
 - names the table's columns itself and does not use the entity, which changes
   with the table while a migration must keep doing what it did.
 
@@ -635,7 +650,8 @@ cargo rahti generate data icon data/icons.json --key name \
 
 The entities say how the two tables meet, and the command prints what it chose
 with the number of rows. An id column is found by a `belongs_to` relation or by
-its name, `category_id` for the table `category`.
+its name, `category_id` for the table `category`. A relation to another column
+than the id keeps that column's value.
 
 | The tables | What the migration does |
 | --- | --- |
@@ -646,6 +662,9 @@ its name, `category_id` for the table `category`.
 - A row to look up has to be there before this migration runs, from an earlier
   one. A value the table does not hold, or holds twice, refuses the load by
   name before anything is written. `--link` does not add the missing row.
+- When the tables meet in more than one way, a row that has to name the loaded
+  one is added to its table. One that only may, a `tag` with an optional
+  `icon_id`, is looked up. Read the line the command prints before you go on.
 - `--lines keywords` stores a list of strings as one text, a value to a line.
   It works for a column of the loaded table as well.
 - `--set icon_category.added_at=1700000000000` and `--skip icon_category.note`

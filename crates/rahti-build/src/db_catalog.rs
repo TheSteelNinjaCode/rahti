@@ -103,17 +103,32 @@ fn model(file: &str, ast: &syn::File) -> Option<Value> {
                     if a.contains_key("ignore") {
                         continue;
                     }
+                    if let Some(target) = related(&field.ty) {
+                        for kind in ["belongs_to", "has_one", "has_many"] {
+                            if a.contains_key(kind) {
+                                relations.push(json!({"name":id.to_string(),"kind":kind,
+                                    "target":target,"from":a.get("from"),"to":a.get("to"),
+                                    "line":id.span().start().line}));
+                            }
+                        }
+                        continue;
+                    }
                     let optional = matches!(&field.ty,Type::Path(p) if p.path.segments.last().is_some_and(|s|s.ident=="Option"));
                     let rust = id.to_string();
-                    let column = a
-                        .get("column_name")
-                        .map(String::as_str)
-                        .unwrap_or(rust.trim_start_matches("r#"));
+                    let plain = rust.trim_start_matches("r#");
+                    let style = attrs.get("rename_all").map(String::as_str);
+                    let column = match a.get("column_name") {
+                        Some(name) => name.clone(),
+                        None => column_of(plain, style),
+                    };
                     columns.push(json!({"name":column,"field":rust,"rustType":field.ty.to_token_stream().to_string(),
                         "line":id.span().start().line,"optional":optional,"primaryKey":a.contains_key("primary_key"),
-                        "autoIncrement":a.contains_key("primary_key")&&a.get("auto_increment").is_none_or(|v|v!="false"),
-                        "unique":a.contains_key("unique"),"indexed":a.contains_key("indexed")}));
+                        "autoIncrement":a.get("auto_increment").map(|v|v!="false"),
+                        "unique":a.contains_key("unique"),"indexed":a.contains_key("indexed"),
+                        "uniqueKey":a.get("unique_key"),
+                        "length":a.get("column_type").and_then(|ty| length(ty))}));
                 }
+                number_keys(&mut columns);
                 table = Some(
                     json!({"name":name,"schema":attrs.get("schema_name"),"module":module,"file":file,"columns":columns,
                     "migrations":[],"readers":[],"writers":[]}),
@@ -136,6 +151,68 @@ fn model(file: &str, ast: &syn::File) -> Option<Value> {
     let mut table = table?;
     table["relations"] = json!(relations);
     Some(table)
+}
+
+/// The entity a field of SeaORM's own relation types stands for: such a field
+/// is a relation and not a column.
+fn related(ty: &Type) -> Option<String> {
+    let Type::Path(path) = ty else { return None };
+    let last = path.path.segments.last()?;
+    if !["HasOne", "HasMany", "BelongsTo"].contains(&last.ident.to_string().as_str()) {
+        return None;
+    }
+    let inside = last.arguments.to_token_stream().to_string();
+    let inside = inside.trim_matches(|c| "<> ".contains(c));
+    Some(inside.rsplit('<').next()?.trim().to_string())
+}
+
+/// The characters a `column_type` has room for: `String(StringLen::N(50))`.
+fn length(ty: &str) -> Option<u64> {
+    let (kind, size) = ty.split_once('(')?;
+    if !["String", "Char"].contains(&kind.trim()) {
+        return None;
+    }
+    let digits: String = size.chars().filter(char::is_ascii_digit).collect();
+    digits.parse().ok()
+}
+
+/// The column SeaORM gives a field under the entity's `rename_all`, or under
+/// none: `type_` is `type`.
+fn column_of(field: &str, style: Option<&str>) -> String {
+    use heck::*;
+    let Some(style) = style else {
+        return field.to_snake_case();
+    };
+    // It renames the variant and not the field.
+    let variant = field.to_upper_camel_case();
+    match style {
+        "PascalCase" | "camel_case" => variant,
+        "camelCase" | "mixed_case" => variant.to_lower_camel_case(),
+        "SCREAMING_SNAKE_CASE" | "shouty_snake_case" | "shouty_snek_case" => {
+            variant.to_shouty_snake_case()
+        }
+        "kebab-case" | "kebab_case" => variant.to_kebab_case(),
+        "SCREAMING-KEBAB-CASE" => variant.to_kebab_case().to_uppercase(),
+        "title_case" => variant.to_title_case(),
+        "UPPERCASE" => variant.to_uppercase(),
+        "lowercase" => variant.to_lowercase(),
+        _ => variant.to_snake_case(),
+    }
+}
+
+/// SeaORM leaves a key to the database when it is the table's only one and a
+/// number.
+fn number_keys(columns: &mut [Value]) {
+    let keys = columns.iter().filter(|c| c["primaryKey"] == true).count();
+    for column in columns {
+        let ty = column["rustType"].as_str().unwrap_or_default();
+        let numbered = !ty.ends_with("String") && !ty.ends_with("Uuid");
+        if keys > 1 || column["autoIncrement"].is_null() && !numbered {
+            column["autoIncrement"] = json!(false);
+        } else if column["autoIncrement"].is_null() {
+            column["autoIncrement"] = column["primaryKey"].clone();
+        }
+    }
 }
 
 fn chain(mut expr: &Expr) -> (&Expr, Vec<&syn::ExprMethodCall>) {

@@ -6,8 +6,14 @@
 //! instead of using the entity: an entity follows the table as it changes,
 //! and a migration has to keep doing what it did.
 use super::{
-    check_identifier, database_config, db_dir, pascal, snake,
+    check_identifier, database_config, db_dir,
+    iden::{column_variant, enum_name, table_variant, variant},
+    pascal,
     table::{directory, install, migration_file},
+};
+use serde::{
+    Deserialize, Deserializer,
+    de::{Error, MapAccess, Visitor},
 };
 use serde_json::{Map, Value};
 use std::{
@@ -22,12 +28,45 @@ use links::{Link, Place};
 
 type Row = Map<String, Value>;
 
+/// A row as the file writes it. A key given twice is an error here, as it is
+/// when the migration reads the file.
+struct Written(Row);
+
+impl<'de> Deserialize<'de> for Written {
+    fn deserialize<D: Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
+        struct Rows;
+        impl<'de> Visitor<'de> for Rows {
+            type Value = Written;
+
+            fn expecting(&self, out: &mut std::fmt::Formatter) -> std::fmt::Result {
+                out.write_str("an object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Written, A::Error> {
+                let mut row = Row::new();
+                while let Some((key, value)) = map.next_entry::<String, Value>()? {
+                    if row.contains_key(&key) {
+                        return Err(A::Error::custom(format!("`{key}` is given twice in a row")));
+                    }
+                    row.insert(key, value);
+                }
+                Ok(Written(row))
+            }
+        }
+        from.deserialize_map(Rows)
+    }
+}
+
 /// The largest file a migration embeds: it is compiled into the program and
 /// held in memory while it loads.
 const MAX_BYTES: usize = 32 * 1024 * 1024;
 
 /// The most problems one refusal lists.
 const MAX_PROBLEMS: usize = 10;
+
+/// The most of the file one statement carries. A MySQL server may take as
+/// little as a megabyte at once.
+const STATEMENT_BYTES: usize = 512 * 1024;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
@@ -78,7 +117,8 @@ impl Kind {
 
     /// `written`, a value given on the command line, as a Rust literal.
     fn literal(self, written: &str) -> Option<String> {
-        Some(match self {
+        let literal = match self {
+            Kind::Text if written.contains('\0') => return None,
             Kind::Text => format!("{written:?}"),
             Kind::I32 => format!("{}i32", written.parse::<i32>().ok()?),
             Kind::I64 => format!("{}i64", written.parse::<i64>().ok()?),
@@ -87,6 +127,11 @@ impl Kind {
                 format!("{number:?}f64")
             }
             Kind::Bool => written.parse::<bool>().ok()?.to_string(),
+        };
+        // `-1i32.into()` negates what `into` returns.
+        Some(match literal.starts_with('-') {
+            true => format!("({literal})"),
+            false => literal,
         })
     }
 }
@@ -107,6 +152,8 @@ struct Column {
     kind: Kind,
     optional: bool,
     unique: bool,
+    /// The most characters the entity says the column holds.
+    length: Option<u64>,
     /// The file holds a list, stored as lines of one text.
     lines: bool,
     source: Source,
@@ -120,6 +167,8 @@ struct Options<'a> {
     /// A key of the file, and the table and column it belongs to.
     link: BTreeMap<&'a str, (&'a str, &'a str)>,
     lines: BTreeSet<&'a str>,
+    /// Text keys that differ only in capitals are two rows.
+    exact: bool,
 }
 
 fn options<'a>(args: &[&'a str]) -> Result<Options<'a>, String> {
@@ -141,6 +190,7 @@ fn options<'a>(args: &[&'a str]) -> Result<Options<'a>, String> {
                     return Err(format!("`--set {column}` is given twice"));
                 }
             }
+            "--exact" if !options.exact => options.exact = true,
             "--skip" => options
                 .skip
                 .extend(value()?.split(',').map(str::trim).filter(|s| !s.is_empty())),
@@ -184,6 +234,12 @@ pub(super) fn generate(root: &Path, args: &[&str]) -> Result<(), String> {
     }
 
     let file = file.replace('\\', "/");
+    if file.contains(':') || file.starts_with('/') || file.split('/').any(|part| part == "..") {
+        return Err(format!(
+            "{file} is outside the project, and the migration compiles the file into it. Copy it \
+             in and name it from the project's root"
+        ));
+    }
     let file = file.trim_start_matches("./");
     if !file
         .chars()
@@ -193,7 +249,9 @@ pub(super) fn generate(root: &Path, args: &[&str]) -> Result<(), String> {
             "{file}: name the file with letters, digits, `_`, `-` and `.`"
         ));
     }
-    let rows = read(&directory(root, file)?, file)?;
+    let path = directory(root, file)?;
+    let rows = read(&path, file)?;
+    let file = &as_stored(root, &path).unwrap_or(file.to_string());
     let mut links = links::resolve(&models, &entity, &rows, &options)?;
     let columns = columns(&entity, &rows, &options, &links)?;
     let key = key_column(&columns, options.key)?;
@@ -204,20 +262,36 @@ pub(super) fn generate(root: &Path, args: &[&str]) -> Result<(), String> {
             .flatten()
             .find(|c| {
                 c["autoIncrement"] == true
-                    && c["rustType"] != "String"
-                    && columns
-                        .iter()
-                        .any(|column| c["name"] == column.name.as_str())
+                    && columns.iter().any(|column| {
+                        c["name"] == column.name.as_str()
+                            && !matches!(column.source, Source::Linked)
+                    })
             })
     {
         return Err(format!(
             "PostgreSQL numbers `{}` itself, and loading its values leaves the next insert to \
-             collide with them. Leave it out: --skip {}",
+             collide with them. Leave it out: --skip {}. If the table does not number it, say so \
+             in the entity: auto_increment = false",
             id["name"].as_str().unwrap_or_default(),
             id["name"].as_str().unwrap_or_default(),
         ));
     }
-    check(file, &rows, &columns, key, &links)?;
+    if options.exact && key.kind != Kind::Text {
+        return Err(format!(
+            "--exact is about capital letters, and `{}` is a {}",
+            key.name,
+            key.kind.rust()
+        ));
+    }
+    check(
+        file,
+        &rows,
+        &columns,
+        key,
+        &links,
+        &unique_sets(&entity),
+        options.exact,
+    )?;
     let fields = columns
         .iter()
         .filter(|column| matches!(column.source, Source::Key(_)));
@@ -228,10 +302,8 @@ pub(super) fn generate(root: &Path, args: &[&str]) -> Result<(), String> {
         .file_stem()
         .map(|stem| stem.to_string_lossy().to_lowercase())
         .unwrap_or_default();
-    let name = format!(
-        "load_{}",
-        stem.replace(|c: char| !c.is_ascii_alphanumeric(), "_")
-    );
+    let stem = stem.replace(|c: char| !c.is_ascii_alphanumeric(), "_");
+    let name = load_name(&migrations, table, file, &stem)?;
     check_identifier(&name)?;
     let migration = migration_file(&migrations, &name)?;
     let module = migration.trim_end_matches(".rs").to_string();
@@ -243,7 +315,7 @@ pub(super) fn generate(root: &Path, args: &[&str]) -> Result<(), String> {
         vec![
             (
                 migrations.join(&migration),
-                migration_source(file, rows.len(), &entity, &columns, key, &links)?,
+                migration_source(file, &rows, &entity, &columns, key, &links, options.exact)?,
             ),
             (
                 tests.join(format!("{name}.rs")),
@@ -259,11 +331,87 @@ pub(super) fn generate(root: &Path, args: &[&str]) -> Result<(), String> {
         };
         println!("  {}{added}", link.described());
     }
+    if ignored(root, file) {
+        println!(
+            "note: Git ignores {file}, and the program does not compile without it. Take it out \
+             of .gitignore"
+        );
+    }
     println!(
         "Run cargo check, then cargo test --lib {name}. db::migrate() applies it. Commit {file} \
          with the migration and do not edit it afterwards: later rows go in a file of their own."
     );
     Ok(())
+}
+
+/// The path as the disk spells it. Windows opens `Data/icons.json` for
+/// `data/icons.json`, and the server the migration is compiled on may not.
+fn as_stored(root: &Path, path: &Path) -> Option<String> {
+    let stored = path.canonicalize().ok()?;
+    let inside = stored.strip_prefix(root.canonicalize().ok()?).ok()?;
+    Some(inside.to_str()?.replace('\\', "/"))
+}
+
+/// What the migration is called: after the file, and after the table as well
+/// when a migration for another table or another file has that name.
+fn load_name(migrations: &Path, table: &str, file: &str, stem: &str) -> Result<String, String> {
+    let taken = |name: &str| -> Option<(String, String)> {
+        let end = format!("_{name}.rs");
+        fs::read_dir(migrations)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .find(|existing| existing.ends_with(&end))
+            .map(|existing| {
+                let source = fs::read_to_string(migrations.join(&existing)).unwrap_or_default();
+                (existing, source)
+            })
+    };
+    let plain = format!("load_{stem}");
+    let target = table.to_lowercase();
+    let target = target.replace(|c: char| !c.is_ascii_alphanumeric(), "_");
+    let both = format!("load_{target}_from_{stem}");
+    for name in [plain, both] {
+        let Some((existing, source)) = taken(&name) else {
+            return Ok(name);
+        };
+        let first = source.lines().next().unwrap_or_default();
+        if first.contains(&format!("of `{file}` into `{table}`")) {
+            return Err(format!(
+                "{existing} already loads {file} into `{table}`. Later rows go in a file of \
+                 their own"
+            ));
+        }
+    }
+    Err(format!(
+        "migrations for other files are named after `{stem}` already. Rename {file}"
+    ))
+}
+
+/// Whether Git leaves the file out, so that only this checkout has it.
+fn ignored(root: &Path, file: &str) -> bool {
+    std::process::Command::new("git")
+        .args(["check-ignore", "--quiet", "--", file])
+        .current_dir(root)
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+/// How many rows a statement takes: a hundred, or fewer of them when that
+/// many would be too much for one.
+fn chunk(rows: &[Row]) -> usize {
+    let sizes: Vec<usize> = rows
+        .iter()
+        .map(|row| row.values().map(|value| value.to_string().len()).sum())
+        .collect();
+    let fits = |chunk: &usize| {
+        sizes
+            .chunks(*chunk)
+            .all(|sizes| sizes.iter().sum::<usize>() <= STATEMENT_BYTES)
+    };
+    [100, 50, 20, 10, 5, 2].into_iter().find(fits).unwrap_or(1)
 }
 
 fn read(path: &Path, file: &str) -> Result<Vec<Row>, String> {
@@ -280,12 +428,12 @@ fn read(path: &Path, file: &str) -> Result<Vec<Row>, String> {
             "{file} starts with a byte order mark. Save it as plain UTF-8"
         ));
     }
-    let rows: Vec<Row> = serde_json::from_str(&text)
+    let rows: Vec<Written> = serde_json::from_str(&text)
         .map_err(|error| format!("{file} is not a JSON array of objects: {error}"))?;
     if rows.is_empty() {
         return Err(format!("{file} holds no rows"));
     }
-    Ok(rows)
+    Ok(rows.into_iter().map(|Written(row)| row).collect())
 }
 
 /// `component_name` as a JSON file often writes it, `componentName`.
@@ -325,6 +473,7 @@ fn columns(
         !(keys.contains(name) && (options.skip.contains(name) || options.lines.contains(name)))
     });
     let mut missing = Vec::new();
+    let mut empty = Vec::new();
     // The columns of a key made of several repeat, each on its own.
     let primary = |column: &&Value| column["primaryKey"] == true;
     let alone = entity["columns"]
@@ -341,11 +490,19 @@ fn columns(
             .iter()
             .any(|link| matches!(&link.place, Place::Column(own) if own == name));
         let camel = camel(field);
+        // The column left out by its own name, whatever the file calls it.
+        let skipped = options.skip.contains(name) || options.skip.contains(field);
         let written: Vec<&str> = keys
             .iter()
             .copied()
             .filter(|key| [name, field, camel.as_str()].contains(key))
-            .filter(|key| !options.skip.contains(key))
+            .collect();
+        if skipped {
+            unused.retain(|key| !written.contains(key));
+        }
+        let written: Vec<&str> = written
+            .into_iter()
+            .filter(|key| !skipped && !options.skip.contains(key))
             .collect();
         if written.len() > 1 {
             return Err(format!(
@@ -358,6 +515,7 @@ fn columns(
                 .map_err(|e| format!("{e}. --skip {name} if the database can fill it in"))
         };
         let lines = written.iter().any(|key| options.lines.contains(key));
+        let unique = column["unique"] == true || (alone && column["primaryKey"] == true);
         if lines && kind()? != Kind::Text {
             return Err(format!(
                 "--lines stores a list as one text, and `{name}` is not text"
@@ -383,15 +541,18 @@ fn columns(
                 let literal = kind
                     .literal(value)
                     .ok_or(format!("--set {name}={value} is not a {}", kind.rust()))?;
+                if unique && rows.len() > 1 {
+                    return Err(same_in_all(name));
+                }
                 (kind, Source::Same(literal))
             }
             (None, None) if linked => (kind()?, Source::Linked),
             (None, None) => {
-                let filled = options.skip.contains(name)
-                    || column["optional"] == true
-                    || column["autoIncrement"] == true;
-                if !filled {
-                    missing.push(name);
+                if !skipped && column["autoIncrement"] != true {
+                    match column["optional"] == true {
+                        true => empty.push(name),
+                        false => missing.push(name),
+                    }
                 }
                 continue;
             }
@@ -401,7 +562,8 @@ fn columns(
             field: field.to_string(),
             kind,
             optional: column["optional"] == true,
-            unique: column["unique"] == true || (alone && column["primaryKey"] == true),
+            unique,
+            length: column["length"].as_u64(),
             lines,
             source,
         });
@@ -411,6 +573,12 @@ fn columns(
             "{} is neither a column of the table nor a key of the file",
             quoted(unknown)
         ));
+    }
+    if !empty.is_empty() {
+        println!(
+            "note: the file has no value for {}, left empty in every row",
+            quoted(empty)
+        );
     }
     unused.retain(|key| !options.skip.contains(key));
     if !unused.is_empty() {
@@ -438,6 +606,10 @@ fn quoted<'a>(names: impl IntoIterator<Item = &'a str>) -> String {
     names.join(", ")
 }
 
+fn same_in_all(column: &str) -> String {
+    format!("`{column}` is unique, and --set gives every row the same one")
+}
+
 fn whole_number_or_text(kind: Kind) -> bool {
     matches!(kind, Kind::Text | Kind::I32 | Kind::I64)
 }
@@ -445,7 +617,7 @@ fn whole_number_or_text(kind: Kind) -> bool {
 fn kind_of(column: &Value) -> Result<Kind, String> {
     let rust = column["rustType"].as_str().unwrap_or_default();
     Kind::of(rust).ok_or(format!(
-        "`{}` is a `{rust}`, and a data file loads String, i32, i64, f64 and bool",
+        "`{}` is a `{rust}`, and a data file loads String, i32, i64, f64 and bool alone",
         column["name"].as_str().unwrap_or_default()
     ))
 }
@@ -495,6 +667,24 @@ fn said(value: &Value) -> String {
     said
 }
 
+/// What is wrong with a value for a column of this kind and length.
+fn fault(kind: Kind, length: Option<u64>, value: &Value) -> Option<String> {
+    if !kind.holds(value) {
+        return Some(format!("{}, not a {}", said(value), kind.rust()));
+    }
+    // PostgreSQL has no text with one in it, and others cut the text short.
+    let nul = value.as_str().is_some_and(|text| text.contains('\0'));
+    if nul {
+        return Some(format!("{}, which has a NUL character", said(value)));
+    }
+    let long = value.as_str()?.chars().count() as u64;
+    let length = length.filter(|length| long > *length)?;
+    Some(format!(
+        "{}, which is {long} characters, and the column holds {length}",
+        said(value)
+    ))
+}
+
 /// Every value fits its column, and no two rows share a key or a unique
 /// value. Rows are counted from 1.
 fn check(
@@ -503,8 +693,13 @@ fn check(
     columns: &[Column],
     key: &Column,
     links: &[Link],
+    unique: &[BTreeSet<String>],
+    exact: bool,
 ) -> Result<(), String> {
     let mut problems = Vec::new();
+    for set in unique {
+        check_set(set, rows, columns, links, &mut problems);
+    }
     for column in columns {
         let Source::Key(json) = &column.source else {
             continue;
@@ -518,7 +713,7 @@ fn check(
                 Some(value) if column.lines => problems.extend(
                     links::not_lines(value).map(|said| format!("row {at}: `{json}` {said}")),
                 ),
-                Some(value) if !column.kind.holds(value) => {
+                Some(value) if fault(column.kind, column.length, value).is_some() => {
                     let list = match value {
                         Value::Array(_) if column.kind == Kind::Text => {
                             format!(". --lines {json} stores a list as lines of one text")
@@ -526,10 +721,15 @@ fn check(
                         _ => String::new(),
                     };
                     problems.push(format!(
-                        "row {at}: `{json}` is {}, not a {}{list}",
-                        said(value),
-                        column.kind.rust()
+                        "row {at}: `{json}` is {}{list}",
+                        fault(column.kind, column.length, value).unwrap_or_default()
                     ));
+                }
+                Some(value)
+                    if column.name == key.name
+                        && value.as_str().is_some_and(|text| text.trim().is_empty()) =>
+                {
+                    problems.push(format!("row {at}: `{json}` is blank"));
                 }
                 Some(value) if distinct => {
                     if let Some(first) = seen.insert(value.to_string(), at) {
@@ -540,10 +740,24 @@ fn check(
             }
         }
         if distinct && column.kind == Kind::Text {
-            note_case(json, &seen);
+            for (value, other) in alike(&seen) {
+                if column.name == key.name && !exact {
+                    problems.push(format!(
+                        "row {}: `{json}` {value} is {other} of row {}, but for capitals or \
+                         the spaces around it. --exact loads both",
+                        seen[value], seen[other]
+                    ));
+                } else {
+                    println!(
+                        "note: `{json}` {other} and {value} differ only in capitals or the \
+                         spaces around them"
+                    );
+                }
+            }
         }
     }
     links::check(links, rows, &mut problems);
+    note_accents(key, rows);
     if problems.is_empty() {
         return Ok(());
     }
@@ -559,38 +773,108 @@ fn check(
     ))
 }
 
-/// Two keys that differ only in case are two rows on SQLite and PostgreSQL
-/// and one on a MySQL column of the usual collation. It is often a slip.
-fn note_case(json: &str, seen: &BTreeMap<String, usize>) {
+/// The sets of columns no two rows of the table share.
+fn unique_sets(entity: &Value) -> Vec<BTreeSet<String>> {
+    let mut sets: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for column in entity["columns"].as_array().into_iter().flatten() {
+        let name = column["name"].as_str().unwrap_or_default();
+        let group = column["uniqueKey"].as_str();
+        let of = [
+            (column["primaryKey"] == true).then(|| "primary key".to_string()),
+            (column["unique"] == true).then(|| format!("column {name}")),
+            group.map(|group| format!("group {group}")),
+        ];
+        for set in of.into_iter().flatten() {
+            sets.entry(set).or_default().insert(name.to_string());
+        }
+    }
+    sets.into_values().collect()
+}
+
+/// No two rows share what `set` names. One column of the file alone is
+/// looked at with its values.
+fn check_set(
+    set: &BTreeSet<String>,
+    rows: &[Row],
+    columns: &[Column],
+    links: &[Link],
+    problems: &mut Vec<String>,
+) {
+    let mut keys = Vec::new();
+    for name in set {
+        // One the database fills in is its own to keep apart.
+        let Some(column) = columns.iter().find(|column| column.name == *name) else {
+            return;
+        };
+        match &column.source {
+            Source::Key(_) if set.len() == 1 => return,
+            Source::Key(json) => keys.push(json.as_str()),
+            Source::Same(_) => {}
+            Source::Linked => keys.extend(
+                links
+                    .iter()
+                    .filter(|link| matches!(&link.place, Place::Column(own) if own == name))
+                    .map(|link| link.key.as_str()),
+            ),
+        }
+    }
+    let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+    for (at, row) in rows.iter().enumerate().map(|(at, row)| (at + 1, row)) {
+        let values: Option<Vec<&Value>> = keys
+            .iter()
+            .map(|key| row.get(*key).filter(|value| !value.is_null()))
+            .collect();
+        // A row without one of them is unlike every other.
+        let Some(values) = values else { continue };
+        let first = *seen.entry(format!("{values:?}")).or_insert(at);
+        if first != at {
+            problems.push(format!(
+                "row {at}: {} {} also row {first}, and the table takes it once",
+                match keys.is_empty() {
+                    true => quoted(set.iter().map(String::as_str)),
+                    false => quoted(keys.iter().copied()),
+                },
+                if keys.len() == 1 { "is" } else { "are" }
+            ));
+        }
+    }
+}
+
+/// `é` is one letter or an `e` and an accent, and looks the same as either.
+fn note_accents(key: &Column, rows: &[Row]) {
+    let Source::Key(json) = &key.source else {
+        return;
+    };
+    let apart = |row: &&Row| {
+        let text = row.get(json).and_then(Value::as_str).unwrap_or_default();
+        text.contains(|c| ('\u{300}'..='\u{36f}').contains(&c))
+    };
+    if let Some(row) = rows.iter().find(apart) {
+        println!(
+            "note: `{json}` {} writes an accent apart from its letter. Written as one, it would \
+             be another key",
+            row[json]
+        );
+    }
+}
+
+/// The values, as JSON, that differ from one in an earlier row only in
+/// capitals or the spaces around them, each with that
+/// one. They are two values on SQLite and PostgreSQL and one on a MySQL column
+/// of the usual collation. It is often a slip.
+fn alike(seen: &BTreeMap<String, usize>) -> Vec<(&str, &str)> {
+    let mut rows: Vec<(usize, &str)> = seen.iter().map(|(v, at)| (*at, v.as_str())).collect();
+    rows.sort_unstable();
     let mut folded: BTreeMap<String, &str> = BTreeMap::new();
-    for value in seen.keys() {
-        if let Some(other) = folded.insert(value.to_lowercase(), value) {
-            println!("note: `{json}` {other} and {value} differ only in case");
+    let mut found = Vec::new();
+    for (_, value) in rows {
+        let text: String = serde_json::from_str(value).unwrap_or_default();
+        let first = *folded.entry(text.trim().to_lowercase()).or_insert(value);
+        if first != value {
+            found.push((value, first));
         }
     }
-}
-
-/// The name of the migration's identifier enum: the table's, unless the
-/// migration already uses that name for something else.
-fn iden(table: &str) -> String {
-    let name = pascal(table);
-    match name.as_str() {
-        "Row" | "Migration" | "Query" | "Expr" | "ExprTrait" | "DbErr" | "SchemaManager"
-        | "MigrationTrait" | "ConnectionTrait" | "HashSet" | "HashMap" | "BTreeSet"
-        | "TryGetable" | "Value" | "Deserialize" | "String" | "Option" | "Vec" | "Result"
-        | "Some" | "None" | "Ok" | "Err" | "Self" => {
-            format!("{name}Table")
-        }
-        _ => name,
-    }
-}
-
-fn variant(variant: &str, name: &str) -> String {
-    if snake(variant) == name {
-        format!("{variant},\n")
-    } else {
-        format!("#[sea_orm(iden = {name:?})]\n{variant},\n")
-    }
+    found
 }
 
 /// A field of the migration's `Row`, read from `json`.
@@ -611,14 +895,6 @@ fn clone(kind: Kind) -> &'static str {
     match kind {
         Kind::Text => ".clone()",
         _ => "",
-    }
-}
-
-/// The identifier enum's variant for a column.
-fn column_variant(name: &str) -> String {
-    match pascal(name) {
-        id if id == "Table" => "TableColumn".to_string(),
-        id => id,
     }
 }
 
@@ -645,7 +921,14 @@ struct Linked {
     removes: String,
 }
 
-fn linked(table: &str, iden: &str, key: &Column, id: &(String, Kind), links: &[Link]) -> Linked {
+fn linked(
+    table: &str,
+    iden: &str,
+    key: &Column,
+    id: Option<(String, Kind)>,
+    links: &[Link],
+) -> Linked {
+    let id = id.unwrap_or((String::new(), Kind::I32));
     let mut out = Linked {
         about: "//!\n".to_string(),
         helpers: HELPERS,
@@ -818,23 +1101,28 @@ async fn insert<const N: usize>(
 
 fn migration_source(
     file: &str,
-    count: usize,
+    rows: &[Row],
     entity: &Value,
     columns: &[Column],
     key: &Column,
     links: &[Link],
+    exact: bool,
 ) -> Result<String, String> {
+    let (count, chunk) = (rows.len(), chunk(rows));
     let table = entity["name"].as_str().unwrap_or_default();
-    let iden = iden(table);
+    let iden = enum_name(table);
     let mut fields = String::new();
-    let mut variants = variant(
-        "Table",
-        if snake(&iden) == table {
-            "table"
-        } else {
-            table
-        },
-    );
+    let mut variants = table_variant(&iden, table);
+    let mut spelled = BTreeSet::new();
+    if let Some(twin) = columns
+        .iter()
+        .find(|column| !spelled.insert(column_variant(&column.name)))
+    {
+        return Err(format!(
+            "`{}` and another column of `{table}` differ only in signs a Rust name cannot have",
+            twin.name
+        ));
+    }
     let mut names = String::new();
     let mut values = String::new();
     for column in columns {
@@ -874,19 +1162,28 @@ fn migration_source(
     let extra = if links.is_empty() {
         Linked::default()
     } else {
-        let id = links::id(entity)?;
-        let rows = links.iter().any(|l| matches!(l.place, Place::Rows(_)));
-        if rows && !columns.iter().any(|column| column.name == id.0) {
-            variants.push_str(&variant(&column_variant(&id.0), &id.0));
+        // Only rows of another table hold the loaded row's id.
+        let id = match links.iter().any(|l| matches!(l.place, Place::Rows(_))) {
+            true => Some(links::id(entity)?),
+            false => None,
+        };
+        if let Some((id, _)) = &id
+            && !columns.iter().any(|column| column.name == *id)
+        {
+            variants.push_str(&variant(&column_variant(id), id));
         }
-        linked(table, &iden, key, &id, links)
+        linked(table, &iden, key, id, links)
     };
-    let (sets, prelude) = match links.is_empty() {
-        true => ("HashSet", "prelude::*"),
-        false => (
-            "{BTreeSet, HashMap, HashSet}",
-            "{prelude::*, sea_orm::TryGetable}",
-        ),
+    // Capitals do not tell two text keys apart, unless --exact says so.
+    let folded = key.kind == Kind::Text && !exact;
+    let sets = match (links.is_empty(), folded) {
+        (true, false) => "HashSet",
+        (true, true) => "{HashMap, HashSet}",
+        (false, _) => "{BTreeSet, HashMap, HashSet}",
+    };
+    let prelude = match links.is_empty() {
+        true => "prelude::*",
+        false => "{prelude::*, sea_orm::TryGetable}",
     };
     let removed = match extra.tables.is_empty() {
         true => "rows it added.",
@@ -908,12 +1205,81 @@ fn migration_source(
         Kind::Text => (format!("row.{field}.clone()"), ""),
         _ => (format!("row.{field}"), ".to_string()"),
     };
+    let (told, seen) = match folded {
+        true => (
+            ", whatever its capitals\n//! and the spaces around it",
+            format!("row.{field}.trim().to_lowercase()"),
+        ),
+        false => ("", format!("&row.{field}")),
+    };
+    // Lowercased here and not in SQL: SQLite's LOWER knows ASCII alone.
+    let refuse = match folded {
+        true => format!(
+            r#"let given: HashMap<String, &str> = rows
+            .iter()
+            .map(|row| (row.{field}.trim().to_lowercase(), row.{field}.as_str()))
+            .collect();
+        let select = Query::select()
+            .column({iden}::{key_id})
+            .from({iden}::Table)
+            .to_owned();
+        let mut taken = Vec::new();
+        for row in db.query_all(&select).await? {{
+            let stored: String = row.try_get("", "{key_name}")?;
+            match given.get(&stored.trim().to_lowercase()) {{
+                Some(given) if *given == stored => taken.push(stored),
+                Some(given) => taken.push(format!("{{stored:?}} (written {{given:?}} in the file)")),
+                None => {{}}
+            }}
+        }}
+        // The database may take more as equal, as MySQL does `e` and `é`, and
+        // `down` would remove that too.
+        let unlike = if taken.is_empty() {{ &rows[..] }} else {{ &[] }};
+        for chunk in unlike.chunks(CHUNK) {{
+            let select = Query::select()
+                .column({iden}::{key_id})
+                .from({iden}::Table)
+                .and_where(among(chunk))
+                .to_owned();
+            for row in db.query_all(&select).await? {{
+                taken.push(row.try_get("", "{key_name}")?);
+            }}
+        }}
+        taken.truncate(5);
+        if !taken.is_empty() {{
+            return Err(DbErr::Custom(format!(
+                "{{FILE}}: `{table}` already holds `{key_name}` {{}}. Nothing was loaded",
+                taken.join(", ")
+            )));
+        }}"#
+        ),
+        false => format!(
+            r#"for chunk in rows.chunks(CHUNK) {{
+            let select = Query::select()
+                .column({iden}::{key_id})
+                .from({iden}::Table)
+                .and_where(among(chunk))
+                .limit(5)
+                .to_owned();
+            let mut taken = Vec::new();
+            for row in db.query_all(&select).await? {{
+                taken.push(row.try_get::<{key_type}>("", "{key_name}")?{key_text});
+            }}
+            if !taken.is_empty() {{
+                return Err(DbErr::Custom(format!(
+                    "{{FILE}}: `{table}` already holds `{key_name}` {{}}. Nothing was loaded",
+                    taken.join(", ")
+                )));
+            }}
+        }}"#
+        ),
+    };
     Ok(format!(
         r#"//! Load the {count} rows of `{file}` into `{table}`, all or none.
 //!
-//! `{key_name}` tells one row from another. The load is refused before it
-//! writes when the table already holds one of them, and `down` removes the
-//! {removed}
+//! `{key_name}` tells one row from another{told}.
+//! The load is refused before it writes when the table already holds one of
+//! them, and `down` removes the {removed}
 {about}
 use std::collections::{sets};
 
@@ -924,7 +1290,7 @@ const FILE: &str = "{file}";
 const DATA: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/{file}"));
 const ROWS: usize = {count};
 /// Rows to a statement, which keeps each one inside a database's limits.
-const CHUNK: usize = 100;
+const CHUNK: usize = {chunk};
 {tables}
 #[derive(Deserialize)]
 struct Row {{
@@ -941,7 +1307,7 @@ fn rows() -> Result<Vec<Row>, DbErr> {{
         )));
     }}
     let mut seen = HashSet::new();
-    if let Some(row) = rows.iter().find(|row| !seen.insert(&row.{field})) {{
+    if let Some(row) = rows.iter().find(|row| !seen.insert({seen})) {{
         return Err(DbErr::Custom(format!(
             "{{FILE}} holds `{key_name}` {{}} twice",
             row.{field}
@@ -966,24 +1332,7 @@ impl MigrationTrait for Migration {{
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {{
         let rows = rows()?;
         let db = manager.get_connection();
-        for chunk in rows.chunks(CHUNK) {{
-            let select = Query::select()
-                .column({iden}::{key_id})
-                .from({iden}::Table)
-                .and_where(among(chunk))
-                .limit(5)
-                .to_owned();
-            let mut taken = Vec::new();
-            for row in db.query_all(&select).await? {{
-                taken.push(row.try_get::<{key_type}>("", "{key_name}")?{key_text});
-            }}
-            if !taken.is_empty() {{
-                return Err(DbErr::Custom(format!(
-                    "{{FILE}}: `{table}` already holds `{key_name}` {{}}. Nothing was loaded",
-                    taken.join(", ")
-                )));
-            }}
-        }}
+        {refuse}
         {lookups}for chunk in rows.chunks(CHUNK) {{
             let mut insert = Query::insert();
             insert.into_table({iden}::Table).columns([

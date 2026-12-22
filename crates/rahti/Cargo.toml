@@ -99,9 +99,10 @@ notify = { version = "9", optional = true }
 # and therefore exempt from the dynamic-route request budget.
 percent-encoding = "2"
 # The rpc wire. Both already arrive with axum; named here because this crate
-# reads and writes the payload itself.
+# reads and writes the payload itself. `float_roundtrip` reads every number as
+# the one it was written from, and not one a last digit away.
 serde = { version = "1", features = ["derive"] }
-serde_json = "1.0.157"
+serde_json = { version = "1.0.157", features = ["float_roundtrip"] }
 subtle = { version = "2.6", optional = true }
 # The A2A client's transport: rustls with `aws-lc-rs`, the provider rustls
 # supports and reqwest installs. It compiles C, so this feature needs a C

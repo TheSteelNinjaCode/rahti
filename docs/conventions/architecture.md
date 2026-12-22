@@ -689,7 +689,9 @@ The current implementation covers:
   dependency;
 - loading a JSON data file with a generated migration (`generate data`): the
   file checked against the entity's columns before anything is written, one
-  transaction, taken keys refused, and a rollback of the rows it added. Keys
+  transaction, taken keys refused, and a rollback of the rows it added.
+  Text keys ignore case and surrounding spaces unless given `--exact`.
+  The database's own equality checks still apply. Keys
   that belong to another table fill it from the same file (`--link`). The
   generator reads the entities through `rahti_build::db_catalog`;
 - an optional SeaORM database: a scaffold choice of backend, generated module
