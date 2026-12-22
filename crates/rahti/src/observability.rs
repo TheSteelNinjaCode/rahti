@@ -409,8 +409,9 @@ where
         let state = self.state;
         let policy = &state.0.policy;
         if !policy.enabled {
-            // Development keeps page timing and redirect evidence for status.
-            if crate::dev::enabled() && request.method() == Method::GET {
+            // Development keeps page timing, redirects and API calls for status.
+            if crate::dev::enabled() {
+                let method = request.method().clone();
                 let uri = request.uri().clone();
                 let started = Instant::now();
                 let response = self.inner.call(request);
@@ -422,7 +423,7 @@ where
                     } else {
                         response.await?
                     };
-                    note_page(&uri, &response, spa_nav, started.elapsed());
+                    note_answer(&method, &uri, &response, spa_nav, started.elapsed());
                     Ok(response)
                 });
             }
@@ -446,8 +447,8 @@ where
         // A method and a URI are small or reference-counted, so keeping them
         // copies no text.
         let log = observed && policy.request_logs;
-        let track_page = crate::dev::enabled() && request.method() == Method::GET;
-        let named = (log || track_page).then(|| (request.method().clone(), request.uri().clone()));
+        let track = crate::dev::enabled();
+        let named = (log || track).then(|| (request.method().clone(), request.uri().clone()));
         let started = Instant::now();
         let active = observed.then(ActiveRequest::start);
         let response = self.inner.call(request);
@@ -460,8 +461,8 @@ where
             let mut response = response.await?;
             let elapsed = started.elapsed();
 
-            if track_page && let Some((_, uri)) = &named {
-                note_page(uri, &response, spa_nav, elapsed);
+            if track && let Some((method, uri)) = &named {
+                note_answer(method, uri, &response, spa_nav, elapsed);
             }
             if observed {
                 METRICS.finish(response.status(), elapsed, policy.slow_request);
@@ -489,7 +490,19 @@ where
     }
 }
 
-fn note_page<B>(uri: &Uri, response: &Response<B>, navigation: bool, elapsed: Duration) {
+/// What `cargo rahti status` reports about an answer: a page's redirect or
+/// timing, or a call to an API route.
+fn note_answer<B>(
+    method: &Method,
+    uri: &Uri,
+    response: &Response<B>,
+    navigation: bool,
+    elapsed: Duration,
+) {
+    crate::dev::performance::record_api(method, uri.path(), response.status(), elapsed);
+    if method != Method::GET {
+        return;
+    }
     if let Some(to) = redirect_target(response) {
         crate::dev::record_redirect(uri.path(), to);
     } else if response.status() == StatusCode::OK {

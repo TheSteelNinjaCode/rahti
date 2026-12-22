@@ -285,6 +285,8 @@ struct RouteSeen {
     frame: bool,
     /// Whether the page was left before that frame.
     left: bool,
+    /// The elements the last load measured closed over their own content.
+    collapsed: Vec<Value>,
 }
 
 /// One distinct problem pages reported: the same level, message and place,
@@ -500,6 +502,7 @@ fn browser_with_manifest(root: &Path, boot: Option<&str>, manifest: &Value) -> V
                     .map(str::to_string);
                 route.frame = false;
                 route.left = false;
+                route.collapsed.clear();
                 continue;
             }
             "frame" => {
@@ -514,6 +517,19 @@ fn browser_with_manifest(root: &Path, boot: Option<&str>, manifest: &Value) -> V
                     .get("afterMs")
                     .and_then(Value::as_u64)
                     .is_some_and(|after| after < LEFT_SOON_MS);
+                continue;
+            }
+            "collapsed" => {
+                let field = |name: &str| entry.get(name).cloned().unwrap_or(Value::Null);
+                route.collapsed.push(json!({
+                    "route": path,
+                    "element": field("element"),
+                    "height": field("height"),
+                    "contentHeight": field("contentHeight"),
+                    "count": field("count"),
+                    "cause": field("cause"),
+                    "viewport": field("viewport"),
+                }));
                 continue;
             }
             "warn" => route.warnings += 1,
@@ -611,6 +627,7 @@ fn browser_with_manifest(root: &Path, boot: Option<&str>, manifest: &Value) -> V
     notes.extend(untested_note(&coverage));
     notes.extend(redirected_note(&coverage));
     notes.extend(unpainted_notes(&routes));
+    notes.extend(collapsed_note(&routes));
     json!({
         "boot": boot,
         "routes": routes
@@ -948,6 +965,104 @@ fn unpainted_notes(routes: &BTreeMap<String, RouteSeen>) -> Vec<Value> {
     .collect()
 }
 
+/// The most collapsed elements a note's message describes; `elements` lists
+/// every one.
+const MAX_DESCRIBED_ELEMENTS: usize = 3;
+
+/// The note for elements whose box closed over their own content on a route's
+/// last load: the page painted and threw nothing, and a person cannot see
+/// what they hold.
+fn collapsed_note(routes: &BTreeMap<String, RouteSeen>) -> Option<Value> {
+    let elements: Vec<&Value> = routes.values().flat_map(|route| &route.collapsed).collect();
+    if elements.is_empty() {
+        return None;
+    }
+    let mut described: Vec<String> = elements
+        .iter()
+        .take(MAX_DESCRIBED_ELEMENTS)
+        .map(|element| {
+            let text = |name: &str| element[name].as_str().unwrap_or_default();
+            let times = match element["count"].as_u64() {
+                Some(count) if count > 1 => format!(" ×{count}"),
+                _ => String::new(),
+            };
+            let cause = match text("cause") {
+                "flex-shrink" => ", shrunk by its flex column",
+                _ => "",
+            };
+            format!(
+                "{} at {}: `{}`{times} is {}px tall over {}px of content{cause}",
+                text("route"),
+                text("viewport"),
+                text("element"),
+                element["height"],
+                element["contentHeight"],
+            )
+        })
+        .collect();
+    if elements.len() > described.len() {
+        described.push(format!("and {} more", elements.len() - described.len()));
+    }
+    Some(json!({
+        "code": "collapsed",
+        "routes": routes
+            .iter()
+            .filter(|(_, route)| !route.collapsed.is_empty())
+            .map(|(path, _)| path)
+            .collect::<Vec<_>>(),
+        "elements": elements,
+        "message": format!(
+            "content is on the page and cannot be seen, because the element around it has \
+             almost no height: {}",
+            described.join("; "),
+        ),
+        "next": "keep a child of a flex column at its own height with `shrink-0`, or let the \
+                 pane that scrolls hold it in a plain block, then load the route again. When \
+                 the element is meant to be closed, say so with `hidden`, `inert` or a zero \
+                 height. `cargo rahti status --visit <path> --screenshot` shows the page",
+    }))
+}
+
+/// Which API routes answered a request under this boot, from the endpoints
+/// the build manifest declares and the calls the server counted. `Null` when
+/// either is not known.
+///
+/// No browser loads an API route, so page coverage never mentions one: this
+/// is where a report says that nothing has called it.
+fn api_coverage(manifest: &Value, live: &Value) -> Value {
+    let (Some(routes), Some(calls)) = (manifest["routes"].as_array(), live["apis"].as_array())
+    else {
+        return Value::Null;
+    };
+    let endpoints: Vec<(&str, &str)> = routes
+        .iter()
+        .filter(|route| route["kind"] == "route")
+        .flat_map(|route| {
+            let url = route["url"].as_str();
+            route["methods"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(move |method| Some((method.as_str()?, url?)))
+        })
+        .collect();
+    let uncalled: Vec<String> = endpoints
+        .iter()
+        .filter(|(method, url)| {
+            !calls
+                .iter()
+                .any(|call| call["route"] == *url && call["method"] == *method)
+        })
+        .map(|(method, url)| format!("{method} {url}"))
+        .collect();
+    json!({
+        "endpoints": endpoints.len(),
+        "called": endpoints.len() - uncalled.len(),
+        "calls": calls,
+        "uncalled": uncalled,
+    })
+}
+
 /// `http://localhost:3000/todo?x=1#y` to `/todo`.
 fn route_of(url: &str) -> &str {
     let path = url
@@ -1170,6 +1285,7 @@ pub fn status(root: &Path) -> Value {
         "patchedFiles": patched,
         "build": failed_build(&live),
         "browser": browser,
+        "api": api_coverage(&manifest, &live),
         "performance": performance,
         "pagePolicies":live.get("pagePolicies"),
         "database": database,
@@ -1311,8 +1427,8 @@ fn unpatched(root: &Path, changed: Vec<String>, live: &Value) -> (Vec<String>, V
 /// loaded page reported under this boot, a route that reported one before
 /// the last restart and has not been loaded since, or a job store that
 /// failed. A note — the size of the build output, a page that was not
-/// painted, the pages nothing loaded, a page that only redirected — is
-/// never one.
+/// painted, the pages nothing loaded, a page that only redirected, an
+/// element closed over its content — is never one.
 pub fn judge(report: &mut Value) {
     let mut failures = Vec::new();
     let mut fail = |code: &str, message: String| {

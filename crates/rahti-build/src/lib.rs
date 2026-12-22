@@ -19,7 +19,7 @@ mod contracts;
 pub mod conventions;
 mod css;
 mod db;
-mod db_catalog;
+pub mod db_catalog;
 pub mod dev_server;
 pub mod duplicates;
 pub mod exercises;

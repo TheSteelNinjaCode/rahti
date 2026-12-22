@@ -543,3 +543,75 @@ async fn settle_waits_for_the_answer_an_optimistic_update_is_still_owed() {
     assert!(error.contains("GET http://"), "{error}");
     assert!(error.contains("/never"), "{error}");
 }
+
+/// The development client reports an element whose box closed over its own
+/// content, and none that the page closes itself: a disclosure, a zero
+/// height, text for a screen reader.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_development_client_reports_collapsed_content() {
+    const LAYOUT: &str = r#"<!doctype html><html><head><style>
+        * { box-sizing: border-box }
+        .column { display: flex; flex-direction: column }
+        .clip { overflow: hidden }
+        .tall { height: 200px; margin: 0 }
+    </style><script>DEV_CLIENT</script></head><body>
+    <div class="column" style="height:300px;overflow:auto">
+        <section class="clip card" style="border:1px solid"><p class="tall">one</p></section>
+        <section class="clip card" style="border:1px solid"><p class="tall">two</p></section>
+        <section style="flex:none;height:900px">long</section>
+    </div>
+    <div class="column" style="height:100px">
+        <header style="flex:none;height:100px">all of it</header>
+        <main id="pane" style="flex:1 1 0%;min-height:0;overflow-y:auto"><p class="tall">none</p></main>
+    </div>
+    <div class="clip quiet" style="height:0"><p class="tall">closed</p></div>
+    <div class="clip quiet" style="max-height:0"><p class="tall">closed</p></div>
+    <div style="display:grid;grid-template-rows:0fr">
+        <div class="clip quiet" style="min-height:0"><p class="tall">closed</p></div>
+    </div>
+    <div class="column clip" style="height:0"><div class="clip quiet"><p class="tall">inside</p></div></div>
+    <div class="column" style="height:0" aria-hidden="true">
+        <div class="clip quiet"><p class="tall">hidden</p></div>
+    </div>
+    <div style="height:0"><p class="tall">seen, because nothing cuts it</p></div>
+    <span class="clip quiet" style="position:absolute;width:1px;height:1px">for a screen reader</span>
+    <details class="quiet"><summary>more</summary><p class="tall">closed</p></details>
+    <div class="clip"><p class="tall">as tall as its content</p></div>
+    </body></html>"#;
+    let page = LAYOUT.replace("DEV_CLIENT", include_str!("../dev.js"));
+    let (sent, mut received) = tokio::sync::mpsc::unbounded_channel::<serde_json::Value>();
+    let app = Router::new()
+        .route("/", get(move || async { Html(page) }))
+        .route(
+            "/__rahti/dev/log",
+            axum::routing::post(
+                move |axum::Json(body): axum::Json<serde_json::Value>| async move {
+                    let _ = sent.send(body);
+                },
+            ),
+        );
+    let addr = serve(app).await;
+    let Some(mut browser) = Browser::launch().await.expect("the browser starts") else {
+        return;
+    };
+    browser.goto(&format!("http://{addr}/")).await.unwrap();
+
+    let mut reported = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while reported.len() < 2 {
+        let batch = tokio::time::timeout_at(deadline, received.recv())
+            .await
+            .unwrap_or_else(|_| panic!("the page reported only {reported:?}"))
+            .unwrap();
+        let entries = batch.as_array().unwrap().clone();
+        reported.extend(entries.into_iter().filter(|e| e["level"] == "collapsed"));
+    }
+    // Every element of one load is reported in one batch.
+    assert_eq!(reported.len(), 2, "{reported:?}");
+    assert_eq!(reported[0]["element"], "section.clip.card");
+    assert_eq!(reported[0]["count"], 2);
+    assert_eq!(reported[0]["contentHeight"], 200);
+    assert_eq!(reported[0]["cause"], "flex-shrink");
+    assert_eq!(reported[1]["element"], "main#pane");
+    assert_eq!(reported[1]["count"], 1);
+}

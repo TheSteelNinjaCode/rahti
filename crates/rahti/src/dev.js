@@ -212,6 +212,73 @@
       });
     }
   };
+  // An element whose box closed over its own content: a pane or section a
+  // few pixels tall that hides a screenful. Nothing throws and the page
+  // paints, so only measuring the layout finds it. The usual cause is a flex
+  // column: a child that hides its overflow has no minimum height there, and
+  // is shrunk to nothing when the column runs out of room.
+  //
+  // An element the page closes itself is not one: a disclosure says so with
+  // an attribute, or with a height, maximum height or grid row of zero. The
+  // size an author asked for is read from `computedStyleMap`, which tells
+  // `auto` from a zero; a browser without it reports nothing.
+  const nothing = (style, property) => {
+    const size = style.get(property);
+    return size instanceof CSSUnitValue && size.value <= 4
+      && (size.unit === "px" || size.unit === "percent");
+  };
+  const closedByThePage = (node) => {
+    if (node.matches("[hidden], [inert], [aria-hidden=true], [data-state=closed]")) return true;
+    const style = node.computedStyleMap();
+    return nothing(style, "height") || nothing(style, "max-height")
+      || (nothing(style, "flex-basis") && String(style.get("flex-grow")) === "0")
+      || /(^|[\s(,])0(fr|px)/.test(String(style.get("grid-template-rows")));
+  };
+  const collapsed = () => {
+    const found = new Map();
+    const boxes = [];
+    if (!Element.prototype.computedStyleMap || !Element.prototype.checkVisibility) return found;
+    for (const node of document.body?.querySelectorAll("*") ?? []) {
+      const { clientHeight: height, scrollHeight: contentHeight } = node;
+      if (height > 4 || contentHeight < 40 || node.clientWidth < 40) continue;
+      const style = getComputedStyle(node);
+      if (style.overflowY === "visible" || /absolute|fixed/.test(style.position)) continue;
+      if (!node.checkVisibility({ opacityProperty: true, visibilityProperty: true })) continue;
+      if (boxes.some((box) => box.contains(node))) continue;
+      let closed = false;
+      for (let at = node; at && !closed; at = at.parentElement) closed = closedByThePage(at);
+      if (closed) continue;
+      boxes.push(node);
+      const id = node.id ? `#${node.id}` : "";
+      const classes = [...node.classList].map((name) => `.${name}`).join("");
+      const element = limit(`${node.localName}${id}${classes}`, 300);
+      const known = found.get(element);
+      if (known) {
+        known.count += 1;
+        continue;
+      }
+      const parent = getComputedStyle(node.parentElement);
+      const shrunk = parent.display.endsWith("flex") && parent.flexDirection.startsWith("column")
+        && style.flexShrink !== "0";
+      found.set(element, { height, contentHeight, count: 1, cause: shrunk ? "flex-shrink" : "" });
+    }
+    return found;
+  };
+  // Measured a moment after the frame, so what the page's scripts render at
+  // once is in it, and only while the route it was painted for is shown.
+  const measure = (path, url) => {
+    if (location.pathname !== path) return;
+    for (const [element, box] of [...collapsed()].slice(0, 20)) {
+      enqueue({
+        level: "collapsed",
+        message: `${element} is ${box.height}px tall over ${box.contentHeight}px of content`,
+        url,
+        element,
+        viewport: `${innerWidth}x${innerHeight}`,
+        ...box,
+      });
+    }
+  };
   const loaded = (message) => {
     enqueue({ level: "load", message, visibility: document.visibilityState });
     awaitingFrame.push({ url: location.href, at: performance.now() });
@@ -220,6 +287,7 @@
       for (const { url } of awaitingFrame.splice(0)) {
         enqueue({ level: "frame", message: "animation frame ran", url });
       }
+      setTimeout(measure, 300, location.pathname, location.href);
     });
   };
   loaded("page loaded");

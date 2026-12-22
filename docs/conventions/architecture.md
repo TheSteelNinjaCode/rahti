@@ -687,6 +687,10 @@ The current implementation covers:
 - the Tailwind scaffold supplies the browser `twMerge` global for explicit
   class-conflict resolution; plain CSS has no helper and Rust has no merger
   dependency;
+- loading a JSON data file with a generated migration (`generate data`): the
+  file checked against the entity's columns before anything is written, one
+  transaction, taken keys refused, and a rollback of the rows it added. The
+  generator reads the entity through `rahti_build::db_catalog::entity`;
 - an optional SeaORM database: a scaffold choice of backend, generated module
   wiring for `src/models/` and a generated `Migrator` for `src/migrations/`,
   and a process-wide connection reached without handler state — the framework
@@ -839,6 +843,13 @@ The current implementation covers:
   the page was shown and whether an animation frame ran, and `status`,
   `check` and MCP `browser_status` note the routes tested on a page that was
   not painted (`no-frame`, with the cause `hidden`, `left` or `visible`);
+- collapsed content: the development client measures each painted page and
+  `status`, `check` and MCP note an element of almost no height over its own
+  content (`collapsed`), with the flex column that shrank it as the cause;
+- API coverage: the development server counts the answers of each declared
+  endpoint, and `status` and MCP `server_status` say which nothing called;
+- routes typed in Git Bash on Windows, which rewrites them into file paths,
+  read by the CLI as they were typed;
 - pages loaded on request: `cargo rahti status --visit` opens the untested
   and unpainted routes, or the paths it is given, in a headless Chrome or
   Edge driven over the DevTools protocol, then reports, failing when it

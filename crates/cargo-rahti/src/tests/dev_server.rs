@@ -1516,3 +1516,25 @@ fn stop_asks_the_watching_dev_command_to_end() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+/// The API lines name each endpoint that answered and the ones nothing
+/// called; an application with no API route has no such line.
+#[test]
+fn the_report_says_which_endpoints_were_called() {
+    let uncalled: Vec<String> = (0..10).map(|n| format!("GET /api/{n}")).collect();
+    let said = describe_api(&json!({
+        "endpoints": 11, "called": 1, "uncalled": uncalled,
+        "calls": [{ "route": "/icons", "method": "GET", "requests": 4,
+            "lastStatus": 200, "serverErrors": 1 }],
+    }));
+    assert!(
+        said.starts_with(
+            "API: 1 of 11 endpoint(s) called under this boot\n  \
+             GET /icons requests=4 last=200 5xx=1\n  not called: GET /api/0, "
+        ),
+        "{said}"
+    );
+    assert!(said.ends_with("GET /api/7, and 2 more\n"), "{said}");
+    assert_eq!(describe_api(&json!({ "endpoints": 0 })), "");
+    assert_eq!(describe_api(&Value::Null), "");
+}

@@ -835,7 +835,7 @@ or sharing private data with another service.
 | `site_info` | the public service description from `/llms.txt` |
 | `validate_manifest` | whether the generated manifest's references resolve |
 | `recent_diagnostics` | `kind`, `level` and up to eight `sites` (known template file and positive line) per record. Reads the last MiB of `.rahti/dev.log`, dropping the first fragment when clipped. `limit` is 1 to 200, 50 by default. |
-| `server_status` | running and stale flags, change and failure counts, job counters, source locations, timing samples and browser summary |
+| `server_status` | running and stale flags, change and failure counts, job counters, source locations, timing samples, API endpoint calls by pattern and browser summary |
 | `browser_status` | known route patterns loaded on the current server boot, with error and warning counts |
 | `explain` | what a `RAHTI_…` code from a compile error means: `meaning`, `wrong`, `right`, the `document` and `section` that teach it, and that section's text; with no `code`, every code |
 | `docs` | what `cargo rahti docs` answers: one section of the convention documents by `topic` (a heading) or `query` (words to find), optionally within one `document`; `nearest` sections when none holds every word; with no arguments, every document's headings |
@@ -1050,6 +1050,9 @@ A note is also how the check says what it could not cover:
 - `no-frame`, under `server`: a route was loaded on a page that was not
   being painted, so its clean record proves less than it reads. See "A
   Hidden Page Runs No Animation Frames" in `diagnostics.md`.
+- `collapsed`, under `server`: a page painted with content no one can see,
+  inside an element of almost no height. See "Content That Collapsed" in
+  `diagnostics.md`.
 - `redirected`, under `server`: a page route answered with a redirect and
   was never loaded, as a private page does without a session.
 - `server-value-open`, under `scripts`: a server value a script reads has no
@@ -1424,6 +1427,14 @@ For a coding agent:
 
 ## Scaffold CLI
 
+Git Bash on Windows rewrites an argument that starts with `/` into a path
+under its own installation. A command that takes routes (`status`, `context`,
+`inspect`, `budget`, `task`, `stress`, `profile`, `generate`, `docs`) reads
+such an argument as the route that was typed, so `cargo rahti context /orders`
+means the same in every shell. One form cannot be told from a drive: a route
+whose first segment is a single letter, `/a/orders`. Put
+`MSYS_NO_PATHCONV=1` before the command for that one.
+
 ### Formatting authored markup
 
 ```text
@@ -1512,6 +1523,7 @@ cargo rahti generate page <route> [--rpc <name>]
 cargo rahti generate component <Name> [--field]
 cargo rahti generate job <name> [--params name:Type,...]
 cargo rahti generate table <name> <field:type[:nullable][:unique]>...
+cargo rahti generate data <table> <file.json> --key <column> [--set <column>=<value>]... [--skip <name,...>]
 cargo rahti generate db-probe
 cargo rahti generate job-store
 cargo rahti generate session-store
@@ -1545,7 +1557,7 @@ The order for an edit is `check`, `restart`, load the routes, `status`. A projec
 and `_`, and does not start with a digit. `generate job` and
 `generate job-store` are covered in `background-jobs.md`, and
 `generate session-store` in `authentication.md`. See `database.md` for table
-generation, isolated SQLite checks, offline plans and database history.
+generation, loading a data file, isolated SQLite checks, offline plans and database history.
 
 `cargo rahti generate component <Name>` writes
 `src/components/<name>.rs` with a server `#[component]` that takes typed

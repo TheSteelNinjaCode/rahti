@@ -604,8 +604,13 @@ fn session_policy_keeps_parameter_exceptions_unknown_and_normalizes_locales() {
         uniform_policy(&settings, "/api/open", false),
         Some("public")
     );
-    let manifest = written_from_manifest(r#"{"routes":[{"kind":"route","url":"/api/open"}]}"#);
-    assert_eq!(manifest.apis, vec!["/api/open"]);
+    let manifest = written_from_manifest(
+        r#"{"routes":[{"kind":"route","url":"/api/open","methods":["GET"]}]}"#,
+    );
+    assert_eq!(
+        manifest.apis,
+        vec![("/api/open".to_string(), vec!["GET".to_string()])]
+    );
     assert!(manifest.routes.is_empty());
 }
 
@@ -1324,4 +1329,68 @@ fn performance_groups_prefer_literals_then_parameters_over_catch_alls() {
         assert_eq!(written.page(path).unwrap().0, pattern);
     }
     assert!(written.page("/missing").is_none());
+}
+
+/// A call counts for the API route the router answers it with, under a method
+/// the route declares.
+#[test]
+fn a_call_is_counted_for_the_endpoint_that_answers_it() {
+    let written = written_from_manifest(
+        r#"{"routes":[
+            {"kind":"route","url":"/api/{*rest}","methods":["GET"]},
+            {"kind":"route","url":"/api/items/{id}","methods":["GET","DELETE"]},
+            {"kind":"route","url":"/api/items/latest","methods":["GET"]},
+            {"kind":"page","url":"/api/docs","file":"src/app/api/docs/page.rs"}
+        ]}"#,
+    );
+    assert_eq!(
+        written.api("GET", "/api/items/latest"),
+        Some(("/api/items/latest", "GET"))
+    );
+    assert_eq!(
+        written.api("DELETE", "/api/items/7"),
+        Some(("/api/items/{id}", "DELETE"))
+    );
+    assert_eq!(
+        written.api("GET", "/api/other/x"),
+        Some(("/api/{*rest}", "GET"))
+    );
+    // A method the route does not declare, a page, and no route at all.
+    assert_eq!(written.api("POST", "/api/items/7"), None);
+    assert_eq!(written.api("GET", "/api/docs"), None);
+    assert_eq!(written.api("GET", "/"), None);
+}
+
+/// What the client measured reaches the log, and nothing it did not name.
+#[test]
+fn a_collapsed_element_keeps_its_measurements() {
+    let body = json!([{
+        "level":"collapsed","message":"section is 0px tall","url":"http://x/docs",
+        "element":"section.card","height":0,"contentHeight":212,"count":3,
+        "cause":"flex-shrink","viewport":"1280x800","text":"private words"
+    }])
+    .to_string();
+    let entry = &browser_entries(body.as_bytes()).unwrap()[0];
+    assert_eq!(entry["element"], "section.card");
+    assert_eq!(entry["contentHeight"], 212);
+    assert_eq!(entry["count"], 3);
+    assert_eq!(entry["viewport"], "1280x800");
+    assert!(entry.get("text").is_none());
+}
+
+/// A record names its component by a key of the source, not by the handle
+/// the runtime holds the boundary under. A key it gave is kept.
+#[test]
+fn a_component_is_named_by_its_key_and_not_by_a_runtime_handle() {
+    let component = |component: &str, message: &str| {
+        let body = json!([{"level":"error","component":component,"message":message}]).to_string();
+        browser_entries(body.as_bytes()).unwrap()[0]["component"].clone()
+    };
+    let message = "[PP-ERROR] Failed in <pulse-route-1> (src/app/teams/page.rs): boom";
+    assert_eq!(component("native_2", message), "src/app/teams/page.rs");
+    assert_eq!(
+        component("src/components/card.rs#Card", message),
+        "src/components/card.rs#Card"
+    );
+    assert_eq!(component("native_2", "boom"), "native_2");
 }

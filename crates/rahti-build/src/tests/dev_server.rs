@@ -1092,3 +1092,78 @@ fn route_timings_are_actionable_notes_without_claiming_a_browser_visit() {
     assert_eq!(notes[2]["code"], "route-regression");
     assert!(performance_notes(&Value::Null).is_empty());
 }
+
+/// An element closed over its content is a note that names the route, the
+/// element and the cause. It is no error, and the route's next load answers
+/// for it.
+#[test]
+fn collapsed_content_is_noted_until_the_route_loads_again() {
+    let root = project("collapsed");
+    let load = |url: &str| json!({"kind":"browser","boot":"b","level":"load","url":url,"visibility":"visible"});
+    let frame = |url: &str| json!({"kind":"browser","boot":"b","level":"frame","url":url});
+    let closed = |url: &str, element: &str, cause: &str| {
+        json!({"kind":"browser","boot":"b","level":"collapsed","url":url,"message":"m",
+            "element":element,"height":0,"contentHeight":212,"count":2,"cause":cause,
+            "viewport":"1280x800"})
+    };
+    let mut lines = vec![
+        load("http://x/docs"),
+        frame("http://x/docs"),
+        closed("http://x/docs", "section.card", "flex-shrink"),
+        load("http://x/fixed"),
+        frame("http://x/fixed"),
+        closed("http://x/fixed", "main#pane", ""),
+        load("http://x/fixed"),
+        frame("http://x/fixed"),
+    ];
+    let write = |lines: &[Value]| {
+        let text: Vec<String> = lines.iter().map(Value::to_string).collect();
+        fs::write(root.join(LOG_PATH), text.join("\n")).unwrap();
+    };
+    write(&lines);
+
+    let report = browser_report(&root, Some("b"));
+    assert_eq!(report["errors"], 0);
+    assert_eq!(report["warnings"], 0);
+    let notes = report["notes"].as_array().unwrap();
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert_eq!(notes[0]["code"], "collapsed");
+    assert_eq!(notes[0]["routes"], json!(["/docs"]));
+    assert_eq!(notes[0]["elements"][0]["element"], "section.card");
+    let message = notes[0]["message"].as_str().unwrap();
+    assert!(
+        message.ends_with(
+            "/docs at 1280x800: `section.card` ×2 is 0px tall over 212px of content, \
+             shrunk by its flex column"
+        ),
+        "{message}"
+    );
+
+    lines.push(load("http://x/docs"));
+    lines.push(frame("http://x/docs"));
+    write(&lines);
+    let report = browser_report(&root, Some("b"));
+    assert_eq!(report["notes"], json!([]));
+}
+
+/// Every endpoint the manifest declares is called or listed as uncalled. A
+/// server that does not count calls says nothing about them.
+#[test]
+fn api_routes_nothing_called_are_listed() {
+    let manifest = json!({"routes":[
+        {"kind":"page","url":"/"},
+        {"kind":"route","url":"/icons","methods":["GET"]},
+        {"kind":"route","url":"/api/items/{id}","methods":["GET","DELETE"]},
+    ]});
+    let call = json!({"route":"/api/items/{id}","method":"GET","requests":2,"lastStatus":200});
+    let api = api_coverage(&manifest, &json!({"apis":[call]}));
+    assert_eq!(api["endpoints"], 3);
+    assert_eq!(api["called"], 1);
+    assert_eq!(
+        api["uncalled"],
+        json!(["GET /icons", "DELETE /api/items/{id}"])
+    );
+    assert_eq!(api["calls"], json!([call]));
+    assert_eq!(api_coverage(&manifest, &json!({})), Value::Null);
+    assert_eq!(api_coverage(&Value::Null, &json!({"apis":[]})), Value::Null);
+}

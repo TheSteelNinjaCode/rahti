@@ -15,7 +15,7 @@ rust-version.workspace = true
 # published package — a crate cannot read a file outside its own directory,
 # which is why the client runtime is copied here rather than referenced from
 # the repository's `public/`.
-include = ["src/**/*", "assets/**/*", "Cargo.toml"]
+include = ["src/**/*", "tests/**/*", "assets/**/*", "Cargo.toml"]
 
 [[bin]]
 name = "cargo-rahti"

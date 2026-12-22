@@ -2038,7 +2038,7 @@ pub fn agents_md(name: &str, db: bool, ws: bool, a2a: bool) -> String {
          3. **`cargo rahti explain <CODE>`** explains a `RAHTI_…` error and shows the incorrect and correct forms.\n\
          4. **Apply it.** `cargo rahti restart`, full-load each changed route in a\n\
          \x20  page that is shown, then `cargo rahti status`, which exits 0 when nothing\n\
-         \x20  failed. `note[untested]` routes were never opened, `note[no-frame]` ones not painted:\n\
+         \x20  failed. `note[collapsed]` is content no one can see. `note[untested]` routes were never opened, `note[no-frame]` ones not painted:\n\
          \x20  `cargo rahti status --visit` loads both. Never start a second server or force-kill one.\n\
          5. **Report** the change, routes exercised, check and browser results. Say if no browser was available.\n\n\
          Start new work from a generator: `cargo rahti generate page <route> [--rpc <name>]`,\n\
@@ -2101,7 +2101,7 @@ pub fn agents_md(name: &str, db: bool, ws: bool, a2a: bool) -> String {
          | Sign-in, private routes, who may do what | `authentication.md`, `authorization.md` |\n",
     );
     if db {
-        out.push_str("| Tables, migrations, `cargo rahti db verify`, plans, snapshots and generation | `database.md` |\n");
+        out.push_str("| Tables, migrations, loading a data file (`cargo rahti generate data`), `cargo rahti db verify`, plans, snapshots and generation | `database.md` |\n");
     }
     if ws {
         out.push_str("| `#[socket]` and `pp.socket` | `websockets.md` |\n");
@@ -2178,6 +2178,8 @@ pub fn rules_md(name: &str, db: bool, ws: bool, a2a: bool) -> String {
          the pages nothing loaded under this boot, which the verdict does not\n\
          cover. `note[no-frame]` on a route means the page was not being painted while\n\
          you tested it, so nothing scheduled on an animation frame ran.\n\
+         `note[collapsed]` names an element of almost no height over its own content: a person cannot see it.\n\
+         The `API:` lines list the endpoints nothing called, which no page load covers.\n\
          `cargo rahti status --visit` loads every route under either note in a\n\
          headless browser that paints it, then reports; a route with a\n\
          parameter needs a path, `--visit /teams/1`, and a private page needs\n\

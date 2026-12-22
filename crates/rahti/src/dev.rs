@@ -383,7 +383,7 @@ fn page_policies() -> Vec<Value> {
         .routes
         .iter()
         .map(|(url, _)| url)
-        .chain(&manifest.apis)
+        .chain(manifest.apis.iter().map(|(url, _)| url))
         .filter_map(|url| {
             let policy = uniform_policy(&settings, url, manifest.localized)?;
             Some(json!({"pattern":url,"policy":policy}))
@@ -407,6 +407,7 @@ async fn status(headers: HeaderMap) -> Response {
         "allocations": crate::memory::sample(),
         "devSession": session::summary(),
         "performance": performance::report(),
+        "apis": performance::api_report(),
         "database": database::report(),
         "pagePolicies":page_policies(),
     }))
@@ -822,17 +823,34 @@ fn browser_entries(body: &[u8]) -> Result<Vec<Value>, &'static str> {
             "expression",
             "timestamp",
             "visibility",
+            "element",
+            "cause",
+            "viewport",
         ] {
             if let Some(text) = input.get(field).and_then(Value::as_str) {
                 entry.insert(field.into(), Value::String(limit(text, MAX_LOG_FIELD)));
             }
         }
-        for field in ["line", "column", "afterMs"] {
+        for field in [
+            "line",
+            "column",
+            "afterMs",
+            "height",
+            "contentHeight",
+            "count",
+        ] {
             if let Some(number) = input.get(field).and_then(Value::as_u64) {
                 entry.insert(field.into(), json!(number));
             }
         }
 
+        // The runtime can hand over its own handle for a boundary, a counter
+        // that names nothing in the source. The key it wrote says which.
+        if named_key(text_of(&entry, "component")).is_none()
+            && let Some(key) = reported_component(&entry)
+        {
+            entry.insert("component".into(), Value::String(key));
+        }
         if let Some(file) = source_file(&entry) {
             entry.insert("file".into(), Value::String(file));
         }
@@ -1188,7 +1206,8 @@ fn named_key(text: &str) -> Option<String> {
 /// rendered from.
 #[derive(Debug, Default)]
 struct Written {
-    apis: Vec<String>,
+    /// Each API route's URL pattern and the methods it answers.
+    apis: Vec<(String, Vec<String>)>,
     localized: bool,
     /// Each page's URL pattern, with its `page.rs` and then its layouts.
     routes: Vec<(String, Vec<String>)>,
@@ -1206,6 +1225,36 @@ impl Written {
             .iter()
             .find(|(pattern, _)| route_matches(pattern, path))
     }
+
+    /// The API route the router answers `method path` with: its pattern and
+    /// method. `None` where a page's pattern fits the path more closely.
+    fn api(&self, method: &str, path: &str) -> Option<(&str, &str)> {
+        let (pattern, methods) = self
+            .apis
+            .iter()
+            .find(|(pattern, _)| route_matches(pattern, path))?;
+        if let Some((page, _)) = self.page(path)
+            && specificity(page) < specificity(pattern)
+        {
+            return None;
+        }
+        let method = methods.iter().find(|known| *known == method)?;
+        Some((pattern, method))
+    }
+}
+
+/// How closely a URL pattern names a path, least first, as the router ranks
+/// them: a literal segment, then a parameter, then the rest of the path.
+fn specificity(pattern: &str) -> Vec<u8> {
+    pattern
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .map(|segment| match segment {
+            _ if segment.starts_with("{*") => 2,
+            _ if segment.starts_with('{') => 1,
+            _ => 0,
+        })
+        .collect()
 }
 
 /// The build manifest in `.rahti/manifest.json`, read once. Empty when
@@ -1238,7 +1287,13 @@ fn written_from_manifest(json: &str) -> Written {
         if route["kind"] == "route"
             && let Some(url) = route["url"].as_str()
         {
-            written.apis.push(url.to_owned());
+            let methods = route["methods"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|method| method.as_str().map(str::to_owned))
+                .collect();
+            written.apis.push((url.to_owned(), methods));
         }
         let (Some("page"), Some(url), Some(file)) = (
             route.get("kind").and_then(Value::as_str),
@@ -1261,21 +1316,12 @@ fn written_from_manifest(json: &str) -> Written {
     }
     // Match dev_server::best_page. Sort once so requests do not allocate
     // ranking keys and a catch-all never wins over a parameter.
-    written.routes.sort_by_cached_key(|(pattern, _)| {
-        pattern
-            .split('/')
-            .filter(|s| !s.is_empty())
-            .map(|s| {
-                if s.starts_with("{*") {
-                    2
-                } else if s.starts_with('{') {
-                    1
-                } else {
-                    0
-                }
-            })
-            .collect::<Vec<_>>()
-    });
+    written
+        .routes
+        .sort_by_cached_key(|(pattern, _)| specificity(pattern));
+    written
+        .apis
+        .sort_by_cached_key(|(pattern, _)| specificity(pattern));
     written
 }
 
@@ -1469,7 +1515,7 @@ fn carry_over(earlier: &str, pages: Option<&[String]>, boot: &str) -> Vec<Value>
                 loaded.insert(route);
                 continue;
             }
-            ("browser", "frame" | "left" | "warn" | "native") => continue,
+            ("browser", "frame" | "left" | "warn" | "native" | "collapsed") => continue,
             ("browser", _) => {
                 let from = entry.remove("boot").unwrap_or(Value::Null);
                 entry.insert("fromBoot".into(), from);

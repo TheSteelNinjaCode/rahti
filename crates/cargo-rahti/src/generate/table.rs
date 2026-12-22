@@ -42,7 +42,7 @@ fn name(s: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn directory(root: &Path, relative: &str) -> Result<PathBuf, String> {
+pub(super) fn directory(root: &Path, relative: &str) -> Result<PathBuf, String> {
     let mut dir = root.canonicalize().map_err(|e| e.to_string())?;
     if relative.is_empty() {
         return Err("A database directory is required".into());
@@ -60,7 +60,11 @@ fn directory(root: &Path, relative: &str) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
-fn install(root: &Path, module: &str, files: Vec<(PathBuf, String)>) -> Result<(), String> {
+pub(super) fn install(
+    root: &Path,
+    module: &str,
+    files: Vec<(PathBuf, String)>,
+) -> Result<(), String> {
     let collector = directory(root, "src/tests/mod.rs")?;
     let original = fs::read_to_string(&collector).map_err(|_| "Expected src/tests/mod.rs")?;
     let amended = with_test_module(&original, module).ok_or("Test module already declared")?;
@@ -106,10 +110,39 @@ fn install(root: &Path, module: &str, files: Vec<(PathBuf, String)>) -> Result<(
         }
         return Err(e.to_string());
     }
+    let root = root.canonicalize().unwrap_or_default();
     for (path, _) in files {
-        println!("Wrote {}", path.display());
+        println!(
+            "Wrote {}",
+            path.strip_prefix(&root).unwrap_or(&path).display()
+        );
     }
     Ok(())
+}
+
+/// The file name of a migration written now that does `what`. Refused when a
+/// migration that does the same exists, or one is named for a later moment
+/// and would be applied first.
+pub(super) fn migration_file(migrations: &Path, what: &str) -> Result<String, String> {
+    let now = now_seconds();
+    let (y, m, d) = civil_date(now);
+    let date = format!("m{y:04}{m:02}{d:02}_{:06}_{what}.rs", now % 86400);
+    if migrations.is_dir() {
+        for item in fs::read_dir(migrations).map_err(|e| e.to_string())? {
+            let filename = item.map_err(|e| e.to_string())?.file_name();
+            let filename = filename.to_string_lossy();
+            if filename.ends_with(&format!("_{what}.rs"))
+                || (filename.ends_with(".rs")
+                    && filename != "mod.rs"
+                    && filename.as_ref() >= date.as_str())
+            {
+                return Err(format!(
+                    "Review migration ordering or existing table in {filename}"
+                ));
+            }
+        }
+    }
+    Ok(date)
 }
 
 pub(super) fn probe(root: &Path) -> Result<(), String> {
@@ -251,24 +284,7 @@ assert_eq!(found,Some(saved));
 }}
 "#
     );
-    let now = now_seconds();
-    let (y, m, d) = civil_date(now);
-    let date = format!("m{y:04}{m:02}{d:02}_{:06}_create_{table}.rs", now % 86400);
-    if migrations.is_dir() {
-        for item in fs::read_dir(&migrations).map_err(|e| e.to_string())? {
-            let filename = item.map_err(|e| e.to_string())?.file_name();
-            let filename = filename.to_string_lossy();
-            if filename.ends_with(&format!("_create_{table}.rs"))
-                || (filename.ends_with(".rs")
-                    && filename != "mod.rs"
-                    && filename.as_ref() >= date.as_str())
-            {
-                return Err(format!(
-                    "Review migration ordering or existing table in {filename}"
-                ));
-            }
-        }
-    }
+    let date = migration_file(&migrations, &format!("create_{table}"))?;
     let module = format!("table_{table}");
     install(
         root,

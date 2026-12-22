@@ -786,3 +786,240 @@ fn table_generation_validates_names_and_never_overwrites() {
             .contains("mod table_invoice;")
     );
 }
+
+const COUNTRIES: &str = "src/tests/data_load/countries.json";
+
+/// A project with a `country` table and the rows the demo suite loads.
+fn data_project(name: &str, backend: &str) -> std::path::PathBuf {
+    let root = project(name, &format!(r#"{{"db":{{"backend":"{backend}"}}}}"#));
+    for dir in ["src/models", "src/migrations", "src/tests/data_load"] {
+        fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    fs::write(root.join("src/tests/mod.rs"), "mod pages;\n").unwrap();
+    fs::write(
+        root.join("src/models/country.rs"),
+        r#"use sea_orm::entity::prelude::*;
+
+#[derive(Clone, Debug, PartialEq, DeriveEntityModel)]
+#[sea_orm(table_name = "country")]
+pub struct Model {
+    #[sea_orm(primary_key)]
+    pub id: i32,
+    pub iso_code: String,
+    #[sea_orm(unique)]
+    pub name: String,
+    pub population: Option<i64>,
+    pub area: f64,
+    pub active: bool,
+    pub r#type: String,
+    pub added_at: i64,
+}
+"#,
+    )
+    .unwrap();
+    root
+}
+
+fn migrations_of(root: &Path) -> Vec<std::path::PathBuf> {
+    fs::read_dir(root.join("src/migrations"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect()
+}
+
+/// The migration the demo suite runs on a real database is, to the letter,
+/// what the generator writes.
+#[test]
+fn the_data_migration_is_the_one_the_demo_suite_runs() {
+    let root = data_project("data-load", "sqlite");
+    let demo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    // The published CLI runs the same generator without the demonstration app.
+    let has_demo = demo.join("src/tests/data_load.rs").is_file();
+    if has_demo {
+        fs::copy(demo.join(COUNTRIES), root.join(COUNTRIES)).unwrap();
+    } else {
+        let rows: Vec<_> = (1..=250)
+            .map(|i| {
+                serde_json::json!({
+                    "isoCode": format!("C{i:03}"), "name": format!("Country {i}"),
+                    "area": 1.5, "active": false, "source": "synthetic"
+                })
+            })
+            .collect();
+        fs::write(root.join(COUNTRIES), serde_json::to_vec(&rows).unwrap()).unwrap();
+    }
+    let args = [
+        "country",
+        "./src/tests/data_load/countries.json",
+        "--key",
+        "iso_code",
+        "--skip",
+        "source",
+        "--set",
+        "added_at=1700000000000",
+        "--set",
+        "type=state",
+    ];
+    data::generate(&root, &args).unwrap();
+    let written = migrations_of(&root);
+    assert_eq!(written.len(), 1);
+    if has_demo {
+        let proven = demo.join("src/tests/data_load/load_countries.rs");
+        assert_eq!(
+            fs::read_to_string(&written[0]).unwrap(),
+            fs::read_to_string(proven).unwrap().replace('\r', "")
+        );
+    }
+    let test = fs::read_to_string(root.join("src/tests/load_countries.rs")).unwrap();
+    assert!(test.contains("before + 250"), "{test}");
+    let collector = fs::read_to_string(root.join("src/tests/mod.rs")).unwrap();
+    assert!(collector.contains("mod load_countries;"));
+
+    // The same file is not written twice.
+    data::generate(&root, &args).unwrap_err();
+    assert_eq!(migrations_of(&root).len(), 1);
+}
+
+/// Every key of the file and every column of the table is accounted for, a
+/// bad value is named by its row, and a refusal writes nothing.
+#[test]
+fn a_data_file_is_refused_with_the_reason_and_the_row() {
+    let root = data_project("data-refused", "sqlite");
+    let file = "data.json";
+    let refused = |rows: &str, args: &[&str]| {
+        fs::write(root.join(file), rows).unwrap();
+        let args = [&["country", file][..], args].concat();
+        data::generate(&root, &args).unwrap_err()
+    };
+    let set = [
+        "--key",
+        "iso_code",
+        "--set",
+        "added_at=1",
+        "--set",
+        "type=x",
+    ];
+    let row = |code: &str, name: &str, area: &str| {
+        format!(r#"{{"isoCode":{code},"name":"{name}","area":{area},"active":true}}"#)
+    };
+
+    let good = format!("[{}]", row("\"A\"", "a", "1"));
+    for (rows, args, said) in [
+        ("{}", &set[..], "not a JSON array of objects"),
+        ("[]", &set, "holds no rows"),
+        (&good, &set[2..], "with --key. It can be `iso_code`, `name`"),
+        (
+            &good,
+            &["--key", "area", "--set", "added_at=1", "--set", "type=x"],
+            "`area` cannot be the key",
+        ),
+        (&good, &set[..4], "does not have: `type`"),
+        (
+            &good,
+            &["--key", "iso_code", "--set", "added_at=soon"],
+            "added_at=soon is not a i64",
+        ),
+        (
+            &good,
+            &["--key", "iso_code", "--set", "name=x"],
+            "in the file and in --set",
+        ),
+        (
+            &good,
+            &["--key", "iso_code", "--skip", "nmae"],
+            "`nmae` is neither",
+        ),
+        (
+            r#"[{"isoCode":"A","colour":1}]"#,
+            &set,
+            "no column for: `colour`",
+        ),
+        (
+            r#"[{"isoCode":"A","iso_code":"A"}]"#,
+            &set,
+            "are both the column `iso_code`",
+        ),
+    ] {
+        let error = refused(rows, args);
+        assert!(error.contains(said), "{rows} {args:?}: {error}");
+    }
+
+    let rows = [
+        row("\"A\"", "a", "1"),
+        row("7", "b", "1"),
+        row("\"A\"", "c", "\"wide\""),
+        row("null", "a", "1"),
+    ];
+    let error = refused(&format!("[{}]", rows.join(",")), &set);
+    for said in [
+        "has 5 problem(s). Nothing written.",
+        "row 2: `isoCode` is 7, not a String",
+        "row 3: `isoCode` \"A\" is also row 1",
+        "row 4: `isoCode` is missing",
+        "row 4: `name` \"a\" is also row 1",
+        "row 3: `area` is \"wide\", not a f64",
+    ] {
+        assert!(error.contains(said), "{said}: {error}");
+    }
+
+    assert!(migrations_of(&root).is_empty());
+    assert!(!root.join("src/tests/data.rs").exists());
+    let error = data::generate(&root, &["countri", file]).unwrap_err();
+    assert!(error.contains("The tables are: country"), "{error}");
+    let outside = ["country", "../data.json", "--key", "iso_code"];
+    data::generate(&root, &outside).unwrap_err();
+}
+
+/// PostgreSQL's own numbering does not see an id a migration wrote.
+#[test]
+fn an_automatic_id_is_not_loaded_on_postgres() {
+    let rows = r#"[{"id":1,"isoCode":"A","name":"a","area":1,"active":true}]"#;
+    let args = [
+        "country",
+        "data.json",
+        "--key",
+        "iso_code",
+        "--set",
+        "added_at=1",
+        "--set",
+        "type=x",
+    ];
+    let postgres = data_project("data-postgres", "postgres");
+    fs::write(postgres.join("data.json"), rows).unwrap();
+    let error = data::generate(&postgres, &args).unwrap_err();
+    assert!(error.contains("--skip id"), "{error}");
+    data::generate(&postgres, &[&args[..], &["--skip", "id"]].concat()).unwrap();
+
+    let sqlite = data_project("data-sqlite-id", "sqlite");
+    fs::write(sqlite.join("data.json"), rows).unwrap();
+    data::generate(&sqlite, &args).unwrap();
+}
+
+/// A key made of two columns repeats in each of them, and a table named
+/// after something the migration uses keeps its own name.
+#[test]
+fn a_key_of_several_columns_may_repeat_in_one() {
+    let root = data_project("data-composite", "sqlite");
+    fs::write(
+        root.join("src/models/row.rs"),
+        r#"use sea_orm::entity::prelude::*;
+
+#[derive(Clone, Debug, PartialEq, DeriveEntityModel)]
+#[sea_orm(table_name = "row")]
+pub struct Model {
+    #[sea_orm(primary_key, auto_increment = false)]
+    pub code: String,
+    #[sea_orm(primary_key, auto_increment = false)]
+    pub place: i32,
+    pub label: String,
+}
+"#,
+    )
+    .unwrap();
+    let rows = r#"[{"code":"A","place":1,"label":"a"},{"code":"B","place":1,"label":"b"}]"#;
+    fs::write(root.join("places.json"), rows).unwrap();
+    data::generate(&root, &["row", "places.json", "--key", "code"]).unwrap();
+    let source = fs::read_to_string(&migrations_of(&root)[0]).unwrap();
+    assert!(source.contains("enum RowTable {"), "{source}");
+    assert!(source.contains("#[sea_orm(iden = \"row\")]"), "{source}");
+}

@@ -1776,6 +1776,8 @@ pub(crate) fn describe(report: &Value) -> String {
         );
     }
 
+    out.push_str(&describe_api(&report["api"]));
+
     let jobs = &report["jobs"];
     if jobs.is_object() {
         let store = if jobs["durable"] == true {
@@ -1821,6 +1823,42 @@ pub(crate) fn describe(report: &Value) -> String {
     mcp_line(&mut out, report);
     out.push_str(&describe_verdict(report));
     line(&mut out, format!("Next: {}", text(report, "next")));
+    out
+}
+
+/// The most uncalled endpoints the text report names; `--json` has them all.
+const MAX_UNCALLED: usize = 8;
+
+/// Which API routes answered under this boot. Nothing for an application
+/// that has none.
+pub(crate) fn describe_api(api: &Value) -> String {
+    if api["endpoints"].as_u64().unwrap_or(0) == 0 {
+        return String::new();
+    }
+    let mut out = format!(
+        "API: {} of {} endpoint(s) called under this boot\n",
+        api["called"], api["endpoints"]
+    );
+    for call in api["calls"].as_array().into_iter().flatten() {
+        out.push_str(&format!(
+            "  {} {} requests={} last={} 5xx={}\n",
+            text(call, "method"),
+            text(call, "route"),
+            call["requests"],
+            call["lastStatus"],
+            call["serverErrors"],
+        ));
+    }
+    let mut uncalled = list(&api["uncalled"]);
+    if !uncalled.is_empty() {
+        let more = uncalled.len().saturating_sub(MAX_UNCALLED);
+        uncalled.truncate(MAX_UNCALLED);
+        let more = match more {
+            0 => String::new(),
+            more => format!(", and {more} more"),
+        };
+        out.push_str(&format!("  not called: {}{more}\n", uncalled.join(", ")));
+    }
     out
 }
 

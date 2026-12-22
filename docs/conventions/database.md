@@ -568,6 +568,81 @@ table first. It leaves serialization, foreign keys, relations, public wire
 types and application validation to the author. Review the migration before
 applying it to any persistent database.
 
+## Load a data file
+
+Rows an application ships with, a catalog, a list of countries, are loaded by
+a migration, so every database gets them once, in order with the changes
+around them. Write the file as a JSON array of objects, one to a row, and run:
+
+```text
+cargo rahti generate data country data/countries.json --key iso_code
+cargo check
+cargo test --lib load_countries
+```
+
+`country` is a table that has an entity. `--key` names the column that tells
+one row from another: required, text or a whole number, and in the file. A
+key of the file is the column of that name, written `iso_code` or `isoCode`.
+
+The whole file is checked before anything is written, and each problem names
+its row, counted from 1:
+
+```text
+error: data/countries.json has 2 problem(s). Nothing written.
+  row 14: `isoCode` "FR" is also row 3
+  row 90: `area` is "wide", not a f64
+```
+
+It loads `String`, `i32`, `i64`, `f64` and `bool` columns, and the `Option` of
+each. Nothing is left out unnamed: a key with no column and a column with no
+value are both refused until the command says what to do with them.
+
+- `--set created_at=1700000000000` gives every row the same value. Repeat it
+  for another column.
+- `--skip source,notes` leaves out keys of the file, or columns the database
+  fills in by itself.
+
+The command writes a migration and a test of it, and both are yours to edit.
+The migration:
+
+- compiles the file into the program, so a deployment needs no data beside it;
+- refuses to run, naming the keys, when the table already holds one of them;
+- inserts in one transaction, a hundred rows to a statement, so a failure part
+  way leaves no row behind;
+- removes exactly the rows it added when it is rolled back;
+- names the table's columns itself and does not use the entity, which changes
+  with the table while a migration must keep doing what it did.
+
+The test brings a database of its own to the migration before this one, loads
+the file, sees a second load refused, and rolls back.
+
+**Commit the file with its migration and leave both alone once the migration
+has run anywhere.** A database that has run it never reads the file again, so
+an edit reaches new databases only. Load later rows from a file of their own,
+and correct loaded rows with a migration that updates them.
+
+### Rows of another table
+
+A row that belongs to another table needs that table's id. Leave its key out
+with `--skip`, add the field to the migration's `Row`, and write the second
+insert at the end of the same `up`. Here each country names its region:
+
+```rust
+let select = Query::select().columns(["name", "id"]).from("region").to_owned();
+let mut regions = std::collections::HashMap::new();
+for row in db.query_all(&select).await? {
+    regions.insert(row.try_get::<String>("", "name")?, row.try_get::<i32>("", "id")?);
+}
+```
+
+Read the new rows' ids the same way, by key. For each chunk, build an insert
+of the pairs, and return a `DbErr::Custom` that names a region the table does
+not have. In `down`, delete the pairs before the rows they point at. All of it
+is in the migration's one transaction, so a missing region undoes the rows too.
+
+For a file over 32 MiB, or one that arrives while the application runs, use a
+job that reads it in parts; see `background-jobs.md`.
+
 ## PostgreSQL schema verification
 
 Run `cargo check` to refresh the manifest, then `cargo rahti db verify postgres --json`
@@ -749,6 +824,7 @@ files are there"; this answers "what did the build actually wire up".
 | `[db-backend] rahti.config.json says the database is …` | `db.backend` and the manifest's driver disagree. See Changing Backend. |
 | `has no supporting driver` in a test | The tests' SQLite driver is missing from `[dev-dependencies]`. Run `cargo rahti upgrade`, which adds it. |
 | `no such table` after a migration was written | The migration ran but the table is not there: almost always an in-memory SQLite that outlived its runtime. See Testing. |
+| `… already holds … Nothing was loaded` | A data file's migration found one of its keys in the table. Nothing was written. Take the row out of the file, or remove the stored one if it is the same data. |
 | `unresolved import sea_orm` | The config has a `db` object and `Cargo.toml` does not have the dependency. Run `cargo rahti upgrade`, which adds it. |
 | `… is a directory, and src/models is flat` | An entity in a subdirectory. Move it up. |
 | A migration file exists but never runs | It cannot — the `Migrator` is generated from the directory. Check the file is `.rs`, is not `mod.rs`, and does not start with `.`. |

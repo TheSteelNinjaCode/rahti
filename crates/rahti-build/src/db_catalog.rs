@@ -44,11 +44,45 @@ fn flags(attrs: &[Attribute]) -> BTreeMap<String, String> {
                 Meta::NameValue(n) if let Some(v) = literal(&n.value) => {
                     out.insert(key.to_string(), v);
                 }
+                Meta::NameValue(n) if key == "auto_increment" => {
+                    out.insert(key.to_string(), n.value.to_token_stream().to_string());
+                }
                 _ => {}
             }
         }
     }
     out
+}
+
+/// The entity of `table` among the files directly in `dir`, read from its
+/// source as it is now: `name`, `schema` and `columns`, each column with its
+/// `name`, `field`, `rustType`, `optional`, `primaryKey`, `autoIncrement`
+/// and `unique`. The error names the tables there are.
+pub fn entity(dir: &Path, table: &str) -> Result<Value, String> {
+    let mut known = Vec::new();
+    let files = fs::read_dir(dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
+    for file in files.flatten() {
+        let path = file.path();
+        if path.extension().is_none_or(|kind| kind != "rs") {
+            continue;
+        }
+        let Some(found) = fs::read_to_string(&path)
+            .ok()
+            .and_then(|source| syn::parse_file(&source).ok())
+            .and_then(|ast| model(&path.to_string_lossy(), &ast))
+        else {
+            continue;
+        };
+        if found["name"] == table {
+            return Ok(found);
+        }
+        known.extend(found["name"].as_str().map(str::to_string));
+    }
+    known.sort();
+    Err(format!(
+        "no entity is of the table `{table}`. The tables are: {}",
+        known.join(", ")
+    ))
 }
 
 fn model(file: &str, ast: &syn::File) -> Option<Value> {
@@ -75,6 +109,7 @@ fn model(file: &str, ast: &syn::File) -> Option<Value> {
                         .unwrap_or(rust.trim_start_matches("r#"));
                     columns.push(json!({"name":column,"field":rust,"rustType":field.ty.to_token_stream().to_string(),
                         "line":id.span().start().line,"optional":optional,"primaryKey":a.contains_key("primary_key"),
+                        "autoIncrement":a.contains_key("primary_key")&&a.get("auto_increment").is_none_or(|v|v!="false"),
                         "unique":a.contains_key("unique"),"indexed":a.contains_key("indexed")}));
                 }
                 table = Some(

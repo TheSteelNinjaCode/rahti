@@ -5,6 +5,7 @@
 //! the module declared and the workers started. Each one is additive and
 //! refuses rather than overwrites.
 
+mod data;
 mod table;
 use crate::templates;
 use serde_json::Value;
@@ -49,6 +50,10 @@ cargo rahti generate <what>
     table <name> <field:type[:nullable][:unique]>...
                        Generate an entity, create migration and round-trip test.
                        Types: string, text, i32, i64, bool, f64. id is automatic.
+    data <table> <file.json> --key <column> [--set <column>=<value>]...
+         [--skip <name,...>]
+                       Load a JSON array of rows with a migration: checked
+                       here, refused whole if a key is taken, reversible.
     db-probe           Install isolated SQLite verification and planning tests.
     job-store          Keep jobs and schedule marks in the application's database.
     session-store      Record each session as a row, so sessions can be revoked.
@@ -100,6 +105,7 @@ pub(crate) const WRITES: &[(&str, Write)] = &[
         [] => None,
     }),
     ("table", |root, args| Some(table::generate(root, args))),
+    ("data", |root, args| Some(data::generate(root, args))),
     ("db-probe", |root, args| {
         args.is_empty().then(|| table::probe(root))
     }),

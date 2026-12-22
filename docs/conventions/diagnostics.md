@@ -153,6 +153,8 @@ note[redirected] 2 page route(s) answered with a redirect and were never loaded:
     next: nothing to load for a route that always redirects; when one should have rendered (a private page asked for without a session), sign in and load it
 note[no-frame] no animation frame has run since the last load of 1 route(s), …; each page said it was hidden: /dashboard/sales
     next: run `cargo rahti status --visit` to load them where they are painted, or show the page, reload it, and test again
+note[collapsed] content is on the page and cannot be seen, because the element around it has almost no height: /help at 1280x800: `section.border.overflow-hidden` ×5 is 0px tall over 212px of content, shrunk by its flex column
+    next: keep a child of a flex column at its own height with `shrink-0`, …
 note[build-output] target/ is 11.8 GiB; 7.2 GiB is from replaced versions
     next: cargo rahti clean
 ```
@@ -192,6 +194,23 @@ this boot, so no page is verified`. The exit code is still `0`: nothing
 failed, and nothing about a page is known.
 
 Load every route a change can reach before reading `ok` as "it works".
+
+No browser loads an API route, so the page counts never include one. The
+`API:` lines say which endpoints, each a method of a `route.rs`, answered a
+request under this boot, from any client:
+
+```text
+API: 1 of 3 endpoint(s) called under this boot
+  GET /items requests=4 last=200 5xx=0
+  not called: POST /items, DELETE /items/{id}
+```
+
+In `--json` they are `api`: `endpoints` and `called` count them, `uncalled`
+lists the rest as `METHOD /pattern`, and each entry of `calls` has `route`,
+`method`, `requests`, `serverErrors`, `lastStatus` and `lastMs`. The counts
+are evidence and change no verdict: a call that answered `404` was a call, so
+read `lastStatus`, and check the body with a request of your own or a test.
+`--visit` calls none of them, because a request can change data.
 
 An error does not go away because the page was not opened again:
 
@@ -326,6 +345,39 @@ that was not being painted. The note names its `routes` and goes once a
 frame has run. `cargo rahti check` repeats it under its `server` step. A
 browser test fails on the same condition with the reason: see "A Hidden Page
 Runs No Animation Frames" in `testing.md`.
+
+### Content That Collapsed
+
+A page can paint, throw nothing, and still hide a screenful: a section one
+pixel tall keeps its text in the document, where a test or a page's text
+finds it, and shows a person nothing. A moment after the first frame of each
+load, the page's development client measures its elements and reports one that
+cuts its overflow, is at most four pixels tall, and holds at least forty
+pixels of content. `note[collapsed]` lists them, and `elements` in `--json`
+gives each its `route`, `element` (the tag, id and classes, to search the
+source for), `height`, `contentHeight`, `count`, `cause` and the `viewport`
+it was measured at.
+
+`cause: "flex-shrink"` is the common one. A child of a flex column that hides
+its overflow has no minimum height there, so a column with less room than its
+children need shrinks it to nothing:
+
+```html
+<div class="flex h-screen flex-col overflow-y-auto">
+    <section class="shrink-0 overflow-hidden rounded border">"…"</section>
+</div>
+```
+
+`shrink-0` keeps the child at its own height and the column scrolls. A pane
+that scrolls and needs no flex layout of its own can be a plain block instead.
+
+An element the page closes on purpose is not listed when it says so: with
+`hidden`, `inert`, `aria-hidden="true"` or `data-state="closed"`, or with a
+`height`, `max-height` or `0fr` grid row of zero, on itself or around it. Nor
+is one that is out of the flow, as text for a screen reader is. The note
+fails nothing, and goes when the route loads without the element. It covers
+the state a page loads in, at the size it was loaded: load it with
+`--viewport 390x844` for a phone. Only a Chromium browser measures.
 
 ### Visiting Pages
 
@@ -597,6 +649,9 @@ Fields:
   and absent for a page that stayed hidden; `left` is written instead when
   the page is left before that frame, with `afterMs`, how long after its
   load;
+  `collapsed` names an element closed over its own content, with `element`,
+  `height`, `contentHeight`, `count`, `cause` and `viewport` (see "Content
+  That Collapsed");
   `native` is a call a page made through the simulated native bridge
   (`?rahti-native=android`, see `native-packaging.md`): its message is the
   command and its payload. `cargo rahti status` lists

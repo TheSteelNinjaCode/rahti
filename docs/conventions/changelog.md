@@ -21,6 +21,30 @@ project was last upgraded with and the tool's own, with the `file:line` of
 every place the project uses the construct; see "Scaffold CLI" in
 `configuration-and-tooling.md`.
 
+## 0.3.10
+
+### Added
+
+- `cargo rahti status` and `check` note content that is on the page and
+  cannot be seen: an element of almost no height over its own content, with
+  its classes, the viewport and, when a flex column shrank it, that cause.
+  See "Content That Collapsed" in `diagnostics.md`.
+- `cargo rahti status` lists the API endpoints called under this boot, with
+  their last status, and the ones nothing called. `--json` and MCP
+  `server_status` carry it as `api`. See "What the Verdict Covers" in
+  `diagnostics.md`.
+- `cargo rahti generate data <table> <file.json> --key <column>` writes a
+  migration that loads a JSON file of rows, and its test. The file is checked
+  row by row first; the load is one transaction, is refused when a key is
+  taken, and rolls back. See "Load a data file" in `database.md`.
+
+### Fixed
+
+- A route given to `cargo rahti` in Git Bash on Windows is read as it was
+  typed. See "Scaffold CLI" in `configuration-and-tooling.md`.
+- A failing binding in a page is reported with the page's file as its
+  `component`. See "Browser Record" in `diagnostics.md`.
+
 ## 0.3.9
 
 ### Added

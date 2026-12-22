@@ -38,6 +38,7 @@ fn code(item: &Value) -> Value {
                     | "no-frame"
                     | "untested"
                     | "redirected"
+                    | "collapsed"
                     | "private-visit"
                     | "route-regression"
                     | "slow-route"
@@ -95,6 +96,24 @@ pub(super) fn browser(v: &Value, m: &Value) -> Value {
     json!({"errors":v["errors"].as_u64(),"warnings":v["warnings"].as_u64(),
         "routes":observations(v,"routes",m),"problems":problems(v,m),
         "unresolved":observations(v,"unresolved",m),"notes":codes(v,"notes")})
+}
+
+/// Which declared endpoints answered: patterns, methods and counts only.
+fn api(v: &Value, m: &Value) -> Value {
+    let calls = rows(v, "calls")
+        .iter()
+        .filter_map(|call| {
+            let mut row = numbers(call, &["requests", "serverErrors", "lastStatus", "lastMs"]);
+            row["route"] = json!(route_pattern(m, call["route"].as_str()?)?);
+            row["method"] = json!(call["method"].as_str().filter(|method| {
+                method.len() <= 16 && method.bytes().all(|b| b.is_ascii_uppercase())
+            }));
+            Some(row)
+        })
+        .collect::<Vec<_>>();
+    let mut out = numbers(v, &["endpoints", "called"]);
+    out["calls"] = json!(calls);
+    out
 }
 
 fn mode(v: &Value) -> Option<&str> {
@@ -185,7 +204,7 @@ pub(super) fn server(v: &Value, m: &Value) -> Value {
             "durable":v["jobs"]["durable"].as_bool(),"storeFailed":v["jobs"]["storeError"].is_string()},
         "scripts":{"errorCount":scripts["errorCount"].as_u64(),
             "serverValues":{"typed":values["typed"].as_u64(),"open":values["open"].as_u64(),"openValues":locations}},
-        "browser":browser(&v["browser"],m),"performance":samples(rows(v,"performance"),m),
+        "browser":browser(&v["browser"],m),"api":api(&v["api"],m),"performance":samples(rows(v,"performance"),m),
         "performanceNotes":notes,"next":"Inspect source sites and run cargo rahti status locally for details."})
 }
 
@@ -244,8 +263,18 @@ mod tests {
             "browser":{"routes":[{"route":"/items/PRIVATE?token=PRIVATE","loads":3,"animationFrame":true},
                 {"route":"/PRIVATE"}],"problems":[{"at":["src/app/page.rs:3"],"message":"PRIVATE",
                 "expression":"PRIVATE","routes":["/items/PRIVATE"],"count":2}],"bridge":["PRIVATE"]},
-            "performanceNotes":[{"route":"/items/PRIVATE","code":"slow-route","message":"PRIVATE"}]});
+            "performanceNotes":[{"route":"/items/PRIVATE","code":"slow-route","message":"PRIVATE"}],
+            "notes":[{"code":"collapsed","message":"PRIVATE","elements":[{"element":"PRIVATE"}]}],
+            "api":{"endpoints":2,"called":1,"uncalled":["PRIVATE"],"calls":[
+                {"route":"/items/PRIVATE","method":"GET","requests":3,"lastStatus":200,"body":"PRIVATE"},
+                {"route":"/PRIVATE","method":"GET","requests":1}]}});
         let status = server(&input, &m);
+        assert_eq!(status["notes"], json!([{"code":"collapsed"}]));
+        assert_eq!(
+            status["api"],
+            json!({"endpoints":2,"called":1,"calls":[
+                {"route":"/items/{id}","method":"GET","requests":3,"lastStatus":200}]})
+        );
         assert_eq!(status["browser"]["routes"].as_array().unwrap().len(), 1);
         assert_eq!(status["browser"]["routes"][0]["route"], "/items/{id}");
         assert_eq!(status["jobs"]["metrics"]["failed"], 1);

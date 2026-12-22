@@ -18,6 +18,7 @@ mod generate;
 mod native;
 mod new;
 mod prompt;
+mod shell;
 mod static_build;
 mod templates;
 mod upgrade;
@@ -36,11 +37,9 @@ fn main() -> ExitCode {
 
     // `cargo rahti new app` arrives as `["rahti", "new", "app"]`; running the
     // binary directly gives `["new", "app"]`. Both are supported.
-    let args: Vec<&str> = args
-        .iter()
-        .map(String::as_str)
-        .skip_while(|a| *a == "rahti")
-        .collect();
+    let args: Vec<String> = args.into_iter().skip_while(|a| a == "rahti").collect();
+    let args = shell::as_typed(args, shell::git_bash_root().as_deref());
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
 
     let command = args
         .split_first()
@@ -325,6 +324,7 @@ USAGE:
     cargo rahti generate component <Name> [--field]
     cargo rahti generate job <name> [--params name:Type,...]
     cargo rahti generate table <name> <field:type[:nullable][:unique]>...
+    cargo rahti generate data <table> <file.json> --key <column> [--set <column>=<value>]... [--skip <name,...>]
     cargo rahti generate db-probe
     cargo rahti generate job-store
     cargo rahti generate session-store
@@ -564,6 +564,10 @@ GENERATE:
     table <name> <field:type[:nullable][:unique]>...
                        Generate an entity, create migration and round-trip test.
                        Types: string, text, i32, i64, bool, f64. id is automatic.
+    data <table> <file.json> --key <column> [--set <column>=<value>]...
+         [--skip <name,...>]
+                       Load a JSON array of rows with a migration: checked
+                       here, refused whole if a key is taken, reversible.
     db-probe           Install isolated SQLite verification and planning tests.
     job-store          Keep jobs in the application's database: an adapter, a
                        table and a migration. Needs a project with a database.
