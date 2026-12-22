@@ -54,31 +54,33 @@ fn flags(attrs: &[Attribute]) -> BTreeMap<String, String> {
     out
 }
 
-/// The entity of `table` among the files directly in `dir`, read from its
-/// source as it is now: `name`, `schema` and `columns`, each column with its
-/// `name`, `field`, `rustType`, `optional`, `primaryKey`, `autoIncrement`
-/// and `unique`. The error names the tables there are.
-pub fn entity(dir: &Path, table: &str) -> Result<Value, String> {
-    let mut known = Vec::new();
+/// The entities in the files directly in `dir`, read from their source as it
+/// is now and ordered by table. Each has a `name`, `schema`, `module`,
+/// `relations` and `columns`, and each column a `name`, `field`, `rustType`,
+/// `optional`, `primaryKey`, `autoIncrement` and `unique`.
+pub fn entities(dir: &Path) -> Result<Vec<Value>, String> {
     let files = fs::read_dir(dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
-    for file in files.flatten() {
-        let path = file.path();
-        if path.extension().is_none_or(|kind| kind != "rs") {
-            continue;
-        }
-        let Some(found) = fs::read_to_string(&path)
-            .ok()
-            .and_then(|source| syn::parse_file(&source).ok())
-            .and_then(|ast| model(&path.to_string_lossy(), &ast))
-        else {
-            continue;
-        };
-        if found["name"] == table {
-            return Ok(found);
-        }
-        known.extend(found["name"].as_str().map(str::to_string));
+    let mut found: Vec<Value> = files
+        .flatten()
+        .map(|file| file.path())
+        .filter(|path| path.extension().is_some_and(|kind| kind == "rs"))
+        .filter_map(|path| {
+            let ast = syn::parse_file(&fs::read_to_string(&path).ok()?).ok()?;
+            model(&path.to_string_lossy(), &ast)
+        })
+        .collect();
+    found.sort_by_key(|entity| entity["name"].to_string());
+    Ok(found)
+}
+
+/// The entity of `table` among [`entities`]. The error names the tables
+/// there are.
+pub fn entity(dir: &Path, table: &str) -> Result<Value, String> {
+    let mut all = entities(dir)?;
+    if let Some(at) = all.iter().position(|entity| entity["name"] == table) {
+        return Ok(all.swap_remove(at));
     }
-    known.sort();
+    let known: Vec<&str> = all.iter().filter_map(|e| e["name"].as_str()).collect();
     Err(format!(
         "no entity is of the table `{table}`. The tables are: {}",
         known.join(", ")

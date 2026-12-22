@@ -1523,7 +1523,7 @@ cargo rahti generate page <route> [--rpc <name>]
 cargo rahti generate component <Name> [--field]
 cargo rahti generate job <name> [--params name:Type,...]
 cargo rahti generate table <name> <field:type[:nullable][:unique]>...
-cargo rahti generate data <table> <file.json> --key <column> [--set <column>=<value>]... [--skip <name,...>]
+cargo rahti generate data <table> <file.json> --key <column> [--set <column>=<value>]... [--skip <name,...>] [--link <key>=<table>.<column>]... [--lines <key,...>]
 cargo rahti generate db-probe
 cargo rahti generate job-store
 cargo rahti generate session-store

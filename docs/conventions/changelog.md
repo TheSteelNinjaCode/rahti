@@ -21,6 +21,16 @@ project was last upgraded with and the tool's own, with the `file:line` of
 every place the project uses the construct; see "Scaffold CLI" in
 `configuration-and-tooling.md`.
 
+## 0.3.11
+
+### Added
+
+- `cargo rahti generate data` fills linked tables from the same file.
+  `--link <key>=<table>.<column>` looks a value up and keeps its id in the row
+  or in a join table, or adds the values to a table of the row's own, and
+  `--lines <key>` stores a list as lines of one text. See "Linked tables" in
+  `database.md`.
+
 ## 0.3.10
 
 ### Added

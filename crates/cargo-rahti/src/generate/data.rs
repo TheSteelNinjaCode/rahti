@@ -1,4 +1,5 @@
-//! A migration that loads a JSON file of rows into one table.
+//! A migration that loads a JSON file of rows into a table and the tables
+//! linked to it.
 //!
 //! The file is checked here, row by row, so what is wrong with it is said
 //! before a migration exists. The migration names the table's columns itself
@@ -14,6 +15,10 @@ use std::{
     fs,
     path::Path,
 };
+
+mod links;
+
+use links::{Link, Place};
 
 type Row = Map<String, Value>;
 
@@ -92,6 +97,8 @@ enum Source {
     Key(String),
     /// One Rust literal for every row.
     Same(String),
+    /// The id a linked value was looked up as.
+    Linked,
 }
 
 struct Column {
@@ -100,6 +107,8 @@ struct Column {
     kind: Kind,
     optional: bool,
     unique: bool,
+    /// The file holds a list, stored as lines of one text.
+    lines: bool,
     source: Source,
 }
 
@@ -108,6 +117,9 @@ struct Options<'a> {
     key: Option<&'a str>,
     set: BTreeMap<&'a str, &'a str>,
     skip: BTreeSet<&'a str>,
+    /// A key of the file, and the table and column it belongs to.
+    link: BTreeMap<&'a str, (&'a str, &'a str)>,
+    lines: BTreeSet<&'a str>,
 }
 
 fn options<'a>(args: &[&'a str]) -> Result<Options<'a>, String> {
@@ -132,6 +144,19 @@ fn options<'a>(args: &[&'a str]) -> Result<Options<'a>, String> {
             "--skip" => options
                 .skip
                 .extend(value()?.split(',').map(str::trim).filter(|s| !s.is_empty())),
+            "--lines" => options
+                .lines
+                .extend(value()?.split(',').map(str::trim).filter(|s| !s.is_empty())),
+            "--link" => {
+                let written = value()?;
+                let (key, (table, column)) = written
+                    .split_once('=')
+                    .and_then(|(key, to)| Some((key, to.split_once('.')?)))
+                    .ok_or("`--link` is written `--link key=table.column`")?;
+                if options.link.insert(key, (table, column)).is_some() {
+                    return Err(format!("`--link {key}` is given twice"));
+                }
+            }
             _ => return Err(format!("unknown or repeated option `{flag}`")),
         }
     }
@@ -169,7 +194,8 @@ pub(super) fn generate(root: &Path, args: &[&str]) -> Result<(), String> {
         ));
     }
     let rows = read(&directory(root, file)?, file)?;
-    let columns = columns(&entity, &rows, &options)?;
+    let mut links = links::resolve(&models, &entity, &rows, &options)?;
+    let columns = columns(&entity, &rows, &options, &links)?;
     let key = key_column(&columns, options.key)?;
     if config["db"]["backend"] == "postgres"
         && let Some(id) = entity["columns"]
@@ -191,7 +217,12 @@ pub(super) fn generate(root: &Path, args: &[&str]) -> Result<(), String> {
             id["name"].as_str().unwrap_or_default(),
         ));
     }
-    check(file, &rows, &columns, key)?;
+    check(file, &rows, &columns, key, &links)?;
+    let fields = columns
+        .iter()
+        .filter(|column| matches!(column.source, Source::Key(_)));
+    let fields: Vec<&str> = fields.map(|column| column.field.as_str()).collect();
+    links::name_fields(&mut links, &fields);
 
     let stem = Path::new(file)
         .file_stem()
@@ -204,21 +235,30 @@ pub(super) fn generate(root: &Path, args: &[&str]) -> Result<(), String> {
     check_identifier(&name)?;
     let migration = migration_file(&migrations, &name)?;
     let module = migration.trim_end_matches(".rs").to_string();
+    let mut loaded = vec![(*table, rows.len())];
+    loaded.extend(links.iter().filter_map(|link| link.added(&rows)));
     install(
         root,
         &name,
         vec![
             (
                 migrations.join(&migration),
-                migration_source(table, file, rows.len(), &columns, key),
+                migration_source(file, rows.len(), &entity, &columns, key, &links)?,
             ),
             (
                 tests.join(format!("{name}.rs")),
-                test_source(table, file, rows.len(), &module, &name),
+                test_source(file, &loaded, &module, &name),
             ),
         ],
     )?;
     println!("{} row(s) of {file} are ready for `{table}`.", rows.len());
+    for link in &links {
+        let added = match link.added(&rows) {
+            Some((_, count)) => format!(": {count} row(s)"),
+            None => String::new(),
+        };
+        println!("  {}{added}", link.described());
+    }
     println!(
         "Run cargo check, then cargo test --lib {name}. db::migrate() applies it. Commit {file} \
          with the migration and do not edit it afterwards: later rows go in a file of their own."
@@ -258,10 +298,16 @@ fn camel(name: &str) -> String {
 /// The columns the migration writes, in the entity's order. Every key of the
 /// file and every column that needs a value is accounted for, so nothing is
 /// dropped or left out without being named.
-fn columns(entity: &Value, rows: &[Row], options: &Options) -> Result<Vec<Column>, String> {
+fn columns(
+    entity: &Value,
+    rows: &[Row],
+    options: &Options,
+    links: &[Link],
+) -> Result<Vec<Column>, String> {
     let keys: BTreeSet<&str> = rows
         .iter()
         .flat_map(|r| r.keys().map(String::as_str))
+        .filter(|key| !options.link.contains_key(key))
         .collect();
     let mut loaded = Vec::new();
     let mut unused: BTreeSet<&str> = keys.clone();
@@ -269,9 +315,15 @@ fn columns(entity: &Value, rows: &[Row], options: &Options) -> Result<Vec<Column
         .skip
         .iter()
         .chain(options.set.keys())
+        .chain(&options.lines)
         .copied()
+        .filter(|name| !options.link.contains_key(name))
+        // `table.column` belongs to a link, which has settled it.
+        .filter(|name| !name.contains('.') || keys.contains(name))
         .collect();
-    unknown.retain(|name| !(options.skip.contains(name) && keys.contains(name)));
+    unknown.retain(|name| {
+        !(keys.contains(name) && (options.skip.contains(name) || options.lines.contains(name)))
+    });
     let mut missing = Vec::new();
     // The columns of a key made of several repeat, each on its own.
     let primary = |column: &&Value| column["primaryKey"] == true;
@@ -284,8 +336,10 @@ fn columns(entity: &Value, rows: &[Row], options: &Options) -> Result<Vec<Column
             .as_str()
             .unwrap_or_default()
             .trim_start_matches("r#");
-        let rust = column["rustType"].as_str().unwrap_or_default();
         unknown.remove(name);
+        let linked = links
+            .iter()
+            .any(|link| matches!(&link.place, Place::Column(own) if own == name));
         let camel = camel(field);
         let written: Vec<&str> = keys
             .iter()
@@ -300,11 +354,20 @@ fn columns(entity: &Value, rows: &[Row], options: &Options) -> Result<Vec<Column
             ));
         }
         let kind = || {
-            Kind::of(rust).ok_or(format!(
-                "`{name}` is a `{rust}`, and a data file loads String, i32, i64, f64 and bool. \
-                 Leave it out with --skip {name} if the database can fill it in"
-            ))
+            kind_of(column)
+                .map_err(|e| format!("{e}. --skip {name} if the database can fill it in"))
         };
+        let lines = written.iter().any(|key| options.lines.contains(key));
+        if lines && kind()? != Kind::Text {
+            return Err(format!(
+                "--lines stores a list as one text, and `{name}` is not text"
+            ));
+        }
+        if linked && (!written.is_empty() || options.set.contains_key(name)) {
+            return Err(format!(
+                "`{name}` is given by --link and by the file or --set. Drop one of them"
+            ));
+        }
         let (kind, source) = match (written.first(), options.set.get(name)) {
             (Some(key), Some(_)) => {
                 return Err(format!(
@@ -322,6 +385,7 @@ fn columns(entity: &Value, rows: &[Row], options: &Options) -> Result<Vec<Column
                     .ok_or(format!("--set {name}={value} is not a {}", kind.rust()))?;
                 (kind, Source::Same(literal))
             }
+            (None, None) if linked => (kind()?, Source::Linked),
             (None, None) => {
                 let filled = options.skip.contains(name)
                     || column["optional"] == true
@@ -338,6 +402,7 @@ fn columns(entity: &Value, rows: &[Row], options: &Options) -> Result<Vec<Column
             kind,
             optional: column["optional"] == true,
             unique: column["unique"] == true || (alone && column["primaryKey"] == true),
+            lines,
             source,
         });
     }
@@ -351,7 +416,9 @@ fn columns(entity: &Value, rows: &[Row], options: &Options) -> Result<Vec<Column
     if !unused.is_empty() {
         let list = unused.iter().copied().collect::<Vec<_>>().join(",");
         return Err(format!(
-            "the file has keys the table has no column for: {}. Leave them out with --skip {list}",
+            "the file has keys the table has no column for: {}. Say where one that belongs to \
+             another table goes with --link <key>=<table>.<column>, or leave them out with --skip \
+             {list}",
             quoted(unused)
         ));
     }
@@ -371,12 +438,25 @@ fn quoted<'a>(names: impl IntoIterator<Item = &'a str>) -> String {
     names.join(", ")
 }
 
+fn whole_number_or_text(kind: Kind) -> bool {
+    matches!(kind, Kind::Text | Kind::I32 | Kind::I64)
+}
+
+fn kind_of(column: &Value) -> Result<Kind, String> {
+    let rust = column["rustType"].as_str().unwrap_or_default();
+    Kind::of(rust).ok_or(format!(
+        "`{}` is a `{rust}`, and a data file loads String, i32, i64, f64 and bool",
+        column["name"].as_str().unwrap_or_default()
+    ))
+}
+
 /// The column that says whether a row is already there.
 fn key_column<'a>(columns: &'a [Column], named: Option<&str>) -> Result<&'a Column, String> {
     let fits = |column: &&Column| {
         matches!(column.source, Source::Key(_))
             && !column.optional
-            && matches!(column.kind, Kind::Text | Kind::I32 | Kind::I64)
+            && !column.lines
+            && whole_number_or_text(column.kind)
     };
     let candidates = || {
         quoted(
@@ -405,9 +485,25 @@ fn key_column<'a>(columns: &'a [Column], named: Option<&str>) -> Result<&'a Colu
         })
 }
 
+/// A value as a problem quotes it.
+fn said(value: &Value) -> String {
+    let whole = value.to_string();
+    let mut said: String = whole.chars().take(60).collect();
+    if said.len() < whole.len() {
+        said.push('…');
+    }
+    said
+}
+
 /// Every value fits its column, and no two rows share a key or a unique
 /// value. Rows are counted from 1.
-fn check(file: &str, rows: &[Row], columns: &[Column], key: &Column) -> Result<(), String> {
+fn check(
+    file: &str,
+    rows: &[Row],
+    columns: &[Column],
+    key: &Column,
+    links: &[Link],
+) -> Result<(), String> {
     let mut problems = Vec::new();
     for column in columns {
         let Source::Key(json) = &column.source else {
@@ -419,13 +515,19 @@ fn check(file: &str, rows: &[Row], columns: &[Column], key: &Column) -> Result<(
             match row.get(json).filter(|value| !value.is_null()) {
                 None if column.optional => {}
                 None => problems.push(format!("row {at}: `{json}` is missing")),
+                Some(value) if column.lines => problems.extend(
+                    links::not_lines(value).map(|said| format!("row {at}: `{json}` {said}")),
+                ),
                 Some(value) if !column.kind.holds(value) => {
-                    let mut said: String = value.to_string().chars().take(60).collect();
-                    if said.len() < value.to_string().len() {
-                        said.push('…');
-                    }
+                    let list = match value {
+                        Value::Array(_) if column.kind == Kind::Text => {
+                            format!(". --lines {json} stores a list as lines of one text")
+                        }
+                        _ => String::new(),
+                    };
                     problems.push(format!(
-                        "row {at}: `{json}` is {said}, not a {}",
+                        "row {at}: `{json}` is {}, not a {}{list}",
+                        said(value),
                         column.kind.rust()
                     ));
                 }
@@ -441,6 +543,7 @@ fn check(file: &str, rows: &[Row], columns: &[Column], key: &Column) -> Result<(
             note_case(json, &seen);
         }
     }
+    links::check(links, rows, &mut problems);
     if problems.is_empty() {
         return Ok(());
     }
@@ -473,8 +576,9 @@ fn iden(table: &str) -> String {
     let name = pascal(table);
     match name.as_str() {
         "Row" | "Migration" | "Query" | "Expr" | "ExprTrait" | "DbErr" | "SchemaManager"
-        | "MigrationTrait" | "ConnectionTrait" | "HashSet" | "Deserialize" | "String"
-        | "Option" | "Vec" | "Result" | "Some" | "None" | "Ok" | "Err" | "Self" => {
+        | "MigrationTrait" | "ConnectionTrait" | "HashSet" | "HashMap" | "BTreeSet"
+        | "TryGetable" | "Value" | "Deserialize" | "String" | "Option" | "Vec" | "Result"
+        | "Some" | "None" | "Ok" | "Err" | "Self" => {
             format!("{name}Table")
         }
         _ => name,
@@ -489,13 +593,238 @@ fn variant(variant: &str, name: &str) -> String {
     }
 }
 
+/// A field of the migration's `Row`, read from `json`.
+fn field_source(json: &str, field: &str, rust: &str, optional: bool) -> String {
+    let rename = match json == field {
+        true => String::new(),
+        false => format!("#[serde(rename = {json:?})]\n"),
+    };
+    let field = rust_field(field);
+    match optional {
+        true => format!("{rename}{field}: Option<{rust}>,\n"),
+        false => format!("{rename}{field}: {rust},\n"),
+    }
+}
+
+/// `.clone()` for what is not copied.
+fn clone(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Text => ".clone()",
+        _ => "",
+    }
+}
+
+/// The identifier enum's variant for a column.
+fn column_variant(name: &str) -> String {
+    match pascal(name) {
+        id if id == "Table" => "TableColumn".to_string(),
+        id => id,
+    }
+}
+
+/// The value of the loaded row's own column for a linked key.
+fn linked_value(link: &Link) -> String {
+    let (ids, field) = (format!("{}_ids", link.field), rust_field(&link.field));
+    let clone = clone(link.lookup.as_ref().map_or(link.kind, |l| l.id_kind));
+    match link.optional {
+        true => format!("row.{field}.as_ref().map(|value| {ids}[value]{clone}).into(),\n"),
+        false => format!("{ids}[&row.{field}]{clone}.into(),\n"),
+    }
+}
+
+/// The parts of a migration only one with links has.
+#[derive(Default)]
+struct Linked {
+    about: String,
+    tables: String,
+    helpers: &'static str,
+    /// The ids of the rows the file names, read before anything is written.
+    lookups: String,
+    /// The rows that link, written after the loaded ones.
+    inserts: String,
+    removes: String,
+}
+
+fn linked(table: &str, iden: &str, key: &Column, id: &(String, Kind), links: &[Link]) -> Linked {
+    let mut out = Linked {
+        about: "//!\n".to_string(),
+        helpers: HELPERS,
+        ..Linked::default()
+    };
+    let mut tables = Vec::new();
+    let mut inserts = String::new();
+    for link in links {
+        out.about.push_str(&format!("//! - {}\n", link.described()));
+        let field = rust_field(&link.field);
+        if let Some(l) = &link.lookup {
+            let values = match (link.list, link.optional) {
+                (false, false) => format!("rows.iter().map(|row| row.{field}.clone())"),
+                (true, true) => {
+                    format!("rows.iter().flat_map(|row| row.{field}.iter().flatten().cloned())")
+                }
+                _ => format!("rows.iter().flat_map(|row| row.{field}.iter().cloned())"),
+            };
+            let values = match link.kind {
+                Kind::Text => values,
+                _ => values.replace(".clone()", ""),
+            };
+            out.lookups.push_str(&format!(
+                "let {}_ids: HashMap<{}, {}> = ids(db, [{:?}, {:?}, {:?}], {values}.collect()).await?;\n",
+                link.field,
+                link.kind.rust(),
+                l.id_kind.rust(),
+                l.table,
+                l.column,
+                l.id,
+            ));
+        }
+        let Place::Rows(place) = &link.place else {
+            continue;
+        };
+        tables.push(format!("({:?}, {:?})", place.table, place.parent));
+        let whole = link.lines || !link.list;
+        // What one value is called where the row is built.
+        let value = match (whole, link.optional) {
+            (true, false) => format!("row.{field}"),
+            _ => "value".to_string(),
+        };
+        let stored = match &link.lookup {
+            Some(l) if value == "value" => {
+                format!("{}_ids[value]{}", link.field, clone(l.id_kind))
+            }
+            Some(l) => format!("{}_ids[&{value}]{}", link.field, clone(l.id_kind)),
+            None if link.lines => format!("{value}.join(\"\\n\")"),
+            None if link.kind == Kind::Text => format!("{value}.clone()"),
+            None if value == "value" => "(*value)".to_string(),
+            None => value.clone(),
+        };
+        let mut names = format!("{:?}, {:?}", place.parent, place.column);
+        let mut values = format!(
+            "loaded[&row.{}]{}.into(), {stored}.into()",
+            rust_field(&key.field),
+            clone(id.1)
+        );
+        for (name, literal) in &place.rest {
+            names.push_str(&format!(", {name:?}"));
+            values.push_str(&format!(", {literal}.into()"));
+        }
+        let push = format!("links.push([{values}]);");
+        let each = match (whole, link.optional) {
+            (true, false) => push,
+            (true, true) => format!("if let Some(value) = &row.{field} {{ {push} }}"),
+            (false, true) => format!("for value in row.{field}.iter().flatten() {{ {push} }}"),
+            (false, false) => format!("for value in &row.{field} {{ {push} }}"),
+        };
+        inserts.push_str(&format!(
+            "\nlet mut links = Vec::new();\nfor row in &rows {{ {each} }}\ninsert(db, {:?}, [{names}], links).await?;\n",
+            place.table
+        ));
+    }
+    if tables.is_empty() {
+        out.helpers = HELPERS.split("\n/// Insert").next().unwrap_or(HELPERS);
+        return out;
+    }
+    out.tables = format!(
+        "/// The tables of rows linked to the loaded ones, and their column for its id.\n\
+         const LINKED: [(&str, &str); {}] = [{}];\n",
+        tables.len(),
+        tables.join(", ")
+    );
+    out.inserts = format!(
+        "let loaded: HashMap<{}, {}> = ids(db, [{table:?}, {:?}, {:?}], rows.iter().map(|row| row.{}{}).collect()).await?;\n{inserts}",
+        key.kind.rust(),
+        id.1.rust(),
+        key.name,
+        id.0,
+        rust_field(&key.field),
+        clone(key.kind),
+    );
+    out.removes = format!(
+        "for (table, column) in LINKED {{
+            let loaded = Query::select()
+                .column({iden}::{})
+                .from({iden}::Table)
+                .and_where(among(chunk))
+                .to_owned();
+            let delete = Query::delete()
+                .from_table(table)
+                .and_where(Expr::col(column).in_subquery(loaded))
+                .to_owned();
+            manager.get_connection().execute(&delete).await?;
+        }}\n",
+        column_variant(&id.0)
+    );
+    out
+}
+
+const HELPERS: &str = r#"
+/// The `id` of every row of `table` whose `key` is one of `wanted`. One the
+/// table does not hold, or holds twice, refuses the load.
+async fn ids<K, I>(
+    db: &SchemaManagerConnection<'_>,
+    [table, key, id]: [&'static str; 3],
+    wanted: BTreeSet<K>,
+) -> Result<HashMap<K, I>, DbErr>
+where
+    K: Clone + std::fmt::Display + Ord + std::hash::Hash + TryGetable + Into<Value>,
+    I: TryGetable,
+{
+    let wanted: Vec<K> = wanted.into_iter().collect();
+    let mut found = HashMap::new();
+    for chunk in wanted.chunks(CHUNK) {
+        let select = Query::select()
+            .columns([key, id])
+            .from(table)
+            .and_where(Expr::col(key).is_in(chunk.iter().cloned()))
+            .to_owned();
+        for row in db.query_all(&select).await? {
+            let name: K = row.try_get("", key)?;
+            if found.insert(name.clone(), row.try_get("", id)?).is_some() {
+                return Err(DbErr::Custom(format!(
+                    "{FILE}: `{table}` holds `{key}` {name} twice. Nothing was loaded"
+                )));
+            }
+        }
+    }
+    let missing = wanted.iter().filter(|name| !found.contains_key(*name));
+    let missing: Vec<String> = missing.take(5).map(K::to_string).collect();
+    if !missing.is_empty() {
+        return Err(DbErr::Custom(format!(
+            "{FILE}: `{table}` has no `{key}` {}. Nothing was loaded",
+            missing.join(", ")
+        )));
+    }
+    Ok(found)
+}
+
+/// Insert `rows` into `table`.
+async fn insert<const N: usize>(
+    db: &SchemaManagerConnection<'_>,
+    table: &'static str,
+    columns: [&'static str; N],
+    rows: Vec<[Expr; N]>,
+) -> Result<(), DbErr> {
+    for chunk in rows.chunks(CHUNK) {
+        let mut insert = Query::insert();
+        insert.into_table(table).columns(columns);
+        for row in chunk {
+            insert.values_panic(row.clone());
+        }
+        db.execute(&insert).await?;
+    }
+    Ok(())
+}
+"#;
+
 fn migration_source(
-    table: &str,
     file: &str,
     count: usize,
+    entity: &Value,
     columns: &[Column],
     key: &Column,
-) -> String {
+    links: &[Link],
+) -> Result<String, String> {
+    let table = entity["name"].as_str().unwrap_or_default();
     let iden = iden(table);
     let mut fields = String::new();
     let mut variants = variant(
@@ -509,57 +838,86 @@ fn migration_source(
     let mut names = String::new();
     let mut values = String::new();
     for column in columns {
-        let id = match pascal(&column.name) {
-            name if name == "Table" => "TableColumn".to_string(),
-            name => name,
-        };
+        let id = column_variant(&column.name);
         variants.push_str(&variant(&id, &column.name));
         names.push_str(&format!("{iden}::{id},\n"));
         match &column.source {
             Source::Same(literal) => values.push_str(&format!("{literal}.into(),\n")),
+            Source::Linked => values.extend(
+                links
+                    .iter()
+                    .find(|link| matches!(&link.place, Place::Column(own) if *own == column.name))
+                    .map(linked_value),
+            ),
             Source::Key(json) => {
                 let field = rust_field(&column.field);
-                if *json != column.field {
-                    fields.push_str(&format!("#[serde(rename = {json:?})]\n"));
-                }
-                let rust = column.kind.rust();
-                let clone = if column.kind == Kind::Text {
-                    ".clone()"
-                } else {
-                    ""
+                let (rust, value) = match (column.lines, column.optional) {
+                    (true, true) => (
+                        "Vec<String>",
+                        format!("{field}.as_ref().map(|lines| lines.join(\"\\n\"))"),
+                    ),
+                    (true, false) => ("Vec<String>", format!("{field}.join(\"\\n\")")),
+                    _ => (column.kind.rust(), format!("{field}{}", clone(column.kind))),
                 };
-                if column.optional {
-                    fields.push_str(&format!("{field}: Option<{rust}>,\n"));
-                } else {
-                    fields.push_str(&format!("{field}: {rust},\n"));
-                }
-                values.push_str(&format!("row.{field}{clone}.into(),\n"));
+                fields.push_str(&field_source(json, &column.field, rust, column.optional));
+                values.push_str(&format!("row.{value}.into(),\n"));
             }
         }
     }
-    let field = rust_field(&key.field);
-    let key_id = pascal(&key.name);
-    let key_id = if key_id == "Table" {
-        "TableColumn"
+    for link in links {
+        let rust = match link.list {
+            true => format!("Vec<{}>", link.kind.rust()),
+            false => link.kind.rust().to_string(),
+        };
+        fields.push_str(&field_source(&link.key, &link.field, &rust, link.optional));
+    }
+    let extra = if links.is_empty() {
+        Linked::default()
     } else {
-        &key_id
+        let id = links::id(entity)?;
+        let rows = links.iter().any(|l| matches!(l.place, Place::Rows(_)));
+        if rows && !columns.iter().any(|column| column.name == id.0) {
+            variants.push_str(&variant(&column_variant(&id.0), &id.0));
+        }
+        linked(table, &iden, key, &id, links)
     };
+    let (sets, prelude) = match links.is_empty() {
+        true => ("HashSet", "prelude::*"),
+        false => (
+            "{BTreeSet, HashMap, HashSet}",
+            "{prelude::*, sea_orm::TryGetable}",
+        ),
+    };
+    let removed = match extra.tables.is_empty() {
+        true => "rows it added.",
+        false => "rows it added with all that is linked to them.",
+    };
+    let Linked {
+        about,
+        tables,
+        helpers,
+        lookups,
+        inserts,
+        removes,
+    } = extra;
+    let field = rust_field(&key.field);
+    let key_id = column_variant(&key.name);
     let key_name = &key.name;
     let key_type = key.kind.rust();
     let (key_value, key_text) = match key.kind {
         Kind::Text => (format!("row.{field}.clone()"), ""),
         _ => (format!("row.{field}"), ".to_string()"),
     };
-    format!(
+    Ok(format!(
         r#"//! Load the {count} rows of `{file}` into `{table}`, all or none.
 //!
 //! `{key_name}` tells one row from another. The load is refused before it
 //! writes when the table already holds one of them, and `down` removes the
-//! rows it added.
+//! {removed}
+{about}
+use std::collections::{sets};
 
-use std::collections::HashSet;
-
-use sea_orm_migration::prelude::*;
+use sea_orm_migration::{prelude};
 use serde::Deserialize;
 
 const FILE: &str = "{file}";
@@ -567,7 +925,7 @@ const DATA: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/{file}"));
 const ROWS: usize = {count};
 /// Rows to a statement, which keeps each one inside a database's limits.
 const CHUNK: usize = 100;
-
+{tables}
 #[derive(Deserialize)]
 struct Row {{
 {fields}
@@ -595,7 +953,7 @@ fn rows() -> Result<Vec<Row>, DbErr> {{
 fn among(rows: &[Row]) -> Expr {{
     Expr::col({iden}::{key_id}).is_in(rows.iter().map(|row| {key_value}))
 }}
-
+{helpers}
 #[derive(DeriveMigrationName)]
 pub struct Migration;
 
@@ -626,7 +984,7 @@ impl MigrationTrait for Migration {{
                 )));
             }}
         }}
-        for chunk in rows.chunks(CHUNK) {{
+        {lookups}for chunk in rows.chunks(CHUNK) {{
             let mut insert = Query::insert();
             insert.into_table({iden}::Table).columns([
 {names}
@@ -638,12 +996,12 @@ impl MigrationTrait for Migration {{
             }}
             db.execute(&insert).await?;
         }}
-        Ok(())
+        {inserts}Ok(())
     }}
 
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {{
         for chunk in rows()?.chunks(CHUNK) {{
-            let delete = Query::delete()
+            {removes}            let delete = Query::delete()
                 .from_table({iden}::Table)
                 .and_where(among(chunk))
                 .to_owned();
@@ -658,7 +1016,7 @@ enum {iden} {{
 {variants}
 }}
 "#
-    )
+    ))
 }
 
 fn rust_field(field: &str) -> String {
@@ -686,7 +1044,14 @@ fn rust_field(field: &str) -> String {
     }
 }
 
-fn test_source(table: &str, file: &str, count: usize, module: &str, name: &str) -> String {
+/// `loaded` is each table the migration writes, with how many rows it adds.
+fn test_source(file: &str, loaded: &[(&str, usize)], module: &str, name: &str) -> String {
+    let tables = loaded.len();
+    let loaded: Vec<String> = loaded
+        .iter()
+        .map(|(table, count)| format!("({table:?}, {count})"))
+        .collect();
+    let loaded = loaded.join(", ");
     format!(
         r#"//! `{file}` loads whole, is refused a second time, and rolls back.
 
@@ -696,14 +1061,20 @@ use sea_orm_migration::prelude::*;
 use crate::migrations::Migrator;
 
 const MIGRATION: &str = "{module}";
+/// Each table the migration writes, and how many rows it adds.
+const LOADED: [(&str, i64); {tables}] = [{loaded}];
 
-async fn count(db: &DatabaseConnection) -> i64 {{
-    let select = Query::select()
-        .expr(Expr::col(Asterisk).count())
-        .from("{table}")
-        .to_owned();
-    let row = db.query_one(&select).await.unwrap().unwrap();
-    row.try_get_by_index(0).unwrap()
+async fn count(db: &DatabaseConnection) -> Vec<i64> {{
+    let mut counts = Vec::new();
+    for (table, _) in LOADED {{
+        let select = Query::select()
+            .expr(Expr::col(Asterisk).count())
+            .from(table)
+            .to_owned();
+        let row = db.query_one(&select).await.unwrap().unwrap();
+        counts.push(row.try_get_by_index(0).unwrap());
+    }}
+    counts
 }}
 
 /// A database of its own, brought to the migration before this one: what a
@@ -721,14 +1092,15 @@ async fn {name}_once_and_back() {{
         .unwrap();
     Migrator::up(&db, Some(at as u32)).await.unwrap();
     let before = count(&db).await;
+    let after: Vec<i64> = before.iter().zip(LOADED).map(|(n, (_, added))| n + added).collect();
 
     Migrator::up(&db, Some(1)).await.unwrap();
-    assert_eq!(count(&db).await, before + {count});
+    assert_eq!(count(&db).await, after);
 
     let again = migrations[at].up(&SchemaManager::new(&db)).await;
     let refused = again.unwrap_err().to_string();
     assert!(refused.contains("already holds"), "{{refused}}");
-    assert_eq!(count(&db).await, before + {count});
+    assert_eq!(count(&db).await, after);
 
     Migrator::down(&db, Some(1)).await.unwrap();
     assert_eq!(count(&db).await, before);

@@ -601,6 +601,7 @@ value are both refused until the command says what to do with them.
   for another column.
 - `--skip source,notes` leaves out keys of the file, or columns the database
   fills in by itself.
+- `--link` puts a key in the table it belongs to; see "Linked tables" below.
 
 The command writes a migration and a test of it, and both are yours to edit.
 The migration:
@@ -621,24 +622,44 @@ has run anywhere.** A database that has run it never reads the file again, so
 an edit reaches new databases only. Load later rows from a file of their own,
 and correct loaded rows with a migration that updates them.
 
-### Rows of another table
+### Linked tables
 
-A row that belongs to another table needs that table's id. Leave its key out
-with `--skip`, add the field to the migration's `Row`, and write the second
-insert at the end of the same `up`. Here each country names its region:
+One file can fill the tables around the loaded one. `--link` names where a key
+that is not a column belongs, as `key=table.column`:
 
-```rust
-let select = Query::select().columns(["name", "id"]).from("region").to_owned();
-let mut regions = std::collections::HashMap::new();
-for row in db.query_all(&select).await? {
-    regions.insert(row.try_get::<String>("", "name")?, row.try_get::<i32>("", "id")?);
-}
+```text
+cargo rahti generate data icon data/icons.json --key name \
+    --link category=category.name \
+    --link keywords=icon_search.keywords --lines keywords
 ```
 
-Read the new rows' ids the same way, by key. For each chunk, build an insert
-of the pairs, and return a `DbErr::Custom` that names a region the table does
-not have. In `down`, delete the pairs before the rows they point at. All of it
-is in the migration's one transaction, so a missing region undoes the rows too.
+The entities say how the two tables meet, and the command prints what it chose
+with the number of rows. An id column is found by a `belongs_to` relation or by
+its name, `category_id` for the table `category`.
+
+| The tables | What the migration does |
+| --- | --- |
+| `icon` has a `category_id` | Looks the value up in `category` and keeps its id in the row. |
+| `icon_category` has an `icon_id` and a `category_id` | Looks up each value and adds a row to `icon_category`. The key holds one value or a list. |
+| `icon_search` has an `icon_id` | Adds the value to `icon_search`. A list adds a row for each value. |
+
+- A row to look up has to be there before this migration runs, from an earlier
+  one. A value the table does not hold, or holds twice, refuses the load by
+  name before anything is written. `--link` does not add the missing row.
+- `--lines keywords` stores a list of strings as one text, a value to a line.
+  It works for a column of the loaded table as well.
+- `--set icon_category.added_at=1700000000000` and `--skip icon_category.note`
+  settle the other columns of a table a link adds rows to.
+- A key that is absent or `null` in a row links nothing. The command says how
+  many rows that is. One kept in a required column is refused instead.
+- Rolling back removes the loaded rows with every row of those tables that is
+  linked to them, also one added later. Rows that were looked up stay.
+
+What a link cannot say is refused with the reason: two tables that both join
+the pair, two keys for one table, a row that points at another row of the same
+file. Leave such a key out with `--skip`, add the field to the migration's
+`Row`, and write the insert at the end of the same `up`, and its delete first
+in `down`. It is all one transaction, so a failure there undoes the rows too.
 
 For a file over 32 MiB, or one that arrives while the application runs, use a
 job that reads it in parts; see `background-jobs.md`.

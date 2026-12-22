@@ -51,9 +51,10 @@ cargo rahti generate <what>
                        Generate an entity, create migration and round-trip test.
                        Types: string, text, i32, i64, bool, f64. id is automatic.
     data <table> <file.json> --key <column> [--set <column>=<value>]...
-         [--skip <name,...>]
+         [--skip <name,...>] [--link <key>=<table>.<column>]... [--lines <key,...>]
                        Load a JSON array of rows with a migration: checked
                        here, refused whole if a key is taken, reversible.
+                       --link fills a linked table from the same file.
     db-probe           Install isolated SQLite verification and planning tests.
     job-store          Keep jobs and schedule marks in the application's database.
     session-store      Record each session as a row, so sessions can be revoked.

@@ -871,7 +871,7 @@ fn the_data_migration_is_the_one_the_demo_suite_runs() {
         );
     }
     let test = fs::read_to_string(root.join("src/tests/load_countries.rs")).unwrap();
-    assert!(test.contains("before + 250"), "{test}");
+    assert!(test.contains(r#"("country", 250)"#), "{test}");
     let collector = fs::read_to_string(root.join("src/tests/mod.rs")).unwrap();
     assert!(collector.contains("mod load_countries;"));
 
@@ -1022,4 +1022,268 @@ pub struct Model {
     let source = fs::read_to_string(&migrations_of(&root)[0]).unwrap();
     assert!(source.contains("enum RowTable {"), "{source}");
     assert!(source.contains("#[sea_orm(iden = \"row\")]"), "{source}");
+}
+
+const PLACES: &str = "src/tests/data_load/places.json";
+
+/// Rows with every kind of link: more of them than one statement takes.
+fn places() -> String {
+    let rows: Vec<String> = (1..=120)
+        .map(|n| {
+            let region = ["North", "South"][n % 2];
+            let guide = match n % 3 {
+                0 => format!(r#""g{}@example.test""#, n % 2),
+                _ => "null".to_string(),
+            };
+            let codes = ["[]", "[1]", "[1,2]"][n % 3];
+            let notes = match n % 4 {
+                0 => String::new(),
+                _ => format!(r#","openingNotes":["Note {n}","Second line"]"#),
+            };
+            format!(
+                r#"{{"name":"Place {n}","region":"{region}","guide":{guide},"languages":{codes},"aliases":["P{n}","Alias {n}"],"tags":["a","b{n}"]{notes}}}"#
+            )
+        })
+        .collect();
+    format!("[\n{}\n]\n", rows.join(",\n"))
+}
+
+/// Entities with only what the loader reads.
+fn entity(root: &Path, table: &str, columns: &str) {
+    let source = format!(
+        "use sea_orm::entity::prelude::*;\n\n\
+         #[derive(Clone, Debug, PartialEq, DeriveEntityModel)]\n\
+         #[sea_orm(table_name = \"{table}\")]\npub struct Model {{\n{columns}\n}}\n"
+    );
+    fs::write(root.join(format!("src/models/{table}.rs")), source).unwrap();
+}
+
+fn places_project(name: &str) -> std::path::PathBuf {
+    let root = data_project(name, "sqlite");
+    let id = "#[sea_orm(primary_key)] pub id: i32,";
+    let held = "#[sea_orm(primary_key, auto_increment = false)]";
+    entity(
+        &root,
+        "place",
+        &format!(
+            "{id} #[sea_orm(unique)] pub name: String, pub region_id: i32, \
+             pub lead: Option<String>, pub tags: String, pub ratio: Option<f64>,"
+        ),
+    );
+    let related = root.join("src/models/place.rs");
+    let source = fs::read_to_string(&related).unwrap()
+        + r#"
+#[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+pub enum Relation {
+    #[sea_orm(
+        belongs_to = "super::guide::Entity",
+        from = "Column::Lead",
+        to = "super::guide::Column::Code"
+    )]
+    Guide,
+}
+"#;
+    fs::write(related, source).unwrap();
+    entity(&root, "region", &format!("{id} pub name: String,"));
+    entity(
+        &root,
+        "guide",
+        &format!("{held} pub code: String, pub email: String,"),
+    );
+    entity(&root, "language", &format!("{id} pub number: i64,"));
+    entity(
+        &root,
+        "place_language",
+        &format!("{held} pub place_id: i32, {held} pub language_id: i32, pub added_at: i64,"),
+    );
+    entity(
+        &root,
+        "place_alias",
+        &format!("{id} pub place_id: i32, #[sea_orm(unique)] pub alias: String,"),
+    );
+    entity(
+        &root,
+        "place_note",
+        &format!("{held} pub place_id: i32, pub body: String,"),
+    );
+    entity(&root, "note", &format!("{id} pub body: String,"));
+    fs::write(root.join(PLACES), places()).unwrap();
+    root
+}
+
+const PLACE_ARGS: [&str; 18] = [
+    "place",
+    PLACES,
+    "--key",
+    "name",
+    "--link",
+    "region=region.name",
+    "--link",
+    "guide=guide.email",
+    "--link",
+    "languages=language.number",
+    "--link",
+    "aliases=place_alias.alias",
+    "--link",
+    "openingNotes=place_note.body",
+    "--lines",
+    "tags,openingNotes",
+    "--set",
+    "place_language.added_at=7",
+];
+
+/// The linked migration the demo suite runs on a real database is, to the
+/// letter, what the generator writes. The published CLI has no demo beside
+/// it, and still generates one.
+#[test]
+fn a_data_file_fills_the_tables_linked_to_its_own() {
+    let root = places_project("data-links");
+    data::generate(&root, &PLACE_ARGS).unwrap();
+    let written = fs::read_to_string(&migrations_of(&root)[0]).unwrap();
+    let test = fs::read_to_string(root.join("src/tests/load_places.rs")).unwrap();
+    for counted in [
+        r#"("place", 120)"#,
+        r#"("place_language", 120)"#,
+        r#"("place_alias", 240)"#,
+        r#"("place_note", 90)"#,
+    ] {
+        assert!(test.contains(counted), "{counted}: {test}");
+    }
+
+    let demo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../src/tests/data_load");
+    if demo.is_dir() {
+        let proven = |name: &str| {
+            fs::read_to_string(demo.join(name))
+                .unwrap()
+                .replace('\r', "")
+        };
+        assert_eq!(places(), proven("places.json"));
+        assert_eq!(written, proven("load_places.rs"));
+    }
+}
+
+/// A link that could mean two things, or nothing, is refused by name.
+#[test]
+fn a_link_is_refused_with_what_the_tables_lack() {
+    let root = places_project("data-links-refused");
+    let held = "#[sea_orm(primary_key, auto_increment = false)]";
+    let refused = |rows: &str, args: &[&str]| {
+        fs::write(root.join("p.json"), format!("[{rows}]")).unwrap();
+        let args = [&["place", "p.json", "--key", "name"][..], args].concat();
+        data::generate(&root, &args).unwrap_err()
+    };
+    let one = |key: &str, value: &str| format!(r#"{{"name":"a","tags":"t","{key}":{value}}}"#);
+    let region = one("region", "\"N\"");
+    let set = ["--set", "region_id=1"];
+    let with = |link: &'static str| [&["--link", link][..], &set].concat();
+    for (rows, args, said) in [
+        (
+            &region,
+            vec!["--link", "region"],
+            "written `--link key=table.column`",
+        ),
+        (&region, vec![], "--link <key>=<table>.<column>"),
+        (
+            &region,
+            vec!["--link", "area=region.name"],
+            "no row of the file has that key",
+        ),
+        (
+            &region,
+            vec!["--link", "region=regions.name"],
+            "The tables are:",
+        ),
+        (
+            &region,
+            vec!["--link", "region=region.title"],
+            "It has `id`, `name`",
+        ),
+        (
+            &region,
+            vec!["--link", "region=place.name"],
+            "a row of `place` itself",
+        ),
+        (
+            &region,
+            with("region=region.name"),
+            "given by --link and by the file or --set",
+        ),
+        (
+            &one("region", "[\"N\"]"),
+            vec!["--link", "region=region.name"],
+            "has room for one in `region_id`",
+        ),
+        (
+            &one("note", "\"n\""),
+            with("note=note.body"),
+            "nothing links `place` to `note`",
+        ),
+        (
+            &one("spoken", "[1]"),
+            with("spoken=language.number"),
+            "--set place_language.added_at=<value>",
+        ),
+        (
+            &one("notes", "[\"n\"]"),
+            with("notes=place_note.body"),
+            "--lines notes",
+        ),
+        (
+            &one("notes", "\"n\""),
+            [with("notes=place_note.body"), vec!["--lines", "notes"]].concat(),
+            "is not a list",
+        ),
+        (
+            &one("notes", "\"n\""),
+            [
+                with("notes=place_note.body"),
+                vec!["--set", "place_note.at=1"],
+            ]
+            .concat(),
+            "`place_note.at` is not a column",
+        ),
+        (
+            &one("ratio", "[\"x\"]"),
+            [&set[..], &["--lines", "ratio"]].concat(),
+            "`ratio` is not text",
+        ),
+        (
+            &one("alias", "[\"x\",\"x\"]"),
+            with("alias=place_alias.alias"),
+            "holds \"x\" twice",
+        ),
+        (
+            &one("alias", "[\"x\",2]"),
+            with("alias=place_alias.alias"),
+            "row 1: `alias` holds 2, not a String",
+        ),
+    ] {
+        let error = refused(rows, &args);
+        assert!(error.contains(said), "{rows} {args:?}: {error}");
+    }
+
+    let mixed = format!("{},{}", one("alias", "\"x\""), one("alias", "[\"y\"]"));
+    let error = refused(&mixed, &with("alias=place_alias.alias"));
+    assert!(
+        error.contains("one value in row 1 and a list in row 2"),
+        "{error}"
+    );
+    let lines = r#"{"name":"a","tags":["one\ntwo"]}"#;
+    let error = refused(lines, &["--set", "region_id=1", "--lines", "tags"]);
+    assert!(error.contains("which is two lines"), "{error}");
+    let missing = r#"{"name":"a","tags":"t","region":"N"},{"name":"b","tags":"t"}"#;
+    let error = refused(missing, &["--link", "region=region.name"]);
+    assert!(error.contains("row 2: `region` is missing"), "{error}");
+
+    entity(
+        &root,
+        "place_dialect",
+        &format!("{held} pub place_id: i32, {held} pub language_id: i32,"),
+    );
+    let error = refused(&one("spoken", "[1]"), &with("spoken=language.number"));
+    assert!(
+        error.contains("`place_dialect`, `place_language` each join"),
+        "{error}"
+    );
+    assert!(migrations_of(&root).is_empty());
 }
