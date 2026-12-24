@@ -22,7 +22,7 @@ in `src/auth.rs`. `cargo rahti new` does not write that file: create it and
 declare `mod auth;` in `src/lib.rs` (the steps are in `authentication.md`).
 
 ```rust
-use rahti::authorization::Gate;
+use crate::rahti::authorization::Gate;
 
 pub fn authorization() -> Gate {
     let mut gate = Gate::new();
@@ -174,7 +174,7 @@ Test all three relevant paths through the real router:
 3. an allowed session reaches the operation.
 
 `rahti::authorization::gate()` is the installed gate. Its `abilities()` lists
-the defined names in order and `contains(name)` says whether one is defined,
+the defined names in alphabetical order and `contains(name)` says whether one is defined,
 so a test can hold every ability a handler names to the installed gate:
 
 ```rust

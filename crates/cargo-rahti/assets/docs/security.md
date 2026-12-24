@@ -2,9 +2,10 @@
 
 ## Agent evidence
 
-Start with `cargo check` and `cargo rahti security --json`. For one table,
-use its exact name, for example `cargo rahti security orders --json`.
-MCP accepts `{"kind":"security","target":"orders"}` through `context`.
+Start with `cargo check` and `cargo rahti security`. It begins with writes
+that need no session and counts the rest. For one table, use its exact name
+and read every site: `cargo rahti security orders --full`.
+MCP accepts `{"kind":"security","target":"orders","full":true}` through `context`.
 Omit the target for all declarations. Keep the result local. Names and
 source paths can reveal business information even without row values.
 
@@ -118,7 +119,9 @@ loopback origin, which browsers treat as secure); over plain HTTP the browser
 discards the cookie and every RPC is refused. In development mode, where
 pages are plain HTTP, the cookie is `pp_csrf_<port>` (`pp_csrf` when the
 `Host` header names no port), so two applications on one machine keep
-separate tokens. A call whose header and
+separate tokens. Outside development mode a page expires the development
+cookie of its own port, so a browser that used `cargo rahti dev` can open the
+release build at the same address. A call whose header and
 cookie do not match is answered 403 with `{"error": …}` by the generated
 `csrf` layer: before the session guard, before application middleware, before
 `#[rpc(auth)]` is consulted, and before the function runs.
@@ -185,7 +188,11 @@ paths remain within the intended origin and route space.
 Browser filenames and content types are untrusted metadata.
 
 - Never use `RpcFile::name()` or `RpcUpload::name()` directly as a path.
-- Use `safe_name()` and choose a server-controlled directory.
+- Use `safe_name()` and choose a server-controlled directory. Give a file back
+  as a download, with `rahti::attachment(name)`.
+- A file in `public/uploads/` is served from the application's own origin. Store
+  only kinds you checked by content, under an extension you chose: an uploaded
+  `.html`, `.svg` or `.js` runs as the application's own page or script.
 - Prevent overwrites with application-specific naming or collision handling.
 - Enforce content rules independently of the claimed MIME type/extension.
 - Configure request and per-file limits for the deployment.
@@ -260,7 +267,9 @@ errors stay private diagnostics. See `a2a.md` in a project that enabled A2A.
 Development mode injects a reload client and diagnostics bridge into every
 page and exposes internal dev endpoints under `/__rahti/`: the reload
 stream and its client, the browser log, the server's status, boot id, build
-state and shutdown, and a running server's template patch. A 5xx in development answers with a plain page that carries the
+state and shutdown, a running server's template patch, the simulated
+database delay of `cargo rahti profile --db-delay`, and the session grant
+of `cargo rahti status --visit --browser-session`. A 5xx in development answers with a plain page that carries the
 diagnostic. Release builds disable all of it unless `RAHTI_DEV` overrides the
 default.
 

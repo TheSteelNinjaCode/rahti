@@ -3,15 +3,16 @@
 //! Git Bash on Windows rewrites an argument that starts with `/` into a
 //! Windows path under its own installation before any program sees it:
 //! `/icons` arrives as `C:/Program Files/Git/icons`, and `/` as
-//! `C:/Program Files/Git/`. Agents run most commands in that shell, and a
-//! route is what most of them name, so the rewrite is undone here.
+//! `C:/Program Files/Git/`. A first segment of one letter is read as a drive,
+//! so `/t/acme` arrives as `T:/acme`. Agents run most commands in that shell,
+//! and a route is what most of them name, so the rewrite is undone here.
 
 use std::path::{Path, PathBuf};
 
 /// The commands whose arguments name routes. Every other command is handed
 /// what the shell gave it, because a path there is a file.
 const NAMES_ROUTES: &[&str] = &[
-    "status", "context", "inspect", "budget", "task", "stress", "profile", "generate", "docs",
+    "status", "context", "budget", "task", "stress", "profile", "generate", "docs",
 ];
 
 /// Where Git Bash is installed, when it started this process.
@@ -28,9 +29,31 @@ pub(crate) fn git_bash_root() -> Option<PathBuf> {
     })
 }
 
+/// Whether this machine has the drive `letter`.
+pub(crate) fn has_drive(letter: char) -> bool {
+    Path::new(&format!("{letter}:/")).exists()
+}
+
+/// The route behind `T:/acme`, when no drive `T:` exists that the argument
+/// could name a file on. The letter's case is lost in the rewrite; a route is
+/// written in lower case.
+fn route_of_absent_drive(arg: &str, has_drive: impl Fn(char) -> bool) -> Option<String> {
+    let letter = arg.chars().next().filter(char::is_ascii_uppercase)?;
+    let rest = arg[1..].strip_prefix(':')?;
+    if !rest.starts_with('/') || has_drive(letter) {
+        return None;
+    }
+    let route = format!("/{}{rest}", letter.to_ascii_lowercase());
+    Some(route.trim_end_matches('/').to_string())
+}
+
 /// `args`, a command and its arguments, with each route Git Bash rewrote put
 /// back. The value of `--project` is a directory and stays as it is.
-pub(crate) fn as_typed(mut args: Vec<String>, root: Option<&Path>) -> Vec<String> {
+pub(crate) fn as_typed(
+    mut args: Vec<String>,
+    root: Option<&Path>,
+    has_drive: impl Fn(char) -> bool,
+) -> Vec<String> {
     let Some(root) = root else { return args };
     if !args
         .first()
@@ -53,6 +76,8 @@ pub(crate) fn as_typed(mut args: Vec<String>, root: Option<&Path>) -> Vec<String
             && route.starts_with('/')
         {
             *arg = route.to_string();
+        } else if let Some(route) = route_of_absent_drive(arg, &has_drive) {
+            *arg = route;
         }
     }
     args

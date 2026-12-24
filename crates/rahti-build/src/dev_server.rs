@@ -29,11 +29,16 @@ const STATUS_PATH: &str = "/__rahti/dev/status";
 const SHUTDOWN_PATH: &str = "/__rahti/dev/shutdown";
 const BUILD_PATH: &str = "/__rahti/dev/build";
 const PATCH_PATH: &str = "/__rahti/dev/patch";
+const DELAY_PATH: &str = "/__rahti/dev/database-delay";
 const SESSION_STATUS_PATH: &str = "/__rahti/dev/session";
 const SESSION_REQUEST_PATH: &str = "/__rahti/dev/session/request";
 const SESSION_MINT_PATH: &str = "/__rahti/dev/session/mint";
 const SESSION_REVOKE_PATH: &str = "/__rahti/dev/session/revoke";
 const TIMEOUT: Duration = Duration::from_secs(5);
+/// How long to wait for this machine to take a connection. The system takes
+/// it for a program that listens, however busy, in well under a millisecond.
+/// Windows retries a port nobody listens on for two seconds before it says so.
+const LOCAL_CONNECT: Duration = Duration::from_millis(250);
 const MAX_RESPONSE: u64 = 1024 * 1024;
 const MAX_CHANGED_FILES: usize = 20;
 /// The most distinct errors, and the most distinct warnings, a report lists.
@@ -83,6 +88,35 @@ pub fn live_status(info: &ServerInfo) -> Option<Value> {
     (value.get("boot").and_then(Value::as_str) == Some(info.boot.as_str())).then_some(value)
 }
 
+/// The most of a server's log read for the line it crashed with.
+const CRASH_TAIL: u64 = 16 * 1024;
+
+/// What the last server's process ended with, when it aborted: a stack
+/// overflow or an allocation that failed, which no handler can catch. Its own
+/// words, from the log it wrote; `None` for a server that was stopped, that
+/// is running, or that wrote to a terminal instead of the log.
+pub fn crash(root: &Path) -> Option<String> {
+    // A clean stop removes the file, so one that stands is a server that
+    // runs or that ended without stopping.
+    let info = read_info(root)?;
+    let mut log = fs::File::open(root.join(SERVER_LOG_PATH)).ok()?;
+    let metadata = log.metadata().ok()?;
+    let written = metadata.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
+    if (written.as_millis() as u64) < info.started_at_ms {
+        return None;
+    }
+    let from = metadata.len().saturating_sub(CRASH_TAIL);
+    std::io::Seek::seek(&mut log, std::io::SeekFrom::Start(from)).ok()?;
+    let mut tail = Vec::new();
+    log.read_to_end(&mut tail).ok()?;
+    let tail = String::from_utf8_lossy(&tail);
+    let line = tail.lines().rev().take(8).find(|line| {
+        (line.starts_with("thread '") && line.ends_with("has overflowed its stack"))
+            || (line.starts_with("memory allocation of ") && line.ends_with(" failed"))
+    })?;
+    Some(line.chars().take(MAX_HEADLINE).collect())
+}
+
 /// Ask a server to stop the way Ctrl+C does. Answers the HTTP status.
 pub fn request_shutdown(info: &ServerInfo) -> Result<u16, String> {
     request(info, "POST", SHUTDOWN_PATH, "").map(|(status, _)| status)
@@ -118,6 +152,19 @@ pub fn report_build(info: &ServerInfo, state: BuildState, output: &str) -> Resul
 /// `409` when the patch does not fit what the server was compiled from.
 pub fn send_patch(info: &ServerInfo, patch: &Value) -> Result<(u16, String), String> {
     request(info, "POST", PATCH_PATH, &patch.to_string())
+}
+
+/// Make each trip to the database take `ms` longer on a running server, or
+/// end that with 0. Answers what was measured since the last call.
+pub fn simulate_delay(info: &ServerInfo, ms: u64) -> Result<Value, String> {
+    let (status, body) = request(info, "POST", DELAY_PATH, &ms.to_string())?;
+    if status != 200 {
+        return Err(format!(
+            "the server answered HTTP {status}: {}",
+            body.trim()
+        ));
+    }
+    serde_json::from_str(&body).map_err(|error| error.to_string())
 }
 
 /// Current dev browser-session handoff state (`active`, `pending`, `lastDecision`).
@@ -177,8 +224,13 @@ fn request(
         .map_err(|error| error.to_string())?
         .next()
         .ok_or_else(|| format!("{} is not an address", info.address))?;
+    let patience = if address.ip().is_loopback() {
+        LOCAL_CONNECT
+    } else {
+        TIMEOUT
+    };
     let mut stream =
-        TcpStream::connect_timeout(&address, TIMEOUT).map_err(|error| error.to_string())?;
+        TcpStream::connect_timeout(&address, patience).map_err(|error| error.to_string())?;
     stream
         .set_read_timeout(Some(TIMEOUT))
         .and_then(|()| stream.set_write_timeout(Some(TIMEOUT)))
@@ -213,22 +265,40 @@ fn request(
     Ok((status, body))
 }
 
+/// What the running server was compiled from, as the command that started it
+/// recorded it.
+pub const COMPILED_PATH: &str = ".rahti/dev-compiled.json";
+
+/// The packages beside the project's own that its server is built from: the
+/// others of its workspace, and those it depends on by path. A server that no
+/// `cargo rahti` command started has no record of them.
+fn other_packages(root: &Path) -> Vec<PathBuf> {
+    let record = fs::read_to_string(root.join(COMPILED_PATH)).unwrap_or_default();
+    let record: Value = serde_json::from_str(&record).unwrap_or_default();
+    let packages = record["packages"].as_array();
+    let names = packages.into_iter().flatten().filter_map(Value::as_str);
+    names.map(PathBuf::from).collect()
+}
+
 /// Source files edited since `since_ms`, newest first. `public/` is absent on
 /// purpose: a running server serves those files live. So is the test suite,
 /// `src/tests/` and `src/tests.rs`, which is compiled into no server.
 pub fn changed_since(root: &Path, since_ms: u64) -> Vec<String> {
     let mut changed = Vec::new();
-    collect_changed(root, &root.join("src"), since_ms, &mut changed);
-    // Fluent catalogs under `lang/` are embedded into generated `src/routes.rs`
-    // at compile time, so edits there make a running server stale too.
-    collect_changed(root, &root.join("lang"), since_ms, &mut changed);
-    for file in ["Cargo.toml", "rahti.config.json", ".env", "build.rs"] {
-        let path = root.join(file);
-        if let Some(modified) = modified_ms(&path)
-            && modified > since_ms
-        {
-            changed.push((modified, file.to_string()));
+    collect_changed(root, root, &root.join("src"), since_ms, &mut changed);
+    for package in other_packages(root) {
+        collect_changed(root, &package, &package.join("src"), since_ms, &mut changed);
+        for file in ["Cargo.toml", "build.rs"] {
+            note_changed(root, &package.join(file), since_ms, &mut changed);
         }
+    }
+    // Fluent catalogs are embedded into generated `src/routes.rs` at compile
+    // time, so edits there make a running server stale too.
+    if let Some(catalogs) = crate::catalog_dir(root) {
+        collect_changed(root, root, &catalogs, since_ms, &mut changed);
+    }
+    for file in ["Cargo.toml", "rahti.config.json", ".env", "build.rs"] {
+        note_changed(root, &root.join(file), since_ms, &mut changed);
     }
     changed.sort();
     changed.reverse();
@@ -239,31 +309,46 @@ pub fn changed_since(root: &Path, since_ms: u64) -> Vec<String> {
         .collect()
 }
 
-fn collect_changed(root: &Path, dir: &Path, since_ms: u64, out: &mut Vec<(u64, String)>) {
+/// The files under `dir`, a directory of `package`, written since `since_ms`.
+fn collect_changed(
+    root: &Path,
+    package: &Path,
+    dir: &Path,
+    since_ms: u64,
+    out: &mut Vec<(u64, String)>,
+) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
         let path: PathBuf = entry.path();
-        if is_test_suite(root, &path) {
+        if is_test_suite(package, &path) {
             continue;
         }
         if path.is_dir() {
-            collect_changed(root, &path, since_ms, out);
-        } else if let Some(modified) = modified_ms(&path)
-            && modified > since_ms
-        {
-            let relative = path.strip_prefix(root).unwrap_or(&path);
-            out.push((modified, relative.to_string_lossy().replace('\\', "/")));
+            collect_changed(root, package, &path, since_ms, out);
+        } else {
+            note_changed(root, &path, since_ms, out);
         }
+    }
+}
+
+/// `path` with when it was written, when that was after `since_ms`: named
+/// from the project, or whole when it is outside it.
+fn note_changed(root: &Path, path: &Path, since_ms: u64, out: &mut Vec<(u64, String)>) {
+    if let Some(modified) = modified_ms(path)
+        && modified > since_ms
+    {
+        let name = path.strip_prefix(root).unwrap_or(path);
+        out.push((modified, name.to_string_lossy().replace('\\', "/")));
     }
 }
 
 /// The application's test suite: `src/tests/` or `src/tests.rs`, which only
 /// a test build compiles. A `tests` directory anywhere else is not one: under
 /// the application directory it is a route.
-fn is_test_suite(root: &Path, path: &Path) -> bool {
-    path == root.join("src").join("tests") || path == root.join("src").join("tests.rs")
+fn is_test_suite(package: &Path, path: &Path) -> bool {
+    path == package.join("src").join("tests") || path == package.join("src").join("tests.rs")
 }
 
 fn modified_ms(path: &Path) -> Option<u64> {
@@ -287,6 +372,11 @@ struct RouteSeen {
     left: bool,
     /// The elements the last load measured closed over their own content.
     collapsed: Vec<Value>,
+    /// The component and route tags the last load measured standing between
+    /// a flex or grid container and what they hold.
+    boxed: Vec<Value>,
+    /// The text the last load measured in almost the colour behind it.
+    unreadable: Vec<Value>,
 }
 
 /// One distinct problem pages reported: the same level, message and place,
@@ -366,14 +456,17 @@ fn browser_with_manifest(root: &Path, boot: Option<&str>, manifest: &Value) -> V
     let mut problems: Vec<Problem> = Vec::new();
     let mut carried: BTreeMap<String, Vec<Value>> = BTreeMap::new();
     let mut redirects: BTreeMap<String, String> = BTreeMap::new();
+    let mut answered: BTreeMap<String, u64> = BTreeMap::new();
     let mut native: Vec<Value> = Vec::new();
     for line in text.lines() {
         let Ok(entry) = serde_json::from_str::<Value>(line) else {
             continue;
         };
         let kind = entry.get("kind").and_then(Value::as_str).unwrap_or("");
-        if !matches!(kind, "browser" | "carried" | "redirect" | "patch")
-            || boot.is_some_and(|boot| entry.get("boot").and_then(Value::as_str) != Some(boot))
+        if !matches!(
+            kind,
+            "browser" | "carried" | "redirect" | "answered" | "patch"
+        ) || boot.is_some_and(|boot| entry.get("boot").and_then(Value::as_str) != Some(boot))
         {
             continue;
         }
@@ -421,11 +514,17 @@ fn browser_with_manifest(root: &Path, boot: Option<&str>, manifest: &Value) -> V
             problems.retain(|problem| !problem.routes.is_empty());
             routes.retain(|route, _| !reached(route));
             redirects.retain(|route, _| !reached(route));
+            answered.retain(|route, _| !reached(route));
             continue;
         }
         if kind == "redirect" {
             let to = entry.get("to").and_then(Value::as_str).unwrap_or("");
             redirects.insert(route_of(url).to_string(), to.to_string());
+            continue;
+        }
+        if kind == "answered" {
+            let status = entry.get("status").and_then(Value::as_u64).unwrap_or(0);
+            answered.insert(route_of(url).to_string(), status);
             continue;
         }
         if kind == "carried" {
@@ -503,6 +602,8 @@ fn browser_with_manifest(root: &Path, boot: Option<&str>, manifest: &Value) -> V
                 route.frame = false;
                 route.left = false;
                 route.collapsed.clear();
+                route.boxed.clear();
+                route.unreadable.clear();
                 continue;
             }
             "frame" => {
@@ -530,6 +631,48 @@ fn browser_with_manifest(root: &Path, boot: Option<&str>, manifest: &Value) -> V
                     "cause": field("cause"),
                     "viewport": field("viewport"),
                 }));
+                continue;
+            }
+            "component-box" => {
+                let mut element = json!({ "route": path });
+                for name in [
+                    "tag",
+                    "container",
+                    "element",
+                    "cause",
+                    "property",
+                    "height",
+                    "containerHeight",
+                    "count",
+                    "viewport",
+                ] {
+                    if let Some(value) = entry.get(name) {
+                        element[name] = value.clone();
+                    }
+                }
+                route.boxed.push(element);
+                continue;
+            }
+            "unreadable" => {
+                let mut text = json!({ "route": path });
+                for name in [
+                    "element",
+                    "surface",
+                    "color",
+                    "background",
+                    "ratio",
+                    "scheme",
+                    "count",
+                    "viewport",
+                ] {
+                    if let Some(value) = entry.get(name) {
+                        text[name] = value.clone();
+                    }
+                }
+                // A scheme that changed and changed back was measured twice.
+                if !route.unreadable.contains(&text) {
+                    route.unreadable.push(text);
+                }
                 continue;
             }
             "warn" => route.warnings += 1,
@@ -622,12 +765,27 @@ fn browser_with_manifest(root: &Path, boot: Option<&str>, manifest: &Value) -> V
             seen.errors + seen.warnings > 0 || best_page(pages, path).is_some()
         });
     }
-    let coverage = coverage(pages, &routes, &redirects);
+    // Middleware answers an API's URL too, and one may lie under a page that
+    // takes the rest of a path.
+    let served: Vec<String> = manifest["routes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|route| route["url"].as_str().map(str::to_string))
+        .collect();
+    answered.retain(|path, _| {
+        best_page(&served, path)
+            .is_some_and(|url| pages.iter().flatten().any(|page| page.as_str() == url))
+    });
+    let coverage = coverage(pages, &routes, &redirects, &answered);
     let mut notes: Vec<Value> = Vec::new();
     notes.extend(untested_note(&coverage));
     notes.extend(redirected_note(&coverage));
+    notes.extend(answered_note(&coverage));
     notes.extend(unpainted_notes(&routes));
     notes.extend(collapsed_note(&routes));
+    notes.extend(component_box_note(&routes));
+    notes.extend(unreadable_note(&routes));
     json!({
         "boot": boot,
         "routes": routes
@@ -743,7 +901,9 @@ const LEFT_SOON_MS: u64 = 500;
 ///
 /// A page nothing loaded whose URL the server answered with a redirect is
 /// `redirected`, with where it sent the browser, and not `untested`: no
-/// browser can load a page that is never sent.
+/// browser can load a page that is never sent. One whose URL application
+/// middleware answered without running the page is `answeredEarly`, with the
+/// path and the status, for the same reason.
 ///
 /// A path is the page the router serves it with: of the patterns it fits,
 /// the one whose first differing segment is literal, then a parameter, then
@@ -753,6 +913,7 @@ fn coverage(
     pages: Option<Vec<String>>,
     routes: &BTreeMap<String, RouteSeen>,
     redirects: &BTreeMap<String, String>,
+    answered: &BTreeMap<String, u64>,
 ) -> Value {
     let Some(pages) = pages else {
         return Value::Null;
@@ -771,16 +932,22 @@ fn coverage(
     };
     let mut untested = Vec::new();
     let mut redirected = Vec::new();
+    let mut early = Vec::new();
     for page in pages.iter().filter(|page| !loaded(page)) {
-        match redirect(page) {
-            Some(to) => redirected.push(json!({ "route": page, "to": to })),
-            None => untested.push(page),
+        if let Some(to) = redirect(page) {
+            redirected.push(json!({ "route": page, "to": to }));
+        } else if let Some((path, status)) = answered.iter().find(|(path, _)| served_by(page, path))
+        {
+            early.push(json!({ "route": page, "path": path, "status": status }));
+        } else {
+            untested.push(page);
         }
     }
     json!({
         "pages": pages.len(),
-        "loaded": pages.len() - untested.len() - redirected.len(),
+        "loaded": pages.len() - untested.len() - redirected.len() - early.len(),
         "redirected": redirected,
+        "answeredEarly": early,
         "untested": untested,
     })
 }
@@ -886,6 +1053,36 @@ fn redirected_note(coverage: &Value) -> Option<Value> {
         ),
         "next": "nothing to load for a route that always redirects; when one should have \
                  rendered (a private page asked for without a session), sign in and load it",
+    }))
+}
+
+/// The note for pages whose URL application middleware answered itself: the
+/// page behind it was never sent, whatever the browser showed.
+fn answered_note(coverage: &Value) -> Option<Value> {
+    let early = coverage["answeredEarly"].as_array()?;
+    if early.is_empty() {
+        return None;
+    }
+    let listed: Vec<Value> = early
+        .iter()
+        .map(|page| {
+            json!(format!(
+                "{} (HTTP {})",
+                page["path"].as_str().unwrap_or(""),
+                page["status"]
+            ))
+        })
+        .collect();
+    Some(json!({
+        "code": "answered-early",
+        "routes": early.iter().map(|page| page["route"].clone()).collect::<Vec<_>>(),
+        "message": format!(
+            "{} page route(s) were answered by application middleware and never loaded: {}",
+            early.len(),
+            listed_routes(&listed),
+        ),
+        "next": "nothing to load for a URL the middleware always answers; to see the page \
+                 itself, make a request the middleware passes on to `next.run`",
     }))
 }
 
@@ -1023,6 +1220,194 @@ fn collapsed_note(routes: &BTreeMap<String, RouteSeen>) -> Option<Value> {
     }))
 }
 
+/// The note for a component's or route's tag that is the item of a flex or
+/// grid container, where what it holds was written to be: the layout asked
+/// for on the component's root had no effect.
+fn component_box_note(routes: &BTreeMap<String, RouteSeen>) -> Option<Value> {
+    let elements: Vec<&Value> = routes.values().flat_map(|route| &route.boxed).collect();
+    if elements.is_empty() {
+        return None;
+    }
+    let text = |element: &Value, name: &str| -> String {
+        element[name].as_str().unwrap_or_default().to_string()
+    };
+    // A layout's tag is on every route below it: one finding, said once.
+    let mut findings: Vec<(&Value, Vec<String>)> = Vec::new();
+    for element in &elements {
+        let same = |known: &Value| {
+            ["tag", "container", "element", "cause", "property"]
+                .iter()
+                .all(|name| known[*name] == element[*name])
+        };
+        let route = text(element, "route");
+        match findings.iter_mut().find(|(known, _)| same(known)) {
+            Some((_, routes)) => routes.push(route),
+            None => findings.push((element, vec![route])),
+        }
+    }
+    let mut described: Vec<String> = findings
+        .iter()
+        .take(MAX_DESCRIBED_ELEMENTS)
+        .map(|(element, routes)| {
+            let times = match element["count"].as_u64() {
+                Some(count) if count > 1 => format!(" ×{count}"),
+                _ => String::new(),
+            };
+            let mut on = routes[..routes.len().min(MAX_DESCRIBED_ELEMENTS)].join(", ");
+            if routes.len() > MAX_DESCRIBED_ELEMENTS {
+                on.push_str(&format!(
+                    " and {} more route(s)",
+                    routes.len() - MAX_DESCRIBED_ELEMENTS
+                ));
+            }
+            let effect = match text(element, "cause").as_str() {
+                "grew" => format!(
+                    "`{}` inside it grew to {}px in a {}px container and never scrolls",
+                    text(element, "element"),
+                    element["height"],
+                    element["containerHeight"],
+                ),
+                _ => format!(
+                    "`{}` on `{}` inside it does nothing",
+                    text(element, "property"),
+                    text(element, "element"),
+                ),
+            };
+            format!(
+                "{on} at {}: `<{}>`{times} in `{}`: {effect}",
+                text(element, "viewport"),
+                text(element, "tag"),
+                text(element, "container"),
+            )
+        })
+        .collect();
+    if findings.len() > described.len() {
+        described.push(format!("and {} more", findings.len() - described.len()));
+    }
+    let mut components: Vec<String> = elements
+        .iter()
+        .map(|element| text(element, "tag"))
+        .filter(|tag| tag.starts_with("x-"))
+        .collect();
+    components.sort();
+    components.dedup();
+    // A route's tag is numbered by its depth, so its remedy is on the
+    // element around it and names no tag.
+    let route = elements
+        .iter()
+        .any(|element| text(element, "tag").starts_with("pulse-route-"));
+    let mut next = Vec::new();
+    if !components.is_empty() {
+        next.push(format!(
+            "write `{} {{ display: contents; }}` in the application's stylesheet, so the \
+             component's root is the item",
+            components.join(", ")
+        ));
+    }
+    if route {
+        next.push(
+            "for a `pulse-route-…` tag, which holds a layout or a page, move the flex or grid \
+             classes from `<body>` to an element of the layout, or add `[&>*]:contents` to the \
+             element that holds only `@{children}`"
+                .to_string(),
+        );
+    }
+    Some(json!({
+        "code": "component-box",
+        "routes": routes
+            .iter()
+            .filter(|(_, route)| !route.boxed.is_empty())
+            .map(|(path, _)| path)
+            .collect::<Vec<_>>(),
+        "elements": elements,
+        "message": format!(
+            "a component's tag is an element with its own box, and it is the flex or grid item \
+             instead of the component's root: {}",
+            described.join("; "),
+        ),
+        "next": format!(
+            "{}. Then load the route again. `cargo rahti docs component-box` explains it",
+            next.join("; "),
+        ),
+    }))
+}
+
+/// The note for text in almost the colour of what is behind it. A layout's
+/// text is on every route below it, so one element is described once, with
+/// the routes that show it.
+fn unreadable_note(routes: &BTreeMap<String, RouteSeen>) -> Option<Value> {
+    let elements: Vec<&Value> = routes
+        .values()
+        .flat_map(|route| &route.unreadable)
+        .collect();
+    if elements.is_empty() {
+        return None;
+    }
+    let mut findings: Vec<(&Value, Vec<&str>)> = Vec::new();
+    for element in &elements {
+        let same = |known: &Value| {
+            ["element", "surface", "color", "background", "scheme"]
+                .iter()
+                .all(|name| known[*name] == element[*name])
+        };
+        let route = element["route"].as_str().unwrap_or_default();
+        match findings.iter_mut().find(|(known, _)| same(known)) {
+            Some((_, routes)) if routes.contains(&route) => {}
+            Some((_, routes)) => routes.push(route),
+            None => findings.push((element, vec![route])),
+        }
+    }
+    let mut described: Vec<String> = findings
+        .iter()
+        .take(MAX_DESCRIBED_ELEMENTS)
+        .map(|(element, routes)| {
+            let text = |name: &str| element[name].as_str().unwrap_or_default();
+            let times = match element["count"].as_u64() {
+                Some(count) if count > 1 => format!(" ×{count}"),
+                _ => String::new(),
+            };
+            let more = match routes.len() {
+                1 => String::new(),
+                routes => format!(" and {} more route(s)", routes - 1),
+            };
+            let behind = match text("surface") {
+                "" => "of the page".to_string(),
+                surface => format!("of `{surface}`"),
+            };
+            format!(
+                "{}{more} in the {} scheme: `{}`{times} is {} on the {} {behind}",
+                routes[0],
+                text("scheme"),
+                text("element"),
+                text("color"),
+                text("background"),
+            )
+        })
+        .collect();
+    if findings.len() > described.len() {
+        described.push(format!("and {} more", findings.len() - described.len()));
+    }
+    Some(json!({
+        "code": "unreadable",
+        "routes": routes
+            .iter()
+            .filter(|(_, route)| !route.unreadable.is_empty())
+            .map(|(path, _)| path)
+            .collect::<Vec<_>>(),
+        "elements": elements,
+        "message": format!(
+            "text is almost the colour of what is behind it, so nobody can read it: {}",
+            described.join("; "),
+        ),
+        "next": "give an element that sets its own background its own text colour too \
+                 (`bg-white text-gray-900`), or take both from the theme (`bg-background \
+                 text-foreground`), then load the route again. A colour class that changes \
+                 nothing is beaten by a rule in `globals.css`: move that rule into `@layer \
+                 base`. `cargo rahti docs unreadable` \
+                 explains it",
+    }))
+}
+
 /// Which API routes answered a request under this boot, from the endpoints
 /// the build manifest declares and the calls the server counted. `Null` when
 /// either is not known.
@@ -1080,8 +1465,18 @@ pub fn manifest_stale(root: &Path) -> bool {
     !changed_since(root, modified).is_empty()
 }
 
-/// Recent backend (`kind: "server"`) errors recorded in `.rahti/dev.log` for `boot`.
+/// Recent backend (`kind: "server"`) errors recorded in `.rahti/dev.log` for
+/// `boot`. An answer given on purpose is not one: see [`deliberate_errors`].
 pub fn server_errors(root: &Path, boot: Option<&str>) -> Vec<Value> {
+    server_records(root, boot, false)
+}
+
+/// The 5xx answers the application gave on purpose, with `Error::public`.
+fn deliberate_errors(root: &Path, boot: Option<&str>) -> Vec<Value> {
+    server_records(root, boot, true)
+}
+
+fn server_records(root: &Path, boot: Option<&str>, deliberate: bool) -> Vec<Value> {
     let text = fs::read_to_string(root.join(LOG_PATH)).unwrap_or_default();
     let mut errors = Vec::new();
     for line in text.lines() {
@@ -1098,12 +1493,13 @@ pub fn server_errors(root: &Path, boot: Option<&str>) -> Vec<Value> {
             .get("level")
             .and_then(Value::as_str)
             .unwrap_or("error");
-        if level != "error" {
+        if level != "error" || (entry["deliberate"] == true) != deliberate {
             continue;
         }
         errors.push(json!({
             "level": level,
             "url": entry.get("url").and_then(Value::as_str).unwrap_or(""),
+            "target": entry.get("target").and_then(Value::as_str).unwrap_or(""),
             "message": entry.get("message").and_then(Value::as_str).unwrap_or(""),
             "source": entry.get("source").cloned().unwrap_or(Value::Null),
             "receivedAtMs": entry.get("receivedAtMs").and_then(Value::as_u64).unwrap_or(0),
@@ -1111,6 +1507,163 @@ pub fn server_errors(root: &Path, boot: Option<&str>) -> Vec<Value> {
     }
     let skip = errors.len().saturating_sub(MAX_BROWSER_PROBLEMS);
     errors.split_off(skip)
+}
+
+/// The note for the 5xx answers given with `Error::public`: each message
+/// once, with how often it was sent.
+fn deliberate_note(errors: &[Value]) -> Option<Value> {
+    let mut seen: Vec<(&str, usize)> = Vec::new();
+    for error in errors {
+        let message = error["message"].as_str().unwrap_or("");
+        let message = message.strip_prefix("rahti: ").unwrap_or(message);
+        match seen.iter_mut().find(|(known, _)| *known == message) {
+            Some((_, count)) => *count += 1,
+            None => seen.push((message, 1)),
+        }
+    }
+    if seen.is_empty() {
+        return None;
+    }
+    let listed: Vec<Value> = seen
+        .iter()
+        .map(|(message, count)| match count {
+            1 => json!(message),
+            _ => json!(format!("{message} ×{count}")),
+        })
+        .collect();
+    Some(json!({
+        "code": "public-error",
+        "message": format!(
+            "the application answered with `Error::public` on purpose, which fails nothing: {}",
+            listed_routes(&listed),
+        ),
+        "next": "nothing to fix when the answer was meant; report a failure nobody planned with \
+                 `Error::internal`, and `status` fails on it",
+    }))
+}
+
+/// What the server wrote down once per place under `boot`, of one kind.
+fn records(root: &Path, boot: &str, kind: &str) -> Vec<Value> {
+    let text = fs::read_to_string(root.join(LOG_PATH)).unwrap_or_default();
+    text.lines()
+        .filter(|line| line.contains(kind))
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|entry| entry["kind"] == kind && entry["boot"] == boot)
+        .collect()
+}
+
+/// The note for a page that works in development and is refused in
+/// production, where the default request budget is a tenth of it.
+fn over_budget_note(root: &Path, boot: &str) -> Option<Value> {
+    let pages = records(root, boot, "over-budget");
+    let budget = pages.first()?["budget"].as_u64()?;
+    let routes: Vec<Value> = pages.iter().map(|page| page["url"].clone()).collect();
+    Some(json!({
+        "code": "over-budget",
+        "routes": routes,
+        "message": format!(
+            "scripts call the server more than {budget} times in a minute, which production \
+             answers with HTTP 429: {}",
+            listed_routes(&routes),
+        ),
+        "next": "send fewer calls that carry more, or push over a `#[socket]`; when the page \
+                 needs them, raise the budget with `rahti::rate_limit::configure` in \
+                 `initialize_application`. `cargo rahti docs over-budget` explains it",
+    }))
+}
+
+/// The note for streams that take the connections every other call needs.
+fn open_streams_note(root: &Path, boot: &str) -> Option<Value> {
+    let pages = records(root, boot, "open-streams");
+    pages.first()?;
+    let listed: Vec<String> = pages
+        .iter()
+        .map(|page| {
+            format!(
+                "{} holds {}",
+                page["url"].as_str().unwrap_or("?"),
+                page["held"].as_u64().unwrap_or(0)
+            )
+        })
+        .collect();
+    let routes: Vec<Value> = pages.iter().map(|page| page["url"].clone()).collect();
+    Some(json!({
+        "code": "open-streams",
+        "routes": routes,
+        "message": format!(
+            "one browser held five or more rpc streams open at once. It opens six connections \
+             to one address, live reload uses one of them here, and every other call waits \
+             without an error until a stream ends: {}",
+            listed.join("; "),
+        ),
+        "next": "push over a `#[socket]`, which takes none of the six, or send several sources \
+                 through one stream. `cargo rahti docs open-streams` explains it",
+    }))
+}
+
+/// A Rust type as it is written in a file: `Vec<Order>` for
+/// `alloc::vec::Vec<shop::orders::Order>`.
+fn short_type(full: &str) -> String {
+    let mut short = String::new();
+    let mut name = 0;
+    let mut rest = full.char_indices().peekable();
+    while let Some((_, c)) = rest.next() {
+        if c == ':' && rest.next_if(|(_, next)| *next == ':').is_some() {
+            short.truncate(name);
+            continue;
+        }
+        short.push(c);
+        if !c.is_alphanumeric() && c != '_' {
+            name = short.len();
+        }
+    }
+    short
+}
+
+/// The note for integers a browser rounds: each place once, by the Rust type
+/// that was sent and the field in it.
+fn rounded_note(root: &Path, boot: &str) -> Option<Value> {
+    let places: Vec<Value> = records(root, boot, "rounded-integer")
+        .into_iter()
+        .map(|entry| {
+            json!({"sent": entry["sent"], "rustType": entry["rustType"],
+                "field": entry["field"], "number": entry["number"]})
+        })
+        .collect();
+    if places.is_empty() {
+        return None;
+    }
+    let mut described: Vec<String> = places
+        .iter()
+        .take(MAX_DESCRIBED_ELEMENTS)
+        .map(|place| {
+            let text = |name: &str| place[name].as_str().unwrap_or_default();
+            let field = match text("field") {
+                "" => String::new(),
+                field => format!("`{field}` of "),
+            };
+            format!(
+                "{} {field}`{}`, {}",
+                text("sent"),
+                short_type(text("rustType")),
+                text("number")
+            )
+        })
+        .collect();
+    if places.len() > described.len() {
+        described.push(format!("and {} more", places.len() - described.len()));
+    }
+    Some(json!({
+        "code": "rounded-integer",
+        "places": places,
+        "message": format!(
+            "the browser changes the last digits of an integer past 9007199254740991: {}",
+            described.join("; "),
+        ),
+        "next": "send it as text: make the field a `String` and fill it with `.to_string()`, and \
+                 take a `String` where it comes back. `cargo rahti docs rounded-integer` \
+                 explains it",
+    }))
 }
 
 /// Performance is evidence for investigation. A slow sample is not a failed test.
@@ -1245,14 +1798,23 @@ pub fn status(root: &Path) -> Value {
     let mut notes = Vec::new();
     notes.extend(crate::build_output::note(&build_output, limit));
     let Some((info, live)) = info.zip(live) else {
+        let crash = crash(root);
+        let next = match &crash {
+            Some(_) => {
+                "Find the request that crashed it before starting it again: see \"A Server That \
+                 Crashed\" in docs/conventions/diagnostics.md. Then run `cargo rahti restart`."
+            }
+            None => "Start the server with `cargo rahti restart`.",
+        };
         let mut report = json!({
             "running": false,
+            "crash": crash,
             "stale": false,
             "changedFiles": [],
             "scripts": scripts,
             "buildOutput": build_output,
             "notes": notes,
-            "next": "Start the server with `cargo rahti restart`.",
+            "next": next,
         });
         judge(&mut report);
         return report;
@@ -1264,6 +1826,13 @@ pub fn status(root: &Path) -> Value {
     let manifest = read_manifest(root);
     let browser = browser_with_manifest(root, Some(&info.boot), &manifest);
     let server_errs = server_errors(root, Some(&info.boot));
+    let deliberate = deliberate_note(&deliberate_errors(root, Some(&info.boot)));
+    let server_notes: Vec<Value> = deliberate
+        .into_iter()
+        .chain(rounded_note(root, &info.boot))
+        .chain(over_budget_note(root, &info.boot))
+        .chain(open_streams_note(root, &info.boot))
+        .collect();
     let performance = live
         .get("performance")
         .filter(|p| p.is_array())
@@ -1274,6 +1843,7 @@ pub fn status(root: &Path) -> Value {
     performance_notes.extend(database_notes(database));
     notes.extend(performance_notes.iter().cloned());
     notes.extend(browser["notes"].as_array().into_iter().flatten().cloned());
+    notes.extend(server_notes.iter().cloned());
     let mut report = json!({
         "running": true,
         "url": info.url,
@@ -1291,6 +1861,7 @@ pub fn status(root: &Path) -> Value {
         "database": database,
         "performanceNotes": performance_notes,
         "serverErrors": server_errs,
+        "serverNotes": server_notes,
         "jobs": live.get("jobs"),
         "devSession": live.get("devSession"),
         "scripts": scripts,
@@ -1311,8 +1882,8 @@ pub fn status(root: &Path) -> Value {
              listed in this report (`scripts` in `--json`). Fix them, then run `cargo rahti status` again."
         }
         Some("server") => {
-            "The server recorded a backend error under this boot (`serverErrors` in `--json`; \
-             full record in `.rahti/dev.log`). Fix the cause, run `cargo rahti restart`, and retry the request."
+            "The server recorded a backend error under this boot, listed in this report \
+             (`serverErrors` in `--json`; full record in `.rahti/dev.log`). Fix the cause, run `cargo rahti restart`, and retry the request."
         }
         Some("browser") => {
             "The server is running the current source, and a page it served reported an error, \
@@ -1418,23 +1989,48 @@ fn unpatched(root: &Path, changed: Vec<String>, live: &Value) -> (Vec<String>, V
         .partition(|file| mark(file).is_none_or(|mark| live["patched"][file] != mark.as_str()))
 }
 
+/// The longest a backend error is quoted in a line of the report.
+const MAX_SERVER_ERROR_CHARS: usize = 300;
+
+/// One backend error as a line of the report says it: what recorded it
+/// (`rpc`, `page`, `auth`) and the first line of its message.
+pub fn server_error_line(error: &Value) -> String {
+    let message = error["message"].as_str().unwrap_or_default();
+    let message = message.lines().next().unwrap_or_default().trim();
+    let message = message.strip_prefix("rahti: ").unwrap_or(message);
+    let mut said: String = message.chars().take(MAX_SERVER_ERROR_CHARS).collect();
+    if said.len() < message.len() {
+        said.push('…');
+    }
+    match error["target"].as_str().filter(|target| !target.is_empty()) {
+        Some(target) => format!("{target}: {said}"),
+        None => said,
+    }
+}
+
 /// Write the verdict into a status report: `failures`, each with a `code`
 /// and a `message`, and `ok`, which is true exactly when there are none.
 ///
 /// This is the whole exit-code contract of `cargo rahti status`. A failure is
-/// no server, source that does not compile, a server running older source,
+/// no server, a server whose process aborted, source that does not compile, a server running older source,
 /// a script type error, an error a
 /// loaded page reported under this boot, a route that reported one before
 /// the last restart and has not been loaded since, or a job store that
 /// failed. A note — the size of the build output, a page that was not
-/// painted, the pages nothing loaded, a page that only redirected, an
-/// element closed over its content — is never one.
+/// painted, the pages nothing loaded, a page that only redirected or
+/// that middleware answered for, an element closed over its content, a component's tag laid out in place of its
+/// root, a 5xx answered on purpose — is never one.
 pub fn judge(report: &mut Value) {
     let mut failures = Vec::new();
     let mut fail = |code: &str, message: String| {
         failures.push(json!({ "code": code, "message": message }));
     };
-    if report["running"] != true {
+    if let Some(crash) = report["crash"].as_str() {
+        fail(
+            "crashed",
+            format!("the development server crashed: {crash}"),
+        );
+    } else if report["running"] != true {
         fail(
             "not-running",
             "no development server is running".to_string(),
@@ -1481,11 +2077,18 @@ pub fn judge(report: &mut Value) {
             ),
         );
     }
-    let server_errs = report["serverErrors"].as_array().map_or(0, Vec::len);
-    if server_errs > 0 {
+    let server_errs = report["serverErrors"].as_array();
+    if let Some(latest) = server_errs.and_then(|errors| errors.last()) {
+        let count = server_errs.map_or(0, Vec::len);
+        let latest = server_error_line(latest);
         fail(
             "server",
-            format!("{server_errs} backend error(s) recorded under this boot"),
+            match count {
+                1 => format!("1 backend error recorded under this boot: {latest}"),
+                _ => format!(
+                    "{count} backend error(s) recorded under this boot, the latest: {latest}"
+                ),
+            },
         );
     }
     if let Some(error) = report["jobs"]["storeError"].as_str() {

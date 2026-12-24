@@ -76,6 +76,12 @@ pub fn checks_against(
                 });
             }
         };
+        if let Some(span) = &call.flag {
+            return Err(Error {
+                span: locator.span(span),
+                msg: crate::authoring::rpc_options_flag(&source.source[span.clone()]),
+            });
+        }
         // Not an identifier, so not an rpc: `#[rpc]` is on a Rust function.
         // Spelled as one, it would be a name-resolution error naming
         // something nobody wrote; the server answers it with a 404 either way.

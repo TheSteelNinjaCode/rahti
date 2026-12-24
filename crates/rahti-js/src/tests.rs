@@ -18,9 +18,12 @@ fn a_binding_must_be_one_expression() {
 
 #[test]
 fn a_handler_is_an_expression_or_statements() {
-    let call = handler("save(e)").unwrap();
-    assert!(call.contains("return (\nsave(e)\n);"));
-    assert!(call.contains(r#"let e = "e" in __pp_scope"#));
+    let call = handler("save(event)").unwrap();
+    assert!(call.contains("return (\nsave(event)\n);"));
+    assert!(call.contains("const event = __pp_event;"));
+    // Every other name is the scope's.
+    let scoped = handler("save(e)").unwrap();
+    assert!(scoped.contains(r#"let e = __pp_read(__pp_scope, "e");"#));
     let body = handler("if (open) { close(); }").unwrap();
     assert!(body.contains("{\nif (open) { close(); }\n}"));
 }
@@ -70,6 +73,26 @@ fn a_literal_name_and_object_literal_are_collected_with_spans() {
     assert_eq!(&source[keys[0].span.clone()], "name");
     assert_eq!(&source[keys[1].span.clone()], r#""count""#);
     assert_eq!(keys[1].name, "count");
+}
+
+/// The options are an object: a boolean in their place is found, and an
+/// object or a name is not.
+#[test]
+fn a_boolean_where_the_options_go_is_found() {
+    let source = "pp.rpc('search', { query }, true)";
+    let calls = rpc_calls(Code::Handler, source);
+    assert_eq!(
+        calls[0].flag.clone().map(|span| &source[span]),
+        Some("true")
+    );
+    for written in [
+        "pp.rpc('search', { query }, { abortPrevious: true })",
+        "pp.rpc('search', { query }, options)",
+        "pp.rpc('search', { query })",
+        "pp.rpc('search', true)",
+    ] {
+        assert_eq!(rpc_calls(Code::Handler, written)[0].flag, None, "{written}");
+    }
 }
 
 #[test]

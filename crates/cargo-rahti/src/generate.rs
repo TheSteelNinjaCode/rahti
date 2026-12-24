@@ -31,8 +31,8 @@ const JOBS_HEADER: &str = r#"//! Background jobs: work that runs after the respo
 //! than once, so write it to be idempotent. See
 //! docs/conventions/background-jobs.md.
 
-use rahti::job;
-use rahti::jobs::JobError;
+use crate::rahti::job;
+use crate::rahti::jobs::JobError;
 "#;
 
 /// What `generate` can write, printed by `--help` and by a call it cannot read.
@@ -66,7 +66,7 @@ cargo rahti generate <what>
 ";
 
 pub fn run(args: &[&str]) -> Result<(), String> {
-    if matches!(args, [] | ["help", ..]) || args.iter().any(|arg| matches!(*arg, "--help" | "-h")) {
+    if args.is_empty() || args.iter().any(|arg| matches!(*arg, "--help" | "-h")) {
         print!("{USAGE}");
         return Ok(());
     }
@@ -122,11 +122,22 @@ pub(crate) const WRITES: &[(&str, Write)] = &[
     }),
 ];
 
+const PARAMS_FORM: &str =
+    "`--params` takes the job's arguments as one list: `--params order_id:i64,note:String`";
+
 fn job(root: &Path, name: &str, args: &[&str]) -> Result<(), String> {
     check_identifier(name)?;
     let params = match args {
         [] => Vec::new(),
-        ["--params", list] => parse_params(list)?,
+        // One list with commas, or the same list a shell split at its spaces.
+        ["--params", list @ ..] if list.iter().all(|item| !item.starts_with('-')) => {
+            if list.is_empty() {
+                return Err(PARAMS_FORM.to_string());
+            }
+            let items: Vec<&str> = list.iter().map(|item| item.trim_matches(',')).collect();
+            parse_params(&items.join(","))?
+        }
+        ["--params", ..] => return Err(PARAMS_FORM.to_string()),
         [other, ..] => return Err(format!("unknown option `{other}`")),
     };
 

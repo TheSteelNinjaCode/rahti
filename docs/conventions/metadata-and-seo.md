@@ -7,8 +7,8 @@ defaults, nested layouts refine a section, and the page supplies the most
 specific values. The finished values are escaped and written into the root
 document's `<head>`.
 
-Do not write a managed title, description, canonical link, robots directive,
-Open Graph field, or Twitter field by hand in the root layout. Keep structural
+Do not write a managed title, description, canonical link, language alternate,
+robots directive, Open Graph field, or Twitter field by hand in the root layout. Keep structural
 head entries there — charset, viewport, stylesheets, icons, and scripts — and
 put route-dependent values in `metadata()`.
 
@@ -38,7 +38,8 @@ root layout -> nested layouts -> page
 ```
 
 A child replaces a scalar field it supplies and inherits every scalar it
-omits. Open Graph, Twitter, and extra named fields merge by key.
+omits. Open Graph, Twitter, and extra named fields merge by key, and language
+alternates by language tag.
 `parent.merge(child)` is that step on two values, for code that builds
 metadata from several sources itself:
 
@@ -90,6 +91,11 @@ The resolved title is `Billing | Acme`; the root description and social
 defaults remain.
 
 ## Titles
+
+Set an ordinary page title with `Metadata::new().title("Account")` in
+`pub fn metadata() -> Metadata`. For a title that depends on a request,
+see "Dynamic Metadata". Check the served `<title>` and the title after
+client navigation.
 
 `title_template` uses `{title}` as its placeholder. The nearest inherited
 template applies to the final ordinary title:
@@ -145,6 +151,8 @@ The supported builders are:
 | `.description(value)` | `meta name="description"` |
 | `.keywords(values)` | comma-separated keywords |
 | `.canonical(url)` | `link rel="canonical"` |
+| `.alternate(hreflang, url)` | `link rel="alternate" hreflang="…"`, the page in another language |
+| `.alternates(pairs)` | several of them, as `rahti::i18n::alternates` returns them |
 | `.robots(Robots::new()...)` | index/follow directives |
 | `.open_graph(name, value)` | `meta property="og:name"` |
 | `.twitter(name, value)` | `meta name="twitter:name"` |
@@ -173,6 +181,38 @@ makes it raw HTML.
 Canonical and social-image URLs are not automatically made absolute. Supply
 absolute public URLs when a crawler outside the application must fetch them.
 
+## Language Alternates
+
+A page that exists in several languages names each version, itself included,
+so a search engine offers a reader theirs. In a localized application
+`rahti::i18n::alternates` writes the list from the configured locales, with
+`x-default` for the default one:
+
+```rust
+use crate::rahti::Metadata;
+
+pub fn metadata() -> Metadata {
+    Metadata::new()
+        .title("About")
+        .alternates(rahti::i18n::alternates("/about"))
+}
+```
+
+With the locales `en` and `fr`, that writes:
+
+```html
+<link rel="alternate" hreflang="en" href="https://example.com/en/about" />
+<link rel="alternate" hreflang="fr" href="https://example.com/fr/about" />
+<link rel="alternate" hreflang="x-default" href="https://example.com/en/about" />
+```
+
+Write the path without its locale, or with any of them; the result is the same.
+The URLs are absolute when `APP_URL` gives the origin and paths otherwise, and
+a search engine requires absolute ones. Declare them on the page: a layout's
+would name one path for every page below it. For pages whose slug differs by
+language, or that exist in some languages only, name each one with
+`.alternate("fr", url)` instead.
+
 ## Client Navigation
 
 The `<head>` is served as the root layout wrote it, with the resolved
@@ -197,9 +237,9 @@ that runs no script sees the page's server-rendered text, headings, links,
 and `@{…}` values directly; client-only `{…}` bindings and `<template pp-for>`
 lists render when JavaScript mounts.
 
-Every managed head tag — title, description, canonical link, robots, Open
-Graph and Twitter fields — is also in the served `<head>`, so a reader of the
-head that runs no script, such as a social preview fetcher, gets the complete
+Every managed head tag — title, description, canonical link, language
+alternates, robots, Open Graph and Twitter fields — is also in the served
+`<head>`, so a reader of the head that runs no script, such as a social preview fetcher, gets the complete
 set. Put what such a reader needs in `metadata()` or `Page::new` rather than
 in the page's markup.
 

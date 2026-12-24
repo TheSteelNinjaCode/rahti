@@ -13,10 +13,15 @@ fn policy<'a>(status: &'a Value, pattern: &Value) -> Option<&'a str> {
 }
 
 pub fn private_page(m: &Value, status: &Value, path: &str) -> bool {
-    let Some(entry) = matching(m, path.split(['?', '#']).next().unwrap_or_default()) else {
-        return false;
-    };
-    entry["kind"] == "page" && policy(status, &entry["url"]) == Some("private")
+    page_policy(m, status, path) == Some("private")
+}
+
+/// The auth policy of the page `path` opens, `private`, `sign-in` or
+/// `public`: `None` when no page answers it, or the server that would know
+/// is not running the current source.
+pub fn page_policy<'a>(m: &Value, status: &'a Value, path: &str) -> Option<&'a str> {
+    let entry = matching(m, path.split(['?', '#']).next().unwrap_or_default())?;
+    (entry["kind"] == "page").then(|| policy(status, &entry["url"]))?
 }
 
 pub(super) fn guide(m: &Value, status: &Value, target: &str) -> Value {

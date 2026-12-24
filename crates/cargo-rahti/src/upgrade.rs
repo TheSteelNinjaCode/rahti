@@ -47,7 +47,7 @@ use std::path::{Path, PathBuf};
 use rahti_build::{Backend, sha256};
 
 use crate::VERSION;
-use crate::new::{Ledger, backend_of, project_files};
+use crate::new::{Ledger, UPLOADS_IGNORE, backend_of, project_files, unix};
 use crate::prompt::{choose, confirm};
 use crate::templates as t;
 use crate::wiring;
@@ -79,14 +79,23 @@ const NEVER_REWRITTEN: [&str; 1] = ["Cargo.toml"];
 /// packaged, and `cargo rahti native doctor` sends people here to fix it.
 ///
 /// The README and `.vscode/settings.json` hold the author's project
-/// documentation and editor preferences.
+/// documentation and editor preferences, and four files under `public/` are
+/// the application's as well: `js/app.js`, where its own client modules are
+/// imported, `llms.txt`, the favicon, and what `uploads/` keeps out of Git.
 ///
 /// Taking an application file back is still possible, but it has to be asked
 /// for by name: `--force src/app/page.rs` is a sentence somebody meant to
 /// write, and a bare `--force` that quietly deleted a homepage is not.
 fn authored(path: &str) -> bool {
-    matches!(path, "README.md" | ".vscode/settings.json")
-        || (path.starts_with("src/") && !matches!(path, "src/main.rs" | "src/lib.rs"))
+    matches!(
+        path,
+        "README.md"
+            | ".vscode/settings.json"
+            | "public/js/app.js"
+            | "public/llms.txt"
+            | "public/favicon.ico"
+            | UPLOADS_IGNORE
+    ) || (path.starts_with("src/") && !matches!(path, "src/main.rs" | "src/lib.rs"))
 }
 
 /// Whether `path` is the framework's own asset in every project: the
@@ -262,7 +271,8 @@ pub fn run(args: &[&str]) -> Result<(), String> {
         },
         options.force.as_deref(),
     );
-    print!("{}", crate::changes::report(&root, &config.from, VERSION));
+    let changes = crate::changes::report(&root, &config.from, VERSION);
+    print!("{changes}");
     // The lock file moves at the next build, and the sweep that follows it
     // takes what the old versions left in the build directory.
     if !wiring.bumps.is_empty() {
@@ -271,7 +281,7 @@ pub fn run(args: &[&str]) -> Result<(), String> {
              `cargo rahti restart` removes it; `cargo rahti clean --dry-run` measures it.\n"
         );
     }
-    verify(&root)
+    verify(&root, !changes.is_empty())
 }
 
 /// Write `contents` to `path` unless the file already holds exactly that.
@@ -302,8 +312,9 @@ pub(crate) fn write_changed(path: &Path, contents: impl AsRef<[u8]>) -> std::io:
 /// that found it.
 ///
 /// A failure is this command's failure: the upgrade is applied, and the exit
-/// code says the project is not yet in a state to build on.
-fn verify(root: &Path) -> Result<(), String> {
+/// code says the project is not yet in a state to build on. `changes` is
+/// whether "Changes to act on" was printed above.
+fn verify(root: &Path, changes: bool) -> Result<(), String> {
     println!("  Checking the upgraded project (the build, formatting, script types, reuse):\n");
     // The full path, so that every place is printed relative to the project.
     let root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
@@ -319,12 +330,24 @@ fn verify(root: &Path) -> Result<(), String> {
         );
         return Ok(());
     }
-    Err(format!(
-        "the upgrade is applied, and the project has {failing} problem(s) to fix before it \
-         builds cleanly.\n       \
-         Each one above names its place and its next step; \"Changes to act on\" explains\n       \
+    Err(unfinished(failing, changes))
+}
+
+/// How an upgrade that left `failing` problems ends. It names "Changes to
+/// act on" only when this run printed one.
+fn unfinished(failing: usize, changes: bool) -> String {
+    let explained = if changes {
+        "Each one above names its place and its next step; \"Changes to act on\" explains\n       \
          the ones a release caused. Fix them, then run `cargo rahti check`."
-    ))
+    } else {
+        "Each one above names its place and its next step. For one with a `RAHTI_…` code,\n       \
+         `cargo rahti explain <CODE>` shows the form to write and the section that teaches\n       \
+         it. Fix them, then run `cargo rahti check`: fixing one can uncover others."
+    };
+    format!(
+        "the upgrade is applied, and the project has {failing} problem(s) to fix before it \
+         builds cleanly.\n       {explained}"
+    )
 }
 
 /// Every scaffold file sorted into what this run does with it, and the ledger
@@ -398,6 +421,12 @@ fn plan(
             (None, None) => {
                 if NEVER_REWRITTEN.contains(&path.as_str()) {
                     plan.skipped.push(path.clone());
+                } else if path == UPLOADS_IGNORE
+                    && root.join(path).parent().is_some_and(Path::is_dir)
+                {
+                    // The project keeps files there already, and may commit
+                    // some: the rules would hide its next one from Git.
+                    plan.yours.push(path.clone());
                 } else {
                     plan.added.push(path.clone());
                     ledger.insert(path.clone(), sha256::hex(wanted));
@@ -409,28 +438,24 @@ fn plan(
     (plan, ledger)
 }
 
-/// `bytes` with every CRLF read as LF.
-///
-/// The scaffold writes LF, and a checkout may not hand it back: git on
-/// Windows converts a text file to CRLF on the way out. That is the same file
-/// and nobody's edit, so every comparison against what the scaffold wrote is
-/// made on this form as well as on the bytes themselves.
-fn unix(bytes: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut rest = bytes;
-    while let Some(at) = rest.windows(2).position(|pair| pair == b"\r\n") {
-        out.extend_from_slice(&rest[..at]);
-        out.push(b'\n');
-        rest = &rest[at + 2..];
-    }
-    out.extend_from_slice(rest);
-    out
+/// Whether the file on disk is still what the scaffold recorded as `hash`,
+/// whatever line endings either of them has. A ledger can hold the hash of a
+/// CRLF document while its clone has LF, and the two are the same text.
+fn written_as(bytes: &[u8], hash: &str) -> bool {
+    let lf = unix(bytes);
+    sha256::hex(bytes) == hash || sha256::hex(&lf) == hash || sha256::hex(&dos(&lf)) == hash
 }
 
-/// Whether the file on disk is still what the scaffold recorded as `hash`,
-/// whatever line endings it was checked out with.
-fn written_as(bytes: &[u8], hash: &str) -> bool {
-    sha256::hex(bytes) == hash || sha256::hex(&unix(bytes)) == hash
+/// LF text with every line ended by CRLF.
+fn dos(lf: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(lf.len());
+    for &byte in lf {
+        if byte == b'\n' {
+            out.push(b'\r');
+        }
+        out.push(byte);
+    }
+    out
 }
 
 /// Whether the file on disk is already the template's text.
@@ -452,8 +477,6 @@ struct Wiring {
     /// The `mcp` feature folded into the `rahti` dependency.
     mcp_feature: bool,
     a2a_feature: bool,
-    /// The development profile appended to a manifest that had no profile.
-    dev_profile: bool,
     /// The files `DATABASE_URL` was added to.
     env: Vec<String>,
     /// Whether the A2A token was added to .env.
@@ -465,10 +488,8 @@ struct Wiring {
     manifest: Option<Vec<u8>>,
     /// Framework pins moved up to this tool's version, as `name was -> now`.
     bumps: Vec<String>,
-    /// The `browser-test` feature on the `rahti` dev-dependency.
-    browser_feature: bool,
-    /// The author's test files amended so that `src/tests/browser.rs` is
-    /// compiled, as the path and the one thing added to it.
+    /// The author's test collector amended so that a test file this run added
+    /// is compiled, as the path and the one thing added to it.
     tests: Vec<(String, String)>,
     /// What the author has to do by hand, and why.
     manual: Vec<Manual>,
@@ -486,23 +507,11 @@ impl Wiring {
             && !self.ws_feature
             && !self.mcp_feature
             && !self.a2a_feature
-            && !self.dev_profile
             && self.env.is_empty()
             && !self.a2a_env
             && self.bumps.is_empty()
-            && !self.browser_feature
             && self.tests.is_empty()
     }
-}
-
-/// Whether a directory above `root` holds a workspace manifest, which is then
-/// the one cargo reads profiles from.
-fn in_a_parent_workspace(root: &Path) -> bool {
-    let root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    root.ancestors().skip(1).any(|directory| {
-        fs::read_to_string(directory.join("Cargo.toml"))
-            .is_ok_and(|manifest| manifest.lines().any(|line| line.trim() == "[workspace]"))
-    })
 }
 
 /// Bring `Cargo.toml` and `.env` up to what `rahti.config.json` says.
@@ -516,7 +525,6 @@ fn in_a_parent_workspace(root: &Path) -> bool {
 /// A dry run computes all of this and writes none of it.
 fn wire(root: &Path, config: &Config, plan: &Plan, dry_run: bool) -> Result<Wiring, String> {
     let mut wiring = Wiring::default();
-    let browser_tests = plan.has(BROWSER_TESTS);
 
     let path = root.join("Cargo.toml");
     let original = fs::read_to_string(&path).map_err(|e| format!("cannot read Cargo.toml: {e}"))?;
@@ -555,37 +563,6 @@ fn wire(root: &Path, config: &Config, plan: &Plan, dry_run: bool) -> Result<Wiri
                 manifest = amended;
                 wiring.dependencies.push(line);
             }
-        }
-    }
-
-    // The test suite's dev-dependencies, unconditional like the version pins:
-    // every project has a `src/tests/` (this run may just have written it),
-    // and the harness in it drives the router through these two. A manifest
-    // the author edited before there was a suite gains them here, so the
-    // suite compiles rather than arriving with instructions.
-    for (name, line) in t::DEV_DEPENDENCIES {
-        if let Some(amended) = wiring::with_dev_dependency(&manifest, name, line) {
-            manifest = amended;
-            wiring.dependencies.push(line.to_string());
-        }
-    }
-
-    // The browser tests compile against `rahti::browser`, which exists only
-    // under this feature. Without it the file this run added fails with
-    // `could not find `browser` in `rahti``.
-    if browser_tests {
-        match wiring::with_browser_test(&manifest) {
-            Ok(Some(amended)) => {
-                manifest = amended;
-                wiring.browser_feature = true;
-            }
-            Ok(None) => {}
-            Err(reason) => wiring.manual.push(Manual {
-                reason,
-                line: "[dev-dependencies]\n    rahti = { version = \"…\", features = \
-                       [\"browser-test\"] }"
-                    .to_string(),
-            }),
         }
     }
 
@@ -630,16 +607,6 @@ fn wire(root: &Path, config: &Config, plan: &Plan, dry_run: bool) -> Result<Wiri
                 ));
             }
         }
-    }
-
-    // Cargo reads profiles from a workspace's root manifest alone and warns
-    // about one anywhere else, so a project inside someone's workspace is
-    // left to that workspace.
-    if !in_a_parent_workspace(root)
-        && let Some(amended) = wiring::with_dev_profile(&manifest)
-    {
-        manifest = amended;
-        wiring.dev_profile = true;
     }
 
     if manifest != original {
@@ -706,94 +673,40 @@ fn wire(root: &Path, config: &Config, plan: &Plan, dry_run: bool) -> Result<Wiri
         }
     }
 
-    if browser_tests {
-        wire_tests(root, plan, dry_run, &mut wiring)?;
-    }
+    wire_tests(root, plan, dry_run, &mut wiring)?;
 
     Ok(wiring)
 }
 
-const BROWSER_TESTS: &str = "src/tests/browser.rs";
 const TESTS_MOD: &str = "src/tests/mod.rs";
-const TESTS_SUPPORT: &str = "src/tests/support.rs";
+const DB_PROBE: &str = "src/tests/db_probe.rs";
 
-/// Make `src/tests/browser.rs` a file that is compiled and that compiles.
+/// Make `src/tests/db_probe.rs` a file that is compiled.
 ///
-/// It needs two things outside itself: a `mod browser;` in the collector, or
-/// it is a file cargo never reads — no test runs, the count does not change,
-/// and every check stays green; and the `open()` helper it starts from. The
-/// scaffold's `mod.rs` and `support.rs` carry both, so a pristine pair is
-/// simply rewritten by the plan. A pair the author has edited is theirs and
-/// is not replaced, so the one line and the one function are added to it,
-/// the way `Cargo.toml` gains a dependency: the smallest edit that finishes
-/// what this run started. Whatever cannot be added is said, with the lines.
+/// It needs a `mod db_probe;` in the collector, or it is a file cargo never
+/// reads: no test runs, the count does not change, and every check stays
+/// green. The scaffold's `mod.rs` carries the line, so a pristine one is
+/// simply rewritten by the plan. One the author has edited is theirs and is
+/// not replaced, so the line is added to it, the way `Cargo.toml` gains a
+/// dependency.
 ///
-/// Driven by what is on disk, so a second run repairs a half-wired suite and
-/// changes nothing in a wired one.
+/// Driven by what is on disk, so a second run changes nothing.
 fn wire_tests(root: &Path, plan: &Plan, dry_run: bool, wiring: &mut Wiring) -> Result<(), String> {
-    let write = |path: &str, text: String| -> Result<(), String> {
-        if dry_run {
-            return Ok(());
-        }
-        write_changed(&root.join(path), text).map_err(|e| format!("cannot write {path}: {e}"))
-    };
-
-    if !plan.writes(TESTS_MOD) {
-        match fs::read_to_string(root.join(TESTS_MOD)) {
-            // `None` when the collector already declares it.
-            Ok(mut collector) => {
-                for module in ["browser", "db_probe"] {
-                    if module == "db_probe"
-                        && !plan.writes("src/tests/db_probe.rs")
-                        && !root.join("src/tests/db_probe.rs").is_file()
-                    {
-                        continue;
-                    }
-                    if let Some(amended) = crate::generate::with_test_module(&collector, module) {
-                        collector = amended;
-                        write(TESTS_MOD, collector.clone())?;
-                        wiring
-                            .tests
-                            .push((TESTS_MOD.to_string(), format!("`mod {module};`")));
-                    }
-                }
-            }
-            Err(_) => wiring.manual.push(Manual {
-                reason: format!(
-                    "this project has no `{TESTS_MOD}`, so `{BROWSER_TESTS}` is not compiled"
-                ),
-                line: "mod browser;  // in the module that declares your tests".to_string(),
-            }),
-        }
+    if plan.writes(TESTS_MOD) || !(plan.writes(DB_PROBE) || root.join(DB_PROBE).is_file()) {
+        return Ok(());
     }
-
-    // The helper is for the browser tests this project has. One that opens
-    // its browser another way is given nothing: an unused function is a
-    // `dead_code` warning the upgrade would have added.
-    let calls_open = plan.writes(BROWSER_TESTS)
-        || fs::read_to_string(root.join(BROWSER_TESTS)).is_ok_and(|tests| tests.contains("open("));
-    if calls_open && !plan.writes(TESTS_SUPPORT) {
-        match fs::read_to_string(root.join(TESTS_SUPPORT)) {
-            Ok(support) if support.contains("fn open(") => {}
-            // `open()` calls the suite's `setup()`; a harness without one is
-            // not the scaffold's shape, and a function that does not compile
-            // is not an addition.
-            Ok(support) if support.contains("fn setup(") => {
-                let mut amended = support.trim_end().to_string();
-                amended.push_str("\n\n");
-                amended.push_str(t::OPEN_HELPER);
-                write(TESTS_SUPPORT, amended)?;
-                wiring
-                    .tests
-                    .push((TESTS_SUPPORT.to_string(), "the `open()` helper".to_string()));
-            }
-            _ => wiring.manual.push(Manual {
-                reason: format!(
-                    "`{TESTS_SUPPORT}` is yours and has no `setup()` for `open()` to call"
-                ),
-                line: t::OPEN_HELPER.trim_end().replace('\n', "\n    "),
-            }),
+    let Ok(collector) = fs::read_to_string(root.join(TESTS_MOD)) else {
+        return Ok(());
+    };
+    // `None` when the collector already declares it.
+    if let Some(amended) = crate::generate::with_test_module(&collector, "db_probe") {
+        if !dry_run {
+            write_changed(&root.join(TESTS_MOD), amended)
+                .map_err(|e| format!("cannot write {TESTS_MOD}: {e}"))?;
         }
+        wiring
+            .tests
+            .push((TESTS_MOD.to_string(), "`mod db_probe;`".to_string()));
     }
     Ok(())
 }
@@ -834,13 +747,13 @@ impl Options {
         let mut rest = args.iter();
         while let Some(arg) = rest.next() {
             match *arg {
-                "--dry-run" | "-n" => dry_run = true,
+                "--dry-run" => dry_run = true,
                 "--ws" => ws = true,
                 "--mcp" => mcp = true,
                 "--a2a" => a2a = true,
                 // Every following argument that is not itself an option is a
                 // path, so `--force a b --dry-run` names two files.
-                "--force" | "-f" => {
+                "--force" => {
                     let mut paths = Vec::new();
                     while let Some(next) = rest.clone().next().filter(|a| !a.starts_with('-')) {
                         rest.next();
@@ -977,7 +890,7 @@ fn rewrite_config(
 /// Nothing is written while the project is already at this version: a
 /// project `new` just made has only `createdWith`, and it stays that way
 /// until an upgrade actually crosses a release. A new key goes on the line
-/// after `createdWith`, or above the ledger in a config that has neither.
+/// after `createdWith`.
 fn record_upgrade(raw: String, from: &str) -> String {
     if from == VERSION {
         return raw;
@@ -992,14 +905,7 @@ fn record_upgrade(raw: String, from: &str) -> String {
         let at = key + end + 1;
         return format!("{}{line}{}", &raw[..at], &raw[at..]);
     }
-    match raw.find("\"scaffold\"") {
-        Some(at) => format!(
-            "{}\"upgradedWith\": \"{VERSION}\",\n\n  {}",
-            &raw[..at],
-            &raw[at..]
-        ),
-        None => raw,
-    }
+    raw
 }
 
 /// The keys a feature added this run writes into the config, in the shape
@@ -1150,18 +1056,6 @@ struct Plan {
 }
 
 impl Plan {
-    /// Whether `path` is in the project once this run is over: written by
-    /// it, or there already.
-    fn has(&self, path: &str) -> bool {
-        self.writes(path)
-            || self
-                .current
-                .iter()
-                .chain(&self.yours)
-                .chain(&self.skipped)
-                .any(|kept| kept == path)
-    }
-
     /// Whether this run writes `path`.
     ///
     /// Three lists reach the same write: ours and out of date, new to the
@@ -1258,19 +1152,6 @@ fn report(
     if wiring.a2a_feature {
         println!(
             "  {} Cargo.toml — the `a2a` feature on rahti",
-            verb("wired  ", "would wire")
-        );
-    }
-    if wiring.dev_profile {
-        println!(
-            "  {} Cargo.toml — the development profile: a faster link and faster macros, \
-             after one full rebuild",
-            verb("wired  ", "would wire")
-        );
-    }
-    if wiring.browser_feature {
-        println!(
-            "  {} Cargo.toml — the `browser-test` feature on the rahti dev-dependency",
             verb("wired  ", "would wire")
         );
     }
@@ -1496,10 +1377,24 @@ impl Config {
             return Err(
                 "rahti.config.json records no scaffolded files, so there is nothing \
                  this can safely replace.\n       \
-                 A project created before the ledger existed has to be upgraded by hand."
+                 Upgrade a project with no ledger by hand."
                     .to_string(),
             );
         }
+
+        // The release the project is measured from: `new` writes
+        // `createdWith`, and an upgrade that crosses a release `upgradedWith`.
+        let from = value
+            .get("upgradedWith")
+            .or_else(|| value.get("createdWith"))
+            .and_then(|v| v.as_str())
+            .filter(|version| crate::changes::parse(version).is_some())
+            .ok_or(
+                "rahti.config.json names no release in `createdWith`, so there is none \
+                 to upgrade this project from.\n       \
+                 `cargo rahti new` writes it: \"createdWith\": \"<version>\".",
+            )?
+            .to_string();
 
         let a2a = match value.get("a2a") {
             Some(serde_json::Value::Bool(enabled)) => *enabled,
@@ -1545,12 +1440,7 @@ impl Config {
             a2a,
             local: local_checkout(&manifest),
             ledger,
-            from: value
-                .get("upgradedWith")
-                .or_else(|| value.get("createdWith"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("an unknown version")
-                .to_string(),
+            from,
         })
     }
 }

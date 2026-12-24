@@ -56,6 +56,7 @@ use std::collections::HashMap;
 use std::convert::Infallible;
 use std::pin::Pin;
 
+use axum::RequestExt as _;
 use axum::body::to_bytes;
 use axum::extract::{FromRequest, Multipart, Request};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
@@ -72,7 +73,8 @@ use super::error::Error;
 use super::html::PageBody;
 use super::middleware::{Answer, Around, AroundLayer, answered};
 use super::upload::{
-    Limits, MAX_FILE_ENV, MAX_UPLOAD_ENV, RpcFile, RpcUpload, Spool, SpoolError, max_upload,
+    Feed, Limits, MAX_FILE_ENV, MAX_UPLOAD_ENV, RpcFile, RpcUpload, Shelf, Spool, SpoolError,
+    multer_status, stopped_early,
 };
 
 #[cfg(test)]
@@ -257,25 +259,24 @@ impl RpcCall {
         } else {
             "RAHTI_RPC_ARGUMENT_TYPE"
         };
-        let expected = expected_type(std::any::type_name::<T>());
-        let received = if missing {
-            "missing"
-        } else {
-            match &value {
-                Value::Null => "null",
-                Value::Bool(_) => "boolean",
-                Value::Number(_) => "number",
-                Value::String(_) => "string",
-                Value::Array(_) => "array",
-                Value::Object(_) => "object",
-            }
+        // A form part that holds the text of an object or an array was read
+        // as one above, so it is reported as one.
+        let decoded = match value {
+            Value::String(raw) => serde_json::from_str::<Value>(raw)
+                .ok()
+                .filter(|value| value.is_object() || value.is_array()),
+            _ => None,
         };
+        let value = decoded.as_ref().unwrap_or(value);
+        let Unfit {
+            expected,
+            received,
+            path,
+            problem,
+        } = unfit::<T>(name, (!missing).then_some(value));
         let message = format!(
-            "rahti[{code}]: `{}` could not read its `{name}` argument: expected {}, received {}.\n  Send a value matching the parameter in pp.rpc(\"{}\", {{ {name}: … }}).",
-            self.name,
-            with_article(&expected),
-            if missing { "nothing" } else { received },
-            self.name
+            "rahti[{code}]: `{}` could not read its `{name}` argument: {problem}.\n  Send a value matching the parameter in pp.rpc(\"{}\", {{ {name}: … }}).",
+            self.name, self.name
         );
         super::dev::record_server("warn", "rpc-contract", &message);
         Err(json_error_with_details(
@@ -283,6 +284,7 @@ impl RpcCall {
             message,
             Some(&serde_json::json!({
                 "code": code, "rpc": self.name, "argument": name,
+                "path": path,
                 "expectedType": expected, "receivedType": received,
                 "hint": "Send a value matching the parameter; inspect the RPC contract or source declaration.",
             })),
@@ -388,13 +390,21 @@ impl RpcCall {
         } else {
             match serde_json::from_slice::<Value>(&bytes) {
                 Ok(Value::Object(map)) => map,
-                Ok(_) | Err(_) => {
+                Ok(_) => {
                     return Err(json_error(
                         StatusCode::BAD_REQUEST,
                         format!(
                             "rahti: the payload for `{name}` is not a JSON object.\n  \
                              Arguments are named, so they arrive as `{{ \"count\": 1 }}`."
                         ),
+                    ));
+                }
+                // The parser's words name a place and never the value: JSON
+                // cut short, or nested past the 128 levels it reads.
+                Err(error) => {
+                    return Err(json_error(
+                        StatusCode::BAD_REQUEST,
+                        format!("rahti: the payload for `{name}` cannot be read as JSON: {error}"),
                     ));
                 }
             }
@@ -431,7 +441,10 @@ impl RpcCall {
     // The `Err` is the finished response, returned as-is; see `arg`.
     #[allow(clippy::result_large_err)]
     pub async fn from_request_streaming(req: Request, field: &str) -> Result<Self, Response> {
-        let (parts, body) = req.into_parts();
+        // Reading the body by hand rather than through an extractor means
+        // applying the router's limit by hand too: without it the parts in
+        // front of the file are held however many there are.
+        let (parts, body) = req.with_limited_body().into_parts();
         let name = rpc_name(&parts.headers)?;
 
         let content_type = header_str(&parts.headers, header::CONTENT_TYPE.as_str()).unwrap_or("");
@@ -452,20 +465,22 @@ impl RpcCall {
         // `Field` borrowed from the parser, and a borrowed field cannot be
         // given to a handler. multer's is owned, which is the whole reason
         // this path exists.
-        let mut parser = Box::new(multer::Multipart::new(body.into_data_stream(), boundary));
+        let feed = Feed::default();
+        let body = feed.body(body.into_data_stream());
+        let mut parser = Box::new(multer::Multipart::new(body, boundary));
 
         let mut args = Map::new();
         let limits = Limits::from_env(crate::upload::max_json());
+        let mut left = limits.value;
 
         loop {
-            let mut part = match parser.next_field().await {
-                Ok(Some(part)) => part,
-                Ok(None) => break,
-                Err(e) => {
-                    return Err(json_error(
-                        StatusCode::BAD_REQUEST,
-                        format!("rahti: the upload to `{name}` stopped early — {e}."),
-                    ));
+            let mut part = match feed.head(parser.next_field()).await {
+                None => return Err(head_error(&name)),
+                Some(Ok(Some(part))) => part,
+                Some(Ok(None)) => break,
+                Some(Err(e)) => {
+                    let status = multer_status(&e);
+                    return Err(json_error(status, stopped_early(&name, status, &e)));
                 }
             };
 
@@ -476,39 +491,61 @@ impl RpcCall {
             // The one the handler asked for: stop here and hand it over with
             // the body still open behind it.
             if part_name == field && part.file_name().is_some() {
+                // A form sends a part for a file input nobody chose a file
+                // in, with no name and nothing in it.
+                let mut ahead = None;
+                if part.file_name() == Some("") {
+                    loop {
+                        ahead = feed.next(part.chunk()).await.map_err(|e| {
+                            let status = multer_status(&e);
+                            json_error(status, stopped_early(&part_name, status, &e))
+                        })?;
+                        if ahead.as_ref().is_none_or(|piece| !piece.is_empty()) {
+                            break;
+                        }
+                    }
+                    if ahead.is_none() {
+                        continue;
+                    }
+                }
                 return Ok(RpcCall {
                     name,
                     args,
                     files: HashMap::new(),
-                    upload: Some(RpcUpload::new(part, parser, limits.file)),
+                    upload: Some(RpcUpload::new(part, ahead, parser, feed, limits.file)),
                     stopped_at: Some(field.to_string()),
                 });
             }
 
             // Anything else in front of it is an argument. A file that is not
-            // the one being streamed is read the ordinary way — but held, not
-            // spilled, because a streaming rpc has no `RpcFile` parameter to
-            // hand it to and it is only here to be skipped past.
-            let mut spool = Spool::new(limits.value);
+            // the one being streamed is read past and not held: a streaming
+            // rpc has no `RpcFile` parameter to hand it to.
+            let is_file = part.file_name().is_some();
+            if !is_file {
+                left = left
+                    .checked_sub(part_name.len())
+                    .ok_or_else(|| arguments_error(&name, &part_name, limits.value))?;
+            }
+            let mut spool = Spool::new(left);
             loop {
-                match part.chunk().await {
+                match feed.next(part.chunk()).await {
+                    Ok(Some(_)) if is_file => {}
                     Ok(Some(chunk)) => {
                         if let Err(e) = spool.push(chunk, usize::MAX).await {
-                            return Err(spool_error(&name, &part_name, false, e));
+                            return Err(spool_error(&name, &part_name, false, limits, e));
                         }
                     }
                     Ok(None) => break,
                     Err(e) => {
-                        return Err(json_error(
-                            StatusCode::BAD_REQUEST,
-                            format!("rahti: `{part_name}` did not arrive whole — {e}."),
-                        ));
+                        let status = multer_status(&e);
+                        return Err(json_error(status, stopped_early(&part_name, status, &e)));
                     }
                 }
             }
 
-            if part.file_name().is_none() {
+            if !is_file {
                 let bytes = spool.into_memory();
+                left -= bytes.len();
                 args.insert(
                     part_name,
                     Value::String(String::from_utf8_lossy(&bytes).into_owned()),
@@ -541,6 +578,8 @@ impl RpcCall {
         req: Request,
         limits: Limits,
     ) -> Result<Self, Response> {
+        let feed = Feed::default();
+        let req = req.map(|body| axum::body::Body::from_stream(feed.body(body.into_data_stream())));
         let mut multipart = Multipart::from_request(req, &()).await.map_err(|e| {
             json_error(
                 StatusCode::BAD_REQUEST,
@@ -550,22 +589,19 @@ impl RpcCall {
 
         let mut args = Map::new();
         let mut files: HashMap<String, Vec<RpcFile>> = HashMap::new();
+        let mut left = limits.value;
+        let mut shelf = Shelf::new(limits.spill_at);
+        let mut kept = 0;
 
         loop {
-            let mut field = match multipart.next_field().await {
-                Ok(Some(field)) => field,
-                Ok(None) => break,
+            let mut field = match feed.head(multipart.next_field()).await {
+                None => return Err(head_error(&name)),
+                Some(Ok(Some(field))) => field,
+                Some(Ok(None)) => break,
                 // Over the router's limit, or a truncated body. Either way the
                 // parts already read are not the call the caller meant to make.
-                Err(e) => {
-                    return Err(json_error(
-                        e.status(),
-                        format!(
-                            "rahti: the upload to `{name}` stopped early — {e}.\n  \
-                             Uploads are limited to {} MiB.",
-                            max_upload() / (1024 * 1024)
-                        ),
-                    ));
+                Some(Err(e)) => {
+                    return Err(json_error(e.status(), stopped_early(&name, e.status(), &e)));
                 }
             };
 
@@ -577,27 +613,35 @@ impl RpcCall {
 
             // A part that is a file may be as large as the per-file limit and
             // goes to disk past the threshold. A part that is a value becomes
-            // a string, so it is held and capped at what an argument payload
-            // is allowed to be — an upload arriving under a name with no
-            // filename is a mistake, not a value.
+            // a string, so it is held, and all of them together are capped at
+            // what an argument payload is allowed to be. Its name is held too,
+            // and counts, or a request of nothing but names would not be.
             let is_file = file_name.is_some();
-            let (limit, spill_at) = limits.for_part(is_file);
+            if kept == limits.files && file_name.as_ref().is_some_and(|name| !name.is_empty()) {
+                return Err(count_error(&name, limits.files));
+            }
+            if !is_file {
+                left = left
+                    .checked_sub(field_name.len())
+                    .ok_or_else(|| arguments_error(&name, &field_name, limits.value))?;
+            }
+            let (limit, spill_at) = limits.for_part(is_file, left);
 
             // The part is read chunk by chunk rather than with `field.bytes()`:
             // what makes an upload cost the threshold instead of its size.
             let mut spool = Spool::new(limit);
             loop {
-                match field.chunk().await {
+                match feed.next(field.chunk()).await {
                     Ok(Some(chunk)) => {
                         if let Err(e) = spool.push(chunk, spill_at).await {
-                            return Err(spool_error(&name, &field_name, is_file, e));
+                            return Err(spool_error(&name, &field_name, is_file, limits, e));
                         }
                     }
                     Ok(None) => break,
                     Err(e) => {
                         return Err(json_error(
                             e.status(),
-                            format!("rahti: `{field_name}` did not arrive whole — {e}."),
+                            stopped_early(&field_name, e.status(), &e),
                         ));
                     }
                 }
@@ -605,24 +649,40 @@ impl RpcCall {
 
             match file_name {
                 Some(file_name) => {
-                    let body = spool
-                        .finish()
-                        .await
-                        .map_err(|e| spool_error(&name, &field_name, true, e))?;
-                    files.entry(field_name).or_default().push(RpcFile {
+                    let body = match spool.finish().await {
+                        Ok(body) => shelf.place(body).await,
+                        refused => refused,
+                    }
+                    .map_err(|e| spool_error(&name, &field_name, true, limits, e))?;
+                    let file = RpcFile {
                         name: file_name,
                         content_type,
                         body,
-                    });
+                    };
+                    // A form sends a part for a file input nobody chose a
+                    // file in, with no name and nothing in it: that is no
+                    // file, and an `Option<RpcFile>` of it is `None`.
+                    if !file.name.is_empty() || !file.is_empty() {
+                        if kept == limits.files {
+                            return Err(count_error(&name, limits.files));
+                        }
+                        kept += 1;
+                        files.entry(field_name).or_default().push(file);
+                    }
                 }
                 None => {
                     let bytes = spool.into_memory();
+                    left -= bytes.len();
                     args.insert(
                         field_name,
                         Value::String(String::from_utf8_lossy(&bytes).into_owned()),
                     );
                 }
             }
+        }
+
+        if let Err(e) = shelf.close().await {
+            return Err(spool_error(&name, "files", true, limits, e));
         }
 
         Ok(RpcCall {
@@ -658,12 +718,54 @@ pub fn rpc_name(headers: &HeaderMap) -> Result<String, Response> {
     Ok(name)
 }
 
+/// The arguments beside a file are larger than `limit` together, and `field`
+/// is the one that went over.
+fn arguments_error(name: &str, field: &str, limit: usize) -> Response {
+    json_error(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        format!(
+            "rahti: the arguments sent beside the file to `{name}` are larger \
+             than {limit} bytes together, and `{field}` went over.\n  \
+             It arrived without a filename, so it is an argument rather than a \
+             file. Data the size of a file travels as one: pass a `File` or \
+             `Blob`. `{}` raises this limit.",
+            crate::upload::MAX_JSON_ENV
+        ),
+    )
+}
+
+/// More files than one request may carry. The browser reads this message, so
+/// it says how to send them all.
+fn count_error(name: &str, limit: usize) -> Response {
+    json_error(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        format!(
+            "rahti: the upload to `{name}` carries more than {limit} files.\n  \
+             Send them in several calls, `[...files].slice(at, at + {limit})` \
+             in each. `{}` raises this limit.",
+            crate::upload::MAX_FILE_COUNT_ENV
+        ),
+    )
+}
+
+/// A part whose name does not end.
+fn head_error(name: &str) -> Response {
+    json_error(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        format!(
+            "rahti: a file or argument in the upload to `{name}` has a name \
+             longer than {} KiB.",
+            crate::upload::MAX_PART_HEAD / 1024
+        ),
+    )
+}
+
 /// What went wrong spooling one part, as the response to send back.
 ///
 /// A part over its limit is the caller's mistake and says which limit it hit;
 /// a failure to write one is the server's, and does not leak the path it was
 /// writing to.
-fn spool_error(name: &str, field: &str, is_file: bool, e: SpoolError) -> Response {
+fn spool_error(name: &str, field: &str, is_file: bool, limits: Limits, e: SpoolError) -> Response {
     match e {
         SpoolError::TooLarge(limit) if is_file => json_error(
             StatusCode::PAYLOAD_TOO_LARGE,
@@ -676,15 +778,7 @@ fn spool_error(name: &str, field: &str, is_file: bool, e: SpoolError) -> Respons
                 MAX_UPLOAD_ENV,
             ),
         ),
-        SpoolError::TooLarge(limit) => json_error(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            format!(
-                "rahti: `{field}` is larger than {limit} bytes.\n  \
-                 It arrived without a filename, so it is an argument rather \
-                 than a file — send a file as `pp.rpc(\"{name}\", {{ {field}: \
-                 input.files[0] }})`."
-            ),
-        ),
+        SpoolError::TooLarge(_) => arguments_error(name, field, limits.value),
         SpoolError::Io(e) => {
             super::dev::record_server(
                 "error",
@@ -699,19 +793,20 @@ fn spool_error(name: &str, field: &str, is_file: bool, e: SpoolError) -> Respons
     }
 }
 
-/// An answer that arrives in pieces.
+/// An answer that arrives in pieces, each of them a `T`.
 ///
 /// Return one from an `#[rpc]` and the call becomes a stream: the response is
 /// `text/event-stream`, each piece goes out as its own `data:` line, and the
 /// browser reads them as they arrive instead of waiting for the last one.
+/// The return type is where the build reads what an event is.
 ///
 /// ```
-/// # use rahti::{RpcStream, rpc};
+/// # use rahti::{TypedRpcStream, rpc};
 /// # #[derive(serde::Serialize)]
 /// # pub struct Line { number: usize }
 /// #[rpc]
-/// pub async fn tail(lines: usize) -> RpcStream {
-///     let (send, stream) = RpcStream::channel(16);
+/// pub async fn tail(lines: usize) -> TypedRpcStream<Line> {
+///     let (send, stream) = TypedRpcStream::channel(16);
 ///     tokio::spawn(async move {
 ///         for i in 0..lines {
 ///             if !send.send(&Line { number: i }).await {
@@ -733,20 +828,23 @@ fn spool_error(name: &str, field: &str, is_file: bool, e: SpoolError) -> Respons
 /// A piece that cannot be serialized ends the stream rather than sending half
 /// of it — there is no way to say "this chunk failed" on a wire the client
 /// reads as a sequence of values.
-pub struct RpcStream {
+pub struct TypedRpcStream<T> {
     chunks: Pin<Box<dyn Stream<Item = String> + Send>>,
+    event: std::marker::PhantomData<fn(T)>,
 }
 
-impl RpcStream {
-    /// Stream whatever a `Stream` yields.
-    pub fn new<S, T>(stream: S) -> Self
+impl<T: Serialize> TypedRpcStream<T> {
+    /// Stream whatever a `Stream` of `T` yields.
+    pub fn new<S>(stream: S) -> Self
     where
         S: Stream<Item = T> + Send + 'static,
-        T: Serialize,
     {
-        RpcStream {
+        TypedRpcStream {
             chunks: Box::pin(stream.map_while(|value| match serde_json::to_string(&value) {
-                Ok(json) => Some(json),
+                Ok(json) => {
+                    super::exact::notice::<T>("an rpc streams", &json);
+                    Some(json)
+                }
                 Err(e) => {
                     super::dev::record_server(
                         "error",
@@ -758,6 +856,7 @@ impl RpcStream {
                     None
                 }
             })),
+            event: std::marker::PhantomData,
         }
     }
 
@@ -769,59 +868,39 @@ impl RpcStream {
     /// Not `FromIterator`: that trait has no way to say the items are
     /// serialized, and the name reads the same at the call site.
     #[allow(clippy::should_implement_trait)]
-    pub fn from_iter<I, T>(values: I) -> Self
+    pub fn from_iter<I>(values: I) -> Self
     where
         I: IntoIterator<Item = T>,
         I::IntoIter: Send + 'static,
-        T: Serialize,
     {
-        RpcStream::new(tokio_stream::iter(values))
+        TypedRpcStream::new(tokio_stream::iter(values))
     }
 
     /// A stream fed by hand, for work that produces pieces as it goes.
     ///
     /// `capacity` is how far the producer may run ahead of the browser;
-    /// beyond it [`RpcSender::send`] waits, which is the backpressure that
-    /// keeps a fast producer from buffering the whole answer in memory.
-    pub fn channel(capacity: usize) -> (RpcSender, RpcStream) {
+    /// beyond it [`TypedRpcSender::send`] waits, which is the backpressure
+    /// that keeps a fast producer from buffering the whole answer in memory.
+    pub fn channel(capacity: usize) -> (TypedRpcSender<T>, Self) {
         let (tx, rx) = mpsc::channel::<String>(capacity.max(1));
         (
-            RpcSender(tx),
-            RpcStream {
+            TypedRpcSender(tx, std::marker::PhantomData),
+            TypedRpcStream {
                 chunks: Box::pin(tokio_stream::wrappers::ReceiverStream::new(rx)),
+                event: std::marker::PhantomData,
             },
         )
     }
 }
 
-impl std::fmt::Debug for RpcStream {
+impl<T> std::fmt::Debug for TypedRpcStream<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("RpcStream")
+        f.write_str("TypedRpcStream")
     }
 }
 
-/// A stream whose channel accepts only chunks of type T.
-pub struct TypedRpcStream<T>(RpcStream, std::marker::PhantomData<fn(T)>);
-
-/// The sending end of a typed stream.
-pub struct TypedRpcSender<T>(RpcSender, std::marker::PhantomData<fn(T)>);
-
-impl<T: Serialize> TypedRpcStream<T> {
-    /// Create a bounded channel with a declared event type.
-    pub fn channel(capacity: usize) -> (TypedRpcSender<T>, Self) {
-        let (sender, stream) = RpcStream::channel(capacity);
-        (
-            TypedRpcSender(sender, std::marker::PhantomData),
-            Self(stream, std::marker::PhantomData),
-        )
-    }
-}
-
-impl<T> From<TypedRpcStream<T>> for RpcStream {
-    fn from(stream: TypedRpcStream<T>) -> Self {
-        stream.0
-    }
-}
+/// The writing end of [`TypedRpcStream::channel`].
+pub struct TypedRpcSender<T>(mpsc::Sender<String>, std::marker::PhantomData<fn(T)>);
 
 impl<T> Clone for TypedRpcSender<T> {
     fn clone(&self) -> Self {
@@ -829,28 +908,22 @@ impl<T> Clone for TypedRpcSender<T> {
     }
 }
 
-impl<T: Serialize> TypedRpcSender<T> {
-    /// Send one event with the same backpressure as RpcSender.
-    pub async fn send(&self, value: &T) -> bool {
-        self.0.send(value).await
-    }
-    /// Whether a reader is still connected.
-    pub fn is_open(&self) -> bool {
-        self.0.is_open()
+impl<T> std::fmt::Debug for TypedRpcSender<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TypedRpcSender")
     }
 }
 
-/// The writing end of [`RpcStream::channel`].
-#[derive(Debug, Clone)]
-pub struct RpcSender(mpsc::Sender<String>);
-
-impl RpcSender {
+impl<T: Serialize> TypedRpcSender<T> {
     /// Send one piece. `false` means nobody is reading any more — the browser
     /// navigated away, or the call was aborted — and is the signal to stop
     /// producing rather than an error to report.
-    pub async fn send<T: Serialize>(&self, value: T) -> bool {
-        let json = match serde_json::to_string(&value) {
-            Ok(json) => json,
+    pub async fn send(&self, value: &T) -> bool {
+        let json = match serde_json::to_string(value) {
+            Ok(json) => {
+                super::exact::notice::<T>("an rpc streams", &json);
+                json
+            }
             Err(e) => {
                 super::dev::record_server(
                     "error",
@@ -867,14 +940,21 @@ impl RpcSender {
     pub fn is_open(&self) -> bool {
         !self.0.is_closed()
     }
+
+    /// Waits until the browser stops reading: the other arm of the `select!`
+    /// a producer waits for its next event in. Without it, a producer whose
+    /// source falls silent never sends, so it never learns that nobody is
+    /// there, and its task stays for as long as the process does.
+    pub async fn closed(&self) {
+        self.0.closed().await;
+    }
 }
 
-/// An [`RpcStream`] as the response the client reads.
+/// A [`TypedRpcStream`] as the response the client reads.
 ///
 /// Generated by `#[rpc]` for a function that returns one.
-pub fn rpc_stream(stream: impl Into<RpcStream>) -> Response {
+pub fn rpc_stream<T>(stream: TypedRpcStream<T>) -> Response {
     let events = stream
-        .into()
         .chunks
         .map(|json| Ok::<Event, std::convert::Infallible>(Event::default().data(json)));
 
@@ -896,9 +976,13 @@ pub fn rpc_stream(stream: impl Into<RpcStream>) -> Response {
 
     // Keep-alive comments stop an idle proxy from deciding the connection
     // died. The client reads `data:` lines and ignores everything else.
+    //
+    // A browser that stays connected and stops reading would hold the producer
+    // for as long as it did.
     let mut res = Sse::new(events)
         .keep_alive(KeepAlive::default())
-        .into_response();
+        .into_response()
+        .map(super::stalled::watched);
     res.extensions_mut().insert(RpcBody);
     res
 }
@@ -920,7 +1004,7 @@ impl<T: DeserializeOwned> RpcArgument for T {}
 #[diagnostic::on_unimplemented(
     message = "`{Self}` cannot be returned from an `#[rpc]`",
     label = "add `#[derive(serde::Serialize)]` to `{Self}`",
-    note = "an rpc returns a value that implements `serde::Serialize`, a `rahti::Result` of one, or an `RpcStream`",
+    note = "an rpc returns a value that implements `serde::Serialize`, a `rahti::Result` of one, or a `TypedRpcStream<T>`",
     note = "run: cargo rahti explain RAHTI_RPC_RETURN"
 )]
 pub trait RpcReturn: Serialize {}
@@ -932,6 +1016,11 @@ impl<T: Serialize + ?Sized> RpcReturn for T {}
 pub fn rpc_ok<T: RpcReturn>(value: &T) -> Response {
     match serde_json::to_vec(value) {
         Ok(body) => {
+            if super::exact::watching()
+                && let Ok(json) = std::str::from_utf8(&body)
+            {
+                super::exact::notice::<T>("an rpc answers", json);
+            }
             let mut res = body.into_response();
             res.headers_mut().insert(
                 header::CONTENT_TYPE,
@@ -1050,6 +1139,182 @@ fn generic_argument<'a>(rust: &'a str, name: &str) -> Option<&'a str> {
     rust.strip_suffix('>').map(|inner| &inner[open + 1..])
 }
 
+/// The words [`expected_type`] and [`json_kind`] share.
+const JSON_KINDS: [&str; 5] = ["string", "number", "boolean", "array", "object"];
+
+/// What kind of JSON a value is, never the value.
+fn json_kind(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+/// Why a value the browser sent does not fit the type that reads it, told
+/// without the value: an rpc argument, a socket argument or a socket frame.
+pub(crate) struct Unfit {
+    /// The type, in JSON words: "number", "array or null", "Row".
+    pub expected: String,
+    /// The kind that arrived, or "missing".
+    pub received: &'static str,
+    /// `items[1].cost`, or the value's own name.
+    pub path: String,
+    /// "`items[1].cost`: expected a whole number, received a string".
+    pub problem: String,
+}
+
+/// Describe a value `T` refused. `None` is a value that was not sent.
+pub(crate) fn unfit<T: DeserializeOwned>(name: &str, value: Option<&Value>) -> Unfit {
+    let expected = expected_type(std::any::type_name::<T>());
+    let received = value.map_or("missing", json_kind);
+    let mismatch = value
+        .and_then(|value| mismatch::<T>(name, value))
+        // Where the value itself is of another kind, the type and the kind
+        // that arrived already say it.
+        .filter(|found| {
+            let kind = expected.trim_end_matches(" or null");
+            found.path != name || !JSON_KINDS.contains(&kind) || kind == received
+        });
+    let (path, problem) = match mismatch {
+        Some(found) => (found.path, found.problem),
+        None => (
+            name.to_string(),
+            format!(
+                "expected {}, received {}",
+                with_article(&expected),
+                if value.is_none() { "nothing" } else { received },
+            ),
+        ),
+    };
+    Unfit {
+        expected,
+        received,
+        path,
+        problem,
+    }
+}
+
+/// The part of an argument that does not fit the parameter's type.
+#[derive(Debug, PartialEq)]
+struct Mismatch {
+    /// `items[1].cost`, or the argument's own name.
+    path: String,
+    /// "`items[1].cost`: expected a whole number, received a string".
+    problem: String,
+}
+
+/// Where in the argument the first value that does not fit is, and what was
+/// expected there. Reads the argument a second time, so only a call that is
+/// refused pays for it.
+///
+/// What arrived is told by its kind and never repeated: the answer is logged
+/// and shown on pages, and an argument may be private. `None` when the type
+/// refuses the value in words of its own, which may hold it.
+fn mismatch<T: DeserializeOwned>(name: &str, value: &Value) -> Option<Mismatch> {
+    use serde_path_to_error::Segment;
+    let error = serde_path_to_error::deserialize::<_, T>(value).err()?;
+    let mut path = name.to_string();
+    for segment in error.path() {
+        match segment {
+            Segment::Seq { index } => path.push_str(&format!("[{index}]")),
+            Segment::Map { key } if is_name(key) => path.push_str(&format!(".{key}")),
+            Segment::Map { .. } => path.push_str(".…"),
+            // A variant is Rust's name for the value, not a place in it.
+            Segment::Enum { .. } | Segment::Unknown => {}
+        }
+    }
+    let at = |problem: String| Mismatch {
+        problem: format!("`{path}`{problem}"),
+        path: path.clone(),
+    };
+    let text = error.inner().to_string();
+    if let Some(field) = text
+        .strip_prefix("missing field `")
+        .and_then(|rest| rest.strip_suffix('`'))
+        .filter(|field| is_name(field))
+    {
+        return Some(at(format!(" has no `{field}`")));
+    }
+    // What was expected is written in the type; what arrived stands before
+    // it and may hold anything, so only its first word is read.
+    let expected = &text[text.rfind(", expected ")? + ", expected ".len()..];
+    if text.starts_with("unknown variant `") {
+        return Some(at(format!(": no such variant, expected {expected}")));
+    }
+    if text.starts_with("unknown field `") {
+        return Some(at(format!(" holds an unknown field, expected {expected}")));
+    }
+    if text.starts_with("invalid length ") {
+        return Some(at(format!(" has the wrong length, expected {expected}")));
+    }
+    let found = text
+        .strip_prefix("invalid type: ")
+        .or_else(|| text.strip_prefix("invalid value: "))?;
+    let received = match found.split([' ', ',']).next()? {
+        "string" | "character" => "a string",
+        "integer" if text.starts_with("invalid value") => "a number outside that range",
+        "integer" => "a number",
+        // JavaScript writes 1e21 for a whole number no integer type holds.
+        "floating" if beyond_integers(found) => "a number outside that range",
+        "floating" => "a number with a fraction",
+        "boolean" => "a boolean",
+        "null" | "unit" | "Option" => "null",
+        "sequence" => "an array",
+        "map" => "an object",
+        _ => "another value",
+    };
+    Some(at(format!(
+        ": expected {}, received {received}",
+        expected_words(expected)
+    )))
+}
+
+/// Whether serde's "floating point `1e+21`" is a number past every 64-bit
+/// integer.
+fn beyond_integers(found: &str) -> bool {
+    found
+        .split('`')
+        .nth(1)
+        .and_then(|number| number.parse::<f64>().ok())
+        .is_some_and(|number| number.abs() >= 9_223_372_036_854_775_808.0)
+}
+
+/// A field name or a map key short and plain enough to repeat.
+fn is_name(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= 64
+        && key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+}
+
+/// What serde says it expected, in words that fit JSON: `u8` is "a whole
+/// number from 0 to 255", and `struct Item` is "an object (`Item`)".
+fn expected_words(expected: &str) -> String {
+    let range = |least: &str, most: &str| format!("a whole number from {least} to {most}");
+    match expected {
+        "u8" => range("0", "255"),
+        "u16" => range("0", "65535"),
+        "u32" => range("0", "4294967295"),
+        "i8" => range("-128", "127"),
+        "i16" => range("-32768", "32767"),
+        "i32" => range("-2147483648", "2147483647"),
+        "u64" | "u128" | "usize" => "a whole number, zero or more".to_string(),
+        "i64" | "i128" | "isize" => "a whole number".to_string(),
+        "f32" | "f64" => "a number".to_string(),
+        "a sequence" => "an array".to_string(),
+        "a map" => "an object".to_string(),
+        other => match other.strip_prefix("struct ") {
+            Some(name) => format!("an object (`{name}`)"),
+            None => other.to_string(),
+        },
+    }
+}
+
 /// "a string", "an array", "an object", "a `Row`".
 fn with_article(kind: &str) -> String {
     match kind {
@@ -1138,6 +1403,7 @@ impl Around for Csrf {
         let secure = !super::dev::enabled();
         let name = cookie_name(req.headers(), secure);
         let existing = cookie(req.headers(), &name).is_some();
+        let leftover = secure.then(|| development_cookie(req.headers())).flatten();
 
         // Refused here, outside the session guard and application
         // middleware, so neither runs for a forged call. This is the one
@@ -1149,14 +1415,26 @@ impl Around for Csrf {
             return answered(refusal);
         }
 
+        let caller = super::open_streams::caller(&req);
         let res = inner.call(req);
         Box::pin(async move {
             let mut res = res.await?;
+            if let Some(caller) = caller {
+                res = super::open_streams::counted(caller, res);
+            }
 
             // Only on a page. A stylesheet or a JSON answer is not where a
             // session starts, and re-issuing on every request would race the
             // calls in flight.
-            if existing || res.extensions().get::<PageBody>().is_none() {
+            if (existing && leftover.is_none()) || res.extensions().get::<PageBody>().is_none() {
+                return Ok(res);
+            }
+            if let Some(gone) = leftover
+                && let Ok(value) = HeaderValue::from_str(&format!("{gone}=; Path=/; Max-Age=0"))
+            {
+                res.headers_mut().append(header::SET_COOKIE, value);
+            }
+            if existing {
                 return Ok(res);
             }
 
@@ -1226,6 +1504,24 @@ fn cookie_name(headers: &HeaderMap, secure: bool) -> Cow<'static, str> {
         Some(port) => Cow::Owned(format!("{CSRF_COOKIE}_{port}")),
         None => Cow::Borrowed(CSRF_COOKIE),
     }
+}
+
+/// The development token this browser still holds for this address, if any.
+///
+/// The client reads that name first on a plain-HTTP page, since a `__Host-`
+/// cookie there may be another port's. Running the release build on the port
+/// development used would then have every call refused, so a page served
+/// outside development expires it.
+fn development_cookie(headers: &HeaderMap) -> Option<Cow<'static, str>> {
+    let held = header_str(headers, header::COOKIE.as_str())?;
+    if !held
+        .split(';')
+        .any(|pair| pair.trim_start().starts_with(CSRF_COOKIE))
+    {
+        return None;
+    }
+    let name = cookie_name(headers, false);
+    cookie(headers, &name).is_some().then_some(name)
 }
 
 /// 128 bits of hex, or `None` if the OS would not say.

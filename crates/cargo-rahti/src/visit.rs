@@ -41,6 +41,10 @@ const FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 /// effects, the first calls to the server — runs and is reported.
 const SETTLE: Duration = Duration::from_millis(750);
 
+/// How long a page is shown in the other colour scheme: the development
+/// client measures its text 300 ms after the change, then reports it.
+const OTHER_SCHEME: Duration = Duration::from_millis(500);
+
 /// What one page did when it was visited.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Outcome {
@@ -88,7 +92,9 @@ pub(crate) fn is_local(base: &str) -> bool {
 /// load had no animation frame. The second list holds paths a browser has
 /// already opened, so it needs no parameter filled in. Untested routes with
 /// a parameter come back apart: there is no URL to open until one is named.
-pub(crate) fn targets(report: &Value) -> (Vec<String>, Vec<String>) {
+/// A root `{locale}` or `{lang}` is the one parameter the project does name:
+/// with `locale`, its default, such a page is opened in that language.
+pub(crate) fn targets(report: &Value, locale: Option<&str>) -> (Vec<String>, Vec<String>) {
     let mut open = Vec::new();
     let mut needs_url = Vec::new();
     let untested = report["browser"]["coverage"]["untested"]
@@ -97,10 +103,14 @@ pub(crate) fn targets(report: &Value) -> (Vec<String>, Vec<String>) {
         .flatten()
         .filter_map(Value::as_str);
     for route in untested {
-        if route.contains('{') {
+        let url = match locale {
+            Some(locale) => in_locale(route, locale),
+            None => route.to_string(),
+        };
+        if url.contains('{') {
             needs_url.push(route.to_string());
-        } else {
-            open.push(route.to_string());
+        } else if !open.contains(&url) {
+            open.push(url);
         }
     }
     let unpainted = report["notes"]
@@ -116,6 +126,15 @@ pub(crate) fn targets(report: &Value) -> (Vec<String>, Vec<String>) {
         }
     }
     (open, needs_url)
+}
+
+/// `route` with a root `{locale}` or `{lang}` segment written as `locale`.
+fn in_locale(route: &str, locale: &str) -> String {
+    ["/{locale}", "/{lang}"]
+        .iter()
+        .find_map(|root| route.strip_prefix(root))
+        .filter(|rest| rest.is_empty() || rest.starts_with('/'))
+        .map_or_else(|| route.to_string(), |rest| format!("/{locale}{rest}"))
 }
 
 /// The browser to drive: [`BROWSER_ENV`], else an installed Chrome, Chromium
@@ -251,6 +270,9 @@ pub(crate) fn visit_with(
         let direct_success = outcome == Outcome::Painted
             && (!config.sign_in.is_empty() || config.redeem_path.is_some())
             && browser.direct_load(&format!("{base}{path}"));
+        if outcome == Outcome::Painted {
+            browser.show_other_scheme();
+        }
         visited.push(PageVisit {
             direct_success,
             path: path.clone(),
@@ -484,16 +506,7 @@ impl Browser {
             Ok(()) => {}
             Err(why) => return Outcome::Failed(why),
         }
-        let frame = self.evaluate(
-            &format!(
-                "new Promise((done) => {{ \
-                   setTimeout(() => done(false), {}); \
-                   requestAnimationFrame(() => requestAnimationFrame(() => done(true))); \
-                 }})",
-                FRAME_TIMEOUT.as_millis()
-            ),
-            FRAME_TIMEOUT + Duration::from_secs(5),
-        );
+        let frame = self.frame();
         let landed = self
             .evaluate(
                 "location.pathname + location.search",
@@ -533,6 +546,54 @@ impl Browser {
         outcome
     }
 
+    /// Whether an animation frame runs on the page within [`FRAME_TIMEOUT`].
+    fn frame(&mut self) -> Result<Value, String> {
+        self.evaluate(
+            &format!(
+                "new Promise((done) => {{ \
+                   setTimeout(() => done(false), {}); \
+                   requestAnimationFrame(() => requestAnimationFrame(() => done(true))); \
+                 }})",
+                FRAME_TIMEOUT.as_millis()
+            ),
+            FRAME_TIMEOUT + Duration::from_secs(5),
+        )
+    }
+
+    /// Show the page in the colour scheme this machine does not use, for the
+    /// development client to measure its text there too, and go back. Text
+    /// that vanishes in one scheme is otherwise seen only by a reader who
+    /// uses it. A browser that refuses has still painted the page.
+    fn show_other_scheme(&mut self) {
+        let other = match self.evaluate(
+            "matchMedia('(prefers-color-scheme: dark)').matches",
+            Duration::from_secs(5),
+        ) {
+            Ok(Value::Bool(true)) => "light",
+            Ok(_) => "dark",
+            Err(_) => return,
+        };
+        let shown = self.command(
+            "Emulation.setEmulatedMedia",
+            json!({ "features": [{ "name": "prefers-color-scheme", "value": other }] }),
+            true,
+        );
+        if shown.is_ok() {
+            let _ = self.evaluate(
+                &format!(
+                    "new Promise((done) => setTimeout(() => done(true), {}))",
+                    OTHER_SCHEME.as_millis()
+                ),
+                OTHER_SCHEME + Duration::from_secs(5),
+            );
+        }
+        let _ = self.command(
+            "Emulation.setEmulatedMedia",
+            json!({ "features": [] }),
+            true,
+        );
+    }
+
     // Confirm the final location and the direct response after the page has settled.
     fn direct_load(&mut self, url: &str) -> bool {
         let expected = serde_json::to_string(url).unwrap();
@@ -565,6 +626,9 @@ impl Browser {
                 "Sign-in page did not stay on the local server. No test values were sent.".into(),
             );
         }
+        // Left before its first frame, this page would be reported as one
+        // nobody saw, by the command that is asked to see it.
+        let _ = self.frame();
         let name = serde_json::to_string(rpc).unwrap_or_default();
         // -1: the call threw without an HTTP status, as when the page has no
         // `pp` or no such rpc.

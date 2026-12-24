@@ -27,7 +27,10 @@ router.
   ```
 
 - A link to the same path and query with a `#hash` pushes a history entry
-  and scrolls the element with that id into view; nothing is fetched.
+  and scrolls the element with that id into view; nothing is fetched. The
+  hash is read as an id, percent-decoded, and never as a selector: `#2024`
+  and `#v1.2` find the elements with those ids. With no such id, an
+  `<a name>` of that name is the target.
 - A click a handler already cancelled with `event.preventDefault()` is not
   followed. The handler owns it: it can close a panel first and navigate
   with `pp.redirect(url)` when it is ready.
@@ -103,6 +106,8 @@ pp.effect(() => {
     if (!draft) pp.redirect("/orders", { replace: true });
 }, []);
 ```
+
+A sign-in page is another: once signed in, Back should not lead to the form.
 
 Without the option a redirect adds an entry, as a link does.
 
@@ -210,7 +215,9 @@ html! {
 The runtime restores scroll itself; the browser's own restoration is off
 while it navigates. It knows a scrolling pane by its `id`: give every pane
 whose position matters a stable `id`, the same on every page that renders
-it. A pane without one always starts at the top.
+it. A pane without one is never restored: it starts at the top when its
+page is rendered again, and one in a layout that stays keeps the position it
+has.
 
 - Every history entry saves the window's scroll position and that of each
   pane with an `id` the reader scrolled.

@@ -4,6 +4,7 @@ fn typed(args: &[&str]) -> Vec<String> {
     as_typed(
         args.iter().map(|arg| arg.to_string()).collect(),
         Some(Path::new(r"C:\Program Files\Git")),
+        |letter| letter == 'C',
     )
 }
 
@@ -52,5 +53,33 @@ fn another_shell_changes_nothing() {
         "status".to_string(),
         "C:/Program Files/Git/icons".to_string(),
     ];
-    assert_eq!(as_typed(args.clone(), None), args);
+    assert_eq!(as_typed(args.clone(), None, |_| false), args);
+}
+
+/// `/t/acme` arrives as `T:/acme`. Without a drive `T:` it is the route; with
+/// one it may be a file, so it is left alone.
+#[test]
+fn a_route_of_one_letter_is_put_back_where_no_drive_has_it() {
+    assert_eq!(
+        typed(&[
+            "status",
+            "--visit",
+            "T:/",
+            "T:/acme",
+            "K:/{id}/b",
+            "C:/courses"
+        ]),
+        [
+            "status",
+            "--visit",
+            "/t",
+            "/t/acme",
+            "/k/{id}/b",
+            "C:/courses"
+        ]
+    );
+    let others = ["status", "T:acme", "t:/acme", "é:/x", "T"];
+    assert_eq!(typed(&others), others);
+    let new = ["new", "T:/app"];
+    assert_eq!(typed(&new), new);
 }

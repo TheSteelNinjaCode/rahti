@@ -135,6 +135,8 @@ fn serde_attributes_decide_the_keys() {
             pub secret: String,
             #[serde(skip_serializing_if = "Option::is_none")]
             pub note: Option<String>,
+            #[serde(skip_serializing_if = "blank")]
+            pub mood: Option<String>,
             #[serde(rename = "content-type")]
             pub kind: String,
             #[serde(flatten)]
@@ -150,8 +152,8 @@ fn serde_attributes_decide_the_keys() {
     assert_eq!(
         types,
         "type More = { type: string };\n\
-         type Row = { firstName: string; ID: number; note?: string | null; \
-         \"content-type\": string; at: unknown } & More;"
+         type Row = { firstName: string; ID: number; note?: string; \
+         mood?: string | null; \"content-type\": string; at: unknown } & More;"
     );
 }
 

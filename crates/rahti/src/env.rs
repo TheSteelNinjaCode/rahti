@@ -3,11 +3,12 @@
 //! Small enough to write, so it is written: a dependency to split a handful of
 //! lines on `=` is a poor trade, and this way you can see exactly what it does.
 //!
-//! It lives in the framework rather than in the application because two
-//! separate things now need it and only one of them is optional. `src/db.rs`
-//! wants `DATABASE_URL`, and a project with no database does not have that
-//! file — but it may still have an `AUTH_SECRET`, and a secret that is only
-//! read when you happen to have a database would be a trap.
+//! It lives in the framework rather than in the application because the
+//! framework's own settings come from it: the auth policy, the listener, the
+//! application's time zone and its URL. `src/db.rs` wants `DATABASE_URL`, and
+//! a project with no database does not have that file — but it still has an
+//! `AUTH_SECRET`, and a secret that is only read when you happen to have a
+//! database would be a trap.
 //!
 //! **A real environment variable always wins.** That is the rule that makes
 //! the file safe to keep around: a deployment sets its variables properly, and
@@ -16,8 +17,8 @@
 //! file is not an error — it is what a deployment looks like.
 //!
 //! Understood: `KEY=value`, blank lines, `#` comments, an optional `export`
-//! prefix, and surrounding single or double quotes. Anything more elaborate
-//! belongs in a real parser — swap in `dotenvy` if you outgrow it.
+//! prefix, and surrounding single or double quotes. That is the whole format,
+//! and this is the process's one reader of it.
 
 use std::sync::OnceLock;
 
@@ -31,7 +32,7 @@ const ENV_PATH: &str = ".env";
 /// Read `.env` into the environment, once per process.
 ///
 /// Idempotent and safe to call from anywhere that is about to read a variable
-/// — `db::connect` and `AuthSettings::from_env` both do, and neither has to
+/// — `db::connect_if_configured` and `AuthSettings::from_env` both do, and neither has to
 /// know whether the other ran first.
 pub fn load_env() {
     static LOADED: OnceLock<()> = OnceLock::new();

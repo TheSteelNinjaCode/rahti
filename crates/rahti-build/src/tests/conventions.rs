@@ -409,3 +409,216 @@ fn a_rule_pointer_names_each_document_and_heading() {
     );
     assert!(pointers("8. No pointer.").is_empty());
 }
+
+#[test]
+fn search_terms_have_a_unique_owner_in_the_shipped_guides() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut all = read(&root).unwrap();
+    let assets = root.join("crates/cargo-rahti/assets/docs");
+    all.retain(|s| assets.join(format!("{}.md", s.document)).is_file());
+    let mut seen = std::collections::BTreeSet::new();
+    for &(doc, heading, terms) in topics::TOPICS {
+        for &term in terms {
+            assert!(seen.insert(topic_key(term)), "ambiguous search term {term}");
+            assert_eq!(owner(term), Some((doc, heading)), "{term}");
+            let answer = lookup(
+                &all,
+                &Request {
+                    topic: Some(term),
+                    ..Default::default()
+                },
+            );
+            assert_eq!(answer["document"], doc, "{term}");
+            assert_eq!(answer["heading"], heading, "{term}");
+        }
+    }
+}
+
+#[test]
+fn common_agent_questions_open_the_actionable_section_first() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let all = read(&root).unwrap();
+    for (question, expected) in [
+        ("count queries", "Database query evidence"),
+        ("where is this table written?", "Table inspection"),
+        (
+            "simulate database latency",
+            "A database that is further away",
+        ),
+        ("limit query count", "Performance budgets"),
+        ("page response time", "Route performance"),
+        ("note[db-n-plus-one]", "Database performance"),
+        ("PP-WARN", "Reading a Runtime Message"),
+        ("pp-for", "Lists"),
+        ("HTTP 403 Forbidden", "Enforce inside the handler"),
+        ("429", "Responses and headers"),
+        ("rpcContracts", "Agent RPC Workflow"),
+        ("find affected routes", "Reading the reports"),
+    ] {
+        let answer = lookup(
+            &all,
+            &Request {
+                topic: Some(question),
+                ..Default::default()
+            },
+        );
+        assert_eq!(answer["heading"], expected, "{question}");
+    }
+}
+
+#[test]
+fn symptoms_respect_scope_and_do_not_steal_qualified_questions() {
+    let mut guides = sections(
+        "diagnostics",
+        "## Route performance\nTiming.\n## Database performance\nQueries.",
+    );
+    guides.extend(sections(
+        "other",
+        "## Notes\nPage response time.\n## Android back button\nHistory.",
+    ));
+    for (question, heading) in [
+        ("How is my page response time?", "Route performance"),
+        ("Why is this page slow?", "Route performance"),
+        (
+            "How do I measure response time for a page?",
+            "Route performance",
+        ),
+        ("note[route-regression]", "Route performance"),
+        ("NOTE[db-n-plus-one]", "Database performance"),
+    ] {
+        for (topic, query) in [(Some(question), None), (None, Some(question))] {
+            let answer = lookup(
+                &guides,
+                &Request {
+                    topic,
+                    query,
+                    document: None,
+                },
+            );
+            assert_eq!(answer["heading"], heading);
+        }
+    }
+    let scoped = Request {
+        document: Some("other"),
+        query: Some("page response time"),
+        ..Default::default()
+    };
+    assert_eq!(lookup(&guides, &scoped)["heading"], "Notes");
+    guides.extend(sections("custom", "## Page response time\nLocal."));
+    for title in ["Page response time", "Android back button"] {
+        assert_eq!(
+            lookup(
+                &guides,
+                &Request {
+                    topic: Some(title),
+                    ..Default::default()
+                }
+            )["heading"],
+            title
+        );
+    }
+    assert_eq!(owner("Android back button"), None);
+    assert_eq!(
+        owner("HTTP 429"),
+        Some(("rate-limiting", "Responses and headers"))
+    );
+    assert_eq!(
+        owner("[PP-ERROR] Hook order changed"),
+        Some(("pulsepoint", "Reading a Runtime Message"))
+    );
+    assert_eq!(owner("note[no-frame] 2 routes"), owner("no-frame"));
+    assert_eq!(owner("note[unknown]"), None);
+    let absent = sections("local", "## Help\nCount queries.");
+    assert_eq!(
+        lookup(
+            &absent,
+            &Request {
+                query: Some("count queries"),
+                ..Default::default()
+            }
+        )["heading"],
+        "Help"
+    );
+}
+
+/// Every convention document with its text, by file name.
+fn documents() -> Vec<(String, String)> {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/conventions");
+    let mut all: Vec<(String, String)> = fs::read_dir(&dir)
+        .expect("docs/conventions")
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let text = fs::read_to_string(entry.path()).ok()?;
+            name.ends_with(".md").then_some((name, text))
+        })
+        .collect();
+    all.sort();
+    assert!(all.len() > 30, "{} documents", all.len());
+    all
+}
+
+/// A document says how Rahti works today. A sentence about an earlier
+/// version, or about what is planned, reads to an agent like a rule, so only
+/// `changelog.md` tells history.
+#[test]
+fn only_the_changelog_tells_history() {
+    const HISTORY: [&str; 16] = [
+        "used to ",
+        "formerly",
+        "was renamed",
+        "has been renamed",
+        "earlier version",
+        "earlier release",
+        "new projects",
+        "existing projects",
+        "will be removed",
+        "in a future",
+        "for now",
+        "backward compat",
+        "no longer supported",
+        "before 0.",
+        "since 0.",
+        "as of 0.",
+    ];
+    for (name, text) in documents() {
+        if name == "changelog.md" {
+            continue;
+        }
+        for (index, line) in text.lines().enumerate() {
+            let line = line.to_lowercase();
+            for phrase in HISTORY {
+                assert!(
+                    !line.contains(phrase),
+                    "{name}:{} tells history (`{phrase}`): say what Rahti does today, and \
+                     record the change in changelog.md",
+                    index + 1
+                );
+            }
+        }
+    }
+}
+
+/// The policy holds for the installed Rahti, whichever that is: a version
+/// written into it is out of date at the next release.
+#[test]
+fn the_stability_policy_names_no_version() {
+    let (_, text) = documents()
+        .into_iter()
+        .find(|(name, _)| name == "stability.md")
+        .expect("stability.md");
+    for (index, line) in text.lines().enumerate() {
+        let version = line
+            .split(|c: char| !(c.is_ascii_digit() || c == '.'))
+            .find(|word| {
+                let parts: Vec<&str> = word.trim_matches('.').split('.').collect();
+                parts.len() == 3 && parts.iter().all(|part| !part.is_empty())
+            });
+        assert!(
+            version.is_none(),
+            "stability.md:{} names version {}",
+            index + 1,
+            version.unwrap_or_default()
+        );
+    }
+}

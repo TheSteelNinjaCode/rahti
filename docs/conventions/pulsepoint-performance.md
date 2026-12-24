@@ -150,6 +150,11 @@ pp.effect(() => {
 Server data keeps flowing in through rpcs and sockets; the store is the
 page's working state, not a cache of authority.
 
+At most 200 client components stand inside one another. The next one is not
+mounted and logs `[PP-ERROR] Component <x-…> was not mounted`, because a
+browser's own layout fails not far past that. Give a tree of unknown depth
+(comments, folders) a depth limit, or draw it as one list of indented rows.
+
 ## A Parent Render Re-Renders Only What Changed
 
 When a component renders, each client component it places is handed its

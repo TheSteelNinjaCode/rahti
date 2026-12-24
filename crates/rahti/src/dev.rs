@@ -35,12 +35,14 @@
 //! way. When it is off, [`routes`] is an empty `Router` and [`inject`] is a
 //! move, so the generated router can wire it in unconditionally.
 
+#[cfg(feature = "dev-watch")]
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, Once, OnceLock};
 #[cfg(feature = "dev-watch")]
 use std::time::Instant;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -84,6 +86,7 @@ const SHUTDOWN_PATH: &str = "/__rahti/dev/shutdown";
 const BOOT_PATH: &str = "/__rahti/dev/boot";
 const BUILD_PATH: &str = "/__rahti/dev/build";
 const PATCH_PATH: &str = "/__rahti/dev/patch";
+const DELAY_PATH: &str = "/__rahti/dev/database-delay";
 /// The longest template patch taken.
 const MAX_PATCH_BODY: usize = 2 * 1024 * 1024;
 /// The longest build report taken, and the longest compiler output shown.
@@ -160,7 +163,7 @@ fn boot_id() -> &'static str {
 enum Signal {
     /// Stylesheets only — swap them in place.
     Css,
-    /// Anything else under `public/`.
+    /// Anything else under `public/` that is not data the application stored.
     Reload,
     /// A build of the next server started, failed or finished: show what
     /// [`BUILD`] holds.
@@ -192,7 +195,8 @@ pub fn routes(public_dir: PathBuf) -> Router {
     // Capacity is generous because a client that falls behind gets lagged
     // off the channel, and a dropped reload is a change you never see.
     let (tx, _) = broadcast::channel::<Signal>(64);
-    watch_public(public_dir, tx.clone());
+    let project = std::env::current_dir().unwrap_or_default();
+    watch_public(public_dir, project, tx.clone());
     if !cfg!(test) {
         DEV_ROUTES.store(true, Ordering::Release);
         // A test binary builds this router too, and must neither wipe nor
@@ -233,6 +237,7 @@ pub fn routes(public_dir: PathBuf) -> Router {
         .route(LOG_INGEST_PATH, post(browser_log))
         .route(STATUS_PATH, get(status))
         .route(SHUTDOWN_PATH, post(shutdown))
+        .route(DELAY_PATH, post(database_delay))
         .route(session::STATUS_PATH, get(session::status))
         .route(
             session::REQUEST_PATH,
@@ -421,6 +426,21 @@ async fn shutdown(headers: HeaderMap) -> Response {
     }
     crate::shutdown::begin();
     StatusCode::ACCEPTED.into_response()
+}
+
+/// Put the database further away for as long as `cargo rahti profile`
+/// measures, or back: the body is the milliseconds a trip takes, 0 to end.
+async fn database_delay(headers: HeaderMap, body: String) -> Response {
+    if !authorized(&headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let Ok(ms) = body.trim().parse() else {
+        return (StatusCode::BAD_REQUEST, "expected milliseconds").into_response();
+    };
+    match database::simulate(ms) {
+        Ok(ran) => Json(ran).into_response(),
+        Err(message) => (StatusCode::BAD_REQUEST, message).into_response(),
+    }
 }
 
 /// Which server this is, for a page whose event stream ended: a different
@@ -824,7 +844,14 @@ fn browser_entries(body: &[u8]) -> Result<Vec<Value>, &'static str> {
             "timestamp",
             "visibility",
             "element",
+            "tag",
+            "container",
+            "property",
             "cause",
+            "surface",
+            "color",
+            "background",
+            "scheme",
             "viewport",
         ] {
             if let Some(text) = input.get(field).and_then(Value::as_str) {
@@ -837,11 +864,15 @@ fn browser_entries(body: &[u8]) -> Result<Vec<Value>, &'static str> {
             "afterMs",
             "height",
             "contentHeight",
+            "containerHeight",
             "count",
         ] {
             if let Some(number) = input.get(field).and_then(Value::as_u64) {
                 entry.insert(field.into(), json!(number));
             }
+        }
+        if let Some(ratio) = input.get("ratio").and_then(Value::as_f64) {
+            entry.insert("ratio".into(), json!(ratio));
         }
 
         // The runtime can hand over its own handle for a boundary, a counter
@@ -1360,6 +1391,18 @@ fn now_millis() -> u128 {
 /// browser bridge uses. Application logging remains the application's choice;
 /// this covers the failures Rahti itself turns into page or RPC responses.
 pub(crate) fn record_server(level: &str, target: &str, message: &str) {
+    write_server(level, target, message, false);
+}
+
+/// [`record_server`] for a 5xx the application answered on purpose, with
+/// `Error::public`. It is an error to a log reader as any other is, and its
+/// record says `deliberate`, so that `cargo rahti status` can tell it from a
+/// failure.
+pub(crate) fn record_deliberate(target: &str, message: &str) {
+    write_server("error", target, message, true);
+}
+
+fn write_server(level: &str, target: &str, message: &str, deliberate: bool) {
     if !DIAGNOSTICS_ACTIVE.load(Ordering::Acquire) {
         if crate::observability::enabled() {
             crate::observability::record(level, target, message);
@@ -1369,14 +1412,24 @@ pub(crate) fn record_server(level: &str, target: &str, message: &str) {
         return;
     }
     eprintln!("{message}");
-    append_diagnostic(json!({
+    append_diagnostic(server_entry(level, target, message, deliberate));
+}
+
+/// The record of one backend diagnostic. `deliberate` is written only when
+/// it is true.
+fn server_entry(level: &str, target: &str, message: &str, deliberate: bool) -> Value {
+    let mut entry = json!({
         "kind": "server",
         "receivedAtMs": now_millis(),
         "boot": boot_id(),
         "level": level,
         "target": target,
         "message": limit(message, MAX_LOG_FIELD),
-    }));
+    });
+    if deliberate {
+        entry["deliberate"] = json!(true);
+    }
+    entry
 }
 
 /// Record that the server answered a page's URL with a redirect, once per
@@ -1407,6 +1460,80 @@ pub(crate) fn record_redirect(path: &str, to: &str) {
         "boot": boot_id(),
         "url": limit(path, MAX_LOG_FIELD),
         "to": limit(to, MAX_LOG_FIELD),
+    }));
+}
+
+/// Record a page whose scripts made more calls in a minute than production's
+/// default budget admits. The caller writes each page once.
+pub(crate) fn record_over_budget(path: &str, budget: u32) {
+    append_diagnostic(json!({
+        "kind": "over-budget",
+        "receivedAtMs": now_millis(),
+        "boot": boot_id(),
+        "url": limit(path, MAX_LOG_FIELD),
+        "budget": budget,
+    }));
+}
+
+/// Record a page whose streams leave its browser no connection to call on.
+/// The caller writes each page once.
+pub(crate) fn record_open_streams(path: &str, held: usize) {
+    append_diagnostic(json!({
+        "kind": "open-streams",
+        "receivedAtMs": now_millis(),
+        "boot": boot_id(),
+        "url": limit(path, MAX_LOG_FIELD),
+        "held": held,
+    }));
+}
+
+/// Record an integer that a browser rounds. The caller writes each place once.
+pub(crate) fn record_rounded(sent: &str, rust_type: &str, field: &str, number: &str) {
+    append_diagnostic(json!({
+        "kind": "rounded-integer",
+        "receivedAtMs": now_millis(),
+        "boot": boot_id(),
+        "sent": sent,
+        "rustType": limit(rust_type, MAX_LOG_FIELD),
+        "field": limit(field, MAX_LOG_FIELD),
+        "number": limit(number, MAX_LOG_FIELD),
+    }));
+}
+
+/// Whether development records are being written.
+pub(crate) fn recording() -> bool {
+    DIAGNOSTICS_ACTIVE.load(Ordering::Acquire)
+}
+
+/// Record that application middleware answered a page's URL itself, once per
+/// path and status.
+///
+/// The page behind it is not sent, so loading the URL proves nothing about
+/// it. A redirect is recorded as one by [`record_redirect`].
+pub(crate) fn record_answered(path: &str, status: axum::http::StatusCode) {
+    static SEEN: Mutex<Vec<(String, u16)>> = Mutex::new(Vec::new());
+    /// The most distinct answers a process writes down.
+    const MAX_ANSWERED: usize = 512;
+    if !recording() || status.is_redirection() {
+        return;
+    }
+    let status = status.as_u16();
+    {
+        let Ok(mut seen) = SEEN.lock() else {
+            return;
+        };
+        if seen.len() >= MAX_ANSWERED || seen.iter().any(|(from, at)| from == path && *at == status)
+        {
+            return;
+        }
+        seen.push((path.to_string(), status));
+    }
+    append_diagnostic(json!({
+        "kind": "answered",
+        "receivedAtMs": now_millis(),
+        "boot": boot_id(),
+        "url": limit(path, MAX_LOG_FIELD),
+        "status": status,
     }));
 }
 
@@ -1515,7 +1642,12 @@ fn carry_over(earlier: &str, pages: Option<&[String]>, boot: &str) -> Vec<Value>
                 loaded.insert(route);
                 continue;
             }
-            ("browser", "frame" | "left" | "warn" | "native" | "collapsed") => continue,
+            (
+                "browser",
+                "frame" | "left" | "warn" | "native" | "collapsed" | "component-box" | "unreadable",
+            ) => {
+                continue;
+            }
             ("browser", _) => {
                 let from = entry.remove("boot").unwrap_or(Value::Null);
                 entry.insert("fromBoot".into(), from);
@@ -1642,8 +1774,16 @@ fn append_diagnostic(value: Value) {
     };
     let mut file = match OpenOptions::new().create(true).append(true).open(LOG_PATH) {
         Ok(file) => file,
+        // A debug package on a phone has no project directory to write in.
+        // Its records still reach whoever reads the output, `logcat` there.
         Err(error) => {
-            eprintln!("rahti dev: cannot open {LOG_PATH}: {error}");
+            static SAID: Once = Once::new();
+            SAID.call_once(|| {
+                eprintln!(
+                    "rahti dev: cannot open {LOG_PATH}: {error}. Its records are printed here."
+                );
+            });
+            eprintln!("rahti dev: {value}");
             return;
         }
     };
@@ -1707,14 +1847,21 @@ async fn stream(
     Sse::new(events).keep_alive(KeepAlive::default())
 }
 
-/// Watch `public/` on a plain thread.
+/// Watch `public/` on a plain thread. A file Git ignores is one the
+/// application stored, and no edit: see [`Ignored`].
 ///
 /// `notify` hands events to a blocking `std` channel, and the loop below is
 /// what keeps the watcher alive — dropping it stops the watch.
 #[cfg(feature = "dev-watch")]
-fn watch_public(dir: PathBuf, tx: broadcast::Sender<Signal>) {
+fn watch_public(dir: PathBuf, project: PathBuf, tx: broadcast::Sender<Signal>) {
     std::thread::spawn(move || {
+        use notify::event::ModifyKind;
         use notify::{EventKind, RecursiveMode, Watcher};
+
+        // One spelling for both, so that an event's path is under the
+        // project's: macOS reports a path with its symbolic links resolved.
+        let dir = dir.canonicalize().unwrap_or(dir);
+        let mut ignored = Ignored::new(&project);
 
         let (raw_tx, raw_rx) = std::sync::mpsc::channel();
         let mut watcher = match notify::recommended_watcher(raw_tx) {
@@ -1744,9 +1891,26 @@ fn watch_public(dir: PathBuf, tx: broadcast::Sender<Signal>) {
             if last.is_some_and(|at| at.elapsed() < DEBOUNCE) {
                 continue;
             }
+            // Windows reports a directory as modified when a file in it
+            // changes, beside the event for the file.
+            let changed_inside = match event.kind {
+                EventKind::Modify(ModifyKind::Name(_)) => false,
+                EventKind::Modify(_) => true,
+                _ => false,
+            };
+            let edits: Vec<&PathBuf> = event
+                .paths
+                .iter()
+                .filter(|path| !(changed_inside && path.is_dir()) && !ignored.holds(path))
+                .collect();
+            // Before the clock is set, so that a stored file never hides the
+            // edit that follows it.
+            if edits.is_empty() && !event.paths.is_empty() {
+                continue;
+            }
             last = Some(Instant::now());
 
-            let css_only = !event.paths.is_empty() && event.paths.iter().all(is_css);
+            let css_only = !edits.is_empty() && edits.iter().all(|path| is_css(path));
             // Fails only when nothing is connected, which is not an error.
             let _ = tx.send(if css_only {
                 Signal::Css
@@ -1758,10 +1922,100 @@ fn watch_public(dir: PathBuf, tx: broadcast::Sender<Signal>) {
 }
 
 #[cfg(feature = "dev-watch")]
-fn is_css(path: &PathBuf) -> bool {
-    Path::new(path)
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("css"))
+fn is_css(path: &Path) -> bool {
+    has_extension(path, &["css"])
+}
+
+#[cfg(feature = "dev-watch")]
+fn has_extension(path: &Path, any: &[&str]) -> bool {
+    path.extension()
+        .is_some_and(|ext| any.iter().any(|one| ext.eq_ignore_ascii_case(one)))
+}
+
+/// Which changes under `public/` are the application's own data.
+///
+/// An application stores uploads there and links them by their plain path,
+/// and a page that reloaded for each would lose its state and the answer it
+/// waits for. Git's rules already say which files are not source, so they say
+/// it here: every `.gitignore` from the file's directory up to the
+/// repository's, or the project's outside one, the nearest first. A
+/// stylesheet or a script is an edit whatever they say, since a build tool
+/// writes those and projects leave its output out of Git.
+#[cfg(feature = "dev-watch")]
+struct Ignored {
+    /// Where the rules end: the repository's directory, or the project's.
+    top: PathBuf,
+    /// Each file of rules read so far, or `None` for a directory without
+    /// one, by directory and with the change they were read at.
+    rules: HashMap<PathBuf, (Option<Stamp>, Option<ignore::gitignore::Gitignore>)>,
+}
+
+/// When a file was last written, and how long it was.
+#[cfg(feature = "dev-watch")]
+type Stamp = (Option<SystemTime>, u64);
+
+#[cfg(feature = "dev-watch")]
+impl Ignored {
+    fn new(project: &Path) -> Self {
+        let project = project
+            .canonicalize()
+            .unwrap_or_else(|_| project.to_path_buf());
+        let top = project
+            .ancestors()
+            .find(|dir| dir.join(".git").exists())
+            .unwrap_or(&project)
+            .to_path_buf();
+        Ignored {
+            top,
+            rules: HashMap::new(),
+        }
+    }
+
+    /// Whether `path` is data. The rules are read again when their file
+    /// changed, so an edit to them needs no restart.
+    fn holds(&mut self, path: &Path) -> bool {
+        use ignore::Match;
+
+        if has_extension(path, &["css", "js", "mjs"]) {
+            return false;
+        }
+        let is_dir = path.is_dir();
+        let top = self.top.clone();
+        for dir in path.ancestors().skip(1) {
+            if !dir.starts_with(&top) {
+                break;
+            }
+            let found = self
+                .rules_in(dir)
+                .map(|rules| rules.matched_path_or_any_parents(path, is_dir));
+            match found {
+                Some(Match::Ignore(_)) => return true,
+                Some(Match::Whitelist(_)) => return false,
+                Some(Match::None) | None => {}
+            }
+        }
+        false
+    }
+
+    fn rules_in(&mut self, dir: &Path) -> Option<&ignore::gitignore::Gitignore> {
+        let file = dir.join(".gitignore");
+        let stamp = std::fs::metadata(&file)
+            .ok()
+            .map(|meta| (meta.modified().ok(), meta.len()));
+        let known = self.rules.get(dir).is_some_and(|(read, _)| *read == stamp);
+        if !known {
+            let rules = stamp.map(|_| {
+                let mut rules = ignore::gitignore::GitignoreBuilder::new(dir);
+                // A line that is not a pattern is left out, as Git does.
+                let _ = rules.add(&file);
+                rules
+                    .build()
+                    .unwrap_or_else(|_| ignore::gitignore::Gitignore::empty())
+            });
+            self.rules.insert(dir.to_path_buf(), (stamp, rules));
+        }
+        self.rules.get(dir)?.1.as_ref()
+    }
 }
 
 /// Without the watcher, the boot-id half of live reload is the whole of it.
@@ -1772,4 +2026,4 @@ fn is_css(path: &PathBuf) -> bool {
 /// need to compile. The reload stream and the diagnostics endpoint are
 /// unaffected — only the filesystem push is gone.
 #[cfg(not(feature = "dev-watch"))]
-fn watch_public(_dir: PathBuf, _tx: broadcast::Sender<Signal>) {}
+fn watch_public(_dir: PathBuf, _project: PathBuf, _tx: broadcast::Sender<Signal>) {}

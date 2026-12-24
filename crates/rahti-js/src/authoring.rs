@@ -110,6 +110,63 @@ pub fn attribute_mistake(tag: &str, name: &str) -> Option<String> {
     None
 }
 
+/// `width=100`: an attribute's literal value written without quotes.
+pub fn unquoted_attribute(name: &str, written: &str) -> String {
+    format!(
+        "rahti[RAHTI_MARKUP]: `{name}={written}` has no quotes, and an attribute's literal value is a quoted string.\n  \
+         Write `{name}=\"{written}\"`. A value the browser computes is `{name}={{…}}`, and one from \
+         Rust is `{name}=@{{…}}`."
+    )
+}
+
+/// `pp-for="row of rows"`, `pp-for="{ id } in rows"`: a quoted loop the
+/// runtime does not read.
+pub fn loop_form(directive: &str) -> String {
+    let directive = directive.trim();
+    let hint = if !directive.contains(" in ") && directive.contains(" of ") {
+        " The word between them is `in`."
+    } else if directive.starts_with(['{', '[']) || directive.starts_with("({") {
+        " A row is one name: read its fields inside the loop, `{row.id}`."
+    } else {
+        ""
+    };
+    format!(
+        "rahti[RAHTI_FOR_FORM]: `pp-for=\"{directive}\"` is not a loop: `pp-for` names a row and \
+         the list it comes from.{hint}\n  Write `pp-for=\"row in rows\"`, or \
+         `pp-for=\"(row, index) in rows\"` for the position too."
+    )
+}
+
+/// `pp-for={…}`: a loop is a sentence of its own, not an expression.
+pub fn braced_loop(source: &str) -> String {
+    let source = source.trim();
+    let source = source
+        .strip_prefix('{')
+        .and_then(|inner| inner.strip_suffix('}'))
+        .unwrap_or(source)
+        .trim();
+    let simple = |text: &str| {
+        !text.is_empty()
+            && text
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '$' | '.'))
+    };
+    // `row in rows` and `row of rows` name both; `rows` alone is the list.
+    let named = [" in ", " of "]
+        .iter()
+        .find_map(|word| source.split_once(word))
+        .map(|(item, list)| (item.trim(), list.trim()));
+    let (item, list) = match named {
+        Some((item, list)) if simple(item) && simple(list) => (item, list),
+        None if simple(source) => ("item", source),
+        _ => ("item", "items"),
+    };
+    format!(
+        "rahti[RAHTI_FOR_BRACED]: `pp-for` is written in quotes, not in braces: it names a row and \
+         its list, which is no expression.\n  Write `<template pp-for=\"{item} in {list}\">`."
+    )
+}
+
 /// A literal attribute value holding `__pp_`, which the runtime reads as
 /// one of its own names and refuses to render.
 pub fn runtime_name_in_value(name: &str) -> String {
@@ -421,6 +478,17 @@ pub fn unbraced_literal(component: &str, name: &str, written: &str) -> String {
     )
 }
 
+/// `<p>Hello world</p>`, or `<p>"Hello" "world"</p>`: text that is not one
+/// quoted string. `text` is what it reads as, spaces beside a tag included.
+pub fn unquoted_text(text: &str) -> String {
+    format!(
+        "rahti[RAHTI_UNQUOTED_TEXT]: text in markup is one quoted string: write `{text:?}`.\n  \
+         Markup is Rust tokens, which keep no spacing and cannot hold an apostrophe, so text \
+         is a string literal, and a space beside a tag or a binding is typed inside it.\n  \
+         run: cargo rahti explain RAHTI_UNQUOTED_TEXT"
+    )
+}
+
 /// `title="Hi @{name}"` — `@{…}` inside a quoted value, where it is text.
 pub fn server_value_in_text(name: &str) -> String {
     format!(
@@ -616,11 +684,56 @@ pub fn prop_required(component: &str, param: &str, ty: &str) -> String {
     )
 }
 
-/// `Counted` reads `pp.props.title`, and none of its parameters is `title`.
-/// `prop` is the name as `pp.props` holds it, `params` each parameter.
-/// `place` is where the read is, ` (at src/app/page.rs:12:9)`, for a read in a
-/// script; empty where the span says.
-pub fn prop_undeclared(component: &str, prop: &str, params: &[String], place: &str) -> String {
+/// `pp.props` read in the template of a page, a layout or another route
+/// file, which no tag places. `prop` is the name it reads, when it names one.
+/// `place` is where the read is, for a read in a script.
+pub fn props_in_route(prop: Option<&str>, place: &str) -> String {
+    if prop == Some("children") {
+        return children_as_prop("this route file", true, place);
+    }
+    let read = prop.map_or("pp.props".to_string(), |prop| format!("pp.props.{prop}"));
+    let name = prop.map_or("title".to_string(), parameter_name);
+    format!(
+        "rahti[RAHTI_PROPS_IN_ROUTE_FILE]: `{read}`{place} is read in a route file, and only a \
+         component has props: a tag gives them, and no tag places a page or a layout, so \
+         the read is always `undefined`.\n  A value this function works out is written \
+         `@{{{name}}}` in the markup. For a `{{…}}` binding, a handler or the script, declare \
+         it in the `<script>`, `const {name} = @{{{name}}};`, and read `{name}`.\n  run: cargo \
+         rahti explain RAHTI_PROPS_IN_ROUTE_FILE"
+    )
+}
+
+/// `pp.props.children`: children are markup, placed with `@{children}`.
+/// `reader` is what reads it, `declared` whether it has the parameter.
+pub fn children_as_prop(reader: &str, declared: bool, place: &str) -> String {
+    let parameter = if declared {
+        "its `children: Html` parameter is placed"
+    } else {
+        "declare a `children: Html` parameter, which is placed"
+    };
+    format!(
+        "rahti[RAHTI_CHILDREN_AS_PROP]: {reader} reads `pp.props.children`{place}, and children are \
+         markup, never a prop.\n  Write `@{{children}}` where they go: {parameter} with `@{{…}}`, \
+         in a page's layout and in either kind of component.\n  run: cargo rahti explain \
+         RAHTI_CHILDREN_AS_PROP"
+    )
+}
+
+/// A root layout whose template places no `@{children}`. `place` is where
+/// its `html!` is, as `src/app/layout.rs:17`.
+pub fn root_layout_children(place: &str) -> String {
+    format!(
+        "rahti[RAHTI_ROOT_LAYOUT_CHILDREN]: the root layout at {place} has no `@{{children}}`.\n  \
+         The route is mounted where the root layout places `@{{children}}`; children rendered \
+         any other way have no place, and the page shows nothing below the layout.\n  Put \
+         `@{{children}}` where the page should render: `<body>@{{children}}</body>`.\n  run: \
+         cargo rahti explain RAHTI_ROOT_LAYOUT_CHILDREN"
+    )
+}
+
+/// The Rust name of the parameter `pp.props` holds as `prop`: `online_now`
+/// for `onlineNow`.
+fn parameter_name(prop: &str) -> String {
     let mut param = String::new();
     for c in prop.chars() {
         if c.is_ascii_uppercase() {
@@ -628,6 +741,15 @@ pub fn prop_undeclared(component: &str, prop: &str, params: &[String], place: &s
         }
         param.push(c.to_ascii_lowercase());
     }
+    param
+}
+
+/// `Counted` reads `pp.props.title`, and none of its parameters is `title`.
+/// `prop` is the name as `pp.props` holds it, `params` each parameter.
+/// `place` is where the read is, ` (at src/app/page.rs:12:9)`, for a read in a
+/// script; empty where the span says.
+pub fn prop_undeclared(component: &str, prop: &str, params: &[String], place: &str) -> String {
+    let param = parameter_name(prop);
     let declared = if params.is_empty() {
         "It declares no prop".to_string()
     } else {
@@ -720,6 +842,15 @@ pub fn rpc_in_another_file(rpc: &str, files: &[&str]) -> String {
     )
 }
 
+/// `pp.rpc("search", { query }, true)` — a boolean where the options go.
+pub fn rpc_options_flag(written: &str) -> String {
+    format!(
+        "rahti[RAHTI_RPC_OPTIONS]: `pp.rpc` takes its options as an object, and `{written}` is not one.\n  \
+         Write `{{ abortPrevious: true }}` to replace this component's previous call of the same function, \
+         or leave the argument out."
+    )
+}
+
 /// `pp.rpc()` — a call that names no rpc at all.
 pub fn rpc_name_missing() -> String {
     "rahti[RAHTI_RPC_NAME_MISSING]: `pp.rpc()` names no `#[rpc]`.\n  Write the function's name first, as a string \
@@ -732,6 +863,23 @@ pub fn rpc_name_missing() -> String {
 /// is what that code could have read, and `line` is where, for code a span
 /// cannot point inside.
 pub fn unknown_name(place: &str, name: &str, known: &[String], line: &str) -> String {
+    // A handler's event has one name, and these are what other tools call it
+    // or the element it fired on.
+    let event = match (place, name) {
+        ("handler", "e" | "$event") => Some("event"),
+        ("handler", "target") => Some("event.target"),
+        ("handler", "currentTarget" | "el") => Some("event.currentTarget"),
+        _ => None,
+    };
+    if let Some(written) = event
+        && !known.iter().any(|known| known == name)
+    {
+        return format!(
+            "rahti[RAHTI_UNKNOWN_NAME]: this handler reads `{name}`{line}, a name nothing gives \
+             it.\n  A handler's event is `event`: write `{written}`. A function written as the \
+             handler names its own parameter, `(e) => save(e.target.value)`."
+        );
+    }
     let meant = closest(name, known)
         .map(|known| format!(" Did you mean `{known}`?"))
         .unwrap_or_default();

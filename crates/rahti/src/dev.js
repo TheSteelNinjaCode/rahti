@@ -234,6 +234,12 @@
       || (nothing(style, "flex-basis") && String(style.get("flex-grow")) === "0")
       || /(^|[\s(,])0(fr|px)/.test(String(style.get("grid-template-rows")));
   };
+  // An element as the source writes it: its tag, id and classes.
+  const named = (node) => {
+    const id = node.id ? `#${node.id}` : "";
+    const classes = [...node.classList].map((name) => `.${name}`).join("");
+    return limit(`${node.localName}${id}${classes}`, 300);
+  };
   const collapsed = () => {
     const found = new Map();
     const boxes = [];
@@ -249,9 +255,7 @@
       for (let at = node; at && !closed; at = at.parentElement) closed = closedByThePage(at);
       if (closed) continue;
       boxes.push(node);
-      const id = node.id ? `#${node.id}` : "";
-      const classes = [...node.classList].map((name) => `.${name}`).join("");
-      const element = limit(`${node.localName}${id}${classes}`, 300);
+      const element = named(node);
       const known = found.get(element);
       if (known) {
         known.count += 1;
@@ -264,6 +268,217 @@
     }
     return found;
   };
+  // A component's or a route's tag that took the place of what it holds. The
+  // tag is an element with a box, so as a child of a flex or grid container
+  // it is the item, and the component's root is a block inside it: the
+  // root's `flex-grow` or `grid-column` does nothing, and a tag taller than
+  // its container leaves the pane inside it nothing to scroll. Each is
+  // reported only where it shows: room left over, a placement not taken, a
+  // scroller that grew past the container.
+  const TAG = /^(x-|pulse-route-)/;
+  const NO_BOX = new Set(["script", "style", "template"]);
+  const lays = (style, kind) => style.display.endsWith(kind);
+  // What a tag holds, seen through the tags directly inside it.
+  const rootsOf = (tag) => [...tag.children].flatMap((child) =>
+    NO_BOX.has(child.localName) ? [] : TAG.test(child.localName) ? rootsOf(child) : [child]);
+  const px = (value) => Number.parseFloat(value) || 0;
+  const roomLeft = (container, style) => {
+    const row = style.flexDirection.startsWith("row");
+    const items = [...container.children].filter((item) => {
+      const own = getComputedStyle(item);
+      return own.display !== "none" && !/absolute|fixed/.test(own.position);
+    });
+    let left = row
+      ? container.clientWidth - px(style.paddingLeft) - px(style.paddingRight)
+      : container.clientHeight - px(style.paddingTop) - px(style.paddingBottom);
+    left -= px(row ? style.columnGap : style.rowGap) * Math.max(0, items.length - 1);
+    for (const item of items) {
+      const own = getComputedStyle(item);
+      left -= row
+        ? item.offsetWidth + px(own.marginLeft) + px(own.marginRight)
+        : item.offsetHeight + px(own.marginTop) + px(own.marginBottom);
+    }
+    return left;
+  };
+  const boxedBy = (tag, container, style) => {
+    for (const root of rootsOf(tag)) {
+      const own = getComputedStyle(root);
+      const around = getComputedStyle(root.parentElement);
+      if (/absolute|fixed/.test(own.position) || lays(around, "flex") || lays(around, "grid")) continue;
+      const property = lays(style, "grid")
+        ? ["grid-column", "grid-row"].find((name) => !/^auto( \/ auto)?$/.test(own.getPropertyValue(name)))
+        : own.flexGrow !== "0" && style.flexWrap === "nowrap" && roomLeft(container, style) > 40
+          ? "flex-grow" : undefined;
+      if (property) return { cause: "property", property, element: named(root) };
+    }
+    const room = container.clientHeight;
+    // A container that scrolls holds content as tall as it likes.
+    if (room < 40 || /auto|scroll/.test(style.overflowY)) return null;
+    if (Math.max(tag.offsetHeight, tag.scrollHeight) <= room + 40) return null;
+    for (const node of tag.querySelectorAll("*")) {
+      if (node.clientHeight <= room + 40 || node.scrollHeight > node.clientHeight + 1) continue;
+      if (/auto|scroll/.test(getComputedStyle(node).overflowY)) {
+        return { cause: "grew", element: named(node), height: node.clientHeight, containerHeight: room };
+      }
+    }
+    return null;
+  };
+  const boxed = () => {
+    const found = new Map();
+    for (const tag of document.body?.querySelectorAll("*") ?? []) {
+      if (!TAG.test(tag.localName) || !tag.parentElement) continue;
+      let container = tag.parentElement;
+      let style = getComputedStyle(container);
+      while (style.display === "contents" && container.parentElement) {
+        container = container.parentElement;
+        style = getComputedStyle(container);
+      }
+      if (!lays(style, "flex") && !lays(style, "grid")) continue;
+      if (/contents|none/.test(getComputedStyle(tag).display)) continue;
+      const box = boxedBy(tag, container, style);
+      if (!box) continue;
+      const key = `${tag.localName} ${box.cause} ${box.element}`;
+      const known = found.get(key);
+      if (known) known.count += 1;
+      else found.set(key, { ...box, tag: tag.localName, container: named(container), count: 1 });
+    }
+    return found.values();
+  };
+  // Text in almost the colour of what is behind it: the page paints, nothing
+  // throws, and nobody can read it. The usual cause is a surface with a fixed
+  // colour around text that follows the reader's colour scheme, so it shows
+  // in one scheme and not in the other.
+  //
+  // Only what is certain is reported: text over one opaque colour. An image,
+  // a gradient, a filter, or another element between the text and that colour
+  // makes the answer a guess, so that text is passed over, as a control that
+  // is disabled is.
+  const darkScheme = matchMedia("(prefers-color-scheme: dark)");
+  let pixel = null;
+  // The colours of a stack of layers, from the bottom up, as the screen shows
+  // them: any CSS colour, however it is written.
+  const mixed = (layers) => {
+    pixel ??= new OffscreenCanvas(1, 1).getContext("2d", { willReadFrequently: true });
+    pixel.clearRect(0, 0, 1, 1);
+    for (const layer of layers) {
+      pixel.fillStyle = layer;
+      pixel.fillRect(0, 0, 1, 1);
+    }
+    return [...pixel.getImageData(0, 0, 1, 1).data];
+  };
+  const alphas = new Map();
+  const alphaOf = (color) => {
+    if (!alphas.has(color)) alphas.set(color, mixed([color])[3]);
+    return alphas.get(color);
+  };
+  const luminance = (color) => {
+    const [r, g, b] = color.slice(0, 3).map((part) => {
+      const value = part / 255;
+      return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
+    });
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  };
+  const hex = (color) =>
+    `#${color.slice(0, 3).map((part) => part.toString(16).padStart(2, "0")).join("")}`;
+  // The layers under `node`'s text down to the first opaque one, and the
+  // element that paints it. `null` when something there is no plain colour.
+  const surfaceBehind = (node) => {
+    const layers = [];
+    for (let at = node; at; at = at.parentElement) {
+      const style = getComputedStyle(at);
+      if (style.backgroundImage !== "none" || style.filter !== "none"
+        || style.mixBlendMode !== "normal") return null;
+      for (const drawn of ["::before", "::after"]) {
+        const own = getComputedStyle(at, drawn);
+        if (!/^(none|normal)$/.test(own.content) && /absolute|fixed/.test(own.position)) return null;
+      }
+      const alpha = alphaOf(style.backgroundColor);
+      if (alpha > 0) layers.unshift(style.backgroundColor);
+      if (alpha === 255) return { layers, owner: at };
+      // Out of the flow, it stands over something that is not around it.
+      if (/absolute|fixed/.test(style.position)) return null;
+    }
+    // The browser's own canvas, whose colour a page's `color-scheme` changes.
+    if (/dark/.test(getComputedStyle(document.documentElement).colorScheme)) return null;
+    return { layers: ["#fff", ...layers], owner: null };
+  };
+  // Whether an element that is not around the text lies across its middle.
+  const crossed = (node, owner, box) => {
+    const x = box.left + box.width / 2;
+    const y = box.top + box.height / 2;
+    for (let at = node; at !== owner && at.parentElement; at = at.parentElement) {
+      for (const beside of at.parentElement.children) {
+        if (beside === at || NO_BOX.has(beside.localName)) continue;
+        for (const other of TAG.test(beside.localName) ? rootsOf(beside) : [beside]) {
+          const own = other.getBoundingClientRect();
+          if (x > own.left && x < own.right && y > own.top && y < own.bottom) return true;
+        }
+      }
+    }
+    return false;
+  };
+  const UNREADABLE = 1.3;
+  const unreadable = () => {
+    const found = new Map();
+    if (!document.body || !Element.prototype.checkVisibility || !window.OffscreenCanvas) return found;
+    const texts = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+    const checked = new Set();
+    for (let text = texts.nextNode(); text && checked.size < 3000; text = texts.nextNode()) {
+      const node = text.parentElement;
+      if (checked.has(node) || !/\S/.test(text.data)) continue;
+      if (NO_BOX.has(node.localName) || node.localName === "option") continue;
+      checked.add(node);
+      const style = getComputedStyle(node);
+      if (style.textShadow !== "none" || style.webkitTextFillColor !== style.color) continue;
+      if (alphaOf(style.color) === 0) continue;
+      const surface = surfaceBehind(node);
+      if (!surface) continue;
+      const background = mixed(surface.layers);
+      const color = mixed([...surface.layers, style.color]);
+      const [light, dark] = [luminance(color), luminance(background)].sort((a, b) => b - a);
+      const ratio = (light + 0.05) / (dark + 0.05);
+      if (ratio >= UNREADABLE) continue;
+      if (node.closest(":disabled, [aria-disabled=true], [aria-hidden=true], [inert], svg")) continue;
+      if (!node.checkVisibility({ opacityProperty: true, visibilityProperty: true })) continue;
+      const range = document.createRange();
+      range.selectNodeContents(text);
+      const box = range.getBoundingClientRect();
+      if (box.width < 4 || box.height < 4 || node.clientWidth === 1) continue;
+      if (crossed(node, surface.owner, box)) continue;
+      const element = named(node);
+      const behind = surface.owner ? named(surface.owner) : "";
+      const key = `${element} ${behind} ${hex(color)} ${hex(background)}`;
+      const known = found.get(key);
+      if (known) {
+        known.count += 1;
+        continue;
+      }
+      found.set(key, {
+        element,
+        surface: behind,
+        color: hex(color),
+        background: hex(background),
+        ratio: Math.round(ratio * 100) / 100,
+        scheme: darkScheme.matches ? "dark" : "light",
+        count: 1,
+      });
+    }
+    return found;
+  };
+  const measureText = (url) => {
+    for (const text of [...unreadable().values()].slice(0, 20)) {
+      enqueue({
+        level: "unreadable",
+        message: `${text.element} is ${text.color} on ${text.background}`,
+        url,
+        viewport: `${innerWidth}x${innerHeight}`,
+        ...text,
+      });
+    }
+  };
+  // The other scheme is another page to read, and `cargo rahti status
+  // --visit` shows each page in both.
+  darkScheme.addEventListener("change", () => setTimeout(() => measureText(location.href), 300));
   // Measured a moment after the frame, so what the page's scripts render at
   // once is in it, and only while the route it was painted for is shown.
   const measure = (path, url) => {
@@ -278,6 +493,16 @@
         ...box,
       });
     }
+    for (const box of [...boxed()].slice(0, 20)) {
+      enqueue({
+        level: "component-box",
+        message: `<${box.tag}> is the item of ${box.container}, not ${box.element}`,
+        url,
+        viewport: `${innerWidth}x${innerHeight}`,
+        ...box,
+      });
+    }
+    measureText(url);
   };
   const loaded = (message) => {
     enqueue({ level: "load", message, visibility: document.visibilityState });
@@ -455,7 +680,6 @@
     report(`simulated ${platform} bridge on: ${offered.map((c) => c.capability).join(", ")}`);
   })();
 
-  const source = new EventSource("/__rahti/dev");
   let boot = null;
 
   const answered = (id) => {
@@ -470,8 +694,6 @@
     // recognisably different after it.
     if (boot !== id) location.reload();
   };
-
-  source.addEventListener("boot", (event) => answered(event.data));
 
   // The stream ended: the server is being replaced. A browser retries a
   // refused connection slowly, and each attempt can take seconds to fail, so
@@ -492,10 +714,9 @@
       })
       .catch(() => {});
   };
-  source.addEventListener("error", () => {
+  const lost = () => {
     if (asking === null && boot !== null) asking = setInterval(ask, 200);
-  });
-  source.addEventListener("open", stopAsking);
+  };
 
   // What the build of the next server is doing, over the page it will
   // replace: a badge while it runs, the compiler's errors when it fails.
@@ -567,14 +788,6 @@
     panel.id = "rahti-dev-build";
     document.documentElement.append(panel);
   };
-  source.addEventListener("build", (event) => {
-    try {
-      const report = JSON.parse(event.data);
-      showBuild(String(report.state), String(report.message || ""));
-    } catch {
-      // A report this client cannot read shows nothing.
-    }
-  });
 
   // Dev-only browser session handoff UI. Shown in the developer's own browser
   // tabs so they can approve or revoke temporary local access without pasting
@@ -717,24 +930,83 @@
       document.documentElement.append(sessionPanel);
     }
   };
-  source.addEventListener("session", (event) => {
+
+  // What each event of the server's stream does to this page.
+  const heard = {
+    boot: (id) => {
+      stopAsking();
+      answered(id);
+    },
+    lost,
+    build: (data) => {
+      const report = JSON.parse(data);
+      showBuild(String(report.state), String(report.message || ""));
+    },
+    session: (data) => showSession(JSON.parse(data)),
+    reload: () => location.reload(),
+    // Stylesheets can be swapped in place. Re-pointing `href` re-fetches the
+    // sheet without rebuilding the DOM, so scroll position and any client
+    // state survive an edit.
+    css: () => {
+      for (const link of document.querySelectorAll('link[rel="stylesheet"]')) {
+        const url = new URL(link.href, location.href);
+        url.searchParams.set("rahti-dev", Date.now().toString());
+        link.href = url.href;
+      }
+    },
+  };
+  const hear = (name, data) => {
     try {
-      showSession(JSON.parse(event.data));
+      heard[name]?.(data);
     } catch {
-      // Ignore malformed session events.
+      // An event this client cannot read does nothing.
     }
-  });
+  };
 
-  source.addEventListener("reload", () => location.reload());
-
-  // Stylesheets can be swapped in place. Re-pointing `href` re-fetches the
-  // sheet without rebuilding the DOM, so scroll position and any client
-  // state survive an edit.
-  source.addEventListener("css", () => {
-    for (const link of document.querySelectorAll('link[rel="stylesheet"]')) {
-      const url = new URL(link.href, location.href);
-      url.searchParams.set("rahti-dev", Date.now().toString());
-      link.href = url.href;
+  // A browser opens six connections to one address, shared by all its tabs,
+  // and a stream keeps one for as long as it is open. So one tab holds the
+  // stream, whichever has the lock, and tells the others what it hears;
+  // when it goes, the browser gives the lock to the next. Where there are no
+  // locks, as on an address that is not secure, each tab holds its own.
+  const tabs = navigator.locks && typeof BroadcastChannel === "function"
+    ? new BroadcastChannel("rahti-dev")
+    : null;
+  const me = Math.random().toString(36).slice(2);
+  // The state a tab opened later has to be told, kept by the one that listens.
+  const state = new Map();
+  let listening = false;
+  const listen = () => {
+    listening = true;
+    const source = new EventSource("/__rahti/dev");
+    const pass = (name, data) => {
+      if (name === "boot" || name === "build" || name === "session") state.set(name, data);
+      tabs?.postMessage({ name, data });
+      hear(name, data);
+    };
+    for (const name of ["boot", "build", "session", "reload", "css"]) {
+      source.addEventListener(name, (event) => pass(name, event.data));
     }
-  });
+    source.addEventListener("error", () => {
+      state.clear();
+      pass("lost");
+    });
+  };
+  if (tabs) {
+    tabs.addEventListener("message", ({ data: said }) => {
+      if (said.name === "opened") {
+        if (!listening) return;
+        for (const [name, data] of state) tabs.postMessage({ name, data, to: said.from });
+      } else if (!said.to || said.to === me) {
+        hear(said.name, said.data);
+      }
+    });
+    tabs.postMessage({ name: "opened", from: me });
+    // Held until the page goes away.
+    navigator.locks.request("rahti-dev", () => {
+      listen();
+      return new Promise(() => {});
+    }).catch(listen);
+  } else {
+    listen();
+  }
 })();

@@ -93,14 +93,17 @@ fn the_entry_is_registered() {
 #[test]
 fn a_fallible_socket_keeps_a_sender_for_the_error_frame() {
     let out = expanded("pub async fn chat(mut socket: Socket) -> Result<()> { todo!() }");
-    assert!(out.contains("let __sender = __socket . sender ()"), "{out}");
-    assert!(out.contains("ws :: failed (& __sender , error)"), "{out}");
+    assert!(
+        out.contains("let __failure = :: rahti :: ws :: error_sender (& __socket)"),
+        "{out}"
+    );
+    assert!(out.contains("ws :: failed (& __failure , error)"), "{out}");
 }
 
 #[test]
 fn an_infallible_socket_just_runs() {
     let out = expanded("pub async fn chat(mut socket: Socket) { todo!() }");
-    assert!(!out.contains("__sender"), "{out}");
+    assert!(!out.contains("__failure"), "{out}");
 }
 
 #[test]

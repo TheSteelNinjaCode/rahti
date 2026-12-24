@@ -323,7 +323,7 @@ impl Project {
         ))
     }
 
-    /// What a `RAHTI_â€¦` code means, with the section that teaches it when
+    /// What a `RAHTI_…` code means, with the section that teaches it when
     /// the project has the document; with no code, every code.
     pub fn explain(&self, code: Option<&str>) -> Value {
         let Some(code) = code.filter(|code| !code.trim().is_empty()) else {

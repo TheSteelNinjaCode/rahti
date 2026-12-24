@@ -139,7 +139,7 @@ and only when the project gains a database. That is what protects your
 credentials from an upgrade.
 
 `.env` is read by `rahti::load_env()`, which `AuthSettings::from_env`,
-`AppTime::from_env`, `rahti::listen`, and the application's
+`AppTime::from_env`, `rahti::listen`, `rahti::app_url`, and the application's
 `db::connect_if_configured` call. It is idempotent, so none of them has to know
 which ran first, and a project without a database still reaches its variables.
 
@@ -168,7 +168,7 @@ defaults are `private_routes` empty, `public_routes` `["/"]`, `auth_routes`
 whose sign-in page is not `/signin` sets both `signin` and `auth_routes`.
 
 ```rust
-use rahti::auth::AuthSettings;
+use crate::rahti::auth::AuthSettings;
 
 pub fn settings() -> AuthSettings {
     AuthSettings {
@@ -252,6 +252,9 @@ assert!(!policy.is_public_route("/account"));
 `is_public_route` and `is_private_route` read the lists as the table above
 says: `is_private_route` is `false` for a sign-in page, and otherwise reads
 `public_routes` when `all_private` is on and `private_routes` when it is off.
+A request's path is compared as the router reads it: an escaped letter,
+`/%61ccount`, and a locale in any case, `/ES/account`, are the route they lead
+to. Write a route in the lists as its page is named, `/área`, not escaped.
 
 ## The guard
 
@@ -451,6 +454,22 @@ Application-owned, in `src/auth.rs`. What a sound implementation looks like:
   the constraint is what makes it true under a race.
 - A wire type (a `SessionUser`) with no field for the hash, so what may leave the
   server is answered by a type rather than by care.
+- Hashing off the request's thread, a few at a time. One argon2id hash is
+  tens of milliseconds of processor and 19 MiB of memory, and an `async fn`
+  that computes it after a query also holds that query's connection, on
+  SQLite the only one: every query in the application waits for every sign-in:
+
+  ```rust
+  use tokio::sync::Semaphore;
+
+  /// At most four at once: 76 MiB, however many sign in.
+  static HASHING: Semaphore = Semaphore::const_new(4);
+
+  async fn verified(password: String, stored: String) -> Result<bool> {
+      let _turn = HASHING.acquire().await?;
+      Ok(tokio::task::spawn_blocking(move || verify_password(&password, &stored)).await?)
+  }
+  ```
 - A per-account attempt budget, spent before the hash is checked:
   `rahti::rate_limit::Budget`, keyed by the normalized email, so guessing one
   account's password is slow from any number of addresses. See "Per-key

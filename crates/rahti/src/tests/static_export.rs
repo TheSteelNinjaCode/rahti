@@ -118,6 +118,28 @@ async fn unsafe_or_unavailable_routes_are_reported() {
     );
 }
 
+/// An optional catch-all with no `static_paths()` is still written at its URL
+/// without a parameter; only the open-ended pattern is skipped.
+#[tokio::test]
+async fn an_undeclared_route_is_written_where_it_has_no_parameter() {
+    let tree = Tree::new("optional-catch-all");
+    let router = Router::new()
+        .route("/replay", get(|| async { AxumHtml("replay") }))
+        .route("/replay/{*moves}", get(|| async { AxumHtml("moves") }));
+    let report = export_static(
+        router,
+        vec![StaticRoute::undeclared(&["/replay", "/replay/{*moves}"])],
+        tree.0.join("public"),
+        tree.0.join("dist"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.exported, ["/replay"]);
+    assert_eq!(report.skipped.len(), 1);
+    assert_eq!(report.skipped[0].path, "/replay/{*moves}");
+    assert!(report.skipped[0].reason.contains("static_paths"));
+}
+
 /// A page that redirects to a page the export writes is a document that
 /// sends the browser there; `/` negotiating a locale is the usual one.
 #[tokio::test]

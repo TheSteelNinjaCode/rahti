@@ -92,6 +92,7 @@ fn route_line(entry: &Entry, url: &str) -> String {
                     ));
                 }
             }
+            chain.push_str(".fallback(::rahti::method_not_allowed)");
             chain
         }
         _ => {
@@ -774,7 +775,7 @@ pub fn routes_rs(
     // requests. Before the router is assembled only for readability — nothing
     // can be navigating yet.
     if !regions.is_empty() {
-        out.push_str("    // The `loading.rs` files, matched in the browser by URL prefix.\n");
+        out.push_str("    // The `loading.rs` files, each with the route it stands in for.\n");
         out.push_str("    ::rahti::install_loading(&[\n");
         for (url, entry) in &regions {
             out.push_str(&format!(

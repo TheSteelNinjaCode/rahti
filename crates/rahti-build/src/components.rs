@@ -226,13 +226,10 @@ pub fn is_client(function: &syn::ItemFn) -> bool {
 
 /// Whether a function carries `#[component]`.
 pub fn is_component(function: &syn::ItemFn) -> bool {
-    function.attrs.iter().any(|attribute| {
-        attribute
-            .path()
-            .segments
-            .last()
-            .is_some_and(|segment| segment.ident == "component")
-    })
+    function
+        .attrs
+        .iter()
+        .any(|attribute| crate::scanner::is_attribute(attribute, "component"))
 }
 
 /// Every `#[component]` a file declares, each with its kind.

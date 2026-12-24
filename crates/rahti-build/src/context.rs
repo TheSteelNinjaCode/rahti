@@ -10,193 +10,17 @@ mod security;
 pub use security::{diagnostic_sites, security, security_at, template_sites};
 mod advice;
 pub use advice::{budget, task};
+mod findings;
 mod impact;
+pub(crate) mod queries;
+use queries::RustCalls;
 pub(crate) mod private_visit;
-pub use private_visit::private_page;
+pub use private_visit::{page_policy, private_page};
 pub(crate) mod references;
+pub use findings::{line, short, text};
 pub use impact::{capabilities, verification};
 
 type Imports = BTreeMap<String, (String, String)>;
-
-fn connection_call(arg: &syn::Expr) -> bool {
-    let arg = if let syn::Expr::Try(t) = arg {
-        &t.expr
-    } else {
-        arg
-    };
-    let syn::Expr::Call(db) = arg else {
-        return false;
-    };
-    let syn::Expr::Path(path) = &*db.func else {
-        return false;
-    };
-    path.path.segments.last().is_some_and(|s| {
-        matches!(
-            s.ident.to_string().as_str(),
-            "db" | "database" | "connection"
-        )
-    })
-}
-
-// A component used as a function value is a candidate, even if a
-// later branch or lookup selects a different one.
-struct RustCalls<'a, 's> {
-    imports: &'a Imports,
-    scope: &'a mut crate::shapes::Scope<'s>,
-    calls: Vec<Value>,
-    awaits: Vec<Value>,
-    database: Vec<Value>,
-    in_loop: bool,
-}
-impl RustCalls<'_, '_> {
-    fn record(&mut self, expr: &syn::ExprPath, kind: &str) {
-        if expr.qself.is_some() {
-            return;
-        }
-        let path: Vec<_> = expr
-            .path
-            .segments
-            .iter()
-            .map(|s| s.ident.to_string())
-            .collect();
-        let Some(last) = path.last() else { return };
-        if !last.starts_with(char::is_uppercase) {
-            return;
-        }
-        let resolved = if path.len() == 1 {
-            self.imports.get(last).cloned()
-        } else {
-            self.scope
-                .component_path(&path)
-                .map(|(p, n)| (p.to_string_lossy().replace('\\', "/"), n))
-        };
-        if let Some((file, name)) = resolved {
-            self.calls.push(
-                json!({"kind":kind,"tag":path.join("::"),"file":file,"name":name,
-                "line":expr.path.segments.last().unwrap().ident.span().start().line}),
-            );
-        }
-    }
-}
-
-impl<'ast> syn::visit::Visit<'ast> for RustCalls<'_, '_> {
-    fn visit_local(&mut self, local: &'ast syn::Local) {
-        let start = self.calls.len();
-        syn::visit::visit_local(self, local);
-        if let syn::Pat::Ident(binding) = &local.pat {
-            for candidate in &mut self.calls[start..] {
-                if candidate["kind"] == "candidate" && candidate["initializer"].is_null() {
-                    candidate["initializer"] = json!(binding.ident.to_string());
-                }
-            }
-        }
-    }
-    fn visit_expr(&mut self, expr: &'ast syn::Expr) {
-        let outer = self.in_loop;
-        self.in_loop |= matches!(
-            expr,
-            syn::Expr::ForLoop(_) | syn::Expr::While(_) | syn::Expr::Loop(_)
-        );
-        syn::visit::visit_expr(self, expr);
-        self.in_loop = outer;
-    }
-
-    fn visit_expr_await(&mut self, expr: &'ast syn::ExprAwait) {
-        if let syn::Expr::MethodCall(call) = &*expr.base {
-            let method = call.method.to_string();
-            let mut receiver = &*call.receiver;
-            let mut limit = false;
-            while let syn::Expr::MethodCall(part) = receiver {
-                limit |= part.method == "limit";
-                receiver = &part.receiver;
-            }
-            let entity = if let syn::Expr::Call(root) = receiver
-                && let syn::Expr::Path(path) = &*root.func
-                && path
-                    .path
-                    .segments
-                    .iter()
-                    .rev()
-                    .nth(1)
-                    .is_some_and(|s| s.ident == "Entity")
-            {
-                path.path
-                    .segments
-                    .iter()
-                    .rev()
-                    .nth(2)
-                    .map(|s| s.ident.to_string())
-            } else {
-                None
-            };
-            let terminal = matches!(
-                method.as_str(),
-                "all"
-                    | "one"
-                    | "count"
-                    | "insert"
-                    | "update"
-                    | "delete"
-                    | "exec"
-                    | "exec_without_returning"
-                    | "query_one"
-                    | "query_all"
-                    | "execute"
-                    | "execute_unprepared"
-            );
-            if terminal && (entity.is_some() || call.args.iter().any(connection_call)) {
-                self.database.push(json!({
-                    "line": call.method.span().start().line, "method": method,
-                    "entityModule": entity, "allWithoutLimit": method=="all" && !limit,
-                    "inLoop":self.in_loop
-                }));
-            }
-        }
-        if let syn::Expr::Call(call) = &*expr.base
-            && let syn::Expr::Path(path) = &*call.func
-            && path.qself.is_none()
-        {
-            let segments = path
-                .path
-                .segments
-                .iter()
-                .map(|s| s.ident.to_string())
-                .collect::<Vec<_>>();
-            if let Some((file, function)) = self.scope.local_function(&segments) {
-                self.awaits.push(json!({
-                    "line": expr.await_token.span.start().line,
-                    "file": file.to_string_lossy().replace('\\', "/"),
-                    "name": function.sig.ident.to_string(),
-                    "definedAt": function.sig.ident.span().start().line,
-                }));
-            }
-        }
-        syn::visit::visit_expr_await(self, expr);
-    }
-
-    fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
-        if let syn::Expr::Path(path) = &*call.func {
-            self.record(path, "rustCall");
-            for arg in &call.args {
-                self.visit_expr(arg);
-            }
-        } else {
-            let start = self.calls.len();
-            self.visit_expr(&call.func);
-            for candidate in &mut self.calls[start..] {
-                if candidate["kind"] == "candidate" && candidate["invocationLine"].is_null() {
-                    candidate["invocationLine"] = json!(call.paren_token.span.open().start().line);
-                }
-            }
-            for arg in &call.args {
-                self.visit_expr(arg);
-            }
-        }
-    }
-    fn visit_expr_path(&mut self, path: &'ast syn::ExprPath) {
-        self.record(path, "candidate");
-    }
-}
 
 fn tags(ops: &[Op], imports: &Imports, calls: &mut Vec<Value>, rust: &mut RustCalls<'_, '_>) {
     for op in ops {
@@ -267,6 +91,49 @@ pub(crate) fn parameter(name: &str, rust_type: &str) -> Value {
     out
 }
 
+/// The calls, waits and queries of one function, when it has any.
+fn rust_block(sig: &syn::Signature, owner: Option<&str>, rust: RustCalls<'_, '_>) -> Option<Value> {
+    if rust.calls.is_empty() && rust.awaits.is_empty() && rust.database.is_empty() {
+        return None;
+    }
+    let mut block = json!({"function":sig.ident.to_string(),"definedAt":sig.ident.span().start().line,
+        "calls":rust.calls,"scripts":[],"awaits":rust.awaits,"database":rust.database});
+    if !rust.sequential.is_empty() {
+        block["sequential"] = json!(rust.sequential);
+    }
+    if !rust.split.is_empty() {
+        block["split"] = json!(rust.split);
+    }
+    if let Some(owner) = owner {
+        block["owner"] = json!(owner);
+    }
+    Some(block)
+}
+
+/// The methods of an `impl`: a query behind `data.catalog()` is one too.
+fn methods(
+    item: &syn::ItemImpl,
+    imports: &Imports,
+    scope: &mut crate::shapes::Scope<'_>,
+    uses: &BTreeMap<String, Vec<String>>,
+    blocks: &mut Vec<Value>,
+    gaps: &mut Vec<String>,
+) {
+    let syn::Type::Path(owner) = &*item.self_ty else {
+        return;
+    };
+    let Some(owner) = owner.path.segments.last().map(|s| s.ident.to_string()) else {
+        return;
+    };
+    for part in &item.items {
+        let syn::ImplItem::Fn(f) = part else { continue };
+        let mut rust = RustCalls::new(imports, scope, uses.clone());
+        rust.function(&f.sig, Some(owner.clone()), &f.block);
+        gaps.append(&mut rust.gaps);
+        blocks.extend(rust_block(&f.sig, Some(&owner), rust));
+    }
+}
+
 /// Keep names and locations, never literal values or script bodies.
 pub(crate) fn source(
     file: &str,
@@ -278,15 +145,16 @@ pub(crate) fn source(
     let mut definitions = Vec::new();
     let mut blocks = Vec::new();
     let mut gaps = Vec::new();
+    let uses: BTreeMap<_, _> = crate::shapes::file_uses(parsed).into_iter().collect();
     for item in &parsed.items {
-        let Item::Fn(f) = item else { continue };
+        let Item::Fn(f) = item else {
+            if let Item::Impl(item) = item {
+                methods(item, imports, scope, &uses, &mut blocks, &mut gaps);
+            }
+            continue;
+        };
         let name = f.sig.ident.to_string();
-        if f.attrs.iter().any(|attr| {
-            attr.path()
-                .segments
-                .last()
-                .is_some_and(|s| s.ident == "component")
-        }) {
+        if crate::components::is_component(f) {
             let params = f
                 .sig
                 .inputs
@@ -310,15 +178,8 @@ pub(crate) fn source(
                 "tag":component.tag(),"key":component.key(),
                 "parameters":params}));
         }
-        let mut rust = RustCalls {
-            imports,
-            scope,
-            calls: Vec::new(),
-            awaits: Vec::new(),
-            database: Vec::new(),
-            in_loop: false,
-        };
-        syn::visit::Visit::visit_block(&mut rust, &f.block);
+        let mut rust = RustCalls::new(imports, scope, uses.clone());
+        rust.function(&f.sig, None, &f.block);
         let mut templates = Vec::new();
         crate::markup::find_templates(f.block.to_token_stream(), &mut templates);
         for template in templates {
@@ -381,11 +242,8 @@ pub(crate) fn source(
                 blocks.push(json!({"function":name,"calls":calls,"scripts":scripts}));
             }
         }
-        if !rust.calls.is_empty() || !rust.awaits.is_empty() || !rust.database.is_empty() {
-            blocks.push(
-                json!({"function":name,"calls":rust.calls,"scripts":[],"awaits":rust.awaits,"database":rust.database}),
-            );
-        }
+        gaps.append(&mut rust.gaps);
+        blocks.extend(rust_block(&f.sig, None, rust));
     }
     json!({"traceSites":trace_sites,"definitions":definitions,"blocks":blocks,"gaps":gaps})
 }
@@ -519,6 +377,9 @@ pub fn route(m: &Value, path: &str, status: &Value) -> Result<Value, String> {
     let mut files = BTreeSet::new();
     let mut server_calls = Vec::new();
     let mut candidates = Vec::new();
+    let mut runs = Vec::new();
+    let mut split = Vec::new();
+    let mut uninspected = Vec::new();
     let mut referenced = BTreeSet::new();
     let mut scripts = Vec::new();
     let mut calls = Vec::new();
@@ -536,8 +397,11 @@ pub fn route(m: &Value, path: &str, status: &Value) -> Result<Value, String> {
         }
         for gap in array(info, "gaps") {
             gaps.push(format!("{file}: {gap}"));
+            uninspected.push(json!({"file":file,"message":gap}));
         }
         for block in array(info, "blocks") {
+            runs.extend(findings::sequential(&idx["files"], file, block));
+            split.extend(findings::split(&idx["files"], file, block));
             for query in array(block, "database") {
                 let mut item = query.clone();
                 item["file"] = json!(file);
@@ -571,6 +435,36 @@ pub fn route(m: &Value, path: &str, status: &Value) -> Result<Value, String> {
                     ));
                 }
             }
+        }
+    }
+    findings::follow(
+        &idx["files"],
+        &files,
+        &mut server_calls,
+        &mut candidates,
+        &mut runs,
+        &mut split,
+    );
+    for query in &mut candidates {
+        let table = array(&m["db"]["catalog"], "tables")
+            .iter()
+            .find(|t| t["module"].is_string() && t["module"] == query["entityModule"]);
+        if let Some(table) = table {
+            query["table"] = table["name"].clone();
+            // A table that points at others holds a row for each event
+            // between them, so it grows the fastest.
+            let belongs = array(table, "relations")
+                .iter()
+                .filter(|r| r["kind"] == "belongs_to")
+                .count();
+            let points = array(table, "columns")
+                .iter()
+                .filter(|c| {
+                    c["primaryKey"] != true
+                        && c["name"].as_str().is_some_and(|name| name.ends_with("_id"))
+                })
+                .count();
+            query["weight"] = json!(belongs.max(points));
         }
     }
     let owns = |r: &Value| r["file"].as_str().is_some_and(|f| files.contains(f));
@@ -642,7 +536,7 @@ pub fn route(m: &Value, path: &str, status: &Value) -> Result<Value, String> {
         }
     }
     let database = json!({"tables":tables,"backend":m["db"]["backend"],"instrumented":db["instrumented"],
-        "coverage":db["coverage"],"samples":samples,"candidates":candidates});
+        "coverage":db["coverage"],"samples":samples,"candidates":candidates,"sequential":runs,"splitWrites":split});
     let mut references = vec![];
     let reference_files: BTreeSet<_> = files
         .iter()
@@ -693,16 +587,16 @@ pub fn route(m: &Value, path: &str, status: &Value) -> Result<Value, String> {
     if !rpcs.is_empty() {
         docs.push("rpc-and-uploads");
     }
-    Ok(
-        json!({"path":path,"route":route,"layouts":layouts,"errors":errors,"loading":loading,
+    let mut view = json!({"path":path,"route":route,"layouts":layouts,"errors":errors,"loading":loading,
         "routePrivacyKnown":policy.is_some(),"routePolicy":"runtime","sessionPolicy":policy,"privateVisit":private_visit,"references":references,"files":files,
         "scope":"Static tags, Rust calls, candidate function references and scripts across these files, including helpers and conditional branches. Runtime execution is not inferred.",
         "database":database,"performance":performance,"serverCalls":server_calls,
         "components":components,"calls":calls,"scripts":scripts,"sockets":sockets,"rpcs":rpcs,
-        "gaps":gaps,"docs":docs,"server":{"running":status["running"],"stale":status["stale"],
+        "gaps":gaps,"uninspected":uninspected,"docs":docs,"server":{"running":status["running"],"stale":status["stale"],
         "changedFiles":status["changedFiles"],"next":status["next"]},
-        "browser":{"visits":visits,"problems":problems,"boot":browser["boot"]}}),
-    )
+        "browser":{"visits":visits,"problems":problems,"boot":browser["boot"]}});
+    view["findings"] = json!(findings::of_route(m, status, &view));
+    Ok(view)
 }
 
 /// A name can have multiple owners. Never choose one by iteration order.
@@ -819,7 +713,7 @@ pub fn diagnose(m: &Value, status: &Value) -> Result<Value, String> {
                 .filter(|s| *s != "resolved")
             {
                 gaps.push(json!({"kind":"rpc","name":rpc["name"],"file":rpc["file"],"line":rpc["line"],"part":part,"schemaStatus":state,
-                    "next":if state=="stream" {"Declare the event with TypedRpcStream<T> and its channel."} else {"Inspect the Rust signature and serialized fields before using this shape."}}));
+                    "next":"Inspect the Rust signature and serialized fields before using this shape."}));
             }
         }
     }
@@ -829,10 +723,42 @@ pub fn diagnose(m: &Value, status: &Value) -> Result<Value, String> {
         }
         for block in array(info, "blocks") {
             for tag in array(block, "calls").iter().filter(|t| t["file"].is_null()) {
-                gaps.push(json!({"kind":"component","name":tag["tag"],"file":file,"line":tag["line"],"next":"Verify the component import and definition."}));
+                // One entry for a component, with every place it is written.
+                let site = json!({"file":file,"line":tag["line"]});
+                let known = gaps
+                    .iter_mut()
+                    .find(|g| g["kind"] == "component" && g["name"] == tag["tag"]);
+                if let Some(known) = known {
+                    known["sites"].as_array_mut().unwrap().push(site);
+                } else {
+                    gaps.push(json!({"kind":"component","name":tag["tag"],"file":file,"line":tag["line"],"sites":[site],"next":"Verify the component import and definition."}));
+                }
             }
         }
     }
+    let mut views = Vec::new();
+    for route in array(m, "routes") {
+        if let Some(url) = route["url"].as_str() {
+            views.push(self::route(m, url, &Value::Null)?);
+        }
+    }
+    let queries = findings::merge(views.iter().flat_map(|view| {
+        array(view, "findings")
+            .iter()
+            .filter(|f| {
+                matches!(
+                    f["code"].as_str(),
+                    Some(
+                        "split-writes"
+                            | "query-in-loop"
+                            | "write-in-loop"
+                            | "whole-table-read"
+                            | "sequential-reads"
+                    )
+                )
+            })
+            .map(|f| (&view["route"]["url"], f))
+    }));
     let mut sites = BTreeMap::<&str, (u64, BTreeSet<&str>)>::new();
     for problem in array(&status["browser"], "problems") {
         if problem["atAmbiguous"] == true || problem["atOthers"].as_u64().unwrap_or(0) > 0 {
@@ -869,7 +795,7 @@ pub fn diagnose(m: &Value, status: &Value) -> Result<Value, String> {
         })
         .collect();
     Ok(
-        json!({"contractGaps":gaps,"suspectSites":ranked,"performanceFindings":findings,"server":status}),
+        json!({"queryFindings":queries,"contractGaps":gaps,"suspectSites":ranked,"performanceFindings":findings,"server":status}),
     )
 }
 
@@ -892,7 +818,9 @@ pub fn brief(view: &Value) -> Value {
     json!({"path":view["path"],"file":view["route"]["file"],"pattern":view["route"]["url"],
         "routePrivacyKnown":view["routePrivacyKnown"],"sessionPolicy":view["sessionPolicy"],"privateVisit":view["privateVisit"],"files":view["files"],"components":symbols("components"),
         "rpcs":symbols("rpcs"),"sockets":symbols("sockets"),"gaps":view["gaps"],
-        "performance":view["performance"],"database":view["database"],
+        "performance":view["performance"],
+        "database":{"tables":array(&view["database"],"tables").iter().map(|t|&t["name"]).collect::<Vec<_>>(),
+            "samples":view["database"]["samples"],"queries":array(&view["database"],"candidates").len()},
         "visits":array(&view["browser"],"visits").len(),"problems":array(&view["browser"],"problems").len(),
         "running":view["server"]["running"],"stale":view["server"]["stale"]})
 }

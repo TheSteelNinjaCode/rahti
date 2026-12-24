@@ -26,6 +26,7 @@ pub mod exercises;
 pub mod explain;
 pub mod hot;
 mod i18n;
+pub use i18n::{CatalogProblem, catalog_dir, catalog_problems};
 mod jobs;
 mod markup;
 mod route;
@@ -35,6 +36,7 @@ mod server_values;
 pub mod sha256;
 mod shapes;
 pub mod template_scripts;
+pub mod unheard;
 
 // Tests live in `src/tests/`, one file per module — see `tests/README.md`
 // for why they are declared from here rather than compiled on their own.
@@ -210,8 +212,8 @@ const MANIFEST_PATH: &str = ".rahti/manifest.json";
 const RPC_SHAPES_PATH: &str = ".rahti/rpc-shapes.tsv";
 /// The same contracts as TypeScript declarations, for a type checker.
 const CLIENT_TYPES_PATH: &str = ".rahti/contracts.d.ts";
-/// The standalone CLI release used when `[css] version` says nothing.
-const DEFAULT_TAILWIND: &str = "4.3.3";
+/// The standalone CLI release used when `css.version` says nothing.
+const DEFAULT_TAILWIND: &str = "4.3.5";
 
 pub fn run() {
     let scan_started = std::time::SystemTime::now();
@@ -227,6 +229,12 @@ pub fn run() {
     let mut config = load_config();
     if let Some(localization) = config.i18n.as_mut() {
         i18n::scan(localization);
+        for problem in i18n::catalog_problems(Path::new(".")) {
+            println!(
+                "cargo:warning=rahti: {}:{}: {}",
+                problem.path, problem.line, problem.message
+            );
+        }
     }
 
     // `html!` reads this during expansion to work out which part of a file
@@ -258,7 +266,8 @@ pub fn run() {
     // A component's rpcs are reached by name from any page, so the names are
     // the app's rather than one file's — checked here, where both scans are in
     // hand.
-    let mut refusals = components::check_rpc_names(&components.rpcs, &scan.entries);
+    let mut refusals = scan.refusals.clone();
+    refusals.extend(components::check_rpc_names(&components.rpcs, &scan.entries));
 
     // Sockets are one flat namespace wherever they were written — a page's
     // and a component's answer on the same endpoint — so the check is over
@@ -553,8 +562,6 @@ fn parse_config(raw: &str) -> Config {
     };
 
     Config {
-        // Filled in by `run` once the graph has been read; a parsed file says
-        // nothing about it.
         db: db_at(&value),
         app_dir: string_at("app", "dir", "src/app"),
         // Deliberately not watched: assets are read at runtime, so editing
@@ -585,10 +592,6 @@ fn parse_config(raw: &str) -> Config {
     }
 }
 
-/// Write only on a real change.
-///
-/// `src/routes.rs` is checked in and lives under a directory cargo watches;
-/// rewriting it unconditionally would force a rebuild on every single build.
 /// `css.engine`, defaulting to the one an app that says nothing wants.
 ///
 /// A misspelling is refused rather than defaulted. The two silent outcomes
@@ -720,6 +723,10 @@ fn write_manifest(path: &str, contents: &str, scan_started: std::time::SystemTim
     }
 }
 
+/// Write only on a real change.
+///
+/// `src/routes.rs` is checked in and lives under a directory cargo watches;
+/// rewriting it unconditionally would force a rebuild on every single build.
 fn write_if_changed(path: &str, contents: &str) {
     // Rust output goes through rustfmt first. See [`formatted`].
     let owned;

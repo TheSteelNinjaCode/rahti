@@ -29,8 +29,8 @@ use std::ops::Range;
 use crate::Code;
 use crate::template::{ClientKind, ClientSource};
 
-/// What a handler may call its event, and the element it fired on.
-pub const EVENT_NAMES: [&str; 6] = ["event", "e", "$event", "target", "currentTarget", "el"];
+/// What a handler calls its event.
+pub const EVENT: &str = "event";
 
 /// What the Tailwind scaffold's `main.js` publishes on the window before
 /// mounting.
@@ -116,7 +116,7 @@ pub fn unknown_under(sources: &[ClientSource], engine: Option<&str>) -> Vec<Unkn
             }
             let mut known: Vec<String> = known
                 .iter()
-                .filter(|name| !EVENT_NAMES.contains(name) && !PUBLISHED.contains(name))
+                .filter(|name| **name != EVENT && !PUBLISHED.contains(name))
                 .map(|name| name.to_string())
                 .collect();
             known.sort();
@@ -158,7 +158,7 @@ pub fn markup_code<'a>(
         known.extend(loop_names(directive)?);
     }
     Some(if source.kind == ClientKind::Handler {
-        known.extend(EVENT_NAMES);
+        known.insert(EVENT);
         (Code::Handler, "handler", known)
     } else {
         (Code::Expression, "binding", known)

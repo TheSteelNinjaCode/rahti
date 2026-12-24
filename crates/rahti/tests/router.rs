@@ -20,7 +20,7 @@ use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use axum::middleware::map_response;
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use http_body_util::BodyExt;
 use rahti::{Error, ErrorInfo, Html, component, html};
@@ -119,6 +119,16 @@ async fn users() -> Html {
     .__route("src/app/users/page.rs")
 }
 
+/// A page that adds a header of its own to what it renders.
+async fn article() -> rahti::Result<Response> {
+    let mut response = users().await.into_response();
+    response.headers_mut().insert(
+        header::LINK,
+        "</es/users>; rel=\"alternate\"".parse().unwrap(),
+    );
+    Ok(response)
+}
+
 async fn missing() -> rahti::Result {
     Err(Error::new(StatusCode::NOT_FOUND, "no such customer"))
 }
@@ -140,6 +150,7 @@ fn app() -> Router {
     // Pages under the root layout.
     let pages = Router::new()
         .route("/users", get(users))
+        .route("/article", get(article))
         .layer(map_response(|res| rahti::apply_root_layout(layout, res)));
 
     // Pages under a nested layout and an error boundary at the root. The
@@ -220,6 +231,21 @@ async fn a_page_travels_compressed_when_the_browser_accepts_it() {
     assert_eq!(res.status(), StatusCode::OK);
     assert_eq!(res.headers()[header::CONTENT_ENCODING], "br");
     assert_eq!(res.headers()[header::VARY], "accept-encoding");
+}
+
+/// A page returned as a response is a page all the same: it gets its layout,
+/// and keeps the headers it set.
+#[tokio::test]
+async fn a_page_returned_as_a_response_gets_its_layout_and_keeps_its_headers() {
+    let (status, body, res) = get_url("/article").await;
+
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.starts_with("<html lang=\"en\">"), "{body}");
+    assert!(body.contains("<h1>Users</h1>"), "{body}");
+    assert_eq!(
+        res.headers()[header::LINK],
+        "</es/users>; rel=\"alternate\""
+    );
 }
 
 /// The document is the root layout's `<html>` and `<body>`, and inside the

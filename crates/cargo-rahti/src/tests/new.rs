@@ -166,6 +166,23 @@ fn a_file_the_build_owns_is_not_in_the_ledger() {
     );
 }
 
+/// What an application stores and serves has a folder, which Git keeps empty
+/// and the development server does not reload a page for.
+#[test]
+fn a_project_has_a_folder_for_the_files_it_stores() {
+    let tree = Tree::new("uploads");
+    let ledger = scaffold(&tree, true);
+
+    assert!(ledger.contains_key(UPLOADS_IGNORE));
+    let rules: Vec<String> = tree
+        .read(UPLOADS_IGNORE)
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .map(str::to_string)
+        .collect();
+    assert_eq!(rules, ["*", "!.gitignore"]);
+}
+
 #[test]
 fn the_config_records_the_ledger_and_the_choice() {
     let tree = Tree::new("config");
@@ -275,6 +292,11 @@ fn a_tailwind_project_carries_the_helper_and_the_directives() {
 
     assert!(ledger.contains_key("public/js/tailwind-merge.mjs"));
     assert!(tree.read("public/js/main.js").contains("twMerge"));
+    // A rule outside every layer beats every class: `bg-white` on `<body>`
+    // would do nothing for a reader whose system is dark.
+    let globals = tree.read("src/app/globals.css");
+    assert!(globals.contains("@layer base {\n  body {"), "{globals}");
+    assert!(!globals.contains("\nbody {"), "{globals}");
     assert!(
         tree.read("src/app/globals.css")
             .contains("@import \"tailwindcss\"")
@@ -366,6 +388,31 @@ fn a_new_stylesheet_hides_undefined_components() {
             globals.contains(":not(:defined) {\n  visibility: hidden;\n}"),
             "{globals}"
         );
+    }
+}
+
+/// The page and the browser's own colours turn dark together, with either CSS
+/// engine: links, form fields and scrollbars are drawn for a light page until
+/// a stylesheet names the scheme. The line is in the dark block and nowhere
+/// else, so that an application which removes the block is light throughout.
+#[test]
+fn a_new_stylesheet_names_the_dark_scheme_where_it_turns_dark() {
+    for tailwind in [true, false] {
+        let tree = Tree::new(if tailwind {
+            "scheme-tailwind"
+        } else {
+            "scheme-plain"
+        });
+        scaffold(&tree, tailwind);
+        let globals = tree.read("src/app/globals.css");
+        let (before, dark) = globals
+            .split_once("@media (prefers-color-scheme: dark) {\n")
+            .expect("the starter follows the system");
+        let (dark, after) = dark.split_once("\n}\n").unwrap();
+        assert!(dark.contains("    color-scheme: dark;\n"), "{globals}");
+        assert!(dark.contains("--background: #0a0a0a;"), "{globals}");
+        assert!(!before.contains("color-scheme:"), "{globals}");
+        assert!(!after.contains("color-scheme:"), "{globals}");
     }
 }
 
@@ -786,8 +833,10 @@ fn the_env_file_lists_every_optional_application_override() {
         "PORT",
         "RAHTI_PUBLIC_DIR",
         "RAHTI_MAX_JSON",
+        "RAHTI_MAX_SOCKET",
         "RAHTI_MAX_UPLOAD",
         "RAHTI_MAX_FILE",
+        "RAHTI_MAX_FILE_COUNT",
         "RAHTI_SPILL_THRESHOLD",
         "RAHTI_SPILL_DIR",
         "RAHTI_DEV",
@@ -959,11 +1008,9 @@ fn every_project_starts_with_a_test_suite() {
 
     let manifest = tree.read("Cargo.toml");
     assert!(manifest.contains("[dev-dependencies]"), "{manifest}");
-    assert!(manifest.contains("http-body-util"), "{manifest}");
-    assert!(
-        manifest.contains("tower = { version = \"0.5\", features = [\"util\"] }"),
-        "{manifest}"
-    );
+    // `rahti::testing` drives the router, so the suite needs no HTTP crate.
+    assert!(!manifest.contains("http-body-util"), "{manifest}");
+    assert!(!manifest.contains("tower = "), "{manifest}");
 }
 
 /// The suite follows the database: a project that chose one tests against a
@@ -1253,11 +1300,32 @@ fn ws_is_recorded_in_the_config() {
     assert!(!config.contains("\"ws\""), "{config}");
 }
 
+/// A server is across a network: its pool keeps connections open and does not
+/// spend a trip on each query to ask whether one works.
+#[test]
+fn a_database_server_gets_a_pool_for_a_network() {
+    for (backend, driver) in [(Backend::Postgres, "postgres"), (Backend::MySql, "mysql")] {
+        let db = t::db_rs(backend);
+        for part in [
+            "options.min_connections(4);",
+            &format!("options.map_sqlx_{driver}_pool_opts(|pool| {{"),
+            "pool.test_before_acquire(false)",
+            "simulated_trip().await;",
+        ] {
+            assert!(db.contains(part), "{backend:?}: {part}");
+        }
+        assert!(!db.contains("{pool}") && !db.contains("{DRIVER}"), "{db}");
+    }
+    let sqlite = t::db_rs(Backend::Sqlite);
+    assert!(sqlite.contains("options.min_connections(1);"));
+    assert!(!sqlite.contains("test_before_acquire"), "{sqlite}");
+}
+
 /// The connection is installed by `initialize_application`, and the text a
 /// developer reads when it is missing says so.
 #[test]
 fn the_database_template_names_where_it_is_connected() {
-    let db = t::DB_RS;
+    let db = t::db_rs(Backend::Sqlite);
     assert!(
         db.contains("`initialize_application` in src/lib.rs"),
         "{db}"
@@ -1455,7 +1523,7 @@ fn the_guide_is_short_and_names_the_loop() {
     );
 
     for surface in [
-        "cargo rahti security [table] --json",
+        "cargo rahti security [table]",
         "cargo rahti docs <words>",
         "cargo rahti check",
         "cargo rahti explain <CODE>",

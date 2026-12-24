@@ -111,14 +111,14 @@ fn a_catch_its_author_typed_or_left_bare_is_not_found() {
 /// A handler's calls that hand the event on, by position.
 #[test]
 fn a_handler_hands_its_event_on() {
-    let names = ["event", "e", "$event"];
+    let names = ["event"];
     assert_eq!(event_calls("add(event)", &names), [("add".to_string(), 0)]);
     assert_eq!(
-        event_calls("move(task.id, e)", &names),
+        event_calls("move(task.id, event)", &names),
         [("move".to_string(), 1)]
     );
     assert_eq!(
-        event_calls("if (ok) { pick(event); drop($event) }", &names),
+        event_calls("if (ok) { pick(event); drop(event) }", &names),
         [("pick".to_string(), 0), ("drop".to_string(), 0)]
     );
     // Not the bare event, or not a plain callee: nothing is known.

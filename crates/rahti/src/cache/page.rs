@@ -451,8 +451,14 @@ fn valid_tag(tag: &str) -> bool {
     !tag.trim().is_empty() && !tag.contains('\0')
 }
 
+/// The entry that holds the generation of one path or tag. A path has one
+/// however it is written: a request carries `/se%C3%B1al` and the
+/// application, which reads its parameters decoded, names `/señal`.
 fn generation_key(prefix: &str, value: &str) -> String {
-    format!("{prefix}{}", digest(value))
+    let read = (prefix == PATH_GENERATION_PREFIX)
+        .then(|| crate::auth::unescaped(value))
+        .flatten();
+    format!("{prefix}{}", digest(read.as_deref().unwrap_or(value)))
 }
 
 fn digest(value: &str) -> String {

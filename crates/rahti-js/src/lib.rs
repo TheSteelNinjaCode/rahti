@@ -87,7 +87,7 @@ pub use infer::{Caught, Param, Shape, event_calls, script_shape};
 pub use names::{free_names, is_global};
 pub use props::{
     BindingParam, PropReads, binding_param, called_name, functions_returning_nothing,
-    observes_only_props, prop_reads, props_typedef_at, typescript_props,
+    observes_only_props, prop_reads, props_typedef_at, route_props, typescript_props,
 };
 pub use reads::{Read, Step, rpc_reads};
 pub use rpc::{Code, Key, Literal, Payload, RpcCall, RpcName, rpc_calls};
@@ -108,15 +108,6 @@ impl std::fmt::Display for Error {
 }
 
 impl std::error::Error for Error {}
-
-/// Names a handler reads as its event, unless the scope defines them.
-const EVENT_ALIASES: [(&str, &str); 5] = [
-    ("e", "event"),
-    ("$event", "event"),
-    ("target", "event?.target"),
-    ("currentTarget", "event?.currentTarget"),
-    ("el", "event?.currentTarget"),
-];
 
 /// Names strict code cannot declare, or that are never a scope's to supply.
 const UNDECLARABLE: [&str; 4] = ["arguments", "eval", "undefined", "globalThis"];
@@ -143,19 +134,7 @@ pub fn handler(source: &str) -> Result<String, Error> {
     };
 
     let mut prelude = String::from(" const event = __pp_event;");
-    let mut rest = Vec::new();
-    for name in free {
-        if name == "event" {
-            continue;
-        }
-        match EVENT_ALIASES.iter().find(|(alias, _)| *alias == name) {
-            Some((alias, value)) => prelude.push_str(&format!(
-                " let {alias} = {key} in __pp_scope ? __pp_scope[{key}] : {value};",
-                key = js_string(alias),
-            )),
-            None => rest.push(name),
-        }
-    }
+    let rest: Vec<String> = free.into_iter().filter(|name| name != "event").collect();
     prelude.push_str(&declare_from_scope(&rest));
 
     let body = if is_expression {

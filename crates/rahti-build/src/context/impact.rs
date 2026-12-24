@@ -22,7 +22,6 @@ pub fn capabilities(
         "verification",
         "impact",
         "route",
-        "brief",
         "file",
         "component",
         "rpc",
@@ -237,6 +236,15 @@ pub(super) fn report(
         } else if page && !(current && painted) {
             recommendations.push(json!({"code":"paint-review","next":"Verify a safe concrete URL in a shown browser with the appropriate session."}));
         }
+        let mut findings = array(&view, "findings").to_vec();
+        if references.is_empty() {
+            findings.push(json!({"code":"no-test","file":entry["file"],"message":format!("No test names {url}"),
+                "next":"Add a router test for it, or check for a test that builds this URL."}));
+        }
+        if page && !(current && painted) {
+            findings.push(json!({"code":"not-painted","file":entry["file"],"message":format!("No shown browser has painted {url} on the current build"),
+                "next":"Run cargo rahti status --visit with a safe concrete URL."}));
+        }
         let components: Vec<_> = array(&view, "components")
             .iter()
             .map(|c| json!({"name":c["name"],"file":c["file"]}))
@@ -246,7 +254,8 @@ pub(super) fn report(
             "paintObserved":page.then_some(current && painted),"browserProblems":array(&view["browser"],"problems").len(),
             "routePolicy":"runtime","sessionPolicy":view["sessionPolicy"],"references":view["references"],"rpcs":contracts("rpcs","authRequired"),"sockets":contracts("sockets","auth"),
             "pageCache":entry["pageCache"],"performance":view["performance"],"database":samples,
-            "tables":view["database"]["tables"],"gaps":view["gaps"],"components":components,"recommendations":recommendations}));
+            "tables":view["database"]["tables"],"gaps":view["gaps"],"components":components,"recommendations":recommendations,
+            "findings":findings}));
     }
     let jobs: Vec<_> = array(m, "jobs")
         .iter()

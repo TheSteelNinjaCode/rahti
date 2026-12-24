@@ -447,7 +447,7 @@ struct Plain { id: u32 }
 #[test]
 fn an_extractor_a_let_else_and_a_rahti_function_say_what_a_value_is() {
     let page = r###"use crate::store;
-use rahti::authorization::allows;
+use crate::rahti::authorization::allows;
 use rahti::i18n;
 pub async fn page(
     Path(id): Path<i32>,
@@ -461,7 +461,7 @@ pub async fn page(
     let admin = allows("projects.manage");
     let owner = rahti::authorization::allows("projects.own");
     let title = i18n::t("title");
-    let signed_in = rahti::auth::is_authenticated();
+    let signed_in = crate::rahti::auth::is_authenticated();
     let mine = allows_mine("x");
     Ok(html! {
         <section>

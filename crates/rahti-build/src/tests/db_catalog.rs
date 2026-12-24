@@ -158,3 +158,46 @@ fn only_a_lone_number_is_left_for_the_database_to_count() {
     assert_eq!(numbered(&format!("{key} id: Uuid")), [false]);
     assert_eq!(numbered(&format!("{key} a: i32, {key} b: i32")), [false; 2]);
 }
+
+#[test]
+fn a_join_reads_its_tables_and_an_unread_macro_is_a_gap() {
+    let tree = Tree::new("catalog-join");
+    tree.file(
+        "item.rs",
+        "#[sea_orm(table_name = \"item\")] struct Model { #[sea_orm(primary_key)] id: i32 }",
+    );
+    tree.file(
+        "page.rs",
+        "use crate::models::item;
+        async fn page() {
+            let kept = item::Entity::find().all(db());
+            tokio::try_join!(
+                item::Entity::find().count(db()),
+                async { item::Entity::find().one(db()).await },
+                kept,
+            )?;
+            tokio::select! { _ = item::Entity::find().one(db()) => {} };
+        }",
+    );
+    let path = |s: &str| tree.path().join(s).to_string_lossy().to_string();
+    let scan = Scan {
+        models: vec![path("item.rs")],
+        migrations: vec![],
+        watched: vec![],
+        modules: vec![],
+        catalog: Value::Null,
+    };
+    let page = path("page.rs");
+    let catalog = build(&scan, &[], BTreeSet::from([page.as_str()]));
+    let readers = catalog["tables"][0]["readers"].as_array().unwrap();
+    let lines: Vec<_> = readers
+        .iter()
+        .map(|r| r["line"].as_u64().unwrap())
+        .collect();
+    assert_eq!(lines, [5, 6, 3]);
+    let gap = catalog["gaps"][0].as_str().unwrap();
+    assert!(
+        gap.ends_with("page.rs:9 select! was not inspected"),
+        "{gap}"
+    );
+}

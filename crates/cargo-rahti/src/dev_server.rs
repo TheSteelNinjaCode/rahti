@@ -152,6 +152,15 @@ pub fn run_restart(args: &[&str]) -> Result<(), String> {
     let project = Project::read(&root);
 
     let before = running_server(&root).map(|info| info.boot);
+    // The next server writes over the log this is read from.
+    if before.is_none()
+        && let Some(crash) = dev_server::crash(&root)
+    {
+        say(&format!(
+            "The last server crashed: {crash}. The request that did it does so again: see \
+             \"A Server That Crashed\" in docs/conventions/diagnostics.md."
+        ));
+    }
     let following = watcher(&root).filter(|_| !always_build);
     // A watcher checks each edit it sees; without one, this command does.
     if following.is_none() {
@@ -530,7 +539,7 @@ impl Replacement<'_> {
                             && written(&executable) == self.started_from =>
                     {
                         tell(BuildState::Finished, "");
-                        source.record(root, &info.boot);
+                        source.record(root, &info.boot, &project.packages);
                         return Ok(Replaced::Unchanged(info.clone()));
                     }
                     Built::Executable(executable) => Some(executable),
@@ -596,7 +605,7 @@ impl Replacement<'_> {
             self.launch,
         )?;
         let _ = fs::write(root.join(STAGED_PID), info.pid.to_string());
-        source.record(root, &info.boot);
+        source.record(root, &info.boot, &project.packages);
         phases.boot = Some(boot.elapsed());
         Ok(Replaced::Started { info, child, built })
     }
@@ -924,7 +933,7 @@ fn patch_templates(
             .replace('\\', "/");
         let was = compiled
             .get(path)
-            .ok_or_else(|| format!("{name} is not a file the server was compiled from"))?;
+            .ok_or_else(|| format!("{name} is not a page or component of this project"))?;
         let now = fs::read_to_string(path).map_err(|_| format!("{name} was removed"))?;
         patches.push(
             rahti_build::hot::plan(&name, was, &now).map_err(|why| format!("{name}: {why}"))?,
@@ -1011,8 +1020,12 @@ pub fn run_status(args: &[&str]) -> Result<(), String> {
                     .into(),
             );
         }
+        let manifest = std::fs::read(root.join(".rahti/manifest.json"))
+            .ok()
+            .and_then(|data| serde_json::from_slice::<Value>(&data).ok())
+            .unwrap_or_default();
         let (open, needs_url) = if options.paths.is_empty() {
-            crate::visit::targets(&report)
+            crate::visit::targets(&report, manifest["i18n"]["default"].as_str())
         } else {
             (options.paths.clone(), Vec::new())
         };
@@ -1084,8 +1097,6 @@ pub fn run_status(args: &[&str]) -> Result<(), String> {
         if visit_boot.is_string()
             && report["boot"] == visit_boot
             && page_visits.iter().any(|p| p.direct_success)
-            && let Ok(data) = std::fs::read(root.join(".rahti/manifest.json"))
-            && let Ok(manifest) = serde_json::from_slice::<Value>(&data)
         {
             for (item, page) in visit["pages"]
                 .as_array_mut()
@@ -1100,6 +1111,8 @@ pub fn run_status(args: &[&str]) -> Result<(), String> {
                 }
             }
         }
+        mark_landings(&mut visit, &report, &manifest);
+        mark_answered(&mut visit, &report);
         count_errors(&mut visit, &report);
         judge_visit(&mut report, &visit, !options.paths.is_empty());
         report["visit"] = visit.clone();
@@ -1127,7 +1140,7 @@ pub fn run_status(args: &[&str]) -> Result<(), String> {
 /// Reuse an active dev browser-session grant, or prompt the user's open browser
 /// tab and wait up to `wait_secs` for approval, then mint a single-use redeem
 /// path for the local headless browser. Never prints or returns any cookie.
-fn obtain_browser_session(
+pub(crate) fn obtain_browser_session(
     info: &ServerInfo,
     paths: &[String],
     wait_secs: u64,
@@ -1377,12 +1390,63 @@ pub(crate) fn visit_report(
     json!({ "pages": pages, "needsUrl": needs_url })
 }
 
+/// Mark each redirected page whose redirect ended on another page of the
+/// application that painted, as an entry page that sends a visitor to their
+/// language does. The sign-in page is not one, by the auth policy or by the
+/// query a guard puts on it to bring the visitor back.
+pub(crate) fn mark_landings(visit: &mut Value, report: &Value, manifest: &Value) {
+    let painted = |path: &str| {
+        report["browser"]["routes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|route| route["route"] == path && route["animationFrame"] == true)
+    };
+    for page in visit["pages"].as_array_mut().into_iter().flatten() {
+        let Some(to) = page["to"].as_str().filter(|to| !to.contains('?')) else {
+            continue;
+        };
+        let policy = rahti_build::context::page_policy(manifest, report, to);
+        if matches!(policy, Some("public" | "private")) && painted(to) {
+            page["landed"] = json!(true);
+        }
+    }
+}
+
+/// Say of a visited page that painted that application middleware wrote what
+/// was painted, where the server recorded so: the browser cannot tell a page
+/// from another answer.
+pub(crate) fn mark_answered(visit: &mut Value, report: &Value) {
+    let early = &report["browser"]["coverage"]["answeredEarly"];
+    for page in visit["pages"].as_array_mut().into_iter().flatten() {
+        let asked = page["path"]
+            .as_str()
+            .and_then(|path| path.split(['?', '#']).next());
+        let status = early
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|entry| entry["path"].as_str() == asked)
+            .map(|entry| entry["status"].clone());
+        if let Some(status) = status
+            && matches!(page["outcome"].as_str(), Some("painted" | "no-frame"))
+        {
+            page["outcome"] = json!("answered-early");
+            page["status"] = status;
+            if let Some(page) = page.as_object_mut() {
+                page.remove("authenticatedPaint");
+            }
+        }
+    }
+}
+
 /// Fail the report when the visit loaded nothing it was sent to: a path
 /// named on the command line that was redirected or failed to load, or, for
 /// the pages the report chose, every one of them. A page never loaded
 /// verifies nothing, so a visit that reached none says so in the verdict.
-/// A page that answered with an error status was reached; its status is
-/// reported with it.
+/// Nor does an error page: a named path that answered with a 4xx fails, and
+/// so does any page that answered with a 5xx. An entry page that redirects to a page that painted is
+/// working as written, unless it was the page named.
 pub(crate) fn judge_visit(report: &mut Value, visit: &Value, named: bool) {
     let pages = visit["pages"].as_array().cloned().unwrap_or_default();
     let server_5xx: Vec<&str> = pages
@@ -1408,9 +1472,43 @@ pub(crate) fn judge_visit(report: &mut Value, visit: &Value, named: bool) {
             None => report["failures"] = json!([failure]),
         }
     }
+    let refused: Vec<(&str, u64)> = pages
+        .iter()
+        .filter(|page| named && page["outcome"].as_str() == Some("status"))
+        .filter_map(|page| Some((page["path"].as_str()?, page["status"].as_u64()?)))
+        .filter(|(_, status)| (400..500).contains(status))
+        .collect();
+    if !refused.is_empty() {
+        let mut message = format!(
+            "{} path(s) named to visit answered with an error status, so none of them was \
+             rendered: {}",
+            refused.len(),
+            refused
+                .iter()
+                .map(|(path, status)| format!("{path} ({status})"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        if refused
+            .iter()
+            .any(|(_, status)| matches!(status, 401 | 403))
+        {
+            message.push_str(
+                ". A page that refuses the visitor is reached with `--sign-in <path> <rpc> \
+                 '<json>'` and a seeded test account that may open it",
+            );
+        }
+        report["ok"] = json!(false);
+        let failure = json!({ "code": "visit", "message": message });
+        match report["failures"].as_array_mut() {
+            Some(failures) => failures.push(failure),
+            None => report["failures"] = json!([failure]),
+        }
+    }
     let unreached: Vec<&Value> = pages
         .iter()
         .filter(|page| matches!(page["outcome"].as_str(), Some("redirected" | "failed")))
+        .filter(|page| named || page["landed"] != true)
         .collect();
     if unreached.is_empty() {
         return;
@@ -1438,7 +1536,11 @@ pub(crate) fn judge_visit(report: &mut Value, visit: &Value, named: bool) {
         .as_array()
         .is_some_and(|steps| !steps.is_empty())
         || visit["browserSession"] == true;
-    if !signed_in && unreached.iter().any(|page| page["outcome"] == "redirected") {
+    if !signed_in
+        && unreached
+            .iter()
+            .any(|page| page["outcome"] == "redirected" && page["landed"] != true)
+    {
         message.push_str(
             ". A page that sends a visitor to sign in is reached with `--browser-session` \
              (asks the user to approve sharing their current browser session) or \
@@ -1531,6 +1633,11 @@ pub(crate) fn describe_visit(visit: &Value) -> String {
                 Some("painted") => format!("painted{shot}{reported}"),
                 Some("status") => format!(
                     "answered HTTP {}, so the page asked for was not rendered{no_shot}{reported}",
+                    page["status"]
+                ),
+                Some("answered-early") => format!(
+                    "answered HTTP {} by application middleware, so this page was not \
+                     loaded{shot}",
                     page["status"]
                 ),
                 Some("redirected") => format!(
@@ -1634,7 +1741,13 @@ pub(crate) fn describe(report: &Value) -> String {
     };
 
     if report["running"] != true {
-        line(&mut out, "Server: not running".to_string());
+        line(
+            &mut out,
+            match report["crash"].as_str() {
+                Some(crash) => format!("Server: CRASHED: {crash}"),
+                None => "Server: not running".to_string(),
+            },
+        );
         out.push_str(&describe_scripts(&report["scripts"]));
         out.push_str(&describe_build_output(&report["buildOutput"]));
         mcp_line(&mut out, report);
@@ -1776,6 +1889,7 @@ pub(crate) fn describe(report: &Value) -> String {
         );
     }
 
+    out.push_str(&describe_server_errors(&report["serverErrors"]));
     out.push_str(&describe_api(&report["api"]));
 
     let jobs = &report["jobs"];
@@ -1823,6 +1937,44 @@ pub(crate) fn describe(report: &Value) -> String {
     mcp_line(&mut out, report);
     out.push_str(&describe_verdict(report));
     line(&mut out, format!("Next: {}", text(report, "next")));
+    out
+}
+
+/// The most distinct backend errors the text report lists; `--json` and
+/// `.rahti/dev.log` have the rest.
+const MAX_SERVER_ERRORS: usize = 5;
+
+/// The backend errors recorded under this boot, each distinct one once with
+/// how often it happened, the latest last. Nothing when there were none.
+pub(crate) fn describe_server_errors(errors: &Value) -> String {
+    let mut seen: Vec<(String, usize)> = Vec::new();
+    let mut total = 0;
+    for error in errors.as_array().into_iter().flatten() {
+        total += 1;
+        let said = dev_server::server_error_line(error);
+        let count = match seen.iter().position(|(known, _)| *known == said) {
+            Some(at) => seen.remove(at).1 + 1,
+            None => 1,
+        };
+        seen.push((said, count));
+    }
+    if seen.is_empty() {
+        return String::new();
+    }
+    let mut out = format!("Backend: {total} error(s) under this boot\n");
+    let earlier = seen.len().saturating_sub(MAX_SERVER_ERRORS);
+    for (said, count) in &seen[earlier..] {
+        let times = match count {
+            1 => String::new(),
+            count => format!(" ×{count}"),
+        };
+        out.push_str(&format!("  {said}{times}\n"));
+    }
+    if earlier > 0 {
+        out.push_str(&format!(
+            "  and {earlier} earlier one(s): `serverErrors` in `--json`, or .rahti/dev.log\n"
+        ));
+    }
     out
 }
 
@@ -2725,27 +2877,31 @@ struct Project {
     server: Option<String>,
     /// Whether the package has a library target to build on its own.
     library: bool,
-    /// The directory of every package in the workspace: the source an edit
-    /// to rebuilds the server.
+    /// The directory of every package in the workspace, and of every package
+    /// outside it that one of those depends on by path: the source an edit to
+    /// rebuilds the server.
     packages: Vec<PathBuf>,
 }
 
 impl Project {
     fn read(root: &Path) -> Self {
-        let read = || {
+        let workspace_at = |directory: &Path| -> Option<Value> {
             let output = Command::new(cargo_program())
                 .args(["metadata", "--no-deps", "--format-version", "1"])
-                .current_dir(root)
+                .current_dir(directory)
                 .stderr(Stdio::null())
                 .output()
                 .ok()
                 .filter(|output| output.status.success())?;
-            let metadata: Value = serde_json::from_slice(&output.stdout).ok()?;
+            serde_json::from_slice(&output.stdout).ok()
+        };
+        let read = || {
+            let metadata = workspace_at(root)?;
             let manifest = fs::canonicalize(root.join("Cargo.toml")).ok()?;
             Some(Self {
                 server: server_binary_in(&metadata, &manifest),
                 library: has_library_in(&metadata, &manifest),
-                packages: package_directories(&metadata),
+                packages: local_packages(&metadata, workspace_at),
             })
         };
         read().unwrap_or_default()
@@ -2761,6 +2917,50 @@ fn package_directories(metadata: &Value) -> Vec<PathBuf> {
         .filter_map(|package| package["manifest_path"].as_str())
         .filter_map(|manifest| Some(Path::new(manifest).parent()?.to_path_buf()))
         .collect()
+}
+
+/// The packages the metadata lists, and every package outside that workspace
+/// they are built from by path, however many steps away. `workspace_at` reads
+/// the metadata of the workspace a directory is in, and is asked once for
+/// each workspace: a project that depends on none by path asks nothing.
+fn local_packages(metadata: &Value, workspace_at: impl Fn(&Path) -> Option<Value>) -> Vec<PathBuf> {
+    let listed = |metadata: &Value| -> Vec<Value> {
+        let packages = metadata["packages"].as_array();
+        packages.into_iter().flatten().cloned().collect()
+    };
+    let directory = |package: &Value| -> Option<PathBuf> {
+        Some(
+            Path::new(package["manifest_path"].as_str()?)
+                .parent()?
+                .into(),
+        )
+    };
+    // A development dependency is compiled into no server.
+    let by_path = |package: &Value| -> Vec<PathBuf> {
+        let dependencies = package["dependencies"].as_array();
+        dependencies
+            .into_iter()
+            .flatten()
+            .filter(|dependency| dependency["kind"] != "dev")
+            .filter_map(|dependency| Some(PathBuf::from(dependency["path"].as_str()?)))
+            .collect()
+    };
+
+    let mut found = package_directories(metadata);
+    let mut known = listed(metadata);
+    let mut pending: Vec<PathBuf> = known.iter().flat_map(by_path).collect();
+    while let Some(next) = pending.pop() {
+        if found.contains(&next) {
+            continue;
+        }
+        let is_next = |package: &&Value| directory(package).as_ref() == Some(&next);
+        if !known.iter().any(|package| is_next(&package)) {
+            known.extend(workspace_at(&next).iter().flat_map(listed));
+        }
+        pending.extend(known.iter().filter(is_next).flat_map(by_path));
+        found.push(next);
+    }
+    found
 }
 
 /// The package whose manifest is `manifest`.

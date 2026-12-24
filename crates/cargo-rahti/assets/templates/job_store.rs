@@ -12,15 +12,15 @@
 //! test that calls `rahti::jobs::conformance` holds this file to the store
 //! contract.
 
-use rahti::jobs::{
+use crate::rahti::jobs::{
     Claim, ClaimedJob, FailedJob, Inserted, JobCounts, JobStore, JobStoreError, JobStoreFuture,
     NewJob, Terminal,
 };
 use sea_orm::{
     ActiveValue::Set,
-    ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, DbErr, EntityTrait,
+    ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, DbBackend, DbErr, EntityTrait,
     PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, SqlErr,
-    sea_query::{Expr, ExprTrait},
+    sea_query::{Expr, ExprTrait, OnConflict},
 };
 use sea_orm_migration::SchemaManager;
 
@@ -49,6 +49,8 @@ fn connection() -> Result<&'static DatabaseConnection, JobStoreError> {
 
 /// Insert a job on `connection`, which can be the transaction of the write it
 /// follows: both commit or neither does. A worker finds it on its next poll.
+/// A job whose unique key is held is a [`Inserted::Duplicate`], and the
+/// transaction goes on.
 pub async fn enqueue_in<C: ConnectionTrait>(
     connection: &C,
     job: NewJob,
@@ -69,7 +71,19 @@ pub async fn enqueue_in<C: ConnectionTrait>(
         created_at: Set(job.created_at_ms),
         updated_at: Set(job.created_at_ms),
     };
-    match Entity::insert(row).exec_without_returning(connection).await {
+    let mut insert = Entity::insert(row);
+    // PostgreSQL aborts a transaction after any failed statement, and its
+    // commit is then a rollback that reports success. MySQL has no such rule,
+    // and counts a row it left alone as one it wrote.
+    if connection.get_database_backend() != DbBackend::MySql {
+        insert = insert.on_conflict(
+            OnConflict::column(Column::UniqueKey)
+                .do_nothing()
+                .to_owned(),
+        );
+    }
+    match insert.exec_without_returning(connection).await {
+        Ok(0) => Ok(Inserted::Duplicate),
         Ok(_) => Ok(Inserted::Accepted),
         Err(error) if matches!(error.sql_err(), Some(SqlErr::UniqueConstraintViolation(_))) => {
             Ok(Inserted::Duplicate)

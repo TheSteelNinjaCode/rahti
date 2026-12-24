@@ -151,7 +151,10 @@ async fn a_rejected_rpc_gets_json_and_retry_headers() {
             remaining: 0,
             reset: 30,
         },
-        true,
+        &HeaderMap::from_iter([(
+            header::HeaderName::from_static(RPC_HEADER),
+            HeaderValue::from_static("save"),
+        )]),
     );
 
     assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
@@ -349,29 +352,48 @@ fn a_budget_refuses_one_key_and_not_another() {
     static SIGN_IN: Budget = Budget::new(2, Duration::from_secs(60));
     let now = Instant::now();
 
-    SIGN_IN.spend_at("ada@example.com", now).unwrap();
-    SIGN_IN.spend_at("ada@example.com", now).unwrap();
-    let refused = SIGN_IN.spend_at("ada@example.com", now).unwrap_err();
+    SIGN_IN.spend_at("ada@example.com", 2, now).unwrap();
+    SIGN_IN.spend_at("ada@example.com", 2, now).unwrap();
+    let refused = SIGN_IN.spend_at("ada@example.com", 2, now).unwrap_err();
     assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(refused.client_message(false), BUDGET_SPENT);
     assert!(!refused.message().contains("ada@example.com"));
     assert_eq!(refused.details().unwrap()["retryAfter"], 60);
 
-    SIGN_IN.spend_at("grace@example.com", now).unwrap();
+    SIGN_IN.spend_at("grace@example.com", 2, now).unwrap();
 }
 
 /// The window slides, a refusal is not counted, and `forgive` clears a key.
+#[test]
+fn a_key_may_bring_its_own_rate() {
+    let budget = Budget::new(1, Duration::from_secs(60));
+    let start = Instant::now();
+    let at = |seconds| start + Duration::from_secs(seconds);
+    for second in 0..5 {
+        budget.spend_at("paid", 5, at(second)).unwrap();
+    }
+    let wait = |refused: crate::Error| refused.details().unwrap()["retryAfter"].clone();
+    assert_eq!(wait(budget.spend_at("paid", 5, at(10)).unwrap_err()), 50);
+    // Raised, it counts at once. Lowered to two, four of the six have to pass.
+    budget.spend_at("paid", 6, at(10)).unwrap();
+    assert_eq!(wait(budget.spend_at("paid", 2, at(10)).unwrap_err()), 54);
+    assert!(budget.spend_at("paid", 2, at(63)).is_err());
+    budget.spend_at("paid", 2, at(64)).unwrap();
+    // Nothing at all is a rate too.
+    assert_eq!(wait(budget.spend_at("off", 0, at(0)).unwrap_err()), 60);
+}
+
 #[test]
 fn a_budget_slides_and_can_be_forgiven() {
     let budget = Budget::new(1, Duration::from_secs(10));
     let now = Instant::now();
 
-    budget.spend_at("key", now).unwrap();
+    budget.spend_at("key", 1, now).unwrap();
     for _ in 0..3 {
-        assert!(budget.spend_at("key", now).is_err());
+        assert!(budget.spend_at("key", 1, now).is_err());
     }
     budget
-        .spend_at("key", now + Duration::from_secs(10))
+        .spend_at("key", 1, now + Duration::from_secs(10))
         .expect("the first request left the window");
 
     assert_eq!(budget.remaining("key"), 0);
@@ -384,7 +406,31 @@ fn a_budget_holds_a_bounded_number_of_keys() {
     let budget = Budget::new(1, Duration::from_secs(60));
     let now = Instant::now();
     for key in 0..=Budget::MAX_KEYS {
-        budget.spend_at(&key.to_string(), now).unwrap();
+        budget.spend_at(&key.to_string(), 1, now).unwrap();
     }
     assert_eq!(budget.store().keys.len(), Budget::MAX_KEYS);
+}
+
+/// The refusal is in the format the client asked for: a page for a browser,
+/// Problem Details for an API client, the same headers on both.
+#[tokio::test]
+async fn a_rejected_api_client_gets_a_problem() {
+    let outcome = Outcome {
+        allowed: false,
+        limit: 1,
+        remaining: 0,
+        reset: 30,
+    };
+    for (accept, kind) in [
+        ("application/json", "application/problem+json"),
+        ("text/html,*/*;q=0.8", "text/html; charset=utf-8"),
+    ] {
+        let headers = HeaderMap::from_iter([(header::ACCEPT, HeaderValue::from_static(accept))]);
+        let response = rejected(outcome, &headers);
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(response.headers()[header::CONTENT_TYPE], kind);
+        assert_eq!(response.headers()[header::RETRY_AFTER], "30");
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        assert_eq!(response.headers()[LIMIT_HEADER], "1");
+    }
 }

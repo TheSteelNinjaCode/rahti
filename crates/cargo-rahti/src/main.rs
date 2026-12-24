@@ -38,7 +38,7 @@ fn main() -> ExitCode {
     // `cargo rahti new app` arrives as `["rahti", "new", "app"]`; running the
     // binary directly gives `["new", "app"]`. Both are supported.
     let args: Vec<String> = args.into_iter().skip_while(|a| a == "rahti").collect();
-    let args = shell::as_typed(args, shell::git_bash_root().as_deref());
+    let args = shell::as_typed(args, shell::git_bash_root().as_deref(), shell::has_drive);
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
 
     let command = args
@@ -277,11 +277,85 @@ fn other(args: &[&str]) -> ExitCode {
             ExitCode::SUCCESS
         }
         Some(other) => {
-            eprintln!("error: `{other}` is not a cargo-rahti command.\n");
-            eprint!("{}", usage());
+            eprintln!("error: {}", unknown(other));
             ExitCode::FAILURE
         }
     }
+}
+
+/// One line for a command there is none of: what was probably meant. The
+/// whole help would bury it.
+fn unknown(asked: &str) -> String {
+    let asked = asked.to_lowercase();
+    let usage = usage();
+    let commands = COMMANDS
+        .iter()
+        .map(|(name, _)| *name)
+        .filter(|name| !name.starts_with("__"));
+    let close = |name: &str| distance(&asked, name) <= 1 + name.len() / 4;
+    let mut meant: Vec<String> = Vec::new();
+    let mut alike: Vec<String> = Vec::new();
+    // `history` is a word of `context` and of `db`, not a command of its own.
+    for line in usage.lines() {
+        let Some(line) = line.strip_prefix("    cargo rahti ") else {
+            continue;
+        };
+        let mut words = line.split([' ', '|', '[', ']']);
+        let Some(command) = words.next().filter(|name| *name != asked) else {
+            continue;
+        };
+        if !COMMANDS.iter().any(|(name, _)| *name == command) {
+            continue;
+        }
+        for word in words.filter(|word| word.len() > 3) {
+            if word == asked {
+                meant.push(format!("{command} {asked}"));
+            } else if word.chars().all(|c| c.is_ascii_lowercase()) && close(word) {
+                alike.push(format!("{command} {word}"));
+            }
+        }
+    }
+    if meant.is_empty() {
+        let mut near: Vec<(usize, &str)> = commands
+            .map(|name| (distance(&asked, name), name))
+            .filter(|(_, name)| close(name) || (asked.len() > 2 && name.starts_with(&asked)))
+            .collect();
+        near.sort();
+        meant.extend(near.into_iter().take(2).map(|(_, name)| name.to_string()));
+    }
+    if meant.is_empty() {
+        alike.dedup();
+        meant.extend(alike.into_iter().take(2));
+    }
+    meant.dedup();
+    let help = "Run `cargo rahti --help` for every command";
+    if meant.is_empty() {
+        return format!("`{asked}` is not a cargo-rahti command. {help}.");
+    }
+    let meant: Vec<_> = meant.iter().map(|name| format!("`{name}`")).collect();
+    format!(
+        "`{asked}` is not a cargo-rahti command. Did you mean {}? {help}, or \
+         `cargo rahti <command> --help` for one.",
+        meant.join(" or ")
+    )
+}
+
+/// How many letters have to change to turn one word into the other.
+fn distance(from: &str, to: &str) -> usize {
+    let to: Vec<char> = to.chars().collect();
+    let mut row: Vec<usize> = (0..=to.len()).collect();
+    for (i, a) in from.chars().enumerate() {
+        let mut corner = row[0];
+        row[0] = i + 1;
+        for (j, b) in to.iter().enumerate() {
+            let above = row[j + 1];
+            row[j + 1] = (above + 1)
+                .min(row[j] + 1)
+                .min(corner + usize::from(a != *b));
+            corner = above;
+        }
+    }
+    row[to.len()]
 }
 
 fn usage() -> String {
@@ -301,9 +375,9 @@ USAGE:
     cargo rahti status [--json] [--revoke-session] [--visit [path...] [--screenshot [--full-page]] [--viewport <WxH>] [--browser-session [--wait <seconds>] | --sign-in <path> <rpc> <json>...]]
     cargo rahti check [--test <name-filter>] [--json]
     cargo rahti stress <rpc|socket> <name> [--share] [--repro] [--server] [--path /] [--args <json>] [--clients N] [--count N] [--frame <json>] [--replies N] [--expect <json>] [--trace] [--timeout-ms N]
-    cargo rahti profile <path> [--share] [--repro] [--trace] [--server] [--steps <json>] [--cycles N] [--timeout-ms N]
+    cargo rahti profile <path> [--db-delay <ms>] [--browser-session | --sign-in <path> <rpc> <json>...] [--share] [--repro] [--trace] [--server] [--steps <json>] [--cycles N] [--timeout-ms N]
     cargo rahti test --journeys <file.json> [--trace] [--share] [--repro] [--minimize]
-    cargo rahti context <path> | brief <path> | exercise | history [--project <dir>] [--json]
+    cargo rahti context <path> | exercise | history [--full] [--project <dir>] [--json]
     cargo rahti inspect <file|component|rpc|socket|job|table> <name> [--project <dir>] [--json]
     cargo rahti db verify | contention | snapshot | compare | history [--json]
     cargo rahti db verify postgres [--json]
@@ -311,12 +385,12 @@ USAGE:
     cargo rahti db plan <postgres|mysql> [--json]
     cargo rahti db explain <table> <column>... [--json]
     cargo rahti capabilities [--project <dir>] [--json]
-    cargo rahti task <keywords...> [--project <dir>] [--json]
+    cargo rahti task <keywords...> [--full] [--project <dir>] [--json]
     cargo rahti budget <pattern> <mode> <metric=maximum>... [--project <dir>] [--json]
-    cargo rahti impact <project-relative-file> [--project <dir>] [--json]
-    cargo rahti verification [--project <dir>] [--json]
-    cargo rahti security [table] [--project <dir>] [--json]
-    cargo rahti diagnose [--project <dir>] [--json]
+    cargo rahti impact <project-relative-file> [--full] [--project <dir>] [--json]
+    cargo rahti verification [--full] [--project <dir>] [--json]
+    cargo rahti security [table] [--full] [--project <dir>] [--json]
+    cargo rahti diagnose [--full] [--project <dir>] [--json]
     cargo rahti docs [words...] [--in <document>] [--json]
     cargo rahti explain [code] [--json]
     cargo rahti clean [--dry-run] [--older-than <days>] [--all]
@@ -388,8 +462,10 @@ RESTART, STOP, STATUS:
     in public/js, each on the file, line and column it was written at. It
     exits 0 exactly when nothing failed, and 1 otherwise: a failure is no
     server, source that does not compile, a server running older source, a
-    script type error, an error a
-    loaded page reported under this boot, or a failed job store. Its `Result:`
+    script type error, an error a loaded page reported under this boot, a
+    route that reported one before the restart and has not been loaded
+    since, a backend error the server recorded under this boot, or a failed
+    job store. Its `Result:`
     line says which. A `note[…]` (a page that was hidden while it was tested,
     a large build output) is said with its next step and never changes the
     exit code.
@@ -406,7 +482,8 @@ RESTART, STOP, STATUS:
                          Edge that is shown, then report. Without paths,
                          every page route nothing loaded (a route with a
                          parameter needs a path) and every route whose last
-                         load had no animation frame.
+                         load had no animation frame. A named path that
+                         redirects or answers with an error status fails.
     --sign-in <path> <rpc> <json>
                          Status --visit: sign in first by calling <rpc> on
                          the page at <path> with a seeded test account's
@@ -457,6 +534,11 @@ STRESS, PROFILE, TEST:
     Profile samples heap and DOM after GC before and after each cycle and
     records PulsePoint render statistics. Steps are an array of click actions
     and selector/text assertions. Journeys are an array of path/steps objects.
+    --db-delay makes each trip to the database take that much longer while
+    the profile runs, up to 1000 ms, as one across a network does, and
+    reports the trips each request made and how many waited in a row.
+    --sign-in and --browser-session reach a private page, as they do for
+    status --visit.
     Results are JSON. A failed assertion or timeout exits nonzero.
 
 TASK:
@@ -492,13 +574,20 @@ CONTEXT, INSPECT, DIAGNOSE:
     Read the last cargo check manifest. Context joins one URL to its layouts,
     components, script bindings, contracts and browser evidence. Inspect
     returns every declaration matching the name. Diagnose reports contract
-    gaps and runtime coverage. The default is indented JSON, --json is compact.
-    Use --project to query another project without changing directories.
+    gaps and runtime coverage. These and task, impact, verification and
+    security start with the three findings most worth a look, each with its
+    file, line and next step, then a summary.
+
+    --full             The whole report as JSON: every call, contract, query
+                       candidate and visit. inspect <kind> always prints it.
+    --json             Print JSON on one line.
+    --project <dir>    Query another project without changing directories.
 
 DOCS:
     Prints one section of docs/conventions/ instead of a whole document. The
-    words are matched against section headings first, then searched for in
-    the text: `cargo rahti docs typed scripts`, `cargo rahti docs how do I
+    search prefers exact headings, then known symptoms and codes such as
+    page response time, pp-for and 429, then partial headings and text.
+    Examples: `cargo rahti docs typed scripts`, `cargo rahti docs how do I
     wrap an input`. A word is found in its other forms (wrap, wrapping) and
     by words used for the same thing (props, bindings, attributes). With no
     words it lists every document's headings. The output starts with the
@@ -583,8 +672,8 @@ GENERATE:
                        package on its tree.
 
 UPGRADE:
-    -n, --dry-run      Print what would change, and change nothing.
-    -f, --force [path...]
+    --dry-run          Print what would change, and change nothing.
+    --force [path...]
                        Take back scaffolded files you have edited. Bare,
                        it takes the framework's own — src/main.rs,
                        src/lib.rs, build.rs, the docs, the PulsePoint
@@ -621,8 +710,9 @@ NATIVE:
 
         cargo install cargo-rahti-native
 
-    Once it is installed, `cargo rahti native init`, `doctor`, `dev`,
-    `build` and `icon` are forwarded to it. Run `cargo rahti native --help` for those.
+    Once it is installed, every `cargo rahti native` command is forwarded to
+    it. Run `cargo rahti native --help` for those. One of another release
+    line than this tool is refused, with the command that replaces it.
 
     -h, --help         Print this message.
     -V, --version      Print the version.

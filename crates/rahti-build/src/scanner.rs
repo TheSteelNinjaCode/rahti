@@ -90,6 +90,9 @@ pub struct Scan {
     /// leaving `app` untouched. The build would not rerun and the generated
     /// router would keep a module pointing at a deleted file.
     pub watched: Vec<String>,
+    /// Mistakes only the build can see, for the generated router to report as
+    /// compile errors beside the compiler's own: see `codegen::refused`.
+    pub refusals: Vec<String>,
 }
 
 /// Sibling `native/` directory beside `app_dir` (`src/native` for `src/app`).
@@ -120,6 +123,7 @@ pub fn scan(app_dir: &Path) -> Scan {
 
     let mut used_modules = Vec::new();
     let mut entries = Vec::new();
+    let mut refusals = Vec::new();
 
     for (file, dirs, kind, native) in found {
         let urls = if kind.is_routable() {
@@ -208,7 +212,7 @@ pub fn scan(app_dir: &Path) -> Scan {
         let root = kind == Kind::Layout
             && (dirs.is_empty() || (native.is_some() && dirs.len() == 2) || declares_root(&file));
         if root {
-            check_root_children(&file);
+            refusals.extend(root_children_refusal(&file));
         }
 
         entries.push(Entry {
@@ -236,12 +240,23 @@ pub fn scan(app_dir: &Path) -> Scan {
         if let Some(layout) = root_layout(page, &entries)
             && !layout.root
         {
-            check_root_children(&layout.file);
+            let refusal = root_children_refusal(&layout.file);
+            // A layout with several pages below it is one mistake.
+            if !refusal
+                .as_ref()
+                .is_some_and(|found| refusals.contains(found))
+            {
+                refusals.extend(refusal);
+            }
         }
     }
 
     validate(&entries);
-    Scan { entries, watched }
+    Scan {
+        entries,
+        watched,
+        refusals,
+    }
 }
 
 type FoundEntry = (String, Vec<String>, Kind, Option<String>);
@@ -388,12 +403,26 @@ fn is_socket_attribute(line: &str) -> bool {
     split_attribute(line, "socket").is_some()
 }
 
-/// Split a leading `#[<name>...]` or `#[rahti::<name>...]` attribute from any
-/// trailing tokens on the same line (e.g. `#[rpc] pub async fn f()`).
+/// Whether a parsed attribute is Rahti's `name`: written bare, or by a path
+/// that goes through the crate, `rahti::rpc` or `crate::rahti::rpc`.
+///
+/// Every scan asks this one question, so a function the compiler registers is
+/// the same one the router, the contracts and the script types know.
+pub(crate) fn is_attribute(attribute: &syn::Attribute, name: &str) -> bool {
+    let mut path = attribute.path().segments.iter().rev();
+    path.next().is_some_and(|last| last.ident == name)
+        && path.next().is_none_or(|owner| owner.ident == "rahti")
+}
+
+/// Split a leading `#[<name>...]` attribute, its path included when it has
+/// one ([`is_attribute`]), from any trailing tokens on the same line
+/// (e.g. `#[rpc] pub async fn f()`).
 fn split_attribute<'a>(line: &'a str, name: &str) -> Option<(&'a str, &'a str)> {
-    let rest = line
-        .strip_prefix("#[rahti::")
-        .or_else(|| line.strip_prefix("#["))?;
+    let rest = line.strip_prefix("#[")?;
+    let rest = match rest.split_once("rahti::") {
+        Some(("" | "::" | "crate::", rest)) => rest,
+        _ => rest,
+    };
     let after_name = rest.strip_prefix(name)?;
     let close = if after_name.starts_with(']') {
         line.len() - after_name.len() + 1
@@ -456,7 +485,7 @@ fn attribute_functions(file: &str, what: &str, is_attr: fn(&str) -> bool) -> Vec
         let compact: String = attribute.chars().filter(|c| !c.is_whitespace()).collect();
         found.push(Callable {
             name,
-            auth: compact == format!("#[{what}(auth)]"),
+            auth: compact.ends_with(&format!("{what}(auth)]")),
         });
     }
 
@@ -953,8 +982,9 @@ pub fn check_static_paths(entries: &[Entry], localized: bool) {
 /// Held to files that render markup at all: a pass-through layout
 /// (`{ children }`) has no `html!` block, so there is nothing to place.
 /// Text-scanned with comment lines left out: a doc comment naming
-/// `@{children}` is prose.
-fn check_root_children(file: &str) {
+/// `@{children}` is prose. One that writes `{pp.props.children}` is refused
+/// by `html!`, at the place it is written, and once is enough.
+fn root_children_refusal(file: &str) -> Option<String> {
     let src = fs::read_to_string(file).unwrap_or_default();
     let code_contains = |needle: &str| {
         src.lines()
@@ -964,15 +994,16 @@ fn check_root_children(file: &str) {
                 line.contains(needle)
             })
     };
-    if code_contains("html!") && !code_contains("@{children}") {
-        panic!(
-            "rahti: {file} is a root layout with no `@{{children}}`.\n  \
-             The route is mounted where the root layout places `@{{children}}`; \
-             children rendered any other way have no place, and the page shows \
-             nothing below the layout.\n  \
-             Put `@{{children}}` where the page should render."
-        );
+    if code_contains("@{children}") || code_contains("{pp.props.children}") {
+        return None;
     }
+    let line = src
+        .lines()
+        .position(|line| !line.trim_start().starts_with("//") && line.contains("html!"))?;
+    Some(rahti_js::authoring::root_layout_children(&format!(
+        "{file}:{}",
+        line + 1
+    )))
 }
 
 /// Every `layout.rs` that wraps this page, outermost first.
@@ -1018,7 +1049,19 @@ pub fn root_layout<'a>(entry: &Entry, entries: &'a [Entry]) -> Option<&'a Entry>
 /// is `async`: a page and the 404 are awaited, a layout, a boundary and a
 /// loading region are called. The types are the compiler's to check.
 fn check_exports(file: &str, func: &str, signature: &str, hint: &str) {
-    let src = fs::read_to_string(file).unwrap_or_default();
+    let bytes = fs::read(file).unwrap_or_default();
+    let src = String::from_utf8(bytes).unwrap_or_else(|error| {
+        let read = error.utf8_error().valid_up_to();
+        let line = 1 + error.as_bytes()[..read]
+            .iter()
+            .filter(|b| **b == b'\n')
+            .count();
+        panic!(
+            "rahti: {file}:{line} is not UTF-8 text, so nothing in the file can be read.\n  \
+             Save the file as UTF-8. Windows PowerShell's `Set-Content` and `>` write \
+             another encoding: pass `-Encoding utf8`, or write the file with an editor."
+        )
+    });
     let coded = match func {
         "page" => "rahti[RAHTI_PAGE_FORM]",
         _ => "rahti[RAHTI_CONVENTION_FUNCTION]",

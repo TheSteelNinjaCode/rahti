@@ -63,3 +63,22 @@ async fn a_request_from_inside_the_process_ends_the_signal() {
         .expect("signal resolves on begin")
         .expect("signal did not panic");
 }
+
+/// `docker stop`, systemd and Kubernetes send `SIGTERM`, and end the process
+/// themselves when it does not answer.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_service_manager_ends_the_signal() {
+    let waiting = tokio::spawn(signal());
+    // The handler is installed by the first poll.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let sent = std::process::Command::new("kill")
+        .args(["-TERM", &std::process::id().to_string()])
+        .status();
+    assert!(sent.is_ok_and(|status| status.success()));
+
+    tokio::time::timeout(Duration::from_secs(5), waiting)
+        .await
+        .expect("SIGTERM did not end the signal")
+        .expect("the task ended cleanly");
+}

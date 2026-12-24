@@ -158,6 +158,17 @@ pub(super) fn migration_file(migrations: &Path, what: &str) -> Result<String, St
     Ok(format!("{day}_{moment:06}_{what}.rs"))
 }
 
+/// The generated tests run on SQLite until they are given a server.
+pub(super) fn note_engine(config: &serde_json::Value) {
+    let backend = config["db"]["backend"].as_str().unwrap_or_default();
+    if ["postgres", "mysql"].contains(&backend) {
+        println!(
+            "note: this project is on {backend}, and the test runs on SQLite. Set \
+             RAHTI_TEST_DATABASE_URL to a {backend}:// test server to run it there"
+        );
+    }
+}
+
 pub(super) fn probe(root: &Path) -> Result<(), String> {
     database_config(root)?;
     install(
@@ -310,5 +321,6 @@ assert_eq!(found,Some(saved));
         ],
     )?;
     println!("Run cargo check, cargo test --lib {module}, then cargo rahti db verify.");
+    note_engine(&config);
     Ok(())
 }

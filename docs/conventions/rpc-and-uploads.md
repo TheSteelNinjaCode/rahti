@@ -1,6 +1,6 @@
 # RPC, Streaming, and Uploads
 
-An rpc answers once, and an `RpcStream` answers in pieces. When both sides
+An rpc answers once, and a `TypedRpcStream<T>` answers in pieces. When both sides
 need to speak for as long as the page is open, that is a WebSocket — see
 `websockets.md` for `#[socket]` and `pp.socket`, which are optional and live
 behind rahti's `ws` cargo feature.
@@ -87,6 +87,7 @@ Rules:
   described in `authorization.md`. The attribute has no other argument, and
   in particular no role.
 - Functions may be sync or async, but cannot be methods or generic functions.
+  A function `#[rpc]` cannot serve is refused as `RAHTI_RPC_FORM`.
 - Parameters need plain names and owned deserializable types.
 - The payload key must match the Rust parameter name.
 - Return a serializable value or `rahti::Result<T>`. A function with no
@@ -97,7 +98,9 @@ Rules:
 JSON integers reach browser scripts as JavaScript `number` values. For
 exact IDs or counters that can exceed ±9,007,199,254,740,991, use decimal
 strings in both directions. Converting an already rounded number to text
-in the browser cannot recover the lost digits.
+in the browser cannot recover the lost digits. `cargo rahti status` names an
+integer the browser rounded as `note[rounded-integer]`: see "Integers a
+Browser Rounds" in `pulsepoint.md`.
 
 ```rust
 #[rpc]
@@ -267,8 +270,9 @@ arrays, and their `Option` wrappers. For example, `name: 12` cannot satisfy
 `name: String`. These are shape checks, not full JavaScript type inference:
 numeric ranges, array element types, string contents, named application
 types, aliases, and custom Serde representations are validated by the server.
-String values are allowed through because form fields can carry JSON text:
-`"42"` can deserialize as an integer, while a `String` receives the text itself.
+A string written for a number, boolean or array parameter is one of them:
+`id: "42"` cannot satisfy `id: i32` (`RAHTI_RPC_ARGUMENT_TYPE`). The server
+reads text as JSON only for a form's fields, which arrive as text.
 Multipart calls do not get literal shape checks because their ordinary fields
 are encoded as text. A spread that cannot be followed, or a computed key, also
 prevents value-shape checks, and a key that arrives through a followed spread
@@ -700,7 +704,8 @@ the contract for `save` carries
 ```
 
 and the manifest's `rpcTypes`, keyed by the file the rpc is written in, holds
-the declaration: `"Saved": "{ contactId: number; tags: string[]; note?: string | null }"`.
+the declaration: `"Saved": "{ contactId: number; tags: string[]; note?: string }"`,
+where `note` is left out when it is `None` and so is never `null`.
 The caller reads `result.contactId`, not `result.contact_id`. A type name is
 unique within its file, not across files; MCP `list_rpcs` puts the
 declarations a contract names under that contract's `types`.
@@ -740,7 +745,6 @@ one at a time.
   `serialize_with` or `deserialize_with`.
 - `unresolved` — nothing about the type could be read.
 - `dynamic` — JSON of any shape, such as `serde_json::Value`.
-- `stream` — an `RpcStream`, whose events no type declares.
 
 Each parameter and the response carry their own `schemaStatus`.
 `payload.schemaStatus` is `resolved` when every parameter is, and `partial`
@@ -842,7 +846,16 @@ resource authorization.
 
 ## Contract Diagnostics
 
-Compile-time diagnostic codes are `RAHTI_RPC_UNKNOWN_ARGUMENT`,
+After `cargo check`, run `cargo rahti diagnose --json` for the count of
+contract gaps and `cargo rahti diagnose --full` for the `contractGaps`
+entries. For `kind: "rpc"`, open the named file and line, check `part`
+(payload or response) and `schemaStatus`, then follow `next`. Inspect
+the Rust signature and Serde representation before relying on unresolved
+fields. Component and template gaps have separate instructions. Rebuild
+and recheck the relevant entry after editing.
+
+Compile-time diagnostic codes are `RAHTI_RPC_CALL` for a mismatch with no
+narrower code, `RAHTI_RPC_UNKNOWN_ARGUMENT`,
 `RAHTI_RPC_MISSING_ARGUMENT`, `RAHTI_RPC_ARGUMENT_TYPE`,
 `RAHTI_RPC_NAME_LITERAL`, `RAHTI_RPC_NAME_MISSING` and
 `RAHTI_RPC_OTHER_FILE` for the call, and
@@ -855,13 +868,23 @@ not checked (see "Server Value Reads"). `RAHTI_UNSHAPED` appears only while
 naming each server value whose struct has no shape, so its reads were not
 checked. Unknown literal function
 names use Rust's unresolved-signature diagnostic. A name that is not a Rust
-identifier, `pp.rpc("save-contact", …)`, is refused without a code: an rpc's
+identifier, `pp.rpc("save-contact", …)`, is refused (`RAHTI_RPC_UNKNOWN`): an rpc's
 name is its Rust function's name. Each diagnostic names the
 problem and the supported form to write.
 
 A missing or mistyped JSON argument that fails server deserialization returns
-HTTP 400 with `error`, `code`, `rpc`, `argument`, `expectedType`,
-`receivedType`, and `hint`. `code` is `RAHTI_RPC_MISSING_ARGUMENT` or
+HTTP 400 with `error`, `code`, `rpc`, `argument`, `path`, `expectedType`,
+`receivedType`, and `hint`. `path` is the part that did not fit, such as
+`items[1].cost`, or the argument's own name; `error` says what was expected
+there and what kind of value came:
+
+```text
+rahti[RAHTI_RPC_ARGUMENT_TYPE]: `save` could not read its `items` argument: `items[1].cost`: expected a whole number, received a string.
+```
+
+`items[0]` has no `cost`, `steps[0].kind` naming no variant (with the ones there
+are) and a number outside its Rust type's range are told the same way. Only the
+first part that does not fit is named. `code` is `RAHTI_RPC_MISSING_ARGUMENT` or
 `RAHTI_RPC_ARGUMENT_TYPE`. `receivedType` is a shape such as `string` or
 `missing`, never the input value. `expectedType` is named in the same JSON
 words — `string`, `number`, `boolean`, `array`, `object`, `any JSON value`
@@ -885,7 +908,9 @@ try {
 
 Contract deserialization failures are recorded under `rpc-contract` in
 `.rahti/dev.log` during development. These diagnostics identify names and
-types without echoing payload values.
+types without echoing payload values. A type with a `Deserialize` of its own
+may word its refusal with the value, so that text is left out and the type's
+name is given.
 
 ## Database Errors
 
@@ -908,7 +933,7 @@ refuse. See `validation.md` and `database.md`.
 ## Client Options
 
 ```javascript
-pp.rpc(name, data?, optionsOrAbort?)
+pp.rpc(name, data?, options?)
 ```
 
 Options:
@@ -924,10 +949,10 @@ Options:
 - `onUploadProgress`
 - `onUploadComplete`
 
-Passing `true` as the third argument is shorthand for
-`{ abortPrevious: true }`. `abortPrevious` replaces this component's previous
-call of the same function: two components calling `search` do not cancel
-each other. A call made with `abortPrevious` or `signal` resolves to
+The options are an object. A boolean written in their place is refused at
+build with the object to write (`RAHTI_RPC_OPTIONS`). `abortPrevious`
+replaces this component's previous call of the same function: two components
+calling `search` do not cancel each other. A call made with `abortPrevious` or `signal` resolves to
 `{ cancelled: true }` instead of a response when it is stopped — replaced by
 a later `abortPrevious` call, aborted through its `signal`, or cut off
 because its component was destroyed or the page was left. A cancelled call
@@ -939,15 +964,31 @@ object, array, string or number — and the check types the result as the
 response after it:
 
 ```javascript
-const result = await pp.rpc("search", { query }, true);
+const result = await pp.rpc("search", { query }, { abortPrevious: true });
 if (result?.cancelled) return;
 setHits(result.hits);
 ```
 
 A call made without either option is not cancellable by its caller, so its
-type is the response alone. When its component is destroyed while it is in
+type is the response alone, and the check refuses a `cancelled` guard on it
+(`TS2339`): remove the guard, or pass one of the options. When its component is destroyed while it is in
 flight, the request is aborted and the call never settles: the rest of that
 script does not run against a component that is gone.
+
+A call that is stopped in the browser is not undone on the server. Once an
+RPC has arrived it runs to its end, whether the page was left, the call was
+replaced or its `signal` fired: a save clicked as the tab closes is saved, and
+a job enqueued after the commit is enqueued. Only what the client no longer
+reads is dropped. After five minutes with nobody waiting the server gives the
+call up: work that long is a `#[job]`.
+
+- With `abortPrevious`, two saves can both run and end in either order. Send a
+  number that grows with each, and write only over a lower one
+  (`WHERE revision < ?`).
+- The producer of a `TypedRpcStream<T>` does see that nobody reads: `send`
+  answers `false`.
+- Work a user can cancel needs an RPC of its own that says so, and a handler
+  that looks.
 
 `signal` takes an `AbortSignal` of the script's own, for a call the user can
 stop or one with a deadline:
@@ -994,8 +1035,8 @@ page, including one that declares no rpc of its own. An application with no
 
 ## Server Streaming
 
-For a known event shape, use a typed channel. The return type declares
-the event even when a different task produces it.
+Return `rahti::TypedRpcStream<T>` to produce `text/event-stream`. The return
+type declares the event, `T`, even when a different task produces it.
 
 ```rust
 #[rpc]
@@ -1011,40 +1052,51 @@ pub async fn count(to: u32) -> rahti::TypedRpcStream<u32> {
 ```
 
 The sender, a `rahti::TypedRpcSender<T>`, accepts a reference to the
-declared serializable type; it clones for a second producer, and `send`
-answers `false` once the browser has gone, which is the signal to stop.
-`rahti::Result<TypedRpcStream<T>>` can fail before streaming starts.
+declared serializable type, and it clones for a second producer.
 Read `response.chunk` and the named `types` in the contract. Annotate an
 `onStream` callback with `/** @param {Rahti.Chunk<"count">} value */`.
-The awaited result is still void. A typed event does not change the wire
-format.
+The awaited result is still void.
 
-Return `RpcStream` to produce `text/event-stream`:
+The construction forms and the sender:
 
-```rust
-#[rpc]
-pub async fn count(to: u32) -> RpcStream {
-    RpcStream::from_iter(1..=to)
-}
-```
-
-Other construction forms:
-
-- `RpcStream::new(stream)` for an asynchronous stream of serializable values;
-- `RpcStream::from_iter(values)` for an iterator;
-- `RpcStream::channel(capacity)` for `(RpcSender, RpcStream)`;
-- `RpcSender::send(value).await` sends one serialized event and returns a
+- `TypedRpcStream::channel(capacity)` for `(TypedRpcSender<T>,
+  TypedRpcStream<T>)`, fed by hand. `capacity` is how many events the
+  producer may run ahead of the browser; beyond it `send` waits;
+- `TypedRpcStream::new(stream)` for an asynchronous stream of `T`;
+- `TypedRpcStream::from_iter(values)` for an iterator of `T`;
+- `send.send(&value).await` sends one serialized event and returns a
   `bool`: `false` once the browser has stopped reading, which is the signal
   to break the producing loop, not an error to report;
-- `RpcSender::is_open()` asks the same question without sending.
+- `send.is_open()` asks the same question without sending;
+- `send.closed().await` waits until the browser has stopped reading. A
+  producer that waits for something, a channel or a timer, waits for both:
+
+```rust
+let (send, stream) = rahti::TypedRpcStream::<Step>::channel(16);
+let mut steps = channel_of(game_id).subscribe();
+tokio::spawn(async move {
+    loop {
+        tokio::select! {
+            step = steps.recv() => match step {
+                Ok(step) => if !send.send(&step).await { break; },
+                Err(RecvError::Lagged(_)) => continue,
+                Err(RecvError::Closed) => break,
+            },
+            // Nothing is sent while the channel is silent, so `send` cannot
+            // say that the browser left. This does, and the task ends.
+            () = send.closed() => break,
+        }
+    }
+});
+```
 
 `#[rpc]` reads the return shape from how it is spelled: write a fallible rpc
-as `Result<…>` and a stream as `RpcStream` or `TypedRpcStream<T>`. A type alias such as
+as `Result<…>` and a stream as `TypedRpcStream<T>`. A type alias such as
 `type Api<T> = rahti::Result<T>` is taken for a plain serializable value and
 does not compile.
 
-Return `rahti::Result<RpcStream>` to refuse before the stream starts: an
-`Err` is an ordinary RPC failure with its status and JSON error.
+Return `rahti::Result<TypedRpcStream<T>>` to refuse before the stream starts:
+an `Err` is an ordinary RPC failure with its status and JSON error.
 
 Client:
 
@@ -1065,6 +1117,13 @@ producer fails part way, so a stream whose end matters sends a last event
 that says so — `{ done: true }` — and the client treats a completion
 without it as cut short.
 
+A browser can stay connected and stop reading, as a tab paused in a debugger
+or a suspended phone does. A stream whose next event it does not take within
+40 seconds, and one second more for each 16 KiB, is let go: `send` returns
+`false`, a stream given to `TypedRpcStream::new` is dropped, and the browser gets
+an error if it reads again, never a completion. A slow reader keeps its
+stream, and so does a stream that has nothing to send for hours.
+
 Events that arrive close together render once per animation frame: every
 `onStream` call runs, and the state they set is drawn together. A handler
 that only needs the newest value writes it to state as it arrives. One that
@@ -1084,6 +1143,24 @@ await pp.rpc("tail", {}, {
 });
 ```
 
+### How Many Streams at Once
+
+A browser opens **six connections** to one address over HTTP/1.1, and all the
+tabs a person has open on it share them. A stream keeps one for as long as it
+runs. With six open, the next `pp.rpc`, page load or image waits for one to
+end: nothing fails, nothing is logged in the browser, and the page looks hung.
+
+- Keep one stream a page, and send what comes from several sources through it:
+  an enum with a variant for each is one `TypedRpcStream<Event>`.
+- For something that stays open as long as the page does, use a `#[socket]`. A
+  WebSocket takes none of the six. See `websockets.md`.
+- A proxy that speaks HTTP/2 to the browser lifts the limit; the server itself
+  speaks HTTP/1.1.
+
+`cargo rahti status` names pages that held five or more together, as
+`note[open-streams]`. Development's live reload uses one connection for all the
+tabs of a browser, so the page stops there one stream sooner.
+
 ## Buffered/Spilled Files: `RpcFile`
 
 Including a browser `File` or non-empty `FileList` makes `pp.rpc` use
@@ -1092,6 +1169,13 @@ Including a browser `File` or non-empty `FileList` makes `pp.rpc` use
 - `RpcFile` for exactly one file;
 - `Option<RpcFile>` for zero or one;
 - `Vec<RpcFile>` for several fields under the same payload key.
+
+A form's file input nobody chose a file in is no file: `new FormData(form)`
+sends it as a part with no name and no bytes, and it arrives as `None`, as an
+empty `Vec`, or, for an `RpcFile` or `RpcUpload`, as a 400 that names the
+missing file. Take an `Option<RpcFile>` and check it with a `Validator` to
+answer with a field error instead. An empty file somebody chose has a name and
+is a file, with `is_empty()` true.
 
 Useful APIs:
 
@@ -1121,11 +1205,49 @@ function directly builds its argument with
 `Option<String>`.
 
 The reported filename is user input. Use `safe_name()` before constructing a
-path, and still choose the destination directory yourself.
+path, and still choose the destination directory yourself. It keeps ASCII
+letters, digits, `.`, `-` and `_`, in at most 120 characters, so
+`领收书.pdf` is `___.pdf` there and two people's files can share a name: put
+the row's id in front. Store `name()` beside the path for what people read, and
+give the file back under it from a `route.rs` with `rahti::attachment(name)`,
+the `Content-Disposition` value for a name in any script. Never write that
+header by hand: a letter outside ASCII is not allowed in it as it is.
 
-Small files remain in memory; larger files spill to a temporary file while
-arriving. Clones keep a spilled file alive, and the temporary file is removed
-when no owner remains.
+```rust
+Ok(Response::builder()
+    .header(header::CONTENT_TYPE, "application/octet-stream")
+    .header(header::CONTENT_DISPOSITION, rahti::attachment(&row.name))
+    .header(header::CACHE_CONTROL, "private, no-store")
+    .body(Body::from_stream(tokio_util::io::ReaderStream::new(file)))
+    .expect("a valid response"))
+```
+
+A file for anybody to load goes in `public/uploads/`, under a name and an
+extension the handler chose:
+
+```rust
+#[rpc(auth)]
+pub async fn add_photo(product: i32, photo: RpcFile) -> Result<String> {
+    rahti::authorization::authorize("product.edit")?;
+    if !photo.bytes().await?.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Err(Error::new(StatusCode::UNPROCESSABLE_ENTITY, "Choose a JPEG."));
+    }
+    let folder = rahti::public_dir(crate::routes::PUBLIC_DIR).join("uploads");
+    tokio::fs::create_dir_all(&folder).await?;
+    photo.save(folder.join(format!("{product}.jpg"))).await?;
+    Ok(format!("/uploads/{product}.jpg"))
+}
+```
+
+See "Files the Application Stores" in `configuration-and-tooling.md`.
+
+A request keeps up to 256 KiB of its small files in memory, all of them
+together. A larger file spills to a temporary file of its own while arriving,
+and small files past the 256 KiB go one after the other into a single
+temporary file. A handler reads them all the same way. Clones keep a spilled
+file alive, and the temporary file is removed when no owner remains, or when
+the upload is refused or cut off. An upload is taken from the connection no
+faster than it is written or read, so it does not gather in memory.
 
 ## Direct Streaming Uploads: `RpcUpload`
 
@@ -1160,34 +1282,54 @@ spilling to disk past `spill_at` bytes.
 
 Defaults:
 
-- total request: 128 MiB;
+- total request: 128 MiB, whichever type takes the file;
 - per-file: unlimited except by total request (`0`);
-- spill threshold: 256 KiB;
+- files in one request: 1,000, for `Vec<RpcFile>` and every other `RpcFile`
+  parameter together;
+- spill threshold: 256 KiB, for one file and for the small files of a request
+  together;
 - spill directory: operating-system temporary directory;
-- a JSON payload, and each multipart part without a filename: 1 MiB.
+- a JSON payload, and the arguments sent beside a file, all of them together
+  with their names: 1 MiB.
 
 Overrides:
 
 - `RAHTI_MAX_JSON`
 - `RAHTI_MAX_UPLOAD`
-- `RAHTI_MAX_FILE`
+- `RAHTI_MAX_FILE`, the bytes of one file
+- `RAHTI_MAX_FILE_COUNT`, a number of files, where `0` is no limit
 - `RAHTI_SPILL_THRESHOLD`
 - `RAHTI_SPILL_DIR`
 
 Each default is a constant (`rahti::DEFAULT_MAX_JSON`, `DEFAULT_MAX_UPLOAD`,
-`DEFAULT_MAX_FILE`, `DEFAULT_SPILL_THRESHOLD`) and each variable's name one
+`DEFAULT_MAX_FILE`, `DEFAULT_MAX_FILE_COUNT`, `DEFAULT_SPILL_THRESHOLD`) and each variable's name one
 too (`rahti::MAX_JSON_ENV`, `MAX_UPLOAD_ENV`, `MAX_FILE_ENV`,
-`SPILL_THRESHOLD_ENV`, `SPILL_DIR_ENV`). `rahti::max_json()`, `max_upload()`,
-`max_file()`, `spill_threshold()` and `spill_dir()` return the limits in
+`MAX_FILE_COUNT_ENV`, `SPILL_THRESHOLD_ENV`, `SPILL_DIR_ENV`). `rahti::max_json()`, `max_upload()`,
+`max_file()`, `max_file_count()`, `spill_threshold()` and `spill_dir()` return the limits in
 effect, read once and resolved as described below.
 
 Values are byte counts; a value that is not a number is logged as a warning
 and the default applies. The effective per-file limit never exceeds the total
-request limit, and the JSON limit never exceeds it either. A payload, part,
-file or request over its limit answers HTTP 413; the 413 for a JSON payload
-names both ways past it. Data the size of a file — a large graph, a document
+request limit, and the JSON limit never exceeds it either. A payload, file or
+request over its limit answers HTTP 413, and so do the arguments beside a
+file; the 413 for arguments names both ways past it. Data the size of a file — a large graph, a document
 — travels as one: an `RpcFile` parameter, passed a `Blob` from the browser
 (`new Blob([JSON.stringify(graph)], { type: "application/json" })`), and
 read with `serde_json::from_slice` on the server. Raise `RAHTI_MAX_JSON`
 only when the arguments really are one object that large. Keep application-level content validation separate from
 transport limits.
+
+Where someone may choose a whole folder, send the files in groups. A request
+with more than 1,000 answers 413 before the rest is read, and a group is also
+what a progress bar can count:
+
+```javascript
+const all = [...input.files];
+for (let at = 0; at < all.length; at += 500) {
+    await pp.rpc("store", { files: all.slice(at, at + 500) });
+    setSent(Math.min(at + 500, all.length));
+}
+```
+
+A handler with a smaller limit of its own checks `files.len()` with
+`rahti::Validator` and answers 422.

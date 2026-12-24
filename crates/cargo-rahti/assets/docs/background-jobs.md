@@ -19,12 +19,14 @@ This adds the function to `src/jobs.rs`, declares `pub mod jobs;` in
 `String`. The generator writes a bare `#[job]` whose body returns `Ok(())`.
 It refuses a name that is not snake_case or is a Rust keyword, a name
 `src/jobs.rs` already defines, a borrowed parameter type, and a project that
-has a `src/jobs/` directory and no `src/jobs.rs`. The result is an ordinary
+has a `src/jobs/` directory and no `src/jobs.rs`. `#[job]` on a function it
+cannot run (a method, a generic or non-`async` function, a borrowed
+argument) is refused as `RAHTI_JOB_FORM`. The result is an ordinary
 function with an attribute:
 
 ```rust
-use rahti::job;
-use rahti::jobs::JobError;
+use crate::rahti::job;
+use crate::rahti::jobs::JobError;
 
 #[job(attempts = 5, timeout_secs = 20)]
 pub async fn send_receipt(order_id: i64) -> Result<(), JobError> {
@@ -47,7 +49,9 @@ and a job outside them would run invisibly.
 A job is `async`, takes owned parameters that implement `Serialize` and
 `DeserializeOwned`, and returns nothing, `Result<(), JobError>`, or
 `rahti::Result<()>`. Generics, `self`, borrowed parameters, and returned values
-are compile errors that name the form to write.
+are compile errors that name the form to write: a parameter type that does
+not serialize both ways is `RAHTI_JOB_ARGUMENT`, and a returned value is
+`RAHTI_JOB_RETURN`.
 
 | `#[job(…)]` option | Default | Meaning |
 | --- | --- | --- |
@@ -92,8 +96,8 @@ this line.
 `enqueue_unique` never waits: a full queue returns `EnqueueError::Full`. A
 unique key is 1–128 bytes with no NUL byte; any other key returns
 `EnqueueError::InvalidKey`. The remaining variants are `NotStarted`,
-`UnknownJob(name)`, `Closed` once shutdown begins, `Serialize(error)`, and
-`Store(error)`.
+`UnknownJob(name)`, `Closed` once shutdown begins, `Duplicate` from `submit`
+of a job whose unique key is held, `Serialize(error)`, and `Store(error)`.
 
 Enqueue after the authoritative transaction commits. A fast worker may
 otherwise observe state that later rolls back. With a store, enqueue inside the
@@ -127,12 +131,15 @@ crate::job_store::enqueue_in(&transaction, job).await?;
 
 `enqueue_in` returns `Inserted::Accepted`, or `Inserted::Duplicate` when a
 `.unique(…)` key is already held; match on it when the caller needs to know.
+The transaction goes on either way.
 It writes the row directly, so the queue's capacity bound does not apply to
 it.
 
 `rahti::jobs::queue()?.submit_now(job).await` hands the same value to a memory
 queue without waiting, and `submit(job).await` waits for capacity there as
-`enqueue` does; on a store both write it at once.
+`enqueue` does; on a store both write it at once. A `.unique(…)` job is
+never waited for, and one whose key is already held is `Ok(None)` from
+`submit_now` and `Err(EnqueueError::Duplicate)` from `submit`.
 
 - **Only a store keeps a waiting job across a restart.** A memory queue holds
   it in the process and drops it at shutdown, counted as abandoned, rather
@@ -374,6 +381,33 @@ uniqueness key, a provider idempotency key, or a recorded completion marker
 based on the job's business identity. Error messages enter diagnostics, so keep
 them useful and free of credentials and payload values.
 
+### Say It Failed
+
+A page that shows the work as "processing" has to be told when nobody will try
+again. `context()` says whether this attempt is the last one, so record the
+failure there and still return the error:
+
+```rust
+use crate::rahti::jobs::{self, JobError};
+
+#[job(attempts = 3)]
+pub async fn make_thumbnail(photo_id: i32) -> Result<(), JobError> {
+    let made = draw(photo_id).await;
+    if let Err(error) = &made {
+        let last = jobs::context().is_some_and(|job| job.last_attempt);
+        if last || !error.is_retryable() {
+            photo::set_status(photo_id, "failed")
+                .await
+                .map_err(|error| JobError::retry(error.to_string()))?;
+        }
+    }
+    made
+}
+```
+
+A panic, a timeout and a worker that stops end an attempt before that line
+runs. Where the job is stored, its row in `job` says `failed` in every case.
+
 ### What a Timeout Stops
 
 Dropping the future stops the handler at its next `.await`, and with it every
@@ -412,8 +446,8 @@ fn search(game: i64, running: &AtomicBool) -> rahti::Result<Move> {
 ```
 
 `rahti::jobs::context()` returns an `Option`: inside a handler it is `Some`,
-with the job id (a `JobId`, its text `id.as_str()`), stable name, one-based attempt, and the request id that
-enqueued it, and anywhere else it is `None`. Background tasks do not
+with the job id (a `JobId`, its text `id.as_str()`), stable name, one-based
+`attempt`, `last_attempt`, and the request id that enqueued it, and anywhere else it is `None`. Background tasks do not
 inherit the request's authentication session or authorization decision.
 Authorize the write before enqueueing, and re-check mutable business rules in
 the handler.
@@ -424,6 +458,13 @@ Workers subscribe when they start. Once shutdown begins they reject new jobs and
 finish the work they hold. A memory queue also drains what is queued. Work still
 running at the grace deadline is aborted and counted as abandoned; in a store it
 returns to pending.
+
+Keep the grace below the time the service manager gives, which for Docker is
+10 seconds unless `--stop-timeout` says more: a process killed before the
+deadline returns nothing, and its stored job waits for the lease to expire.
+A long stored job that carries on from what it already saved needs no more than
+`.shutdown_grace(Duration::from_secs(3))`. With 30 seconds, `cargo rahti
+restart` waits for it that long too.
 
 The scaffolded web host lets HTTP drain and then calls:
 
@@ -462,18 +503,6 @@ When the installed queue was given a store, `/ready` runs a check named
 `job-store`; see `production-observability.md`. The name is Rahti's own, and
 `with_readiness("job-store", …)` panics. Export counters through an approved internal metrics
 collector; Rahti does not publish a metrics route.
-
-## Programmatic Handlers
-
-`Jobs::new().handler("name", closure).start()` registers a closure and returns
-the `JobQueue` it runs on, for a handler that captures state. The closure takes
-one deserialized payload and returns `Result<(), JobError>`; work reaches it
-through `queue.enqueue("name", payload).await`, `queue.try_enqueue("name",
-payload).await`, which never waits and returns `EnqueueError::Full` at
-capacity, or `queue.try_enqueue_unique("key", "name", payload).await`, which
-answers `Ok(None)` as `enqueue_unique` does. Its name is a string, so
-nothing checks a call at compile time, and it appears in no manifest. Prefer
-`#[job]`.
 
 ## Operational Boundary
 

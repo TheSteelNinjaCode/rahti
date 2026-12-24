@@ -12,31 +12,30 @@ use std::future::Future;
 
 use axum::handler::Handler;
 use axum::http::StatusCode;
-use axum::response::{IntoResponse, Redirect};
+use axum::response::IntoResponse;
 use axum::routing::{MethodFilter, MethodRouter};
 
-/// A return type a `page` function may hand back to the router.
+/// A return type a `page` function may hand back to the router: any
+/// response. One built from `Html` is a page and gets its layouts; any
+/// other is served as it is.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` cannot be returned from a `page` function",
-    label = "a `page` returns `Html`, `Page<Html>`, `Redirect`, or a `rahti::Result` of one",
+    label = "a `page` returns `Html`, `Page<Html>`, `Redirect`, a `Response`, or a `rahti::Result` of one",
     note = "return `Html` (from `html! {{ … }}`), `Page::new(html! {{ … }}, metadata)`, `(StatusCode, Html)`, `Redirect`, or `rahti::Result<…>`",
-    note = "for raw text, JSON, or custom responses, use a `route.rs` API endpoint instead of `page.rs`",
+    note = "a page that renders or redirects returns `axum::response::Response`, with `.into_response()` on each",
+    note = "for data, use a `route.rs` API endpoint instead of `page.rs`",
     note = "run: cargo rahti explain RAHTI_PAGE_FORM"
 )]
 pub trait PageReturn: IntoResponse {}
 
-impl PageReturn for crate::Html {}
-impl PageReturn for crate::Page<crate::Html> {}
-impl PageReturn for Redirect {}
-impl PageReturn for (StatusCode, crate::Html) {}
-impl PageReturn for (StatusCode, crate::Page<crate::Html>) {}
-impl<T: PageReturn> PageReturn for crate::Result<T> {}
+#[diagnostic::do_not_recommend]
+impl<T: IntoResponse> PageReturn for T {}
 
 /// A `page` function the router can serve.
 #[diagnostic::on_unimplemented(
     message = "this `page` function cannot serve its route",
     label = "the `page` of the file named on this line",
-    note = "a page is `pub async fn page(…) -> Html`; it may also return `Page<Html>`, `(StatusCode, Html)`, `Redirect`, or a `rahti::Result` of one",
+    note = "a page is `pub async fn page(…) -> Html`; it may also return `Page<Html>`, `(StatusCode, Html)`, `Redirect`, a `Response`, or a `rahti::Result` of one",
     note = "each parameter is an extractor, as in `Path(id): Path<i32>` for a `[id]` segment or `Query(filter): Query<Filter>`; a plain `id: i32` is not one",
     note = "everything held across an `.await` is `Send`: no `Rc`, `RefCell` borrow or lock guard",
     note = "`src/routes.rs` is generated, so the fix is in the page's own file",

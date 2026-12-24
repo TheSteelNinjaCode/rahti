@@ -84,7 +84,8 @@ struct Shape {
     /// `-> Result<T>`: an `Err` becomes the status and message the client
     /// throws.
     fallible: bool,
-    /// `-> RpcStream`: the answer arrives in pieces, as `text/event-stream`.
+    /// `-> TypedRpcStream<T>`: the answer arrives in pieces, as
+    /// `text/event-stream`.
     streaming: bool,
 }
 
@@ -490,7 +491,8 @@ fn check_owned(ty: &TokenStream, name: &Ident, func: &Ident) -> Result<(), Error
 ///
 /// `Result<T>`, `rahti::Result<T>` and `std::result::Result<T, E>` all count
 /// as fallible: the name that matters is the last one before the generics.
-/// `RpcStream` — on its own, or inside a `Result` — is the streaming form.
+/// `TypedRpcStream<T>` — on its own, or inside a `Result` — is the streaming
+/// form.
 fn return_shape(rest: &[TokenTree], name: &Ident) -> Result<Shape, Error> {
     let arrow = rest.windows(2).position(|pair| {
         matches!(&pair[0], TokenTree::Punct(p) if p.as_char() == '-')
@@ -503,8 +505,8 @@ fn return_shape(rest: &[TokenTree], name: &Ident) -> Result<Shape, Error> {
             msg: format!(
                 "rahti: `{name}` returns nothing, so there is nothing to send back.\n  \
                  Give it a return type — the value is serialized to JSON, \
-                 `-> rahti::Result<T>` is the fallible form, and `-> RpcStream` \
-                 sends the answer in pieces."
+                 `-> rahti::Result<T>` is the fallible form, and \
+                 `-> TypedRpcStream<T>` sends the answer in pieces."
             ),
         });
     };
@@ -524,10 +526,7 @@ fn return_shape(rest: &[TokenTree], name: &Ident) -> Result<Shape, Error> {
 
     Ok(Shape {
         fallible,
-        streaming: matches!(
-            head_ident(&value).as_deref(),
-            Some("RpcStream" | "TypedRpcStream")
-        ),
+        streaming: head_ident(&value).as_deref() == Some("TypedRpcStream"),
     })
 }
 

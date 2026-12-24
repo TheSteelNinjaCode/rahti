@@ -41,6 +41,7 @@ use quote::ToTokens;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use syn::spanned::Spanned;
 use syn::{FnArg, Item, Pat, Type};
 
 /// One file's part of the declarations.
@@ -169,7 +170,9 @@ pub fn generate(
          type Payload<Name extends keyof AllRpcs> = AllRpcs[Name][\"payload\"];\n\n",
     );
     out.push_str(
-        "  /** Every socket of the application: a socket's name is application-wide. */\n",
+        "  /** What `pp.socket(\"name\", …)` hands `onMessage`: `Rahti.Frame<\"name\">`. */\n  \
+         type Frame<Name extends keyof Sockets, S = Sockets[Name]> = S extends { receive: infer T } ? T : never;\n  \
+         /** Every socket of the application: a socket's name is application-wide. */\n",
     );
     let all: Vec<String> = files
         .iter()
@@ -420,11 +423,16 @@ fn socket_contracts(sockets: &[Rpc], files: &mut BTreeMap<String, File>) -> Valu
                 format!("{{ {} }}", fields.join("; "))
             };
             let mut helpers = Vec::new();
-            let frames = frames(function, items, &mut helpers);
+            let Frames {
+                read,
+                written,
+                mut open,
+            } = frames(function, items, &mut helpers);
             // What the browser sends is what the handler reads, and what it
             // receives is what the handler writes.
             let mut union = |types: Option<Vec<Type>>, direction, side: &str| match types {
                 Some(types) if !types.is_empty() => {
+                    let mut unread = false;
                     let mut shapes: Vec<String> = types
                         .iter()
                         .map(|ty| {
@@ -432,9 +440,28 @@ fn socket_contracts(sockets: &[Rpc], files: &mut BTreeMap<String, File>) -> Valu
                             if shape.status != crate::shapes::Status::Resolved {
                                 gaps.insert(format!("{side}: {}", shape.status.label()));
                             }
+                            if shape.status == crate::shapes::Status::Unresolved {
+                                unread = true;
+                                open.push(Open {
+                                    line: ty.span().start().line,
+                                    side: if side == "send" { "sends" } else { "receives" },
+                                    why: format!(
+                                        "`{}` is not a type this application declares",
+                                        written_type(ty)
+                                    ),
+                                    next: "declare the frame as a struct or an enum of the \
+                                           application"
+                                        .to_string(),
+                                });
+                            }
                             shape.typescript
                         })
                         .collect();
+                    // One frame nobody can read leaves the direction open: a
+                    // union with `unknown` would refuse every correct read.
+                    if unread {
+                        return "any".to_string();
+                    }
                     shapes.sort();
                     shapes.dedup();
                     shapes.join(" | ")
@@ -446,11 +473,21 @@ fn socket_contracts(sockets: &[Rpc], files: &mut BTreeMap<String, File>) -> Valu
                     "any".to_string()
                 }
             };
-            let send = union(frames.read, Direction::Receive, "send");
-            let receive = union(frames.written, Direction::Send, "receive");
+            let send = union(read, Direction::Receive, "send");
+            let receive = union(written, Direction::Send, "receive");
+            open.sort_by_key(|open| open.line);
+            let open: Vec<Value> = open
+                .into_iter()
+                .map(|open| {
+                    serde_json::json!({
+                        "line": open.line, "side": open.side, "why": open.why, "next": open.next,
+                    })
+                })
+                .collect();
             metadata[name] = serde_json::json!({
                 "line":function.sig.ident.span().start().line, "args":args, "send":send, "receive":receive,
                 "helpers":helpers,"contractComplete":gaps.is_empty(), "gaps":gaps,
+                "open":open,
             });
             found.push((
                 name.to_string(),
@@ -475,12 +512,49 @@ fn socket_contracts(sockets: &[Rpc], files: &mut BTreeMap<String, File>) -> Valu
 /// The Rust types of the frames one `#[socket]` reads and writes, as its body
 /// says them. `None` when a frame of a type the body does not name may pass:
 /// a `recv()` without a turbofish, a value `send` is given that is not a
-/// struct literal, a string or a variable bound to one with its type, the
-/// raw `text()`, or a `sender()` handed to code elsewhere.
+/// struct literal, a string or a variable bound to one with its type, or the
+/// raw `text()`.
 #[derive(Default)]
 struct Frames {
     read: Option<Vec<Type>>,
     written: Option<Vec<Type>>,
+    /// Where the body leaves a direction open and a type would close it. The
+    /// raw `text()` is not one: a handler reads it to parse frames itself.
+    open: Vec<Open>,
+}
+
+/// One place that leaves a socket's frames unchecked in the browser.
+struct Open {
+    line: usize,
+    /// What the browser does with those frames: `sends`, `receives`, or
+    /// `sends and receives`.
+    side: &'static str,
+    why: String,
+    next: String,
+}
+
+impl Frames {
+    /// The socket went where its frames cannot be followed.
+    fn handed(open: Vec<Open>, line: usize, helper: &str) -> Frames {
+        let mut frames = Frames {
+            open,
+            ..Frames::default()
+        };
+        frames.open.push(Open {
+            line,
+            side: "sends and receives",
+            why: format!("the socket is handed to `{helper}`, which is not followed"),
+            next: "hand it to a function of this file whose one socket parameter is a \
+                   `Socket`, `&Socket` or `&mut Socket`"
+                .to_string(),
+        });
+        frames
+    }
+}
+
+/// A type as an author writes it, without the spaces a token stream puts in.
+fn written_type(ty: &Type) -> String {
+    ty.to_token_stream().to_string().replace(' ', "")
 }
 
 // Follow only plain local functions with an explicit Socket argument.
@@ -492,6 +566,7 @@ fn frames<'a>(function: &'a syn::ItemFn, items: &'a [Item], helpers: &mut Vec<Va
     let mut result = Frames {
         read: Some(vec![]),
         written: Some(vec![]),
+        open: Vec::new(),
     };
     while let Some(current) = pending.pop() {
         if !visited.insert(current.sig.ident.to_string()) {
@@ -502,6 +577,7 @@ fn frames<'a>(function: &'a syn::ItemFn, items: &'a [Item], helpers: &mut Vec<Va
         }
         let mut forwards = Vec::new();
         let part = local_frames(current, &mut forwards);
+        result.open.extend(part.open);
         for (dst, src) in [
             (&mut result.read, part.read),
             (&mut result.written, part.written),
@@ -514,16 +590,16 @@ fn frames<'a>(function: &'a syn::ItemFn, items: &'a [Item], helpers: &mut Vec<Va
                 *dst = None;
             }
         }
-        for (name, index) in forwards {
+        for (name, index, line) in forwards {
             let mut matches = items.iter().filter_map(|item| match item {
                 Item::Fn(f) if f.sig.ident == name => Some(f),
                 _ => None,
             });
             let Some(next) = matches.next() else {
-                return Frames::default();
+                return Frames::handed(result.open, line, &name);
             };
             if matches.next().is_some() || socket_param(next).is_none_or(|(i, _)| i != index) {
-                return Frames::default();
+                return Frames::handed(result.open, line, &name);
             }
             pending.push(next);
         }
@@ -555,7 +631,8 @@ fn socket_param(function: &syn::ItemFn) -> Option<(usize, String)> {
     sockets.next().is_none().then_some(first)
 }
 
-fn local_frames(function: &syn::ItemFn, forwards: &mut Vec<(String, usize)>) -> Frames {
+fn local_frames(function: &syn::ItemFn, forwards: &mut Vec<(String, usize, usize)>) -> Frames {
+    use syn::parse::Parser;
     use syn::visit::Visit;
 
     // The socket parameter, which the frames are read off and written to.
@@ -572,14 +649,14 @@ fn local_frames(function: &syn::ItemFn, forwards: &mut Vec<(String, usize)>) -> 
     }
 
     // Only a direct `Some(value) = socket.recv::<T>().await?` binds T.
-    fn echo_binding(expr: &syn::ExprLet, socket: &str) -> Option<(String, Type)> {
-        let Pat::TupleStruct(pattern) = &*expr.pat else {
+    fn echo_binding(pattern: &Pat, value: &syn::Expr, socket: &str) -> Option<(String, Type)> {
+        let Pat::TupleStruct(pattern) = pattern else {
             return None;
         };
-        let Pat::Ident(value) = pattern.elems.first()? else {
+        let Pat::Ident(name) = pattern.elems.first()? else {
             return None;
         };
-        let syn::Expr::Try(result) = &*expr.expr else {
+        let syn::Expr::Try(result) = value else {
             return None;
         };
         let syn::Expr::Await(future) = &*result.expr else {
@@ -595,66 +672,245 @@ fn local_frames(function: &syn::ItemFn, forwards: &mut Vec<(String, usize)>) -> 
         {
             return None;
         }
-        Some((value.ident.to_string(), received_type(call)?))
+        Some((name.ident.to_string(), received_type(call)?))
     }
 
-    /// Each `let` of the body, by name: the type it is written with or the
-    /// struct literal it is bound to; `None` for anything else, and for a
-    /// name bound twice.
-    struct Lets<'s> {
-        socket: &'s str,
-        types: BTreeMap<String, Option<Type>>,
-        echoes: BTreeMap<String, Type>,
-        bindings: BTreeMap<String, usize>,
-    }
-    impl<'a> Visit<'a> for Lets<'_> {
+    /// How often a pattern of the body binds each name.
+    #[derive(Default)]
+    struct Bindings(BTreeMap<String, usize>);
+    impl<'a> Visit<'a> for Bindings {
         fn visit_pat_ident(&mut self, pat: &'a syn::PatIdent) {
-            *self.bindings.entry(pat.ident.to_string()).or_default() += 1;
+            *self.0.entry(pat.ident.to_string()).or_default() += 1;
             syn::visit::visit_pat_ident(self, pat);
-        }
-
-        fn visit_expr_let(&mut self, expr: &'a syn::ExprLet) {
-            if let Some((name, ty)) = echo_binding(expr, self.socket) {
-                self.echoes.insert(name, ty);
-            }
-            syn::visit::visit_expr_let(self, expr);
-        }
-
-        fn visit_local(&mut self, local: &'a syn::Local) {
-            let (name, ty) = match &local.pat {
-                Pat::Type(typed) => match &*typed.pat {
-                    Pat::Ident(ident) => (ident.ident.to_string(), Some((*typed.ty).clone())),
-                    _ => return syn::visit::visit_local(self, local),
-                },
-                Pat::Ident(ident) => (
-                    ident.ident.to_string(),
-                    local
-                        .init
-                        .as_ref()
-                        .and_then(|init| literal_type(&init.expr)),
-                ),
-                _ => return syn::visit::visit_local(self, local),
-            };
-            let entry = self.types.entry(name).or_insert_with(|| ty.clone());
-            if entry.as_ref().map(|t| t.to_token_stream().to_string())
-                != ty.as_ref().map(|t| t.to_token_stream().to_string())
-            {
-                *entry = None;
-            }
-            syn::visit::visit_local(self, local);
         }
     }
 
     struct Calls<'s> {
         socket: &'s str,
-        lets: &'s BTreeMap<String, Option<Type>>,
+        /// The names in scope at the line being read: the type each is written
+        /// with or the literal it is bound to, and `None` for anything else.
+        scope: BTreeMap<String, Option<Type>>,
         frames: Frames,
-        forwards: &'s mut Vec<(String, usize)>,
+        forwards: &'s mut Vec<(String, usize, usize)>,
         bindings: &'s BTreeMap<String, usize>,
         read_any: bool,
         written_any: bool,
     }
+    impl Calls<'_> {
+        /// Bring a pattern's names into scope. `value` is what it takes apart,
+        /// where the source says.
+        fn bind(&mut self, pat: &Pat, value: Option<&syn::Expr>) {
+            let mut names = Bindings::default();
+            names.visit_pat(pat);
+            self.scope
+                .extend(names.0.into_keys().map(|name| (name, None)));
+
+            let known = match pat {
+                Pat::Type(typed) => match &*typed.pat {
+                    Pat::Ident(ident) => {
+                        // A reference is the frame it points at.
+                        let mut ty = &*typed.ty;
+                        while let Type::Reference(reference) = ty {
+                            ty = &reference.elem;
+                        }
+                        Some((ident.ident.to_string(), ty.clone()))
+                    }
+                    _ => None,
+                },
+                Pat::Ident(ident) => value
+                    .and_then(literal_type)
+                    .map(|ty| (ident.ident.to_string(), ty)),
+                _ => value.and_then(|value| echo_binding(pat, value, self.socket)),
+            };
+            if let Some((name, ty)) = known {
+                self.scope.insert(name, Some(ty));
+            }
+        }
+
+        /// Read a part of the body whose names end with it.
+        fn scoped(&mut self, read: impl FnOnce(&mut Self)) {
+            let outer = self.scope.clone();
+            read(self);
+            self.scope = outer;
+        }
+
+        /// A direction whose type this line does not say.
+        fn open(&mut self, line: usize, side: &'static str, why: String, next: &str) {
+            match side {
+                "sends" => self.read_any = true,
+                "receives" => self.written_any = true,
+                _ => {
+                    self.read_any = true;
+                    self.written_any = true;
+                }
+            }
+            self.frames.open.push(Open {
+                line,
+                side,
+                why,
+                next: next.to_string(),
+            });
+        }
+
+        /// The call whose arguments are the group at `at`, when the socket is
+        /// one of them: `answer(&mut socket, line)`.
+        fn handed_in(&self, trees: &[proc_macro2::TokenTree], at: usize) -> Option<syn::ExprCall> {
+            use proc_macro2::TokenTree;
+            let mut start = at;
+            while start > 0 {
+                match &trees[start - 1] {
+                    TokenTree::Ident(_) if start == at => start -= 1,
+                    TokenTree::Punct(p) if p.as_char() == ':' && start < at => start -= 1,
+                    TokenTree::Ident(_) if matches!(&trees[start], TokenTree::Punct(p) if p.as_char() == ':') =>
+                    {
+                        start -= 1;
+                    }
+                    _ => break,
+                }
+            }
+            let call: proc_macro2::TokenStream = trees[start..=at].iter().cloned().collect();
+            let call = syn::parse2::<syn::ExprCall>(call).ok()?;
+            let handed = call.args.iter().any(|arg| {
+                let arg = match arg {
+                    syn::Expr::Reference(reference) => &*reference.expr,
+                    arg => arg,
+                };
+                matches!(arg, syn::Expr::Path(p) if p.path.is_ident(self.socket))
+            });
+            handed.then_some(call)
+        }
+
+        /// The socket's calls inside a macro, `tokio::select!` above all:
+        /// its arms are tokens and no expression, so a `{ … }` of statements
+        /// is read as a block, with the names it binds, and each other
+        /// `socket.send(…)` on its own.
+        fn tokens(&mut self, tokens: proc_macro2::TokenStream) {
+            use proc_macro2::TokenTree;
+            let trees: Vec<TokenTree> = tokens.into_iter().collect();
+            let mut at = 0;
+            // Where the arm being read starts: its pattern is up to the `=`.
+            let mut arm = 0;
+            while at < trees.len() {
+                let start = at;
+                at += 1;
+                match &trees[start] {
+                    TokenTree::Punct(punct) if punct.as_char() == ',' => arm = at,
+                    TokenTree::Group(_) if let Some(call) = self.handed_in(&trees, start) => {
+                        self.visit_expr_call(&call);
+                    }
+                    TokenTree::Group(group) => {
+                        let whole = proc_macro2::TokenStream::from(trees[start].clone());
+                        match syn::parse2::<syn::Block>(whole) {
+                            Ok(block) => {
+                                let pattern = trees[arm..start]
+                                    .iter()
+                                    .take_while(
+                                        |tree| !matches!(tree, TokenTree::Punct(p) if p.as_char() == '='),
+                                    )
+                                    .cloned()
+                                    .collect::<proc_macro2::TokenStream>();
+                                self.scoped(|calls| {
+                                    if let Ok(pat) = Pat::parse_multi.parse2(pattern) {
+                                        calls.bind(&pat, None);
+                                    }
+                                    calls.visit_block(&block);
+                                });
+                                arm = at;
+                            }
+                            Err(_) => self.tokens(group.stream()),
+                        }
+                    }
+                    TokenTree::Ident(ident) if ident == self.socket => {
+                        // `other.socket` is a field of something else.
+                        if start > 0
+                            && matches!(&trees[start - 1], TokenTree::Punct(p) if p.as_char() == '.')
+                        {
+                            continue;
+                        }
+                        let called = trees[start..]
+                            .iter()
+                            .position(|tree| {
+                                matches!(tree, TokenTree::Group(g)
+                                    if g.delimiter() == proc_macro2::Delimiter::Parenthesis)
+                            })
+                            .map(|end| start + end);
+                        let call = called.and_then(|end| {
+                            let call: proc_macro2::TokenStream =
+                                trees[start..=end].iter().cloned().collect();
+                            Some((end, syn::parse2::<syn::ExprMethodCall>(call).ok()?))
+                        });
+                        match call {
+                            Some((end, call)) => {
+                                self.visit_expr_method_call(&call);
+                                at = end + 1;
+                            }
+                            None => {
+                                let line = ident.span().start().line;
+                                self.open(
+                                    line,
+                                    "sends and receives",
+                                    "the socket is handed on inside a macro, which is not followed"
+                                        .to_string(),
+                                    "call the helper outside the macro",
+                                );
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
     impl<'a> Visit<'a> for Calls<'_> {
+        fn visit_block(&mut self, block: &'a syn::Block) {
+            self.scoped(|calls| syn::visit::visit_block(calls, block));
+        }
+        // A name is in scope after its `let`, not in the value it is given.
+        fn visit_local(&mut self, local: &'a syn::Local) {
+            syn::visit::visit_local(self, local);
+            self.bind(&local.pat, local.init.as_ref().map(|init| &*init.expr));
+        }
+        fn visit_expr_let(&mut self, expr: &'a syn::ExprLet) {
+            syn::visit::visit_expr_let(self, expr);
+            self.bind(&expr.pat, Some(&expr.expr));
+        }
+        // What the condition binds is gone in the `else`.
+        fn visit_expr_if(&mut self, expr: &'a syn::ExprIf) {
+            self.scoped(|calls| {
+                calls.visit_expr(&expr.cond);
+                calls.visit_block(&expr.then_branch);
+            });
+            if let Some((_, other)) = &expr.else_branch {
+                self.visit_expr(other);
+            }
+        }
+        fn visit_expr_while(&mut self, expr: &'a syn::ExprWhile) {
+            self.scoped(|calls| syn::visit::visit_expr_while(calls, expr));
+        }
+        fn visit_expr_for_loop(&mut self, expr: &'a syn::ExprForLoop) {
+            self.visit_expr(&expr.expr);
+            self.scoped(|calls| {
+                calls.bind(&expr.pat, None);
+                calls.visit_block(&expr.body);
+            });
+        }
+        fn visit_arm(&mut self, arm: &'a syn::Arm) {
+            self.scoped(|calls| {
+                calls.bind(&arm.pat, None);
+                syn::visit::visit_arm(calls, arm);
+            });
+        }
+        fn visit_expr_closure(&mut self, closure: &'a syn::ExprClosure) {
+            self.scoped(|calls| {
+                for input in &closure.inputs {
+                    calls.bind(input, None);
+                }
+                calls.visit_expr(&closure.body);
+            });
+        }
+        fn visit_macro(&mut self, mac: &'a syn::Macro) {
+            self.tokens(mac.tokens.clone());
+        }
         fn visit_expr_call(&mut self, call: &'a syn::ExprCall) {
             for (index, arg) in call.args.iter().enumerate() {
                 let arg = match arg {
@@ -672,8 +928,13 @@ fn local_frames(function: &syn::ItemFn, forwards: &mut Vec<(String, usize)>) -> 
                         && !self.bindings.contains_key(&last.ident.to_string()))
                         || (p.path.segments.len() == 2 && p.path.segments[0].ident == "self"))
                 {
-                    self.forwards.push((last.ident.to_string(), index));
+                    let line = last.ident.span().start().line;
+                    self.forwards.push((last.ident.to_string(), index, line));
                 } else {
+                    let helper = call.func.to_token_stream().to_string().replace(' ', "");
+                    let line = call.func.span().start().line;
+                    let open = std::mem::take(&mut self.frames.open);
+                    self.frames.open = Frames::handed(open, line, &helper).open;
                     self.read_any = true;
                     self.written_any = true;
                 }
@@ -684,16 +945,26 @@ fn local_frames(function: &syn::ItemFn, forwards: &mut Vec<(String, usize)>) -> 
             let on_socket = matches!(&*call.receiver, syn::Expr::Path(path)
                 if path.path.is_ident(self.socket));
             if on_socket {
+                let line = call.method.span().start().line;
                 match call.method.to_string().as_str() {
                     "recv" => match received_type(call) {
                         Some(ty) => self.frames.read.get_or_insert_with(Vec::new).push(ty),
-                        None => self.read_any = true,
+                        None => self.open(
+                            line,
+                            "sends",
+                            "`recv()` does not name the frame's type".to_string(),
+                            "write `recv::<T>()`",
+                        ),
                     },
                     "text" => self.read_any = true,
-                    "sender" => self.written_any = true,
                     "typed_sender" => match received_type(call) {
                         Some(ty) => self.frames.written.get_or_insert_with(Vec::new).push(ty),
-                        None => self.written_any = true,
+                        None => self.open(
+                            line,
+                            "receives",
+                            "`typed_sender()` does not name the frame's type".to_string(),
+                            TYPED_SENDER,
+                        ),
                     },
                     "send" => {
                         let ty = call.args.first().and_then(|arg| {
@@ -705,14 +976,21 @@ fn local_frames(function: &syn::ItemFn, forwards: &mut Vec<(String, usize)>) -> 
                                 syn::Expr::Path(path) => path
                                     .path
                                     .get_ident()
-                                    .and_then(|name| self.lets.get(&name.to_string()).cloned())
+                                    .and_then(|name| self.scope.get(&name.to_string()).cloned())
                                     .flatten(),
                                 _ => None,
                             })
                         });
                         match ty {
                             Some(ty) => self.frames.written.get_or_insert_with(Vec::new).push(ty),
-                            None => self.written_any = true,
+                            None => self.open(
+                                line,
+                                "receives",
+                                "`send` is given a value whose type is not written here"
+                                    .to_string(),
+                                "write the type where the value is made, \
+                                 `let frame: T = …;`, and send `&frame`",
+                            ),
                         }
                     }
                     _ => {}
@@ -722,33 +1000,29 @@ fn local_frames(function: &syn::ItemFn, forwards: &mut Vec<(String, usize)>) -> 
         }
     }
 
-    let mut lets = Lets {
-        socket: &socket,
-        types: BTreeMap::new(),
-        echoes: BTreeMap::new(),
-        bindings: BTreeMap::new(),
-    };
-    lets.visit_item_fn(function);
-    if lets.bindings.get(&socket) != Some(&1) {
+    let mut bindings = Bindings::default();
+    bindings.visit_item_fn(function);
+    if bindings.0.get(&socket) != Some(&1) {
         return Frames::default();
-    }
-    for (name, ty) in lets.echoes {
-        // A shadowing binding makes name-only inference ambiguous.
-        let unique = lets.bindings.get(&name) == Some(&1) && lets.bindings.get(&socket) == Some(&1);
-        lets.types.insert(name, unique.then_some(ty));
     }
     let mut calls = Calls {
         socket: &socket,
-        lets: &lets.types,
+        scope: BTreeMap::new(),
         frames: Frames {
             read: Some(vec![]),
             written: Some(vec![]),
+            open: Vec::new(),
         },
         forwards,
-        bindings: &lets.bindings,
+        bindings: &bindings.0,
         read_any: false,
         written_any: false,
     };
+    for input in &function.sig.inputs {
+        if let FnArg::Typed(input) = input {
+            calls.bind(&Pat::Type(input.clone()), None);
+        }
+    }
     calls.visit_block(&function.block);
     let mut frames = calls.frames;
     if calls.read_any {
@@ -762,12 +1036,26 @@ fn local_frames(function: &syn::ItemFn, forwards: &mut Vec<(String, usize)>) -> 
 
 /// The type a value written as a literal has: a struct literal's path, or
 /// `String` for a string literal or a `format!`.
+/// What a sender that names no type is written as.
+const TYPED_SENDER: &str = "write `typed_sender::<T>()` and keep a \
+                            `rahti::ws::TypedSocketSender<T>`; one frame for many \
+                            browsers is a `rahti::ws::Encoded<T>`";
+
+/// The type of a value that is written out: a struct, a variant of an enum
+/// (`Frame::Moved { … }`, `Frame::Said(text)`, `Frame::Left`) or a string.
 fn literal_type(expr: &syn::Expr) -> Option<Type> {
     match expr {
         syn::Expr::Struct(literal) if literal.qself.is_none() => {
-            let path = &literal.path;
-            Some(syn::parse_quote!(#path))
+            Some(enum_of(&literal.path).unwrap_or_else(|| {
+                let path = &literal.path;
+                syn::parse_quote!(#path)
+            }))
         }
+        syn::Expr::Path(path) if path.qself.is_none() => enum_of(&path.path),
+        syn::Expr::Call(call) => match &*call.func {
+            syn::Expr::Path(path) if path.qself.is_none() => enum_of(&path.path),
+            _ => None,
+        },
         syn::Expr::Lit(syn::ExprLit {
             lit: syn::Lit::Str(_),
             ..
@@ -777,10 +1065,37 @@ fn literal_type(expr: &syn::Expr) -> Option<Type> {
     }
 }
 
+/// `Frame` of `Frame::Moved`, and `chat::Frame` of `chat::Frame::Moved`:
+/// two names in a row written as types are, an enum and its variant. A
+/// module's struct has a lower-case name before it, and an associated
+/// function or constant is not written like a type.
+fn enum_of(path: &syn::Path) -> Option<Type> {
+    let type_like = |segment: &syn::PathSegment| {
+        let name = segment.ident.to_string();
+        name.starts_with(|c: char| c.is_ascii_uppercase())
+            && (name.len() == 1 || name.contains(|c: char| c.is_ascii_lowercase()))
+    };
+    let mut segments = path.segments.iter().rev();
+    let (variant, owner) = (segments.next()?, segments.next()?);
+    if !type_like(variant) || !type_like(owner) || owner.ident == "Self" {
+        return None;
+    }
+    let mut path = path.clone();
+    path.segments.pop();
+    // `pop` leaves the `::` before the variant.
+    path.segments.pop_punct();
+    Some(syn::parse_quote!(#path))
+}
+
 fn socket_functions<'a>(items: &'a [Item], out: &mut Vec<(&'a syn::ItemFn, &'a [Item])>) {
     for item in items {
         match item {
-            Item::Fn(function) if function.attrs.iter().any(|a| a.path().is_ident("socket")) => {
+            Item::Fn(function)
+                if function
+                    .attrs
+                    .iter()
+                    .any(|a| crate::scanner::is_attribute(a, "socket")) =>
+            {
                 out.push((function, items));
             }
             Item::Mod(module) => {

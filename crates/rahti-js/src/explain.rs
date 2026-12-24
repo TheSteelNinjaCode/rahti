@@ -46,6 +46,8 @@ pub mod check {
     /// A script function, or a block of markup with its handlers, written
     /// in more than one place.
     pub const DUPLICATE_CLIENT_CODE: &str = "RAHTI_DUPLICATE_CLIENT_CODE";
+    /// A field bound to a value that no handler updates.
+    pub const UNHANDLED_FIELD: &str = "RAHTI_UNHANDLED_FIELD";
 }
 
 /// The command that prints a code's entry, as a refusal's last line.
@@ -156,6 +158,17 @@ pub const ENTRIES: &[Entry] = &[
         section: "Templates",
     },
     Entry {
+        code: "RAHTI_UNQUOTED_TEXT",
+        meaning: "Text in markup is one quoted string. Markup is Rust tokens, which keep no \
+                  spacing and cannot hold an apostrophe, so words written without quotes, or \
+                  several strings side by side, are refused. A space beside a tag or a \
+                  binding is typed inside the string.",
+        wrong: "html! {\n    <p>Hello <b>world</b></p>\n}",
+        right: "html! {\n    <p>\n        \"Hello \"\n        <b>\"world\"</b>\n    </p>\n}",
+        document: RENDER,
+        section: "Templates",
+    },
+    Entry {
         code: "RAHTI_ONE_ROOT",
         meaning: "A block renders one parent element. Several siblings, text beside the \
                   root, or an empty `html!` have no single element for the block's script \
@@ -225,6 +238,21 @@ pub const ENTRIES: &[Entry] = &[
         right: "<section>\n    <script>r##\"\n        const [a, setA] = pp.state(0);\n        const [b, setB] = pp.state(0);\n    \"##</script>\n</section>",
         document: RENDER,
         section: "One Script, Inside Its Block",
+    },
+    Entry {
+        code: "RAHTI_UNHANDLED_FIELD",
+        meaning: "A bound field shows its binding on every render, and nothing puts what the \
+                  user types into this one's. The text stays until the page next renders, for \
+                  any reason, a list that arrives or a button that goes busy, and is then \
+                  replaced. `cargo rahti check` says so as a note, which fails nothing. Hold \
+                  the text in a state that `oninput` sets; for a checkbox, a radio button or a \
+                  `<select>`, that `onchange` sets. A field the user never edits is `readonly`, \
+                  or `disabled` for those three, and one that only starts with a value the server knows takes it as \
+                  `value=@{name}`.",
+        wrong: "<input name=\"title\" value={selected ? selected.title : \"\"} />",
+        right: "<input name=\"title\" value={title} oninput={setTitle(event.currentTarget.value)} />\n\n// where a row is chosen for editing\nfunction choose(row) { setSelected(row); setTitle(row.title); }",
+        document: PP,
+        section: "Form Controls",
     },
     Entry {
         code: "RAHTI_DUPLICATE_CLIENT_CODE",
@@ -611,6 +639,26 @@ total!({sum(1, 2)})",
         section: "Lists",
     },
     Entry {
+        code: "RAHTI_FOR_FORM",
+        meaning: "A quoted `pp-for` is not one of the two forms a loop has: a row's name, \
+                  `in`, and the list; or `(row, index)`, `in`, and the list. A row is \
+                  one name, and the list may be any expression.",
+        wrong: "<template pp-for=\"task of tasks\">\n    <li key={task.id}>{task.title}</li>\n</template>",
+        right: "<template pp-for=\"task in tasks\">\n    <li key={task.id}>{task.title}</li>\n</template>",
+        document: PP,
+        section: "Lists",
+    },
+    Entry {
+        code: "RAHTI_FOR_BRACED",
+        meaning: "`pp-for` names a row and the list it comes from, which is no JavaScript \
+                  expression, so it is a quoted string. The list may be any expression: \
+                  `row in rows.filter(isOpen)`.",
+        wrong: "<template pp-for={task in tasks}>\n    <li key={task.id}>{task.title}</li>\n</template>",
+        right: "<template pp-for=\"task in tasks\">\n    <li key={task.id}>{task.title}</li>\n</template>",
+        document: PP,
+        section: "Lists",
+    },
+    Entry {
         code: "RAHTI_MARKUP_IN_BINDING",
         meaning: "A `{…}` binding renders text, never elements. There is no \
                   `{cond && <p/>}` and no `.map()` that returns markup: show or hide an \
@@ -779,6 +827,40 @@ total!({sum(1, 2)})",
         section: "Typed props",
     },
     Entry {
+        code: "RAHTI_PROPS_IN_ROUTE_FILE",
+        meaning: "A page, a layout or another route file reads `pp.props`. Props are what a \
+                  component's tag was given, and no tag places a route file, so the read is \
+                  always `undefined` and the page shows nothing there. A value the function \
+                  works out is `@{name}` in the markup, and `const name = @{name};` in the \
+                  `<script>` for client code to read.",
+        wrong: "pub async fn page() -> Html {\n    let title = \"Reports\";\n    html! { <h1>{pp.props.title}</h1> }\n}",
+        right: "pub async fn page() -> Html {\n    let title = \"Reports\";\n    html! { <h1>@{title}</h1> }\n}",
+        document: PP,
+        section: "Server Values and Client Code",
+    },
+    Entry {
+        code: "RAHTI_CHILDREN_AS_PROP",
+        meaning: "Children are markup the file that writes a tag hands over, never a prop, \
+                  so `pp.props.children` holds nothing. Take them as a `children: Html` \
+                  parameter and place them with `@{children}`, in a server component, a \
+                  client component and a layout alike.",
+        wrong: "#[component]\npub fn Card(children: Html) -> Html {\n    html! { <section>{pp.props.children}</section> }\n}",
+        right: "#[component]\npub fn Card(children: Html) -> Html {\n    html! { <section>@{children}</section> }\n}",
+        document: RENDER,
+        section: "Children",
+    },
+    Entry {
+        code: "RAHTI_ROOT_LAYOUT_CHILDREN",
+        meaning: "The root layout's template has no `@{children}`. The route is mounted where \
+                  the root layout places it, so without one the document is served and shows \
+                  no page. The build reports it, since only the build knows which layout is \
+                  the root.",
+        wrong: "pub fn layout(children: Html) -> Html {\n    html! {\n        <!DOCTYPE html>\n        <html lang=\"en\"><body></body></html>\n    }\n}",
+        right: "pub fn layout(children: Html) -> Html {\n    html! {\n        <!DOCTYPE html>\n        <html lang=\"en\"><body>@{children}</body></html>\n    }\n}",
+        document: "routing.md",
+        section: "Root Layouts",
+    },
+    Entry {
         code: "RAHTI_PROPS_TYPEDEF",
         meaning: "A client component's script declares a JSDoc type named `Props`. A \
                   component's props are its parameters, and `pp.props` is typed from its \
@@ -820,6 +902,16 @@ total!({sum(1, 2)})",
         right: "await pp.rpc(\"save\", { title });",
         document: RPC,
         section: "Compile-Time Call Checking",
+    },
+    Entry {
+        code: "RAHTI_RPC_OPTIONS",
+        meaning: "The third argument of `pp.rpc` is `true` or `false`. It is the options \
+                  object, and `abortPrevious` is the option that replaces this \
+                  component's previous call of the same function.",
+        wrong: "await pp.rpc(\"search\", { query }, true);",
+        right: "await pp.rpc(\"search\", { query }, { abortPrevious: true });",
+        document: RPC,
+        section: "Client Options",
     },
     Entry {
         code: "RAHTI_RPC_UNKNOWN",
@@ -924,6 +1016,18 @@ total!({sum(1, 2)})",
         section: "Server Value Reads",
     },
     Entry {
+        code: "RAHTI_UNSHAPED",
+        meaning: "A warning written only while `RAHTI_STATE_REPORT` is set during \
+                  `cargo check`: the fields a script reads off this server value are not \
+                  checked, because its type has no fields the build can read (an enum, a \
+                  map, a `serde_json::Value`, a flattened field). A `pub` struct that \
+                  derives `Serialize` is checked.",
+        wrong: "let row = serde_json::json!({ \"name\": name });\n// const row = @{row};   row.nmae is not caught",
+        right: "#[derive(serde::Serialize)]\npub struct Row { pub name: String }\nlet row = Row { name };\n// const row = @{row};   row.nmae is refused",
+        document: RPC,
+        section: "Server Value Reads",
+    },
+    Entry {
         code: "RAHTI_RPC_CONTRACT_MANIFEST",
         meaning: "MCP and agent tooling read RPC and socket contracts from `.rahti/manifest.json` \
                   at `rpcContractVersion: 1`. The file is missing, older, or incomplete, so run \
@@ -946,7 +1050,7 @@ total!({sum(1, 2)})",
     },
     Entry {
         code: "RAHTI_RPC_FORM",
-        meaning: "`#[rpc]` goes on a free, non-generic `async` function. Each parameter \
+        meaning: "`#[rpc]` goes on a free, non-generic function, `async` or not. Each parameter \
                   has a plain name and an owned type built from the request; it returns a \
                   value to send back; `#[rpc(auth)]` is its only argument; one \
                   `RpcUpload`, when it has one, comes last.",
@@ -969,7 +1073,7 @@ total!({sum(1, 2)})",
     Entry {
         code: "RAHTI_SOCKET_FORM",
         meaning: "`#[socket]` goes on a free, non-generic `async` function that returns \
-                  nothing. Its arguments are plain-named owned values read from the \
+                  nothing or `rahti::Result<()>`. Its arguments are plain-named owned values read from the \
                   connection's first frame, and its one `socket: Socket` parameter comes \
                   last. `#[socket(auth)]` is its only argument.",
         wrong: "#[socket]\npub async fn chat(socket: Socket, room: &str) -> String { … }",
@@ -1031,8 +1135,8 @@ total!({sum(1, 2)})",
         code: "RAHTI_PAGE_FORM",
         meaning: "The generated router awaits `page` and serves what it returns, so it is \
                   `pub async fn page`, each parameter is an extractor, and it returns \
-                  `Html`, `Page<Html>` or a `rahti::Result` of either. The fix is in the \
-                  page's file, never in `src/routes.rs`.",
+                  `Html`, `Page<Html>`, `Redirect`, a `Response` or a `rahti::Result` of \
+                  one. The fix is in the page's file, never in `src/routes.rs`.",
         wrong: "pub async fn page(id: i32) -> Html { … }          // `id` is not an extractor\nfn page() -> Html { … }                            // private, and not async",
         right: "pub async fn page(Path(id): Path<i32>) -> Html { … }",
         document: "routing.md",

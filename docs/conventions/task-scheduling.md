@@ -24,7 +24,7 @@ so both stay checked by the compiler:
 
 ```rust
 use std::{sync::OnceLock, time::{Duration, SystemTime}};
-use rahti::schedule::{Scheduler, SchedulerHandle};
+use crate::rahti::schedule::{Scheduler, SchedulerHandle};
 
 use crate::jobs::{finish_import, refresh_index, send_summary};
 

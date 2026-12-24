@@ -30,6 +30,16 @@ Omit the cursor filter on the first request. Keep any authorization and
 search filters on every request. See `application-design.md` for page sizes
 and how to decide whether more rows exist.
 
+`Column::Name.contains(text)` is a `LIKE`, in which a `%` or `_` that someone
+typed matches anything. To search for the text itself, escape it:
+
+```rust
+use sea_orm::sea_query::LikeExpr;
+
+let text = text.replace('!', "!!").replace('%', "!%").replace('_', "!_");
+let named = Column::Name.like(LikeExpr::new(format!("%{text}%")).escape('!'));
+```
+
 ## Turning It On
 
 At scaffold time:
@@ -133,7 +143,7 @@ build creates both directories and their `mod.rs` files.
 Both directories are **flat**. A table name is a flat namespace — there is no
 `users::billing` table — and a subdirectory is refused by the build rather
 than quietly given a module path the database has no counterpart for. A file
-stem becomes a module name, so it is ASCII letters, digits and `_`, does not
+stem becomes a module name, so it is lowercase ASCII letters, digits and `_`, does not
 start with a digit, and is not a Rust keyword; the build refuses any other
 name. A file whose name starts with `.` is ignored.
 
@@ -221,6 +231,17 @@ meant to be shared.
 `src/db.rs` is yours. Pool size, statement timeouts, a read replica — they go
 there.
 
+On PostgreSQL and MySQL every statement crosses a network, and `connect_to`
+sets the pool for that. `min_connections(4)` keeps four connections open, so
+a page that sends four reads together does not wait while they are opened.
+Each running copy of the application holds that many: lower it where the
+server allows few, and raise it to the most reads one page sends at once.
+The pool asks a connection whether it still works only when it sat idle for
+a minute, with `before_acquire`. SQLx asks before each use by default, which
+adds a trip to every query. A connection the server closed sooner than that
+fails one query: lower the minute where a proxy closes idle connections
+early.
+
 On SQLite, `connect_to` turns on write-ahead logging (`PRAGMA
 journal_mode=WAL`) once it has connected. In the default rollback-journal
 mode every reader waits behind each commit, and an application that writes on
@@ -229,6 +250,86 @@ a write commits. The mode belongs to the database file, which then keeps
 `-wal` and `-shm` files beside it: copy all three, or back up with
 `VACUUM INTO`. Each connection waits up to five seconds for a lock before a
 write fails with `database is locked`.
+
+SQLite lets one connection write at a time, and each commit waits for the
+disk, so many small writes are slow however fast the disk is: about 1,300
+single inserts a second in a release build, against 30,000 rows a second sent
+100 to an `insert_many`. Put rows that arrive together in one statement or one
+transaction first. An application that must commit many small writes can let
+the disk catch up later, for about six times as many, and keep waiting writers
+from taking every connection the readers need:
+
+```rust
+use sea_orm::sqlx::sqlite::SqliteSynchronous;
+
+// In `connect_to`, beside `min_connections`.
+options.max_connections(4);
+options.map_sqlx_sqlite_opts(|sqlite| sqlite.synchronous(SqliteSynchronous::Normal));
+```
+
+A power failure can then lose the last commits, though it never damages the
+file and a crash of the application loses nothing. Leave it out where an
+answered request is a promise: payments, or work queued with `job-store`.
+
+**Work the processor between queries off the request's thread.** A used
+connection goes back to the pool in a task of its own, which waits while the
+same thread computes. On SQLite's pool of one, a password hash, a large parse
+or an image resize written after a query stops every other query in the
+application until it ends: twenty sign-ins at once then take turns, each for
+as long as one hash. Wrap it in `tokio::task::spawn_blocking(…).await?`.
+
+## Transactions
+
+Writes that belong together commit together:
+
+```rust
+use sea_orm::{SqliteTransactionMode, TransactionOptions, TransactionTrait};
+
+let transaction = crate::db::db()
+    .begin_with_options(TransactionOptions {
+        // SQLite's; PostgreSQL and MySQL ignore it.
+        sqlite_transaction_mode: Some(SqliteTransactionMode::Immediate),
+        ..Default::default()
+    })
+    .await?;
+let last = last_number(&transaction, project_id).await?;
+insert_invoice(&transaction, project_id, last + 1).await?;
+transaction.commit().await?;
+```
+
+A transaction dropped before `commit`, by a `?` for example, is rolled back.
+
+- **Everything inside goes through `&transaction`.** A call to `db()` there
+  asks the pool for a second connection. SQLite's pool has one unless
+  `max_connections` says otherwise, so the handler waits for itself and fails
+  after 30 seconds with `Connection pool timed out`. A helper that is called
+  inside a transaction takes `&impl ConnectionTrait`. A larger pool on any
+  database runs out the same way under load.
+- **One that reads before it writes begins `Immediate`.** `begin()` takes
+  SQLite's write lock at the first write. On a pool of several connections,
+  when another request writes at the same time, that write fails at once with
+  `database is locked`: the five seconds do not apply to it. `begin()` is
+  enough on the one connection of the default pool, and for a transaction
+  whose first statement writes.
+- **The transaction does not stop two requests on PostgreSQL or MySQL from
+  reading the same last number.** A unique index does: the second insert
+  fails, and the handler answers 409 or tries again. Add the index on every
+  database.
+- **On PostgreSQL a failed statement ends the transaction.** Every later one
+  is refused, and `commit()` rolls back **and returns `Ok`**: what was
+  written is gone with no error. Never catch an error inside a transaction
+  and go on. Insert what may already exist with its conflict named, as under
+  "Validation Is Still Yours", or return the error and start again.
+- **A state that changes once changes with its condition in the `UPDATE`**:
+  filter on the status that was read, and `rows_affected == 0` means someone
+  else was first. A check before the write lets both through.
+- **Import `ExprTrait` inside the function that needs it.** For a whole file
+  it makes `max` and `min` on an integer ambiguous (`E0034`).
+- **Nothing slow happens inside**: no request to another service, no file, no
+  hashing. On SQLite every other query waits for it.
+
+A job that follows the write joins the transaction; see "In the Same
+Transaction" in `background-jobs.md`.
 
 ## Adding a Table
 
@@ -368,6 +469,27 @@ returns a structured 422 response; see `validation.md`. Keep database
 constraints for invariants such as uniqueness because two valid requests can
 still race after an application-level check.
 
+**A row made on first use** is two statements, and two first requests both
+find nothing. Insert it with the conflict named, then read it:
+
+```rust
+use sea_orm::sea_query::OnConflict;
+
+player::Entity::insert(player::ActiveModel { name: Set(name.to_string()), ..Default::default() })
+    .on_conflict(
+        OnConflict::column(player::Column::Name)
+            // The primary key, which MySQL's form of this needs.
+            .do_nothing_on([player::Column::Id])
+            .to_owned(),
+    )
+    .exec_without_returning(db())
+    .await?;
+let player = player::Entity::find().filter(player::Column::Name.eq(name)).one(db()).await?;
+```
+
+The column is one with a unique index. A plain `insert` answers the slower
+request with a 500, `UNIQUE constraint failed`.
+
 ## Testing
 
 SQLite needs no server, so a whole suite runs against a real engine. Connect
@@ -460,13 +582,35 @@ async fn the_invoice_table_round_trips() {
 
 ## Database query evidence
 
+To count queries, reproduce **one** operation on the instrumented development
+server. In `cargo rahti context /orders --json` select the matching
+`database.samples` entry and check `last.httpStatus` before `last.queries`.
+A sign-in redirect can hide the work. Missing samples mean unknown. The
+short report's `database.queries` counts source candidates only.
+
+For example, if five parent rows cause six queries, repeat with ten rows.
+Eleven queries suggest a read per parent. Confirm the call in `--full`,
+inspect its filter and permissions and try a bounded batch. Compare both
+result sets and query counts at the same fixture size. A `query-in-loop`
+finding alone cannot establish that the loop ran. See "Comparing database
+runs" for saving a baseline and "Database performance" in `diagnostics.md`
+for the measured notes.
+
 After a build, open the page, exercise its RPCs, then read
-`cargo rahti context /orders --json` or MCP route context. The `database`
+`cargo rahti context /orders`. It starts with the queries most worth a look;
+see "Findings" in `configuration-and-tooling.md`. With `--full`, or `"full":true`
+in MCP route context, the `database`
 object separates static `candidates` from measured `samples`. A candidate
-names a file, function, line and awaited method. `inLoop` marks lexical loop nesting. An entity module is a
+names a file, function, line and awaited method, and `calledFrom` when a
+helper sends it. `inLoop` marks lexical loop nesting and `concurrent` a
+query inside a `join!`. An entity module is a
 source hint. `allWithoutLimit` means the visible chain has no explicit
-`.limit()`. Helpers, aliases, raw SQL and dynamically built filters can
-hide work or bounds. The index covers inspected route files, including
+`.limit()`, and `wholeTable` that it has no filter either;
+`sometimesNarrowed` says that only a branch adds one. `sequential` lists
+reads that wait for each other and need not, and `splitWrites` writes that
+commit one by one. Aliases, raw SQL and dynamically built filters can
+hide work or bounds. The index covers the route's files and the functions
+they await, including
 branches and RPCs that might never run. Never infer a query count from it.
 
 The application owns the metric callback. To instrument a custom
@@ -491,10 +635,52 @@ let connection = {
 };
 ```
 
+### A database that is further away
+
+A database on this machine answers in well under a millisecond, and one in
+another region in tens. Reads that wait for each other then add up, which a
+local run does not show. Measure a page as if the database were 50 ms away:
+
+```text
+cargo rahti profile /orders --db-delay 50
+```
+
+Each connection the pool hands out waits that long, on the running
+development server and only until the profile ends. `database.requests` lists
+what ran, slowest first: `trips` counts the waits, `inARow` how many of them
+waited for an earlier one, and `withoutDelayMs` what is left of `elapsedMs`.
+Lower `inARow` by sending independent reads with `tokio::try_join!`. The
+statements of one transaction use one connection and count as one trip, so a
+long transaction costs more on a real network than it shows here.
+
+Use `--browser-session` or `--sign-in` for a private page, as
+`cargo rahti status --visit` does; see "Visiting Pages" in `diagnostics.md`.
+What is measured under the delay is not added to the server's other samples.
+
+The delay is a call in the pool's options in `src/db.rs`. A project whose
+file was edited adds it, with `sqlite` or `mysql` in the method's name on
+those backends:
+
+```rust
+options.map_sqlx_postgres_pool_opts(|pool| {
+    pool.before_acquire(|_, _| {
+        Box::pin(async {
+            rahti::database_metrics::simulated_trip().await;
+            Ok(true)
+        })
+    })
+});
+```
+
+`before_acquire` holds one function: put the call into the one that is there.
+Outside a profile, and in a release build, it returns at once.
+
+### What a sample holds
+
 In a debug build with development enabled, each manifest page pattern
 has separate document, navigation, POST and dispatched RPC samples.
-A registered job handler has its own group in the server report under
-`cargo rahti diagnose --json`. Request work includes middleware and
+For a registered job handler, look in `server.database.samples` from
+`cargo rahti diagnose --full`. Request work includes middleware and
 layouts. Worker polling, detached tasks, cancelled handlers and work
 after response creation can be absent. The server keeps the last completed
 sample and count for up to 128 groups in memory. Restarting or applying
@@ -630,7 +816,8 @@ The migration:
   with the table while a migration must keep doing what it did.
 
 The test brings a database of its own to the migration before this one, loads
-the file, sees a second load refused, and rolls back.
+the file, sees a second load refused, and rolls back. It runs on SQLite until
+you name a server; see "Generated tests on PostgreSQL or MySQL".
 
 **Commit the file with its migration and leave both alone once the migration
 has run anywhere.** A database that has run it never reads the file again, so
@@ -713,15 +900,60 @@ or other schemas. A difference exits nonzero.
 
 ## Isolated verification and query plans
 
+For suspected schema drift, run `cargo rahti db verify --json` in a trusted
+test checkout. Inspect `differences` and `gaps` against the model and migration.
+This probe checks an isolated migrated schema. To investigate a deployed
+PostgreSQL schema, read "PostgreSQL schema verification" first.
+
 The test module `src/tests/db_probe.rs` belongs to the application. If it is
 absent, run `cargo rahti generate db-probe`. The default fixture test uses an empty scratch database. For SQLite
 verification and lookup plans the CLI runs the filtered
 library test using the project's dependencies and its own Migrator on
 a new SQLite file. This executes application Rust and migrations, so use
 a trusted project whose migrations use the supplied connection. The probe
-does not start the application or read DATABASE_URL. Tests use SQLite even
+does not start the application or read DATABASE_URL. It uses SQLite even
 when the application uses Postgres or MySQL. Read engine and
 configuredBackend separately. A backend-specific migration can fail here.
+
+### Generated tests on PostgreSQL or MySQL
+
+SQLite takes what another engine refuses: text longer than its column, `é`
+beside `e` in a unique one. The tests that `generate table` and
+`generate data` write run on a server when the shell names one:
+
+```powershell
+$env:RAHTI_TEST_DATABASE_URL = "postgres://tester@localhost:5432/postgres"
+cargo rahti check
+```
+
+```powershell
+$env:RAHTI_TEST_DATABASE_URL = "mysql://root@127.0.0.1:3306"
+cargo rahti check
+```
+
+Each of these tests creates a database named `rahti_test_` and a number, runs
+in it and drops it, also when the test fails. It touches no other database.
+Name a test server all the same, with an account that can create databases.
+Keep the address in the shell and out of the project, and use the engine the
+project is configured for, whose driver is compiled in.
+
+A test of your own does the same with `super::db_probe::isolated`, which has
+every migration applied, or `empty`, which has none:
+
+```rust
+#[tokio::test]
+async fn a_name_is_taken_once() {
+    super::db_probe::isolated(async |db| {
+        // Query through `db`.
+    })
+    .await;
+}
+```
+
+The rest of the suite, which goes through `crate::db::db()`, runs on the
+SQLite file `setup()` connects, and so do the commands below.
+
+### Commands
 
 - `cargo rahti db verify --json` compares model declarations with the
   migrated tables and shows SQLite column and index metadata. It exits
@@ -817,7 +1049,7 @@ name. The result keeps every match across schemas. MCP
 | Field | What an agent can check |
 | --- | --- |
 | `columns` | Rust field, declared type, column rename, direct Option, primary key, unique and indexed flags. Ignored fields are omitted. |
-| `relations` | Literal belongs_to, has_one and has_many declarations on Relation variants, with source and target columns when given. |
+| `relations` | Literal belongs_to, has_one and has_many declarations on Relation variants and on `HasOne`, `HasMany` and `BelongsTo` fields of the Model, with source and target columns when given. |
 | `migrations` | Locations inside up, recognized column helpers and explicit create_index calls in declaration order. Check the ordered columns of a composite index before proposing another. |
 | `readers` and `writers` | Direct awaited calls with file, function, line, terminal method and the route patterns declared by that file. |
 | `gaps` | Catalog-wide unresolved source and migration operations that need manual inspection. |
@@ -828,9 +1060,12 @@ does not prove a constraint exists. Later alterations, conditional code,
 custom identifiers, raw SQL and helper-built statements can change the
 schema. Verify it in an isolated test database before relying on it.
 
-Both route context views include `database.tables` with candidate read and
-write site counts for route files, components and resolved direct awaited
-helpers. Count executions with `database.samples`. The usage index covers
+In `cargo rahti context /orders --json`, `database.tables` lists table names.
+Use `cargo rahti context /orders --full` for objects with `name`, `model`,
+`readSites` and `writeSites`. These count candidate sites in route files,
+components and resolved direct awaited helpers. One site inside a loop can
+execute many times. Check `database.samples` for measured activity across
+the operation. The usage index covers
 routes, components, job files and Rust files read during contract analysis.
 It recognizes explicit model imports, aliases, simple local bindings and
 typed ActiveModel values. Dynamic dispatch, wildcard imports, joins, macros,
@@ -863,6 +1098,9 @@ files are there"; this answers "what did the build actually wire up".
 | `DATABASE_URL is still the scaffold's example` | The commented-out example was uncommented unchanged. Point it at your server. |
 | `[db-backend] rahti.config.json says the database is …` | `db.backend` and the manifest's driver disagree. See Changing Backend. |
 | `has no supporting driver` in a test | The tests' SQLite driver is missing from `[dev-dependencies]`. Run `cargo rahti upgrade`, which adds it. |
+| `Connection pool timed out` after 30 seconds, from one handler | It calls `db()` while its own transaction holds the connection. Use `&transaction` for everything inside. See Transactions. |
+| Requests that query take turns, while one that does not is quick | Something computes on the request's thread after a query and holds the connection. Move it into `spawn_blocking`. See Reaching the Connection. |
+| `database is locked` at once, with `max_connections` above 1 | A transaction read before it wrote. Begin it `Immediate`. See Transactions. |
 | `no such table` after a migration was written | The migration ran but the table is not there: almost always an in-memory SQLite that outlived its runtime. See Testing. |
 | `… already holds … Nothing was loaded` | A data file's migration found one of its keys in the table. Nothing was written. Take the row out of the file, or remove the stored one if it is the same data. |
 | `unresolved import sea_orm` | The config has a `db` object and `Cargo.toml` does not have the dependency. Run `cargo rahti upgrade`, which adds it. |

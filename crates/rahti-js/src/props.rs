@@ -62,6 +62,34 @@ pub fn prop_reads(code: Code, source: &str) -> PropReads {
     reader.found
 }
 
+/// The first read of `pp.props` in `sources`, the code of a route file's
+/// template: which source holds it, the prop it names (`None` where
+/// `pp.props` is used whole) and where that name is written.
+///
+/// A page and a layout are placed by the router, not by a tag, so nothing
+/// gives them props and every such read is `undefined`.
+pub fn route_props(
+    sources: &[crate::template::ClientSource],
+) -> Option<(usize, Option<String>, Range<usize>)> {
+    use crate::template::ClientKind;
+    sources.iter().enumerate().find_map(|(index, source)| {
+        let code = match source.kind {
+            ClientKind::Expression => Code::Expression,
+            ClientKind::Handler => Code::Handler,
+            ClientKind::Script => Code::Script,
+        };
+        let reads = prop_reads(code, &source.source);
+        match reads.names.into_iter().next() {
+            Some((name, at)) => Some((index, Some(name), at)),
+            None if reads.whole => {
+                let at = source.source.find("props").unwrap_or(0);
+                Some((index, None, at..at + "props".len()))
+            }
+            None => None,
+        }
+    })
+}
+
 /// Does a component script read nothing of `pp` but `pp.props`? Such a
 /// component needs no hooks, and its key is listed in the registry's
 /// `propsOnly`.

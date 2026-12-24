@@ -49,7 +49,8 @@ error[E0277]: this `page` function cannot serve its route
 
 Fix the function in that file:
 
-- a page returns `Html`, `Page<Html>`, or a `rahti::Result` of either; a
+- a page returns `Html`, `Page<Html>`, `Redirect`, a `Response`, or a
+  `rahti::Result` of one; a
   `route.rs` method returns a response such as a `String`, `Json<T>`,
   `(StatusCode, Json<T>)`, or a `rahti::Result` of one;
 - each parameter is an extractor: `Path(id): Path<i32>` for a `[id]`
@@ -90,9 +91,31 @@ pub async fn page(Path(id): Path<String>) -> Result {
 }
 ```
 
+A page that renders in one case and redirects in another, or that sets a
+header, returns `axum::response::Response`:
+
+```rust
+use axum::response::{IntoResponse, Redirect, Response};
+
+pub async fn page(Path(slug): Path<String>) -> Result<Response> {
+    let post = posts::find(&slug).await?;
+    if post.slug != slug {
+        return Ok(Redirect::permanent(&format!("/posts/{}", post.slug)).into_response());
+    }
+
+    let content = html! { <h1>@{post.title}</h1> };
+    let link = format!("</feeds/{}>; rel=\"alternate\"", post.id);
+    Ok(([(header::LINK, link)], content).into_response())
+}
+```
+
+What is built from `Html` keeps its layouts, metadata and error boundary; see
+"Layouts".
+
 `route.rs` method names recognized by the build are `get`, `post`, `put`,
 `patch`, `delete`, `head`, and `options`. API handlers do not inherit layouts
-or page error boundaries.
+or page error boundaries. A method the file does not export is answered 405,
+with the ones it does in `Allow`.
 
 The build finds those functions by text and routes only the `pub` ones: write
 each handler as `pub async fn get(`. A private function with one of the seven
@@ -270,11 +293,13 @@ page renders first, then its result climbs from the deepest layout to the root.
 `@{children}` places the `children: Html`.
 
 Only responses marked as Rahti page bodies are wrapped. JSON, redirects,
-static assets, API routes, and RPC responses remain untouched. A `page`
-function is checked at compile time to return `rahti::Html`, `Page<Html>`,
-`(StatusCode, Html)`, `(StatusCode, Page<Html>)`, `axum::response::Redirect`,
-or a `rahti::Result` of one — raw `String` or `axum::response::Html` returns
-are refused by the compiler (use `route.rs` for non-page responses).
+static assets, API routes, and RPC responses remain untouched. A response is
+a page body when it is built from `rahti::Html`: returned directly, inside
+`rahti::Result`, through `Page::new`, in a tuple such as `(StatusCode, Html)`
+or `([(name, value)], Html)`, or turned into a `Response` with
+`.into_response()`. A page that returns a `String` or `axum::response::Html`
+is served as it is, with no layout, metadata or error boundary; write data in
+a `route.rs`.
 
 `layout`, `error` and `loading` are synchronous functions that take exactly
 the argument their file convention names: no `async` and no extractors. Read
@@ -287,7 +312,10 @@ says the body is too large for its layout.
 Every layout places its page with `@{children}`, once. A layout is not
 given its page as markup: Rust renders it with the place its page goes, and
 the template below it — the next layout or the page — travels beside it as
-the next file of the route. The runtime mounts the route in the browser,
+the next file of the route. Each file is mounted inside a tag of its own,
+which has a box: see "A Component's Tag Has a Box" in
+`rendering-and-components.md` before laying a page out as a flex or grid item.
+The runtime mounts the route in the browser,
 each file's template where the one above it wrote `@{children}`:
 
 ```rust
@@ -320,7 +348,8 @@ The root layout owns the complete HTML document: `<!DOCTYPE html>`,
 </body>
 ```
 
-The build refuses a root layout whose `html!` has no `@{children}` —
+The build refuses a root layout whose `html!` has no `@{children}`, with its
+file and line (`RAHTI_ROOT_LAYOUT_CHILDREN`) —
 `app/layout.rs`, a layout declaring `ROOT_LAYOUT`, and the outermost layout
 above any page when there is no `app/layout.rs` — because a page rendered
 any other way, through a helper or `@{Html::concat([children])}`, has no
@@ -338,12 +367,15 @@ Its document is served in two parts:
   metadata tags (see `metadata-and-seo.md`) and the module preloads Rahti
   adds. The open and close of `<body>`, its attributes included, are served
   as written too.
-- What `<body>` holds is the route's description, one
-  `<script type="application/json" pp-app>`: each route file's template,
-  root layout first and the page last, the definitions of the client
-  components they place, and the application's loading markup. What the
-  root layout wrote inside `<body>` is the first template of that
-  description, not served markup.
+- `<body>` holds two things, both written by Rahti from the route's
+  templates, root layout first and the page last:
+  - the route's browser-safe server-rendered HTML, between `<!--pp-ssr-->`
+    and `<!--/pp-ssr-->`. A fetch made by client navigation carries none;
+  - the route's description, one `<script type="application/json" pp-app>`:
+    each route file's template, the definitions of the client components
+    they place, and the application's loading markup.
+
+  What the root layout wrote inside `<body>` is the first template of both.
 
 ```html
 <!DOCTYPE html>
@@ -354,15 +386,16 @@ Its document is served in two parts:
         <link href="…" rel="stylesheet" />
         <script type="module" src="…"></script>
     </head>
-    <body class="app"><script type="application/json" pp-app>{"components":{…},"route":[{"component":"src/app/layout.rs"},{"component":"src/app/reports/page.rs"}]}</script></body>
+    <body class="app"><!--pp-ssr--><main>…</main><!--/pp-ssr--><script type="application/json" pp-app>{"components":{…},"route":[{"component":"src/app/layout.rs"},{"component":"src/app/reports/page.rs"}]}</script></body>
 </html>
 ```
 
-The runtime that `public/js/main.js` mounts reads the description and
-renders the route into `<body>`. Nothing in the body is visible without
-JavaScript. The runtime keeps `<body>` hidden while it mounts, and the
-page's stylesheet holds `:not(:defined) { visibility: hidden; }` so a
-component the runtime has not yet defined never shows unrendered.
+The browser paints the server-rendered HTML at once. The runtime that
+`public/js/main.js` mounts reads the description, takes over the elements
+that match it and builds the rest; bindings, lists, handlers and rpcs run
+from then on. The page's stylesheet holds
+`:not(:defined) { visibility: hidden; }`, so a client component is shown
+once the runtime has defined it and never unrendered.
 
 An application may have more than one root layout. Two shapes are
 supported:
@@ -528,7 +561,9 @@ holds when no loading region covers the path being opened.
 Explicit routes are matched first. Unclaimed paths fall through to the
 configured public directory. If no public file exists, the root
 `not-found.rs` is rendered with HTTP 404 and wrapped by the root layout.
-Only the root `not-found.rs` is routed; a nested one is ignored.
+Only the root `not-found.rs` is routed; a nested one is ignored. A client whose
+`Accept` asks for JSON receives that 404 as `application/problem+json`; see
+"Errors for an API client" in `error-handling.md`.
 
 ## Generated Router
 

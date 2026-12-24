@@ -39,10 +39,8 @@
 //! `@{…}`, see [`Op::Text`].
 //!
 //! Text is written as a quoted string, `<h1>"Rahti"</h1>`, which arrives
-//! verbatim from one token, apostrophes and all. Words written bare, the way
-//! HTML writes them, are read too: a token stream has no whitespace, so the
-//! words come back from each token's source text and the spaces between them
-//! from the positions the spans report; see [`Parser::text`].
+//! verbatim from one token, apostrophes and all. Words written without
+//! quotes are refused with the string to write; see [`Parser::refuse_unquoted`].
 
 use proc_macro2::{Delimiter, Span, TokenStream, TokenTree};
 use std::str::FromStr;
@@ -423,7 +421,14 @@ pub enum TagAttr {
     /// binding: anything whose text is known when it is written. The value
     /// is unescaped here and escaped when the list is built, and `None` is
     /// the bare form: `<input required>`.
-    Literal { name: String, value: Option<String> },
+    Literal {
+        name: String,
+        value: Option<String>,
+        /// Whether the value was written in quotes: text of the page, whose
+        /// character references are kept. A binding is code, and an `&` in
+        /// it is only ever an `&`.
+        quoted: bool,
+    },
     /// `width=@{size}`: the value decides whether the attribute is written.
     Value {
         name: String,
@@ -602,6 +607,23 @@ pub struct Parsed {
     /// When the root is an element: the attribute names written on it, and
     /// the expression of each `@{..spread}` it takes.
     pub root_element: Option<(Vec<String>, Vec<String>)>,
+    /// Every field whose bound value nothing in the template can change.
+    pub unheard: Vec<Unheard>,
+}
+
+/// A field the user can edit whose live value is a binding, `<input
+/// value={name} />`, with no handler on it or around it to put what was typed
+/// into that value: the next render writes the old value back.
+#[derive(Debug, Clone)]
+pub struct Unheard {
+    /// The binding, braces included.
+    pub span: Span,
+    /// `input`, `textarea` or `select`.
+    pub element: String,
+    /// `value` or `checked`.
+    pub attribute: String,
+    /// What it is bound to: `selected ? selected.name : ""`.
+    pub source: String,
 }
 
 /// The element a template has to render to count as a document.
@@ -625,8 +647,30 @@ fn substituted_token(tt: TokenTree) -> TokenTree {
     tt
 }
 
-/// Parse a template. What its kind refuses is [`check`]'s to say.
+/// Parse a template, or say the first thing in it that is refused. What its
+/// kind refuses is [`check`]'s to say.
 pub fn parse(input: TokenStream) -> Result<Parsed, Error> {
+    parse_all(input).map_err(|mut errors| errors.remove(0))
+}
+
+/// Parse a template, or say every text in it that is not one quoted string,
+/// in written order, with the refusal that ended the reading after them.
+/// The list is never empty.
+pub fn parse_all(input: TokenStream) -> Result<Parsed, Vec<Error>> {
+    let mut unquoted = Vec::new();
+    match read(input, &mut unquoted) {
+        Ok(parsed) if unquoted.is_empty() => Ok(parsed),
+        Ok(_) => Err(unquoted),
+        Err(error) => {
+            unquoted.push(error);
+            Err(unquoted)
+        }
+    }
+}
+
+/// Read a template to its end, or to the first refusal other than a text
+/// without quotes: those go into `unquoted`, and the reading goes on.
+fn read(input: TokenStream, unquoted: &mut Vec<Error>) -> Result<Parsed, Error> {
     let call_site = Span::call_site();
     let mut parser = Parser {
         toks: input.into_iter().map(substituted_token).collect(),
@@ -650,6 +694,9 @@ pub fn parse(input: TokenStream) -> Result<Parsed, Error> {
         slots: Vec::new(),
         client_tags: Vec::new(),
         root_element: None,
+        hearing: 0,
+        unheard: Vec::new(),
+        unquoted: Vec::new(),
     };
     let inline = parser.inline_directive();
     let forced_component = parser.named_directive("component");
@@ -660,7 +707,9 @@ pub fn parse(input: TokenStream) -> Result<Parsed, Error> {
     };
     parser.refuse_string_template()?;
     let mut ops = Vec::new();
-    parser.nodes(&mut ops)?;
+    let nodes = parser.nodes(&mut ops);
+    unquoted.append(&mut parser.unquoted);
+    nodes?;
 
     if let Some(tt) = parser.peek() {
         return Err(Error {
@@ -696,6 +745,7 @@ pub fn parse(input: TokenStream) -> Result<Parsed, Error> {
         slots: parser.slots,
         client_tags: parser.client_tags,
         root_element: parser.root_element,
+        unheard: parser.unheard,
     })
 }
 
@@ -1561,6 +1611,12 @@ struct Parser {
     slots: Vec<Span>,
     client_tags: Vec<(String, Span)>,
     root_element: Option<(Vec<String>, Vec<String>)>,
+    /// How many of the elements and component tags being parsed hear an edit
+    /// of a field inside them.
+    hearing: usize,
+    unheard: Vec<Unheard>,
+    /// Each text read so far that is not one quoted string.
+    unquoted: Vec<Error>,
 }
 
 impl Parser {
@@ -1741,7 +1797,11 @@ impl Parser {
                     self.mark_root(Root::Loose(span, "this text"));
                     ops.push(Op::Static(escape_text(&text)));
                 }
-                Some(_) => self.text(ops)?,
+                Some(_) => {
+                    let refused = self.refuse_unquoted();
+                    self.mark_root(Root::Loose(refused.span, "this text"));
+                    self.unquoted.push(refused);
+                }
             }
         }
     }
@@ -1786,17 +1846,14 @@ impl Parser {
         }
     }
 
-    /// Text written the way it is in HTML: `<h1>Rahti</h1>`.
+    /// The refusal for text written the way it is in HTML, `<h1>Rahti</h1>`,
+    /// or as several strings side by side. It names the one string to write.
     ///
     /// Each token knows its own source text; what a token stream forgets is
     /// the space between them, and that is what [`Parser::gap`] works out
-    /// from the positions.
-    ///
-    /// Whitespace touching the tags follows JSX: a gap holding a newline is
-    /// the indentation of the markup and disappears, a gap on one line is a
-    /// space the author typed and survives. So `Hello <b>world</b>` keeps its
-    /// space, while text sitting on its own line does not pick one up.
-    fn text(&mut self, ops: &mut Vec<Op>) -> Result<(), Error> {
+    /// from the positions. A space the author typed beside a tag is part of
+    /// the string, since that is where quoted text keeps it.
+    fn refuse_unquoted(&mut self) -> Error {
         let span = self.span_now();
         let first = self.pos;
         while !self.ends_text_run(0) {
@@ -1812,16 +1869,16 @@ impl Parser {
             if i > first && self.gap(i - 1, i) != Gap::None {
                 text.push(' ');
             }
-            text.push_str(&token_text(&self.toks[i]));
+            let written = token_text(&self.toks[i]);
+            text.push_str(&unquote(&written).unwrap_or(written));
         }
         if self.gap(last, last + 1) == Gap::Space {
             text.push(' ');
         }
-
-        refuse_raw_brace(&text, span)?;
-        self.mark_root(Root::Loose(span, "this text"));
-        ops.push(Op::Static(escape_text(&text)));
-        Ok(())
+        Error {
+            span,
+            msg: crate::authoring::unquoted_text(&text),
+        }
     }
 
     /// What separated two tokens, by index.
@@ -1923,7 +1980,10 @@ impl Parser {
         let row_provider = provider && self.loop_rows.last() == Some(&self.depth);
 
         let mut markup = format!("<{name}");
+        let bound_from = self.client_code.len();
         let attrs = self.tag_attributes(&name)?;
+        self.note_unheard(&name, &attrs, bound_from);
+        let hears = hears_edits(&attrs);
         // A bare `<script>` is a component script, compiled ahead of time. One
         // with a `type` is a data block, written as it stands.
         if name == "script" {
@@ -2026,6 +2086,7 @@ impl Parser {
         } else {
             self.depth += 1;
             self.open.push(name.clone());
+            self.hearing += usize::from(hears);
             let template = name == "template";
             if template {
                 self.in_template += 1;
@@ -2083,6 +2144,7 @@ impl Parser {
                 self.in_template -= 1;
             }
             self.open.pop();
+            self.hearing -= usize::from(hears);
             self.depth -= 1;
             nodes?;
         }
@@ -2090,6 +2152,37 @@ impl Parser {
         self.close_tag(&name, open)?;
         ops.push(Op::Static(format!("</{name}>")));
         Ok(())
+    }
+
+    /// Record `tag` in [`Parsed::unheard`] when it is a field the user can
+    /// edit, bound to a value no handler updates. `from` is where the code of
+    /// its own attributes starts in `client_code`.
+    fn note_unheard(&mut self, tag: &str, attrs: &[TagAttr], from: usize) {
+        if self.hearing > 0
+            || !matches!(tag, "input" | "textarea" | "select")
+            || attrs.iter().any(attribute_hears)
+            || fixed_field(attrs)
+        {
+            return;
+        }
+        let attribute = match input_type(tag, attrs) {
+            Some("checkbox" | "radio") => "checked",
+            Some("hidden" | "submit" | "button" | "reset" | "image" | "file") | None => return,
+            _ => "value",
+        };
+        let own = &self.client_code[from..];
+        // `undefined` and `null` bind nothing: the field is the user's.
+        if let Some(code) = own.iter().find(|code| {
+            code.attribute.as_deref() == Some(attribute)
+                && !matches!(code.source.trim(), "undefined" | "null")
+        }) {
+            self.unheard.push(Unheard {
+                span: code.span,
+                element: tag.to_string(),
+                attribute: attribute.to_string(),
+                source: code.source.clone(),
+            });
+        }
     }
 
     /// `</name>`, which must close the tag opened at `open`.
@@ -2129,6 +2222,7 @@ impl Parser {
             TagAttr::Literal {
                 name,
                 value: Some(value),
+                ..
             } if name == "type" => is_data_script_type(value),
             _ => false,
         });
@@ -2460,7 +2554,15 @@ impl Parser {
             return self.err(format!("rahti: expected `>` or `/>` to close `<{name}`"));
         }
         self.next();
-        let children = self.children(&name, open)?;
+        // A component given `on_change` may listen around its children.
+        let hears = client.iter().any(|prop| {
+            matches!(prop, ClientProp::Binding { name, .. }
+                if EDIT_EVENTS.contains(&name.replace(['-', '_'], "").as_str()))
+        });
+        self.hearing += usize::from(hears);
+        let children = self.children(&name, open);
+        self.hearing -= usize::from(hears);
+        let children = children?;
         ops.push(Op::Component(ComponentCall {
             name: ident,
             props,
@@ -3017,6 +3119,7 @@ impl Parser {
                 attrs.push(TagAttr::Literal {
                     name: source,
                     value: None,
+                    quoted: false,
                 });
                 continue;
             }
@@ -3032,14 +3135,25 @@ impl Parser {
 
             if !self.is_punct(0, '=') {
                 // Boolean attribute: `<input required>`.
-                attrs.push(TagAttr::Literal { name, value: None });
+                attrs.push(TagAttr::Literal {
+                    name,
+                    value: None,
+                    quoted: false,
+                });
                 continue;
             }
             self.next(); // '='
 
             match self.peek().cloned() {
-                Some(TokenTree::Literal(_)) => {
+                Some(TokenTree::Literal(literal)) => {
                     let span = self.span_now();
+                    let written = literal.to_string();
+                    if unquote(&written).is_none() {
+                        return Err(Error {
+                            span,
+                            msg: crate::authoring::unquoted_attribute(&name, &written),
+                        });
+                    }
                     let value = self.literal_text()?;
                     if is_native_event_name(&name) {
                         return Err(Error {
@@ -3053,6 +3167,21 @@ impl Parser {
                             msg: crate::authoring::server_value_in_text(&name),
                         });
                     }
+                    // A loop is read before its braces: a destructured row is
+                    // a loop written wrongly, not a binding in text.
+                    let collection = if name == "pp-for" {
+                        let rows =
+                            crate::scope::loop_names(&value).filter(|names| names.len() <= 2);
+                        let (Some(_), Some(collection)) = (rows, loop_collection(&value)) else {
+                            return Err(Error {
+                                span,
+                                msg: crate::authoring::loop_form(&value),
+                            });
+                        };
+                        Some(collection)
+                    } else {
+                        None
+                    };
                     refuse_raw_brace(&value, span)?;
                     if value.to_ascii_lowercase().contains("__pp_") {
                         return Err(Error {
@@ -3060,9 +3189,7 @@ impl Parser {
                             msg: crate::authoring::runtime_name_in_value(&name),
                         });
                     }
-                    if name == "pp-for"
-                        && let Some(collection) = loop_collection(&value)
-                    {
+                    if let Some(collection) = collection {
                         self.client_code.push(ClientSource {
                             kind: ClientKind::Expression,
                             key: collection.clone(),
@@ -3077,6 +3204,8 @@ impl Parser {
                         });
                     }
                     attrs.push(TagAttr::Literal {
+                        // A `pp-for` is code, quoted or not.
+                        quoted: name != "pp-for",
                         name,
                         value: Some(value),
                     });
@@ -3105,6 +3234,12 @@ impl Parser {
                 // `{expr}`: the client runtime binds this attribute.
                 Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Brace => {
                     let source = binding_source(&g)?;
+                    if name == "pp-for" {
+                        return Err(Error {
+                            span: g.span(),
+                            msg: crate::authoring::braced_loop(&source),
+                        });
+                    }
                     if let Some(msg) = crate::authoring::binding_mistake(Some(&name), &source) {
                         return Err(Error {
                             span: g.span(),
@@ -3122,6 +3257,7 @@ impl Parser {
                     attrs.push(TagAttr::Literal {
                         name,
                         value: Some(source),
+                        quoted: false,
                     });
                 }
                 _ => {
@@ -3216,12 +3352,90 @@ impl Parser {
     }
 }
 
+/// The handlers an edit of a field reaches, on the field or, as the event
+/// bubbles, on an element around it.
+const EDIT_EVENTS: [&str; 3] = ["oninput", "onchange", "onbeforeinput"];
+
+/// The other handlers on a field itself that can take what was typed.
+const FIELD_EVENTS: [&str; 7] = [
+    "onkeydown",
+    "onkeyup",
+    "onkeypress",
+    "onblur",
+    "onfocusout",
+    "onpaste",
+    "onclick",
+];
+
+/// Whether an element's own attributes hear an edit made inside it.
+fn hears_edits(attrs: &[TagAttr]) -> bool {
+    attrs.iter().any(|attr| match attr {
+        TagAttr::Literal { name, .. } | TagAttr::Value { name, .. } => {
+            EDIT_EVENTS.contains(&name.to_ascii_lowercase().as_str()) || name.starts_with("{...")
+        }
+        // What a spread carries is not known here.
+        TagAttr::Spread(_) => true,
+    })
+}
+
+/// Whether one attribute of a field may put an edit into its value.
+fn attribute_hears(attr: &TagAttr) -> bool {
+    match attr {
+        TagAttr::Literal { name, .. } if name.starts_with('{') => true,
+        TagAttr::Literal { name, .. } | TagAttr::Value { name, .. } => {
+            let name = name.to_ascii_lowercase();
+            EDIT_EVENTS.contains(&name.as_str()) || FIELD_EVENTS.contains(&name.as_str())
+        }
+        TagAttr::Spread(_) => true,
+    }
+}
+
+/// Whether a field is written as one the user never edits: `readonly` or
+/// `disabled`, bare, as text or as a constant `true`. A condition,
+/// `disabled={busy}`, leaves it editable some of the time.
+fn fixed_field(attrs: &[TagAttr]) -> bool {
+    attrs.iter().any(|attr| match attr {
+        TagAttr::Literal { name, value, .. } => {
+            matches!(name.to_ascii_lowercase().as_str(), "readonly" | "disabled")
+                && value.as_deref().is_none_or(|value| {
+                    !value.starts_with('{') || value.trim_matches(['{', '}', ' ']) == "true"
+                })
+        }
+        TagAttr::Value { name, expr, .. } => {
+            matches!(name.to_ascii_lowercase().as_str(), "readonly" | "disabled")
+                && expr.to_string() == "true"
+        }
+        TagAttr::Spread(_) => false,
+    })
+}
+
+/// The `type` of an `<input>`, `text` when it names none, and `text` for the
+/// other fields. `None` when the type is worked out later.
+fn input_type<'a>(tag: &str, attrs: &'a [TagAttr]) -> Option<&'a str> {
+    if tag != "input" {
+        return Some("text");
+    }
+    let written = attrs.iter().find(|attr| {
+        matches!(attr, TagAttr::Literal { name, .. } | TagAttr::Value { name, .. }
+            if name.eq_ignore_ascii_case("type"))
+    });
+    match written {
+        None => Some("text"),
+        Some(TagAttr::Literal {
+            value: Some(value), ..
+        }) if !value.starts_with('{') => Some(value),
+        Some(TagAttr::Literal { value: None, .. }) => Some("text"),
+        Some(_) => None,
+    }
+}
+
 /// The literal value of the attribute `name` in `attrs`.
 fn attr_literal(attrs: &[TagAttr], name: &str) -> Option<String> {
     attrs.iter().find_map(|attr| match attr {
         TagAttr::Literal {
             name: written,
             value: Some(value),
+            ..
         } if written == name => Some(value.clone()),
         _ => None,
     })
@@ -3258,9 +3472,13 @@ fn emit_attributes(attrs: Vec<TagAttr>, markup: &mut String, ops: &mut Vec<Op>) 
     if !attrs.iter().any(|a| matches!(a, TagAttr::Spread(_))) {
         for attr in attrs {
             match attr {
-                TagAttr::Literal { name, value } => {
+                TagAttr::Literal {
+                    name,
+                    value,
+                    quoted,
+                } => {
                     markup.push(' ');
-                    write_literal_attribute(markup, &name, value.as_deref());
+                    write_literal_attribute(markup, &name, value.as_deref(), quoted);
                 }
                 TagAttr::Value {
                     name,
@@ -3288,8 +3506,9 @@ fn emit_attributes(attrs: Vec<TagAttr>, markup: &mut String, ops: &mut Vec<Op>) 
 
 /// `name="value"` as a template carries it: a native handler under its inert
 /// `pp-on…` name, so the browser is never asked to compile it, and a client
-/// spread (`{...rest}`) as the name it is written as.
-pub fn write_literal_attribute(markup: &mut String, name: &str, value: Option<&str>) {
+/// spread (`{...rest}`) as the name it is written as. `quoted` says the value
+/// was written in quotes, which [`escape_quoted_attr`] escapes.
+pub fn write_literal_attribute(markup: &mut String, name: &str, value: Option<&str>, quoted: bool) {
     if name.starts_with('{') {
         markup.push_str(name);
         return;
@@ -3300,7 +3519,11 @@ pub fn write_literal_attribute(markup: &mut String, name: &str, value: Option<&s
     markup.push_str(name);
     if let Some(value) = value {
         markup.push_str("=\"");
-        markup.push_str(&escape_attr(value));
+        markup.push_str(&if quoted {
+            escape_quoted_attr(value)
+        } else {
+            escape_attr(value)
+        });
         markup.push('"');
     }
 }
@@ -4060,6 +4283,13 @@ fn entity_len(s: &str) -> Option<usize> {
         return None;
     }
     Some(s.len() - body.len() + digits + 1)
+}
+
+/// Escape an attribute value the author wrote in quotes: as [`escape_text`]
+/// does, a character reference written out in full is left alone, and a `"`
+/// is escaped too. `title="x &amp; y"` shows `x & y`, as HTML reads it.
+pub fn escape_quoted_attr(s: &str) -> String {
+    escape_text(s).replace('"', "&quot;")
 }
 
 fn escape_attr(s: &str) -> String {

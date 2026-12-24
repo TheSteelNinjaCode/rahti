@@ -4,7 +4,9 @@
 //! entities say the rest. A table with a column for the loaded row's id takes
 //! the values as rows of its own. Any other is looked up, and the id found
 //! goes in the loaded row's own column or in the table that joins the two.
-use super::{Kind, Options, Row, fault, kind_of, quoted, said, same_in_all, whole_number_or_text};
+use super::{
+    Kind, Options, Problems, Row, fault, kind_of, quoted, said, same_in_all, whole_number_or_text,
+};
 use crate::generate::{pascal, snake};
 use serde_json::Value;
 use std::{
@@ -539,7 +541,7 @@ pub(super) fn not_lines(value: &Value) -> Option<String> {
 }
 
 /// Every linked value has its column's type, and none is given twice in a row.
-pub(super) fn check(links: &[Link], rows: &[Row], problems: &mut Vec<String>) {
+pub(super) fn check(links: &[Link], rows: &[Row], problems: &mut Problems) {
     for link in links {
         let key = &link.key;
         let mut without = 0;
@@ -547,19 +549,21 @@ pub(super) fn check(links: &[Link], rows: &[Row], problems: &mut Vec<String>) {
         for (at, row) in rows.iter().enumerate().map(|(at, row)| (at + 1, row)) {
             let Some(value) = row.get(key).filter(|value| !value.is_null()) else {
                 if !link.optional {
-                    problems.push(format!("row {at}: `{key}` is missing"));
+                    problems.add(at, format!("`{key}` is missing"));
                 }
                 without += 1;
                 continue;
             };
             if link.lines {
-                problems.extend(not_lines(value).map(|said| format!("row {at}: `{key}` {said}")));
+                if let Some(said) = not_lines(value) {
+                    problems.add(at, format!("`{key}` {said}"));
+                }
                 continue;
             }
             let one = std::slice::from_ref(value);
             for value in value.as_array().map_or(one, Vec::as_slice) {
                 if let Some(fault) = fault(link.kind, link.length, value) {
-                    problems.push(format!("row {at}: `{key}` holds {fault}"));
+                    problems.add(at, format!("`{key}` holds {fault}"));
                     continue;
                 }
                 for &(parent, own) in &link.single {
@@ -575,18 +579,21 @@ pub(super) fn check(links: &[Link], rows: &[Row], problems: &mut Vec<String>) {
                         Place::Rows(added) => &added.table,
                         Place::Column(own) => own,
                     };
-                    problems.push(match (row == at, own) {
-                        (true, true) => format!("row {at}: `{key}` holds {value} twice"),
-                        (false, true) => {
-                            format!("row {at}: `{key}` {value} is also in row {row}")
-                        }
-                        (true, false) => format!(
-                            "row {at}: `{key}` holds more than one, and `{table}` takes one"
-                        ),
-                        (false, false) => {
-                            format!("row {at}: `{key}` adds a second row, and `{table}` takes one")
-                        }
-                    });
+                    problems.add(
+                        at,
+                        match (row == at, own) {
+                            (true, true) => format!("`{key}` holds {value} twice"),
+                            (false, true) => {
+                                format!("`{key}` {value} is also in row {row}")
+                            }
+                            (true, false) => {
+                                format!("`{key}` holds more than one, and `{table}` takes one")
+                            }
+                            (false, false) => {
+                                format!("`{key}` adds a second row, and `{table}` takes one")
+                            }
+                        },
+                    );
                     break;
                 }
             }

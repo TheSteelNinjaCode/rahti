@@ -29,6 +29,10 @@ mod tests;
 /// diff unreadable and every test flaky.
 pub type Ledger = BTreeMap<String, String>;
 
+/// The rules that make `public/uploads/` the place for files the running
+/// application stores and serves.
+pub(crate) const UPLOADS_IGNORE: &str = "public/uploads/.gitignore";
+
 pub fn run(args: &[&str]) -> Result<(), String> {
     let mut options = Options::parse(args)?;
 
@@ -116,9 +120,8 @@ pub fn project_files(
             "{{ path = \"{}/crates/rahti\" }}",
             path.replace('\\', "/").trim_end_matches('/')
         ),
-        // Pinned to all three components, not `"0.0"`. Under cargo's semver
-        // rules every `0.0.x` is its own incompatible line, so `"0.0"` would
-        // let a project drift onto a release the framework never promised it,
+        // Pinned to all three components. A shorter requirement would let a
+        // project drift onto a release whose scaffold files it does not have,
         // and the framework ships in lockstep.
         //
         // The tool's own version rather than a literal, so a release
@@ -199,6 +202,7 @@ pub fn project_files(
         ("public/js/pp.d.ts".into(), t::PP_TYPES.into()),
         ("jsconfig.json".into(), t::JSCONFIG.into()),
         ("public/favicon.ico".into(), t::FAVICON.into()),
+        (UPLOADS_IGNORE.into(), t::UPLOADS_GITIGNORE.into()),
         // The framework's own account of itself. Rahti is not in anyone's
         // training data, so a project without these files gives a coding
         // agent nothing to read — and the guide is for people just as much.
@@ -241,7 +245,7 @@ pub fn project_files(
         ));
     }
 
-    if db.is_some() {
+    if let Some(backend) = db {
         files.push((
             "src/tests/database.rs".into(),
             t::database_tests_rs().into_bytes(),
@@ -252,8 +256,17 @@ pub fn project_files(
         ));
         // No entity and no migration: a new project's database starts with
         // no tables, and `rahti-build` creates both directories.
-        files.push(("src/db.rs".into(), t::DB_RS.into()));
+        files.push(("src/db.rs".into(), t::db_rs(backend).into_bytes()));
         files.push(("src/tests/db_probe.rs".into(), t::DB_PROBE.into()));
+    }
+
+    // Text is written with LF, whatever line endings the checkout this tool
+    // was built from had: the embedded documents carry those, and the ledger
+    // records what is written.
+    for (_, contents) in &mut files {
+        if std::str::from_utf8(contents).is_ok() {
+            *contents = unix(contents);
+        }
     }
 
     // A project starts formatted: `cargo rahti check` fails one whose
@@ -273,6 +286,23 @@ pub fn project_files(
 
     // `.env` is deliberately not here — see `UNTRACKED`.
     files
+}
+
+/// `bytes` with every CRLF read as LF.
+///
+/// The scaffold writes LF, and a checkout may not hand it back: git on
+/// Windows converts a text file to CRLF on the way out. That is the same file
+/// and nobody's edit, so `upgrade` compares every file in this form too.
+pub(crate) fn unix(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut rest = bytes;
+    while let Some(at) = rest.windows(2).position(|pair| pair == b"\r\n") {
+        out.extend_from_slice(&rest[..at]);
+        out.push(b'\n');
+        rest = &rest[at + 2..];
+    }
+    out.extend_from_slice(rest);
+    out
 }
 
 /// Files the scaffold creates but does not own afterwards.
@@ -616,7 +646,9 @@ fn report(name: &str, tailwind: bool, db: Option<Backend>, ws: bool, mcp: bool, 
         println!("  WebSockets are on: `rahti` carries its `ws` feature, so mark an");
         println!("  async function `#[socket]` beside the page whose script opens it,");
         println!("  give it a final `socket: rahti::ws::Socket` parameter, and connect");
-        println!("  from the browser with `pp.socket(\"name\", {{ … }}, {{ onMessage }})`.\n");
+        println!(
+            "  from the browser with `pp.socket(\"name\", {{ … }}, {{ onMessage, onError }})`.\n"
+        );
     }
 
     if db.is_some() {

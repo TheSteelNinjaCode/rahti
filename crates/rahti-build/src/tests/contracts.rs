@@ -192,119 +192,6 @@ fn contracts_carry_the_shapes_their_file_can_account_for() {
 }
 
 #[test]
-fn streams_are_not_described_as_json_responses() {
-    let f = syn::parse_str("#[rpc] fn events() -> Result<RpcStream> { todo!() }").unwrap();
-    let contract = describe_alone(&f);
-    assert_eq!(contract["response"]["transport"], "stream");
-    assert_eq!(contract["response"]["schemaStatus"], "stream");
-    assert_eq!(contract["response"]["typescript"], Value::Null);
-}
-
-/// Every struct the module generated beside the routes can name, by path,
-/// and nothing it might not be able to.
-#[test]
-fn the_crates_reachable_structs_are_listed_by_path() {
-    let tree = crate::tree::Tree::new("crate-wide-shapes");
-    tree.file(
-        "lib.rs",
-        "mod services;
-         pub mod routes;
-         mod hidden { #[derive(serde::Serialize)] pub struct Inline { id: u32 } }
-         #[cfg(test)]
-         mod only_in_tests;
-         #[derive(serde::Serialize)]
-         struct AtTheRoot { id: u32 }",
-    );
-    tree.file(
-        "services.rs",
-        "pub mod projects;
-         mod internal;
-         #[derive(serde::Serialize)]
-         pub(crate) struct Summary { total: u32 }
-         #[derive(serde::Serialize)]
-         struct Private { id: u32 }",
-    );
-    tree.file(
-        "services/projects.rs",
-        "use serde::Serialize;
-         #[derive(Serialize)]
-         #[serde(rename_all = \"camelCase\")]
-         pub struct Project { id: u32, display_name: String, owner: Option<Owner> }
-         #[derive(Serialize)]
-         pub struct Owner { email: String }
-         #[derive(Serialize)]
-         pub struct Page<T> { rows: Vec<T> }
-         #[derive(Serialize)]
-         pub struct Newtype(u32);
-         pub struct Manual { id: u32 }
-         #[cfg(feature = \"extra\")]
-         #[derive(Serialize)]
-         pub struct Gated { id: u32 }",
-    );
-    tree.file(
-        "services/internal.rs",
-        "#[derive(serde::Serialize)] pub struct Unreachable { id: u32 }",
-    );
-    tree.file(
-        "only_in_tests.rs",
-        "#[derive(serde::Serialize)] pub struct Fixture { id: u32 }",
-    );
-    tree.file(
-        "routes.rs",
-        "#[path = \"app/page.rs\"]
-         mod p_root;",
-    );
-    tree.file(
-        "app/page.rs",
-        "#[derive(serde::Serialize)]
-         pub struct Row { id: u32 }
-         #[derive(serde::Serialize)]
-         struct Local { id: u32 }\npub async fn page() -> Html { todo!() }",
-    );
-    let routes = tree.path().join("routes.rs");
-    let shapes = inventory(&[], &[], &routes.to_string_lossy(), &[]).shapes;
-    let listed: Vec<&str> = shapes
-        .lines()
-        .filter_map(|line| line.strip_prefix("G\t*\t"))
-        .collect();
-    assert_eq!(
-        listed,
-        [
-            // Private at the root is visible below the root.
-            "crate::AtTheRoot\tAtTheRoot",
-            // A private module of the root is visible below the root; a
-            // private struct inside it is not.
-            "crate::services::Summary\tSummary",
-            "crate::services::projects::Project\tProject",
-            "crate::services::projects::Owner\tOwner",
-            // A page's module is private to the routes, which the generated
-            // module sits in; the page's own private struct is out of reach.
-            "crate::routes::p_root::Row\tRow",
-            "crate::hidden::Inline\tInline",
-        ],
-        "{shapes}"
-    );
-    // The JSON Serde writes, renames included.
-    assert!(
-        shapes.lines().any(|line| line
-            == "T\t*\tProject\t{ id: number; displayName: string; owner: Owner | null }"),
-        "{shapes}"
-    );
-}
-
-#[test]
-fn a_crate_without_a_routes_module_lists_nothing() {
-    let tree = crate::tree::Tree::new("no-routes-module");
-    tree.file(
-        "lib.rs",
-        "#[derive(serde::Serialize)] pub struct Row { id: u32 }",
-    );
-    let routes = tree.path().join("routes.rs");
-    let shapes = inventory(&[], &[], &routes.to_string_lossy(), &[]).shapes;
-    assert!(!shapes.contains("G\t"), "{shapes}");
-}
-
-#[test]
 fn stream_chunks_have_their_own_contract() {
     let f =
         syn::parse_str("#[rpc] fn events() -> Result<TypedRpcStream<u32>> { todo!() }").unwrap();
@@ -313,4 +200,20 @@ fn stream_chunks_have_their_own_contract() {
     assert_eq!(c["response"]["schemaStatus"], "resolved");
     assert_eq!(c["response"]["chunk"]["typescript"], "number");
     assert!(c["response"]["typescript"].is_null());
+}
+
+#[test]
+fn an_rpc_written_by_its_path_keeps_its_contract_and_its_auth() {
+    let file: syn::File = syn::parse_str(
+        "#[crate::rahti::rpc(auth)] pub async fn save(id: i32) -> i32 { id }\n\
+         #[rahti::rpc] pub async fn read() -> i32 { 1 }",
+    )
+    .unwrap();
+    let mut found = Vec::new();
+    functions_in(&file.items, &mut found);
+    let auth: Vec<_> = found
+        .into_iter()
+        .map(|function| describe_alone(function)["authRequired"].clone())
+        .collect();
+    assert_eq!(auth, [json!(true), json!(false)]);
 }

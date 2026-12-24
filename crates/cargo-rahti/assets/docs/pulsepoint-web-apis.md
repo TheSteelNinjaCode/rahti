@@ -30,7 +30,7 @@ The parts divide the work:
 
 | Job | Use |
 | --- | --- |
-| Data from the server | `#[rpc]` + `pp.rpc`, `RpcStream`, `#[socket]` + `pp.socket`, or `@{value}` for the first render |
+| Data from the server | `#[rpc]` + `pp.rpc`, `TypedRpcStream<T>`, `#[socket]` + `pp.socket`, or `@{value}` for the first render |
 | Values the markup shows | `pp.state` — a change re-renders the owning component and updates only the DOM nodes that differ |
 | Handles to browser objects | `pp.ref` — devices, buffers, contexts, workers, audio graphs, streams; a ref change never re-renders |
 | Acquire, feed, release | `pp.effect` — create on mount, push new state in when it changes, dispose in the cleanup |
@@ -190,6 +190,75 @@ async function analyze() {
     worker.current.postMessage(await pp.rpc("export_rows"));
 }
 ```
+
+### A Service Worker
+
+A page that opens without the network needs a worker served from the root,
+`public/sw.js`: a worker answers only for URLs under its own. Its URL is a
+Trusted Types sink too, so admit `/sw.js` in the policy above and register it
+once, from `public/js/app.js`:
+
+```javascript
+if ("serviceWorker" in navigator) {
+    navigator.serviceWorker.register(window.workerUrl("/sw.js")).catch(console.error);
+}
+```
+
+It answers for every request of the site, so what it keeps decides whether a
+deploy or an edit is ever seen:
+
+```javascript
+// public/sw.js
+const CACHE = "app-v1";
+
+self.addEventListener("install", () => self.skipWaiting());
+self.addEventListener("activate", (event) => event.waitUntil(self.clients.claim()));
+self.addEventListener("fetch", (event) => {
+    const { request } = event;
+    const url = new URL(request.url);
+    if (request.method !== "GET" || url.origin !== location.origin) return;
+    if (url.pathname.startsWith("/__rahti/")) return;
+    event.respondWith(answer(event, request, url));
+});
+
+async function answer(event, request, url) {
+    const cache = await caches.open(CACHE);
+    const version = /^\/_rahti\/v\/[^/]+\//.exec(url.pathname)?.[0];
+    if (version) {
+        const kept = await cache.match(request);
+        if (kept) return kept;
+        // The first file of a new deploy: the last one's are done with.
+        for (const old of await cache.keys()) {
+            const path = new URL(old.url).pathname;
+            if (path.startsWith("/_rahti/v/") && !path.startsWith(version)) await cache.delete(old);
+        }
+    }
+    try {
+        const fresh = await fetch(request);
+        const rule = fresh.headers.get("cache-control") ?? "";
+        if (fresh.status === 200 && !/private|no-store/.test(rule)) {
+            event.waitUntil(cache.put(request, fresh.clone()));
+        }
+        return fresh;
+    } catch (offline) {
+        const kept = await cache.match(request);
+        if (kept) return kept;
+        throw offline;
+    }
+}
+```
+
+- **Cache first only for `/_rahti/v/<version>/…`**, whose URL changes with its
+  content. Every other URL is asked of the server first; from the cache it
+  would be the old page or file for ever.
+- **Never keep a `private` or `no-store` response.** The Cache API ignores
+  `Cache-Control`, and a signed-in person's page kept there is shown to
+  whoever uses the browser next.
+- **Leave RPCs, streams and sockets alone.** They are not `GET`, and a call
+  that fails offline has to reach the page's `catch`. Keep what someone wrote
+  in IndexedDB and send it on the window's `online` event.
+- **`/__rahti/…` is the development server's.** A worker that answers for it
+  stops live reload.
 
 ## Third-Party Libraries
 
@@ -629,8 +698,8 @@ the ownership contract where a person would notice it breaking:
 - A library mounts into an empty `<div pp-ref={host}></div>`, and a widget
   component's commands are methods it offers with `pp.imperativeHandle`.
 - Another library's custom element is written as HTML under its own
-  prefix: `{…}` values reach its properties, and an event with a hyphen in
-  its name is listened for in an effect.
+  prefix: `{…}` values reach its properties, and its events are `on…`
+  handlers, hyphens included: `onrating-change={…}`.
 - Per-frame values live in refs and per-frame work runs on
   `requestAnimationFrame`. Never call a state setter every frame; set state
   only when something on screen changes.

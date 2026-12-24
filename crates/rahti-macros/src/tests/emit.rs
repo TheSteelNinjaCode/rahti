@@ -47,6 +47,66 @@ fn statics(src: &str, file: &str) -> String {
     out[at..].to_string()
 }
 
+/// No tag places a route file, so `pp.props` read in one is always
+/// `undefined`: refused in the markup, a handler, a script, a nested
+/// template and used whole.
+#[test]
+fn a_route_file_reading_props_is_refused() {
+    for (src, read) in [
+        ("<h1>{pp.props.title}</h1>", "`pp.props.title`"),
+        (
+            "<a onclick={go(pp.props.path)}>\"x\"</a>",
+            "`pp.props.path`",
+        ),
+        ("<p>{pp?.props?.userName}</p>", "`pp.props.userName`"),
+        (
+            "<ul>@{html! { <li>{pp.props.row}</li> }}</ul>",
+            "`pp.props.row`",
+        ),
+        (
+            "<main><script>r##\"const { rows } = pp.props;\"##</script></main>",
+            "`pp.props.rows`",
+        ),
+        (
+            "<main><script>r##\"const all = pp.props;\"##</script></main>",
+            "`pp.props`",
+        ),
+    ] {
+        for file in [PAGE, "src/app/layout.rs"] {
+            let msg = refused(src, file);
+            assert!(
+                msg.starts_with(&format!("rahti[RAHTI_PROPS_IN_ROUTE_FILE]: {read}")),
+                "{file}: {src}\n{msg}"
+            );
+        }
+    }
+    let msg = refused("<p>{pp.props.userName}</p>", PAGE);
+    assert!(msg.contains("`@{user_name}` in the markup"), "{msg}");
+    let msg = refused("<main>{pp.props.children}</main>", "src/app/layout.rs");
+    assert!(
+        msg.starts_with("rahti[RAHTI_CHILDREN_AS_PROP]: this route file reads"),
+        "{msg}"
+    );
+}
+
+/// What only looks like that read stays: a component declared in a page's
+/// file, a name of the page's own, and the words in text or a string.
+#[test]
+fn ordinary_code_beside_props_is_kept() {
+    code(
+        "@component \"src/app/page.rs#Row\" <li>{pp.props.title}</li>",
+        PAGE,
+    );
+    for src in [
+        "<p>\"Read pp.props.title in a component\"</p>",
+        "<p>{\"pp.props.title\"}</p>",
+        "<main>{chart.props.title}<script>r##\"const chart = { props: { title: 1 } };\"##</script></main>",
+        "<main><script>r##\"\n// pp.props is a component's\nconst n = 1;\n\"##</script></main>",
+    ] {
+        code(src, PAGE);
+    }
+}
+
 #[test]
 fn static_markup_folds_into_one_write() {
     let out = code(r#"<main><h1>"Hello"</h1><p>"world"</p></main>"#, HELPER);
@@ -85,7 +145,7 @@ fn a_spread_builds_the_open_tag_and_a_handler_keeps_its_inert_name() {
         PAGE,
     );
     assert!(out.contains("AttrList :: new ()"), "{out}");
-    assert!(out.contains("set_source (\"class\" , \"b\")"), "{out}");
+    assert!(out.contains("set_quoted (\"class\" , \"b\")"), "{out}");
     assert!(
         out.contains("set_source (\"pp-onclick\" , \"{save()}\")"),
         "{out}"

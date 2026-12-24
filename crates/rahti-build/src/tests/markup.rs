@@ -92,30 +92,6 @@ fn a_handler_is_the_function_the_runtime_calls() {
 }
 
 #[test]
-fn a_name_the_script_declares_is_not_given_to_a_handler_as_the_event() {
-    let lines = lines(
-        r###"fn page() -> Html { html! {
-            <section>
-                <button onclick={close(el, currentTarget, target)}>"Close"</button>
-                <script>r##"
-                    const el = pp.ref(null);
-                    const target = "panel";
-                    function close(ref, button, name) {}
-                "##</script>
-            </section>
-        } }"###,
-    );
-    let handler = lines.iter().find(|line| line.contains("close(el")).unwrap();
-    assert!(
-        // Only the names the handler uses, and of those only the event's own.
-        handler
-            .contains("function (event) { const currentTarget = event.currentTarget; ((/** @param")
-            && handler.ends_with("(close(el, currentTarget, target))); });"),
-        "{handler}"
-    );
-}
-
-#[test]
 fn a_component_tags_props_are_read_in_the_writing_blocks_scope() {
     let lines = lines(
         r###"fn page() -> Html { html! {

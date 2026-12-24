@@ -239,7 +239,7 @@ pub struct Browser {
     console: Vec<ConsoleEntry>,
     pointer: (f64, f64),
     /// The `fetch` and XHR requests the page has sent and not yet had an
-    /// answer to, as `(request id, "METHOD url")`.
+    /// answer to, as `(request id, what request_name says)`.
     pending: Vec<(String, String)>,
 }
 
@@ -453,12 +453,20 @@ impl Browser {
     }
 
     /// Load a URL and wait until the document has finished loading and an
-    /// animation frame has run.
+    /// animation frame has run. A path, `/teams/7`, is one of the server the
+    /// page now shown came from.
     ///
     /// A page that gets no frames is not being painted, and a test of it
     /// proves less than it looks like, so that is an `Err` here rather than
     /// a pass or a timeout later; see [`Browser::expect_animation_frame`].
     pub async fn goto(&mut self, url: &str) -> BrowserResult<()> {
+        let url = &match url.starts_with('/') {
+            true => {
+                self.eval::<String>(&format!("location.origin + {}", json!(url)))
+                    .await?
+            }
+            false => url.to_string(),
+        };
         let navigated = self
             .command("Page.navigate", json!({ "url": url }), true)
             .await?;
@@ -514,6 +522,7 @@ impl Browser {
 
     /// Evaluate JavaScript in the page and read the result back as `T`.
     /// A promise is awaited; a thrown error is an `Err` carrying its message.
+    /// `eval::<()>` runs statements for what they do, whatever they come to.
     pub async fn eval<T: DeserializeOwned>(&mut self, expression: &str) -> BrowserResult<T> {
         let reply = self
             .command(
@@ -537,7 +546,13 @@ impl Browser {
                 exception_text(details)
             ));
         }
-        let value = reply["result"].get("value").cloned().unwrap_or(Value::Null);
+        // `()` reads only `null`, and the last expression of a statement run
+        // for its effect is often something else: `setTimeout` gives a number.
+        let ignored = std::any::type_name::<T>() == std::any::type_name::<()>();
+        let value = match reply["result"].get("value") {
+            Some(value) if !ignored => value.clone(),
+            _ => Value::Null,
+        };
         serde_json::from_value(value).map_err(|e| {
             BrowserError(format!(
                 "`{}` returned an unexpected value: {e}",
@@ -571,8 +586,17 @@ impl Browser {
                     Err(error) => format!("; {error}"),
                     Ok(()) => String::new(),
                 };
+                // The page a guard or a redirect led to, when it is not the
+                // one the test means.
+                let at = match self
+                    .eval::<String>("location.pathname + location.search")
+                    .await
+                {
+                    Ok(at) => format!("; the browser is on {at}"),
+                    Err(_) => String::new(),
+                };
                 return fail(format!(
-                    "waited {timeout:?} for `{condition}` and it never became true{unpainted}{}",
+                    "waited {timeout:?} for `{condition}` and it never became true{at}{unpainted}{}",
                     self.errors_suffix()
                 ));
             }
@@ -793,8 +817,12 @@ impl Browser {
             Ok(()) => Ok(()),
             Err(_) => {
                 let shown = self.text(selector).await;
+                let part = shown
+                    .as_ref()
+                    .map(|shown| part_of_the_text(selector, text, shown))
+                    .unwrap_or_default();
                 fail(format!(
-                    "waited {TIMEOUT:?} for `{selector}` to show {text:?}; it {}{}",
+                    "waited {TIMEOUT:?} for `{selector}` to show exactly {text:?}; it {}{part}{}",
                     match shown {
                         Ok(shown) => format!("shows {shown:?}"),
                         Err(_) => "matches no element".to_string(),
@@ -852,8 +880,8 @@ impl Browser {
         }
     }
 
-    /// Wait for requests and rendering to settle, then fail on any browser
-    /// error since launch. Unlike [`Browser::errors`], this drains browser
+    /// Wait for requests and rendering to settle, then fail on anything
+    /// [`Browser::errors`] holds since launch. Unlike [`Browser::errors`], this drains browser
     /// events before checking, including errors from deferred rendering.
     pub async fn expect_no_errors(&mut self) -> BrowserResult<()> {
         self.settle().await?;
@@ -865,13 +893,16 @@ impl Browser {
         }
     }
 
-    /// Everything the console said, and every uncaught error, so far.
+    /// Everything the console said, every uncaught error and every request
+    /// the server failed, so far.
     pub fn console(&self) -> &[ConsoleEntry] {
         &self.console
     }
 
-    /// Console errors and uncaught exceptions so far. Collected as replies
-    /// arrive, so read it after the step that might have produced one.
+    /// Console errors, uncaught exceptions, security policy violations and
+    /// requests answered with 500 or more, whether or not the page caught
+    /// them. A 4xx is not one. Collected as replies arrive, so read it after
+    /// the step that might have produced one.
     pub fn errors(&self) -> Vec<ConsoleEntry> {
         self.console
             .iter()
@@ -1005,14 +1036,30 @@ impl Browser {
                 let kind = params["type"].as_str().unwrap_or_default();
                 if kind == "Fetch" || kind == "XHR" {
                     let id = params["requestId"].as_str().unwrap_or_default().to_string();
-                    let what = format!(
-                        "{} {}",
-                        params["request"]["method"].as_str().unwrap_or("GET"),
-                        params["request"]["url"].as_str().unwrap_or_default()
-                    );
+                    let what = request_name(&params["request"]);
                     // A redirect sends the same id again.
                     self.pending.retain(|(pending, _)| *pending != id);
                     self.pending.push((id, what));
+                }
+            }
+            // The server failed. A page that catches it throws nothing, so
+            // it is recorded here. A 4xx is an answer a page is written for.
+            Some("Network.responseReceived") => {
+                let params = &event["params"];
+                let status = params["response"]["status"].as_u64().unwrap_or_default();
+                if status >= 500 {
+                    let id = params["requestId"].as_str().unwrap_or_default();
+                    let what = self
+                        .pending
+                        .iter()
+                        .find(|(pending, _)| pending == id)
+                        .map(|(_, what)| what.clone())
+                        // A page, a script or an image, which nothing waits on.
+                        .unwrap_or_else(|| request_name(&params["response"]));
+                    self.console.push(ConsoleEntry {
+                        level: "error".into(),
+                        text: format!("{what} answered {status}"),
+                    });
                 }
             }
             Some("Network.loadingFinished" | "Network.loadingFailed") => {
@@ -1050,6 +1097,24 @@ impl Drop for Browser {
     }
 }
 
+/// A request as a failure names it: its method, its address and, for an rpc,
+/// the function it called, since a page's rpcs share one address.
+fn request_name(request: &Value) -> String {
+    let rpc = request["headers"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .find(|(name, _)| name.eq_ignore_ascii_case("x-pp-function"))
+        .and_then(|(_, value)| value.as_str())
+        .map(|name| format!(" (rpc `{name}`)"))
+        .unwrap_or_default();
+    format!(
+        "{} {}{rpc}",
+        request["method"].as_str().unwrap_or("GET"),
+        request["url"].as_str().unwrap_or_default()
+    )
+}
+
 /// The readable part of a protocol exception: the error's own description
 /// (message and stack) when there is one, else the summary line.
 fn exception_text(details: &Value) -> String {
@@ -1058,6 +1123,23 @@ fn exception_text(details: &Value) -> String {
         .or_else(|| details["text"].as_str())
         .unwrap_or("an error")
         .to_string()
+}
+
+/// What to write for a test that meant a part of the text, when the element
+/// shows it with more around it; nothing otherwise.
+fn part_of_the_text(selector: &str, text: &str, shown: &str) -> String {
+    if !shown.contains(text) || shown.trim() == text {
+        return String::new();
+    }
+    let condition = format!(
+        "document.querySelector({})?.textContent.includes({})",
+        js_string(selector),
+        js_string(text)
+    );
+    format!(
+        ".\n  This compares the whole text. For a part of it, write \
+         `browser.wait_for({condition:?})`"
+    )
 }
 
 /// A string as the JavaScript literal that spells it.

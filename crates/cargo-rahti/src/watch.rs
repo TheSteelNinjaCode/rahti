@@ -9,7 +9,6 @@
 //! `public/` is not watched: the running server serves those files as they
 //! are and tells the page itself.
 
-use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -46,11 +45,7 @@ impl Watched {
             files.push(package.join("Cargo.toml"));
             files.push(package.join("build.rs"));
         }
-        let catalogs = fs::read_to_string(root.join("rahti.config.json"))
-            .ok()
-            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-            .and_then(|config| Some(root.join(config["i18n"]["dir"].as_str()?)));
-        trees.extend(catalogs);
+        trees.extend(rahti_build::catalog_dir(root));
         Self {
             root: root.to_path_buf(),
             trees,

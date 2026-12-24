@@ -8,43 +8,6 @@ const MANIFEST: &str = "[package]\nname = \"demo\"\nedition = \"2024\"\n\n\
                         [dependencies]\naxum = \"0.8.9\"\nrahti = \"0.1\"\n\n\
                         [build-dependencies]\nrahti-build = \"0.1\"\n";
 
-// ------------------------------------------------------------------- profile
-
-/// A manifest that says nothing about profiles gains the scaffold's, which is
-/// what makes its development builds link quickly and its macros run fast.
-#[test]
-fn a_manifest_without_a_profile_gains_the_development_one() {
-    let out = with_dev_profile(MANIFEST).expect("an amended manifest");
-
-    assert!(out.starts_with(MANIFEST.trim_end()), "{out}");
-    assert!(out.contains("\n\n# A development build"), "{out}");
-    assert!(
-        out.contains("[profile.dev]\ndebug = \"line-tables-only\""),
-        "{out}"
-    );
-    assert!(
-        out.contains("[profile.dev.build-override]\nopt-level = 3\n"),
-        "{out}"
-    );
-    assert_eq!(with_dev_profile(&out), None, "a second run adds nothing");
-}
-
-/// A profile the author wrote is theirs, whichever profile it is: a second
-/// `[profile.dev]` would be a manifest cargo refuses.
-#[test]
-fn a_manifest_with_any_profile_is_left_alone() {
-    for theirs in [
-        "[profile.dev]\nopt-level = 1\n",
-        "[profile.dev.package.\"*\"]\nopt-level = 2\n",
-        "[profile.release]\nlto = true\n",
-        "[profile]\ndev = { opt-level = 1 }\n",
-        "profile.dev.opt-level = 1\n",
-    ] {
-        let manifest = format!("{MANIFEST}\n{theirs}");
-        assert_eq!(with_dev_profile(&manifest), None, "{theirs}");
-    }
-}
-
 // ------------------------------------------------------------------ versions
 
 /// A pin left behind is the failure that hides best: the project compiles,
@@ -233,47 +196,6 @@ fn a_manifest_without_the_table_gains_one() {
     assert!(out.contains("[dependencies]\nsea-orm = \"2\""), "{out}");
 }
 
-// --------------------------------------------------------- dev-dependencies
-
-/// A project scaffolded before there was a test suite gains the suite's two
-/// dev-dependencies on upgrade, in their own table — not in `[dependencies]`,
-/// where they would be compiled into the application.
-#[test]
-fn a_dev_dependency_lands_in_its_own_table() {
-    let [(name, line), _] = t::DEV_DEPENDENCIES;
-    let out = with_dev_dependency(MANIFEST, name, line).expect("an amended manifest");
-
-    assert!(
-        out.contains(&format!("[dev-dependencies]\n{line}")),
-        "{out}"
-    );
-    // The tables the author had are untouched.
-    assert!(out.contains("[dependencies]\naxum = \"0.8.9\""), "{out}");
-    assert!(out.contains("[build-dependencies]\nrahti-build"), "{out}");
-}
-
-/// Twice is once, in either spelling: the bare key, or a
-/// `[dev-dependencies.name]` table of the author's own.
-#[test]
-fn a_dev_dependency_that_is_there_is_not_added_again() {
-    let [(name, line), _] = t::DEV_DEPENDENCIES;
-    let once = with_dev_dependency(MANIFEST, name, line).expect("an amended manifest");
-    assert_eq!(with_dev_dependency(&once, name, line), None);
-
-    let table = format!("{MANIFEST}\n[dev-dependencies.{name}]\nversion = \"0.1\"\n");
-    assert_eq!(with_dev_dependency(&table, name, line), None);
-}
-
-/// A crate the author already depends on outright is available to the tests
-/// without a second declaration — and their version choice is theirs.
-#[test]
-fn an_ordinary_dependency_satisfies_the_dev_dependency() {
-    let manifest = "[dependencies]\ntower = { version = \"0.5\", features = [\"full\"] }\n";
-    let [_, (name, line)] = t::DEV_DEPENDENCIES;
-    assert_eq!(name, "tower");
-    assert_eq!(with_dev_dependency(manifest, name, line), None);
-}
-
 // -------------------------------------------------------------- ws feature
 
 #[test]
@@ -435,60 +357,6 @@ fn upgrading_to_a2a_adds_the_requested_feature_without_adding_mcp() {
     assert!(with_both.contains("features = [\"a2a\", \"mcp\"]"));
 }
 
-// ------------------------------------------------------------ browser tests
-
-/// The browser tests compile against a feature only the tests need, so it
-/// goes on a `rahti` line of `[dev-dependencies]`: the one the manifest has,
-/// or the `[dependencies]` value written there with the feature beside its
-/// own.
-#[test]
-fn the_browser_test_feature_lands_on_the_dev_dependency() {
-    // No `rahti` among the dev-dependencies: the line `new` writes.
-    let out = with_browser_test(MANIFEST).unwrap().expect("an amendment");
-    assert!(
-        out.contains(
-            "[dev-dependencies]\nrahti = { version = \"0.1\", features = [\"browser-test\"] }"
-        ),
-        "{out}"
-    );
-    assert!(out.contains("[dependencies]\naxum = \"0.8.9\"\nrahti = \"0.1\"\n"));
-    assert_eq!(
-        with_browser_test(&out),
-        Ok(None),
-        "a second run adds nothing"
-    );
-
-    // A checkout stays a checkout, and keeps the features it has.
-    let local = "[dependencies]\nrahti = { path = \"../rahti/crates/rahti\", features = [\"ws\"] }\n\n\
-                 [dev-dependencies]\ntower = \"0.5\"\n";
-    let out = with_browser_test(local).unwrap().expect("an amendment");
-    assert!(
-        out.ends_with(
-            "tower = \"0.5\"\nrahti = { path = \"../rahti/crates/rahti\", \
-             features = [\"browser-test\", \"ws\"] }\n"
-        ),
-        "{out}"
-    );
-
-    // A dev-dependency that is already there gains the feature where it is.
-    let declared = "[dependencies]\nrahti = \"0.1\"\n\n[dev-dependencies]\nrahti = \"0.1\"\n";
-    let out = with_browser_test(declared).unwrap().expect("an amendment");
-    assert!(
-        out.ends_with("rahti = { version = \"0.1\", features = [\"browser-test\"] }\n"),
-        "{out}"
-    );
-    assert_eq!(out.matches("browser-test").count(), 1);
-
-    // A shape this will not guess at is refused by name.
-    let table = "[dependencies.rahti]\nversion = \"0.1\"\n";
-    assert!(
-        with_browser_test(table)
-            .unwrap_err()
-            .contains("[dependencies.rahti]")
-    );
-    assert!(with_browser_test("[package]\nname = \"x\"\n").is_err());
-}
-
 /// A test build's feature for a crate the application already depends on is
 /// a `[dev-dependencies]` line of its own, added once.
 #[test]
@@ -539,8 +407,9 @@ fn a_servers_example_is_commented_out_and_counted() {
 fn the_connection_names_the_scaffolds_examples() {
     for backend in [Backend::Postgres, Backend::MySql] {
         let example = format!("\"{}\"", t::database_url(backend));
-        assert!(t::DB_RS.contains(&example), "{backend:?}");
+        assert!(t::db_rs(backend).contains(&example), "{backend:?}");
     }
-    assert!(t::DB_RS.contains("is still the scaffold's example"));
-    assert!(t::DB_RS.contains("DATABASE_URL is not set"));
+    let db = t::db_rs(Backend::Sqlite);
+    assert!(db.contains("is still the scaffold's example"));
+    assert!(db.contains("DATABASE_URL is not set"));
 }

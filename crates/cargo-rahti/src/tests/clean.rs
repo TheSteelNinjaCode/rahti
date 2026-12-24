@@ -17,7 +17,7 @@ fn the_keep_time_and_a_dry_run_are_options() {
     let parsed = options(&["--dry-run", "--older-than", "0"]).unwrap();
     assert!(parsed.dry_run);
     assert_eq!(parsed.keep, Duration::ZERO);
-    assert!(options(&["-n", "--all"]).unwrap().all);
+    assert!(options(&["--dry-run", "--all"]).unwrap().all);
 }
 
 #[test]

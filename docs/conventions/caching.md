@@ -208,8 +208,9 @@ cache::revalidate_tag("catalog").await?;
 ```
 
 `revalidate_path` takes a concrete URL path beginning with `/`, without a
-query or fragment. It does not accept a route pattern, and it invalidates that
-path on every host. Tags are application
+query or fragment. A slug may be written as it is stored or percent-encoded:
+`/news/señal` and `/news/se%C3%B1al` are one page. It does not accept a route
+pattern, and it invalidates that path on every host. Tags are application
 defined, non-empty strings that are not only whitespace and hold no NUL byte. Keep them stable and use one vocabulary for page
 policies and mutations.
 
@@ -226,7 +227,7 @@ need to know whether stale content was invalidated; its functions return a
 
 ## Inspecting cache dependencies
 
-After `cargo check`, inspect `cargo rahti impact src/app/orders/page.rs --json`
+After `cargo check`, inspect `cargo rahti impact src/app/orders/page.rs --full`
 for potential cache consumers. The build groups matching literal keys, tags
 and page paths by type and opaque build-local number. Use `references` to
 locate each operation. A `cache` edge follows a writer, removal or revalidation

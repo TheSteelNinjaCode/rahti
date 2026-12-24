@@ -21,6 +21,7 @@ pub struct Metadata {
     description: Option<String>,
     keywords: Option<Vec<String>>,
     canonical: Option<String>,
+    alternates: BTreeMap<String, String>,
     robots: Option<Robots>,
     open_graph: BTreeMap<String, String>,
     twitter: BTreeMap<String, String>,
@@ -82,6 +83,29 @@ impl Metadata {
         self
     }
 
+    /// Name this page in another language: `hreflang` is a language tag, or
+    /// `x-default` for a reader none of the others fits. Merges by tag.
+    pub fn alternate(mut self, hreflang: impl Into<String>, url: impl Into<String>) -> Self {
+        self.alternates.insert(hreflang.into(), url.into());
+        self
+    }
+
+    /// Several [`Self::alternate`] entries, as `rahti::i18n::alternates`
+    /// returns them.
+    pub fn alternates<I, H, U>(mut self, alternates: I) -> Self
+    where
+        I: IntoIterator<Item = (H, U)>,
+        H: Into<String>,
+        U: Into<String>,
+    {
+        self.alternates.extend(
+            alternates
+                .into_iter()
+                .map(|(hreflang, url)| (hreflang.into(), url.into())),
+        );
+        self
+    }
+
     pub fn robots(mut self, robots: Robots) -> Self {
         self.robots = Some(robots);
         self
@@ -117,6 +141,7 @@ impl Metadata {
         replace(&mut self.keywords, child.keywords);
         replace(&mut self.canonical, child.canonical);
         replace(&mut self.robots, child.robots);
+        self.alternates.extend(child.alternates);
         self.open_graph.extend(child.open_graph);
         self.twitter.extend(child.twitter);
         self.extra.extend(child.extra);
@@ -152,6 +177,13 @@ impl Metadata {
         }
         if let Some(url) = &self.canonical {
             out.push_str("<link rel=\"canonical\" href=\"");
+            escape_attr(url, &mut out);
+            out.push_str("\" />");
+        }
+        for (hreflang, url) in &self.alternates {
+            out.push_str("<link rel=\"alternate\" hreflang=\"");
+            escape_attr(hreflang, &mut out);
+            out.push_str("\" href=\"");
             escape_attr(url, &mut out);
             out.push_str("\" />");
         }

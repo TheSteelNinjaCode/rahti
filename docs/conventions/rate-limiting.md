@@ -33,8 +33,10 @@ These requests are exempt:
 Public-file exemption is based on the resolved file, not a URL extension or
 directory prefix. `/css/app.css` is exempt only when that file exists beneath
 `public/`; `/css/missing.css` is an ordinary limited 404, and so are
-`/health/anything` and, outside development mode, `/__rahti/anything`. Decoded traversal and
-symlink escape cannot turn a file outside `public/` into an exemption. A path
+`/health/anything` and, outside development mode, `/__rahti/anything`. Decoded traversal
+cannot turn a file outside `public/` into an exemption. A symbolic link
+inside `public/` is followed, as the file server follows it: keep none there
+that points at a file the application does not mean to serve. A path
 an application route claims is never a public file, even when `public/` holds a
 file of that name: the route answers it, so it is limited like the route, and
 the file system is not consulted for it.
@@ -52,8 +54,10 @@ An admitted dynamic response receives:
 Existing response values win. When the budget is exhausted, Rahti answers
 HTTP 429 with `Cache-Control: no-store` and adds `Retry-After` with the same
 reset duration. An RPC receives
-the normal JSON error shape (`{"error":"…"}`), so `pp.rpc` rejects normally;
-other requests receive a small HTML response.
+the normal JSON error shape (`{"error":"…"}`), so `pp.rpc` rejects normally.
+A client whose `Accept` asks for JSON receives `application/problem+json`, as
+"Errors for an API client" in `error-handling.md` describes; other requests
+receive a small HTML response.
 
 ## Choosing the budget
 
@@ -74,14 +78,25 @@ environment variable:
   public address, and behind a trusted proxy from one forwarded address.
   Budget for the busiest address you expect, not for one person.
 
+A page that outgrows it works on your machine, where the default is 2,000, and
+is refused in production. A development server therefore counts the calls each
+page's scripts make, and `cargo rahti status` names a page past 200 in one
+minute as `note[over-budget]`. The note is given only while the application has
+installed no budget of its own, which is the same in both.
+
 Raise it at startup, in `initialize_application`:
 
 ```rust
-use rahti::rate_limit::{self, RateLimit};
+use crate::rahti::rate_limit::{self, RateLimit};
 
 // 1,000 dynamic requests per address per minute.
 rate_limit::configure(RateLimit::per_minute(1_000));
 ```
+
+A client's bucket holds the time of every request admitted in the window, 16
+bytes or more each, so a limit in the millions costs memory in step with the
+traffic. For a load test, which comes from one address, install
+`RateLimit::disabled()` instead of a very large number.
 
 The router-wide limit is coarse on purpose. It cannot tell a page view from a
 sign-in attempt, and an attacker who rotates addresses is a new client on every
@@ -95,7 +110,7 @@ router:
 
 ```rust
 use std::time::Duration;
-use rahti::rate_limit::{self, RateLimit};
+use crate::rahti::rate_limit::{self, RateLimit};
 
 rate_limit::configure(RateLimit {
     requests: 600,
@@ -150,8 +165,8 @@ startup call:
 
 ```rust
 use std::time::Duration;
-use rahti::rate_limit::Budget;
-use rahti::rpc;
+use crate::rahti::rate_limit::Budget;
+use crate::rahti::rpc;
 
 /// Five sign-in attempts per account per fifteen minutes, from anywhere.
 static SIGN_IN: Budget = Budget::new(5, Duration::from_secs(15 * 60));
@@ -175,6 +190,19 @@ that an account exists. A refused request is not counted, so waiting is always
 enough. `forgive(key)` clears a key after a success, and `remaining(key)`
 reads what is left.
 
+Where each key has a rate of its own, an API key or a plan, `spend_within`
+takes it, and `requests` in `Budget::new` is only what `spend` allows:
+
+```rust
+/// `api_key.rate_per_minute` requests per key per minute.
+static API: Budget = Budget::new(600, Duration::from_secs(60));
+
+API.spend_within(&api_key.id.to_string(), api_key.rate_per_minute)?;
+```
+
+A changed rate counts from the next request, against what the key has already
+spent.
+
 Spend before the expensive or sensitive work: a password hash checked before
 the budget is a CPU cost the attacker still controls. Normalize the key the way
 the application compares it (trimmed, lower-cased email), or a variant spelling
@@ -184,8 +212,8 @@ limit: a restart forgets it and two processes keep two budgets.
 
 ## Client identity and proxies
 
-The scaffolded server uses `into_make_service_with_connect_info`, so each
-request carries its transport peer address. Forwarding headers are ignored by
+`rahti::serve`, which `main.rs` calls, gives each request its transport peer
+address. Forwarding headers are ignored by
 default: a directly connected client can write `X-Forwarded-For` itself and
 otherwise obtain a new bucket with every request.
 

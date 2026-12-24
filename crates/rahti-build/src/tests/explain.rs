@@ -66,3 +66,21 @@ fn every_entry_points_at_a_section_that_exists() {
         );
     }
 }
+
+/// A code met in an error is searched for, so the document an entry points
+/// at names the code: `cargo rahti docs <CODE>` then finds the rule.
+#[test]
+fn every_code_is_named_in_the_document_it_points_at() {
+    let conventions = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/conventions");
+    for entry in ENTRIES {
+        let path = conventions.join(entry.document);
+        let markdown = fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("{}: {}: {error}", entry.code, path.display()));
+        assert!(
+            markdown.contains(entry.code),
+            "{} points at {}, which never names it",
+            entry.code,
+            entry.document
+        );
+    }
+}

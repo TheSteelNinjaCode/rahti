@@ -29,7 +29,7 @@ mod tests;
 const LIMIT_HEADER: &str = "ratelimit-limit";
 const REMAINING_HEADER: &str = "ratelimit-remaining";
 const RESET_HEADER: &str = "ratelimit-reset";
-const RPC_HEADER: &str = "x-pp-function";
+pub(crate) const RPC_HEADER: &str = "x-pp-function";
 
 /// The default budget per client and minute in production.
 pub const PRODUCTION_REQUESTS: u32 = 200;
@@ -187,7 +187,7 @@ impl Limiter {
                 allowed: false,
                 limit,
                 remaining: 0,
-                reset: reset_after(&bucket.requests, self.policy.window, now),
+                reset: reset_after(bucket.requests.front(), self.policy.window, now),
             };
         }
 
@@ -196,7 +196,7 @@ impl Limiter {
             allowed: true,
             limit,
             remaining: limit - bucket.requests.len() as u32,
-            reset: reset_after(&bucket.requests, self.policy.window, now),
+            reset: reset_after(bucket.requests.front(), self.policy.window, now),
         }
     }
 }
@@ -245,12 +245,11 @@ fn expire(requests: &mut VecDeque<Instant>, window: Duration, now: Instant) {
     }
 }
 
-fn reset_after(requests: &VecDeque<Instant>, window: Duration, now: Instant) -> u64 {
-    requests
-        .front()
-        .map(|oldest| {
+fn reset_after(leaves: Option<&Instant>, window: Duration, now: Instant) -> u64 {
+    leaves
+        .map(|leaves| {
             window
-                .saturating_sub(now.saturating_duration_since(*oldest))
+                .saturating_sub(now.saturating_duration_since(*leaves))
                 .as_secs_f64()
                 .ceil()
                 .max(1.0) as u64
@@ -332,15 +331,18 @@ impl Around for RateLimitState {
             return Box::pin(inner.call(request));
         }
 
-        let rpc = request.headers().contains_key(RPC_HEADER);
         let Some(client) = client_ip(&request, limiter.policy.trust_forwarded_headers) else {
             // In-process router tests and custom hosts may have no transport
             // peer. The scaffolded server always supplies ConnectInfo.
             return Box::pin(inner.call(request));
         };
-        let outcome = limiter.check(client, Instant::now());
+        let now = Instant::now();
+        if cfg!(debug_assertions) && crate::dev::recording() {
+            notice_production(&limiter.policy, &request, now);
+        }
+        let outcome = limiter.check(client, now);
         if !outcome.allowed {
-            return answered(rejected(outcome, rpc));
+            return answered(rejected(outcome, request.headers()));
         }
 
         let response = inner.call(request);
@@ -350,6 +352,49 @@ impl Around for RateLimitState {
             Ok(response)
         })
     }
+}
+
+/// Say in `cargo rahti status` (`note[over-budget]`) that a page's scripts
+/// call more often than production admits.
+///
+/// Development's default budget is ten times production's, because tools spend
+/// it too, so a page that calls 300 times a minute works here and is refused
+/// there. Only what a browser's scripts call on one page is counted, and only
+/// while the application has set no budget of its own: that one is the same in
+/// both.
+fn notice_production(policy: &RateLimit, request: &Request, now: Instant) {
+    /// The most pages whose calls are held.
+    const MAX_PAGES: usize = 256;
+    /// Each page's calls in the last minute; `None` once it was reported.
+    static CALLS: Mutex<BTreeMap<String, Option<VecDeque<Instant>>>> = Mutex::new(BTreeMap::new());
+
+    let headers = request.headers();
+    if !headers.contains_key(RPC_HEADER)
+        || !crate::open_streams::from_browser(headers)
+        || *policy != RateLimit::default()
+    {
+        return;
+    }
+    let path = request.uri().path();
+    {
+        let mut pages = CALLS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if pages.len() >= MAX_PAGES && !pages.contains_key(path) {
+            return;
+        }
+        let page = pages
+            .entry(path.to_string())
+            .or_insert_with(|| Some(VecDeque::new()));
+        let Some(calls) = page else { return };
+        expire(calls, policy.window, now);
+        calls.push_back(now);
+        if calls.len() <= PRODUCTION_REQUESTS as usize {
+            return;
+        }
+        *page = None;
+    }
+    crate::dev::record_over_budget(path, PRODUCTION_REQUESTS);
 }
 
 fn exempt(policy: &RateLimit, state: &RateLimitState, request: &Request) -> bool {
@@ -568,7 +613,13 @@ impl Budget {
     /// `retryAfter`, the seconds until `key` has a request again. A refused
     /// request is not counted, so waiting is always enough.
     pub fn spend(&self, key: &str) -> crate::Result<()> {
-        self.spend_at(key, Instant::now())
+        self.spend_at(key, self.requests, Instant::now())
+    }
+
+    /// [`spend`](Self::spend), with the key's own number of requests in place
+    /// of the budget's: the rate of an API key or a plan, read from its row.
+    pub fn spend_within(&self, key: &str, requests: u32) -> crate::Result<()> {
+        self.spend_at(key, requests, Instant::now())
     }
 
     /// Forget what `key` has spent — after a successful sign-in, say, so the
@@ -588,7 +639,7 @@ impl Budget {
         self.requests.saturating_sub(seen.len() as u32)
     }
 
-    fn spend_at(&self, key: &str, now: Instant) -> crate::Result<()> {
+    fn spend_at(&self, key: &str, requests: u32, now: Instant) -> crate::Result<()> {
         let mut store = self.store();
         let interval = self.window.min(Duration::from_secs(60));
         if store
@@ -606,8 +657,11 @@ impl Budget {
         }
         let seen = store.keys.entry(key.to_string()).or_default();
         expire(seen, self.window, now);
-        if seen.len() >= self.requests as usize {
-            let retry_after = reset_after(seen, self.window, now);
+        if seen.len() >= requests as usize {
+            // The one whose passing leaves room, not always the oldest: a rate
+            // may have been lowered.
+            let frees = seen.len() - requests as usize;
+            let retry_after = reset_after(seen.get(frees), self.window, now);
             return Err(
                 crate::Error::new(StatusCode::TOO_MANY_REQUESTS, BUDGET_SPENT)
                     .with_details(serde_json::json!({ "retryAfter": retry_after })),
@@ -624,17 +678,19 @@ impl Budget {
     }
 }
 
-fn rejected(outcome: Outcome, rpc: bool) -> Response {
-    let mut response = if rpc {
-        let body = serde_json::json!({
-            "error": "Too many requests. Please slow down and try again shortly."
-        });
+const REJECTED: &str = "Too many requests. Please slow down and try again shortly.";
+
+fn rejected(outcome: Outcome, headers: &HeaderMap) -> Response {
+    let mut response = if headers.contains_key(RPC_HEADER) {
+        let body = serde_json::json!({ "error": REJECTED });
         let mut response = (StatusCode::TOO_MANY_REQUESTS, body.to_string()).into_response();
         response.headers_mut().insert(
             header::CONTENT_TYPE,
             HeaderValue::from_static("application/json"),
         );
         response
+    } else if crate::error::wants_problem(headers) {
+        crate::error::problem_response(StatusCode::TOO_MANY_REQUESTS, REJECTED.into())
     } else {
         Response::builder()
             .status(StatusCode::TOO_MANY_REQUESTS)

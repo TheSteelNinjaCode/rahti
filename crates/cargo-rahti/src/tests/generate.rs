@@ -15,7 +15,7 @@ fn project(name: &str, config: &str) -> std::path::PathBuf {
 /// Asking for help is not an error, and needs no project to answer in.
 #[test]
 fn help_is_an_answer_not_an_error() {
-    for args in [&["--help"][..], &["-h"], &["help"], &[]] {
+    for args in [&["--help"][..], &["-h"], &[]] {
         assert_eq!(run(args), Ok(()), "{args:?}");
     }
     assert!(USAGE.contains("job-store") && USAGE.contains("native-routes"));
@@ -27,7 +27,7 @@ fn a_first_job_creates_the_module_and_starts_the_workers() {
     job(&root, "send_receipt", &["--params", "order_id:i64,note"]).unwrap();
 
     let jobs = fs::read_to_string(root.join(JOBS_FILE)).unwrap();
-    assert!(jobs.contains("use rahti::job;"), "{jobs}");
+    assert!(jobs.contains("use crate::rahti::job;"), "{jobs}");
     assert!(jobs.contains("#[job]"), "{jobs}");
     assert!(
         jobs.contains("pub async fn send_receipt(order_id: i64, note: String)"),
@@ -43,6 +43,31 @@ fn a_first_job_creates_the_module_and_starts_the_workers() {
     );
 }
 
+/// A list written with spaces arrives as several arguments, and is the same
+/// list.
+#[test]
+fn job_parameters_may_be_separated_by_spaces() {
+    let root = project("spaced", "{}");
+    job(&root, "one", &["--params", "a:i64", "b:String"]).unwrap();
+    job(&root, "two", &["--params", "a:i64,", "b"]).unwrap();
+    job(&root, "three", &["--params", "m:HashMap<String,", "i64>"]).unwrap();
+    let jobs = fs::read_to_string(root.join(JOBS_FILE)).unwrap();
+    for written in [
+        "pub async fn one(a: i64, b: String)",
+        "pub async fn two(a: i64, b: String)",
+        "pub async fn three(m: HashMap<String,i64>)",
+    ] {
+        assert!(jobs.contains(written), "{written}: {jobs}");
+    }
+    for args in [&["--params"][..], &["--params", "a:i64", "--retries"]] {
+        let error = job(&root, "four", args).unwrap_err();
+        assert!(
+            error.contains("--params order_id:i64,note:String"),
+            "{error}"
+        );
+    }
+}
+
 #[test]
 fn a_second_job_appends_and_changes_nothing_else() {
     let root = project("second", "{}");
@@ -53,7 +78,7 @@ fn a_second_job_appends_and_changes_nothing_else() {
     let jobs = fs::read_to_string(root.join(JOBS_FILE)).unwrap();
     assert!(jobs.contains("pub async fn first_job()"), "{jobs}");
     assert!(jobs.contains("pub async fn second_job()"), "{jobs}");
-    assert_eq!(jobs.matches("use rahti::job;").count(), 1, "{jobs}");
+    assert_eq!(jobs.matches("use crate::rahti::job;").count(), 1, "{jobs}");
     assert_eq!(fs::read_to_string(root.join(LIB_FILE)).unwrap(), lib);
 }
 
@@ -209,7 +234,7 @@ fn the_shipped_store_is_the_one_this_workspace_proves() {
         ),
         ("src/a2a_agent.rs", templates::A2A_AGENT),
         ("src/session_store.rs", templates::SESSION_STORE_RS),
-        ("src/db.rs", templates::DB_RS),
+        ("src/db.rs", &templates::db_rs(rahti_build::Backend::Sqlite)),
         ("src/tests/db_probe.rs", templates::DB_PROBE),
         ("src/models/session.rs", templates::MODEL_SESSION_RS),
         (
@@ -1673,4 +1698,56 @@ fn a_reserved_key_is_renamed_and_a_file_outside_is_refused() {
         let error = data::generate(&root, &["item", file, "--key", "name"]).unwrap_err();
         assert!(error.contains("is outside the project"), "{error}");
     }
+}
+
+/// Problems are listed by row, whatever column or link found them.
+#[test]
+fn a_refusal_lists_its_rows_in_order() {
+    let item = format!("{ID} pub name: String, pub size: i32,");
+    let word = format!("{ID} pub item_id: i32, pub word: String,");
+    let error = load(
+        "data-row-order",
+        &[("item", &item), ("word", &word)],
+        r#"[{"name":"a","size":1,"w":[2]},{"name":"b","size":"x"},{"name":" ","size":1},
+            {"name":"A","size":"y"}]"#,
+        "item --key name --link w=word.word",
+    )
+    .unwrap_err();
+    let rows: Vec<&str> = error
+        .lines()
+        .filter_map(|line| line.trim().split(':').next())
+        .skip(1)
+        .collect();
+    assert_eq!(
+        rows,
+        ["row 1", "row 2", "row 3", "row 4", "row 4"],
+        "{error}"
+    );
+}
+
+/// The generated test runs on the project's isolated database, which is
+/// installed for it. One without what the test needs is named.
+#[test]
+fn a_data_test_runs_on_the_projects_isolated_database() {
+    let item = format!("{ID} pub name: String,");
+    let root = rows_project("data-isolated", &[("item", &item)], r#"[{"name":"a"}]"#);
+    let args = ["item", "rows.json", "--key", "name"];
+    let probe = root.join("src/tests/db_probe.rs");
+    fs::write(&probe, "pub(super) async fn isolated() {}").unwrap();
+    let error = data::generate(&root, &args).unwrap_err();
+    assert!(error.contains("cargo rahti upgrade"), "{error}");
+    assert!(migrations_of(&root).is_empty());
+
+    fs::remove_file(&probe).unwrap();
+    data::generate(&root, &args).unwrap();
+    let installed = fs::read_to_string(&probe).unwrap();
+    assert!(installed.contains("async fn empty<T>"), "{installed}");
+    let collector = fs::read_to_string(root.join("src/tests/mod.rs")).unwrap();
+    assert!(collector.contains("mod db_probe;"), "{collector}");
+    let test = fs::read_to_string(root.join("src/tests/load_rows.rs")).unwrap();
+    assert!(
+        test.contains("super::db_probe::empty(async |db| {"),
+        "{test}"
+    );
+    assert!(!test.contains("sqlite"), "{test}");
 }

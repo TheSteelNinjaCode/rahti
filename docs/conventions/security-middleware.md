@@ -150,7 +150,7 @@ install a complete policy during `initialize_application`, before building the
 router:
 
 ```rust
-use rahti::security::SecurityHeaders;
+use crate::rahti::security::SecurityHeaders;
 
 rahti::security::configure(SecurityHeaders {
     content_security_policy: Some(

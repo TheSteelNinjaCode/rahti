@@ -227,11 +227,16 @@ pub fn contexts(source: &str) -> HashMap<(usize, usize), Context> {
     functions.found
 }
 
-/// The names a `use` of `rahti` brings in: `use rahti::authorization::allows;`
-/// is `allows`, and `use rahti::authorization;` is `authorization`.
+/// The names a `use` of `rahti` brings in, through the application's
+/// re-export or the crate itself: `use crate::rahti::authorization::allows;`
+/// is `allows`, and `use crate::rahti::authorization;` is `authorization`.
 fn imported(tree: &syn::UseTree, prefix: &mut Vec<String>, out: &mut HashMap<String, Vec<String>>) {
     let from_rahti = |prefix: &[String]| prefix.first().is_some_and(|first| first == "rahti");
     match tree {
+        // `crate::rahti` is `rahti`, re-exported by the application's root.
+        syn::UseTree::Path(path) if prefix.is_empty() && path.ident == "crate" => {
+            imported(&path.tree, prefix, out);
+        }
         syn::UseTree::Path(path) => {
             prefix.push(path.ident.to_string());
             imported(&path.tree, prefix, out);
@@ -279,6 +284,9 @@ fn rahti_call(path: &syn::Path, imports: &HashMap<String, Vec<String>>) -> Optio
         .iter()
         .map(|segment| segment.ident.to_string())
         .collect();
+    if segments.len() > 1 && segments[0] == "crate" && segments[1] == "rahti" {
+        segments.remove(0);
+    }
     if let Some(full) = segments.first().and_then(|first| imports.get(first)) {
         segments.splice(0..1, full.iter().cloned());
     }
@@ -436,13 +444,7 @@ impl Functions {
 
 impl<'ast> Visit<'ast> for Functions {
     fn visit_item_fn(&mut self, item: &'ast syn::ItemFn) {
-        let component = item.attrs.iter().any(|attribute| {
-            attribute
-                .path()
-                .segments
-                .last()
-                .is_some_and(|segment| segment.ident == "component")
-        });
+        let component = crate::components::is_component(item);
         self.function(&item.sig, &item.block, component);
         // A function written inside this one answers for its own scripts.
         visit::visit_item_fn(self, item);

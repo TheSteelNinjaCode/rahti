@@ -439,7 +439,10 @@ async fn page() {
         "performanceNotes":[{"route":"/items/{id}","code":"slow-route"}]});
     let view = route(&m, "/items/42", &status).unwrap();
     assert_eq!(array(&view["database"], "samples").len(), 1);
-    assert_eq!(brief(&view)["database"], view["database"]);
+    assert_eq!(
+        brief(&view)["database"],
+        json!({"tables":[],"samples":view["database"]["samples"],"queries":2})
+    );
     let queries = array(&view["database"], "candidates");
     assert_eq!(queries.len(), 2);
     assert_eq!(queries[0]["inLoop"], true);
@@ -476,6 +479,7 @@ fn table_lookup_keeps_ambiguity_and_filters_site_counts_by_route() {
         view["database"]["tables"],
         json!([{"name":"items","model":"a.rs","readSites":1,"writeSites":1}])
     );
+    assert_eq!(brief(&view)["database"]["tables"], json!(["items"]));
     let result = inspect(&m, "table", "items").unwrap();
     assert_eq!(result["matches"].as_array().unwrap().len(), 2);
     assert_eq!(result["backend"], "postgres");

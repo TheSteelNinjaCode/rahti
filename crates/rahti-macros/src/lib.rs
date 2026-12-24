@@ -4,9 +4,9 @@
 //! Static markup is folded into one `push_str` per run, so a page with no
 //! interpolation costs exactly one allocation and one copy.
 //!
-//! `#[component]` marks a function as a component: a server component,
-//! called as `<Card>` and rendered where its tag stands, or a client
-//! component, written `<x-card>` and rendered in the browser from its
+//! `#[component]` marks a function as a component, called as `<Card>`: a
+//! server component, rendered where its tag stands, or a client component,
+//! which `html!` writes as `<x-card>` and the browser renders from its
 //! definition.
 //!
 //! Generated code refers to `::rahti::{Html, Render}` — an absolute path, so
@@ -56,8 +56,9 @@ use rahti_js::template;
 /// so JavaScript and CSS arrive as written. A template written as one string
 /// is refused with the form to write.
 ///
-/// - text — a quoted string, written to the page as it is. Character
-///   references such as `&amp;` are left alone; a bare `&` is escaped. A brace
+/// - text — a quoted string, written to the page as it is, and a quoted
+///   attribute value of an element the same. Character references such as
+///   `&amp;` are left alone; a bare `&` is escaped. A brace
 ///   reference — `&#123;`, `&lbrace;` and the rest — is written `&#123;`, which
 ///   the runtime reads as a brace of text rather than the start of one of its
 ///   expressions.
@@ -74,16 +75,17 @@ use rahti_js::template;
 ///   `children: Html` argument: what sits between a server component's
 ///   tags, or the page a `layout.rs` wraps.
 /// - `<Card title="…">…</Card>`: a tag starting with a capital letter calls
-///   the server component of that name. Props are its parameters, written as
-///   literals or `@{expr}`; the children between the tags become its
-///   `children` argument, and a self-closing tag passes none.
-/// - `<x-card label="…" on-pick={…}>…</x-card>`: a client component's tag.
-///   It names the PascalCase item in scope (`Card`), whose definition the
-///   page that renders the tag carries. A literal is a string prop, `{…}` a
-///   client one, and `@{expr}` a server value serialized for the prop and
-///   checked against the component's parameter of that name. The children
-///   are written here and read this template's scope; the component places
-///   them at its `<slot>`s.
+///   the component of that name in scope. For a server component, props are
+///   its parameters, written as literals or `@{expr}`; the children between
+///   the tags become its `children` argument, and a self-closing tag passes
+///   none.
+/// - `<Card label="…" on_pick={…}>…</Card>` for a client component is
+///   written to the page as `<x-card>`, whose definition the page that
+///   renders the tag carries. A literal is a string prop, `{…}` a client
+///   one, and `@{expr}` a server value serialized for the prop and checked
+///   against the component's parameter of that name. The children are
+///   written here and read this template's scope; the component places them
+///   with `@{children}`.
 /// - `<>…</>`: a fragment, several sibling roots for a server component.
 /// - `<script>` and `<style>` hold text, not markup: each body is one raw
 ///   string, always `r##"…"##`, emitted as written. `@{expr}` inside a
@@ -98,9 +100,14 @@ use rahti_js::template;
 #[proc_macro]
 pub fn html(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     let file = proc_macro::Span::call_site().file();
-    match parse::parse(input.into()).and_then(|parsed| expand(parsed, &file)) {
+    match parse::parse_all(input.into())
+        .and_then(|parsed| expand(parsed, &file).map_err(|error| vec![error]))
+    {
         Ok(expanded) => expanded.into(),
-        Err(error) => error.to_compile_error().into(),
+        Err(errors) => {
+            let errors = errors.iter().map(|error| error.to_compile_error());
+            quote::quote! { { #(#errors);* } }.into()
+        }
     }
 }
 
@@ -203,7 +210,7 @@ pub fn component(
 ///   `File` anywhere in the payload makes `pp.rpc` post `FormData` instead of
 ///   JSON, and the values beside the file come across as text and are read
 ///   back into their parameters.
-/// - `-> RpcStream` sends the answer in pieces, as `text/event-stream`, which
+/// - `-> TypedRpcStream<T>` sends the answer in pieces, as `text/event-stream`, which
 ///   the client reads through the `onStream` option rather than by awaiting
 ///   one value.
 ///
@@ -339,10 +346,14 @@ fn expand(mut parsed: Parsed, file: &str) -> Result<TokenStream, parse::Error> {
     }
     let sources = std::mem::take(&mut parsed.client_code);
 
+    let read = [sources.as_slice(), parsed.nested_code.as_slice()].concat();
+    if kind == Kind::Route {
+        check_route_props(&read)?;
+    }
+
     // A name the code reads and nothing supplies. A route file's template
     // is checked when it holds the file's script: a template a helper in the
     // same file builds reads that script's names, which it cannot see.
-    let read = [sources.as_slice(), parsed.nested_code.as_slice()].concat();
     if kind == Kind::Client || (kind == Kind::Route && parsed.has_script) {
         names::check(&read)?;
     }
@@ -400,6 +411,19 @@ fn expand(mut parsed: Parsed, file: &str) -> Result<TokenStream, parse::Error> {
     }
     let record = template_record();
     Ok(quote! {{ #record #registrations #block }})
+}
+
+/// Refuses a read of `pp.props` in a route file's template, which no tag
+/// gives any.
+fn check_route_props(sources: &[parse::ClientSource]) -> Result<(), parse::Error> {
+    let Some((index, prop, at)) = rahti_js::route_props(sources) else {
+        return Ok(());
+    };
+    let locator = rpc_calls::Locator::new(&sources[index]);
+    Err(parse::Error {
+        span: locator.span(&at),
+        msg: authoring::props_in_route(prop.as_deref(), &locator.line_at(at.start)),
+    })
 }
 
 /// Refuses the first `pp.name` the code reads that a script's `pp` does not
@@ -805,7 +829,11 @@ impl Emitter {
                 let mut writes = TokenStream::new();
                 for attr in attrs {
                     writes.extend(match attr {
-                        TagAttr::Literal { name, value } => {
+                        TagAttr::Literal {
+                            name,
+                            value,
+                            quoted,
+                        } => {
                             // A native handler keeps its inert `pp-on…`
                             // name, as it does written in static markup.
                             let name = if parse::is_native_event_name(&name) {
@@ -816,7 +844,12 @@ impl Emitter {
                             // A bare boolean attribute has no value to carry,
                             // and `name=""` is how HTML spells the same thing.
                             let value = value.unwrap_or_default();
-                            quote! { __rahti_attrs.set_source(#name, #value); }
+                            if quoted {
+                                let value = parse::escape_quoted_attr(&value);
+                                quote! { __rahti_attrs.set_quoted(#name, #value); }
+                            } else {
+                                quote! { __rahti_attrs.set_source(#name, #value); }
+                            }
                         }
                         TagAttr::Value {
                             name,

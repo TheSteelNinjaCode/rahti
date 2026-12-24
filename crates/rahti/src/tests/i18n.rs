@@ -117,6 +117,10 @@ async fn the_policy_path_is_the_route_without_its_locale() {
             assert_eq!(policy_path("/es"), "/");
             assert_eq!(policy_path("/es/account"), "/account");
             assert_eq!(policy_path("/es/"), "/");
+            // The router takes a locale however it is spelled, so the policy
+            // reads the same route.
+            assert_eq!(policy_path("/ES/account"), "/account");
+            assert_eq!(policy_path("/ES"), "/");
             assert_eq!(policy_path("/escape"), "/escape");
             assert_eq!(policy_path("/account"), "/account");
             assert_eq!(policy_path("/"), "/");
@@ -181,4 +185,98 @@ async fn a_negotiated_target_is_localized_when_only_its_localized_form_is_a_rout
         String::from_utf8(body.to_vec()).unwrap(),
         "/es/signin /es/signin?next=%2Fplain /plain / /teams/3 /es/files/a/b /nowhere /es/signin"
     );
+}
+
+/// Every configured locale in order, then the default for any other reader,
+/// whichever locale the path was written with.
+#[tokio::test]
+async fn alternates_name_the_page_in_every_locale() {
+    let state = state("en", &["en", "es"], FALLBACKS, RESOURCES);
+    let app = Router::new()
+        .route(
+            "/{locale}/about",
+            get(|| async {
+                let paths = |path: &str| {
+                    alternates(path)
+                        .into_iter()
+                        .map(|(tag, url)| {
+                            let path = url.find("/e").map_or("", |at| &url[at..]).to_string();
+                            format!("{tag}={path}")
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                };
+                assert_eq!(paths("/about"), paths("/es/about"));
+                assert_eq!(paths("/"), "en=/en es=/es x-default=/en");
+                assert_eq!(paths("/es"), paths("/"));
+                paths("/about")
+            }),
+        )
+        .layer(axum::middleware::from_fn_with_state(state, middleware));
+    let response = app
+        .oneshot(Request::get("/es/about").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(
+        String::from_utf8(body.to_vec()).unwrap(),
+        "en=/en/about es=/es/about x-default=/en/about"
+    );
+}
+
+/// `NUMBER` writes a number as the message's locale does, still picks its
+/// plural form, and leaves a number written without it as it was.
+#[test]
+fn number_writes_a_number_as_the_locale_does() {
+    const SOURCE: &str = "plain = { $n }\nnumber = { NUMBER($n) }\n\
+        price = { NUMBER($n, minimumFractionDigits: 2, maximumFractionDigits: 2) }\n\
+        year = { NUMBER($n, useGrouping: \"false\") }\n\
+        code = { NUMBER($n, minimumIntegerDigits: 3) }\n\
+        items = { NUMBER($n) ->\n [one] { NUMBER($n) } item\n*[other] { NUMBER($n) } items\n}\n\
+        place = { NUMBER($n, type: \"ordinal\") ->\n [one] { $n }st\n [two] { $n }nd\n*[other] { $n }th\n}";
+    let said = |locale: &str, key: &str, value: Argument| {
+        let bundle = bundle(locale, &[SOURCE]);
+        let mut args = FluentArgs::new();
+        match value {
+            Argument::String(text) => args.set("n", text),
+            Argument::Number(number) => args.set("n", FluentValue::from(number)),
+        }
+        let mut errors = Vec::new();
+        let pattern = bundle.get_message(key).unwrap().value().unwrap();
+        let text = bundle.format_pattern(pattern, Some(&args), &mut errors);
+        assert!(errors.is_empty(), "{errors:?}");
+        text.replace(['\u{2068}', '\u{2069}'], "")
+    };
+    for (locale, expected) in [
+        ("en", "1,234,567.891"),
+        ("de", "1.234.567,891"),
+        ("fr", "1\u{202f}234\u{202f}567,891"),
+        ("fi", "1\u{a0}234\u{a0}567,891"),
+        ("hi", "12,34,567.891"),
+    ] {
+        assert_eq!(
+            said(locale, "number", 1234567.8912.into()),
+            expected,
+            "{locale}"
+        );
+    }
+    // Spanish groups from five digits on.
+    assert_eq!(said("es", "number", 1234.into()), "1234");
+    assert_eq!(said("es", "number", 12345.into()), "12.345");
+    assert_eq!(said("en", "number", (-1234.5).into()), "-1,234.5");
+
+    assert_eq!(said("en", "price", 1234.5.into()), "1,234.50");
+    assert_eq!(said("de", "price", 0.125.into()), "0,13");
+    assert_eq!(said("en", "price", 3.into()), "3.00");
+    assert_eq!(said("en", "year", 2026.into()), "2026");
+    assert_eq!(said("en", "code", 7.into()), "007");
+
+    assert_eq!(said("en", "items", 1.into()), "1 item");
+    assert_eq!(said("en", "items", 12345.into()), "12,345 items");
+    assert_eq!(said("en", "place", 22.into()), "22nd");
+
+    // A number written without it is as it was, and text is text.
+    assert_eq!(said("de", "plain", 1234567.into()), "1234567");
+    assert_eq!(said("de", "number", "many".into()), "many");
+    assert_eq!(said("en", "number", f64::INFINITY.into()), "inf");
 }

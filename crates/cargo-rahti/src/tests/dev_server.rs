@@ -8,6 +8,15 @@ fn a_stopped_server_says_what_to_do_next() {
     }));
     assert!(out.contains("Server: not running"), "{out}");
     assert!(out.contains("cargo rahti restart"), "{out}");
+    let out = describe(&json!({
+        "running": false,
+        "crash": "thread 'tokio-rt-worker' has overflowed its stack",
+        "next": "Find the request.",
+    }));
+    assert!(
+        out.contains("Server: CRASHED: thread 'tokio-rt-worker' has overflowed its stack"),
+        "{out}"
+    );
 }
 
 #[test]
@@ -1095,6 +1104,42 @@ fn every_package_of_the_workspace_has_its_directory_read() {
     assert!(package_directories(&json!({})).is_empty());
 }
 
+/// A crate beside the project is compiled into its server like the project's
+/// own source, and so is what that crate is built from by path. A crate of
+/// the tests is not.
+#[test]
+fn a_package_depended_on_by_path_has_its_directory_read() {
+    let package = |directory: &str, dependencies: Value| json!({ "manifest_path": format!("{directory}/Cargo.toml"), "dependencies": dependencies });
+    let app = json!({ "packages": [package("/work/app", json!([
+        { "name": "serde", "kind": null },
+        { "name": "kit", "kind": null, "path": "/work/shared/kit" },
+        { "name": "codegen", "kind": "build", "path": "/work/shared/codegen" },
+        { "name": "fixtures", "kind": "dev", "path": "/work/shared/fixtures" },
+    ]))] });
+    let shared = json!({ "packages": [
+        package("/work/shared/kit", json!([{ "kind": null, "path": "/work/shared/base" }])),
+        package("/work/shared/codegen", json!([{ "kind": null, "path": "/work/shared/base" }])),
+        package("/work/shared/base", json!([{ "kind": null, "path": "/work/app" }])),
+        package("/work/shared/unused", json!([])),
+    ] });
+    let asked = std::cell::Cell::new(0);
+    let mut found = local_packages(&app, |_| {
+        asked.set(asked.get() + 1);
+        Some(shared.clone())
+    });
+    found.sort();
+    assert_eq!(
+        found,
+        ["app", "shared/base", "shared/codegen", "shared/kit"]
+            .map(|name| PathBuf::from(format!("/work/{name}")))
+    );
+    assert_eq!(asked.get(), 1, "one workspace is read once");
+
+    let alone = json!({ "packages": [package("/work/app", json!([{ "kind": null }]))] });
+    let found = local_packages(&alone, |_| panic!("there is no other workspace to read"));
+    assert_eq!(found, [PathBuf::from("/work/app")]);
+}
+
 /// A status report names the files the server runs through a template patch.
 #[test]
 fn a_status_report_names_patched_files() {
@@ -1208,6 +1253,46 @@ fn status_reads_visit_and_its_paths() {
     assert!(unknown.contains("--visits"), "{unknown}");
     let loose = options(&["/teams/1"]).unwrap_err();
     assert!(loose.contains("after `--visit`"), "{loose}");
+}
+
+/// A page middleware answered for painted, and is not the page: the visit
+/// says who answered, and judges it as it does an HTTP status.
+#[test]
+fn a_page_middleware_answered_is_not_called_painted() {
+    use crate::visit::Outcome;
+    let mut visit = visit_report(
+        &[
+            ("/".to_string(), Outcome::Painted),
+            ("/replay/1?x=2".to_string(), Outcome::Painted),
+            ("/away".to_string(), Outcome::Redirected("/".into())),
+        ],
+        &[],
+    );
+    visit["pages"][1]["authenticatedPaint"] = json!(true);
+    let mut report = json!({ "ok": true, "browser": { "coverage": { "answeredEarly": [
+        { "route": "/replay/{*moves}", "path": "/replay/1", "status": 200 },
+        { "route": "/away", "path": "/away", "status": 200 },
+    ] } } });
+    mark_answered(&mut visit, &report);
+    assert_eq!(
+        visit["pages"][0],
+        json!({ "path": "/", "outcome": "painted" })
+    );
+    assert_eq!(
+        visit["pages"][1],
+        json!({ "path": "/replay/1?x=2", "outcome": "answered-early", "status": 200 })
+    );
+    assert_eq!(visit["pages"][2]["outcome"], "redirected");
+    let text = describe_visit(&visit);
+    assert!(
+        text.contains(
+            "/replay/1?x=2: answered HTTP 200 by application middleware, so this page was not \
+             loaded"
+        ),
+        "{text}"
+    );
+    judge_visit(&mut report, &json!({ "pages": [visit["pages"][1]] }), true);
+    assert_eq!(report["ok"], true);
 }
 
 #[test]
@@ -1324,14 +1409,55 @@ fn a_visit_that_reaches_nothing_asked_for_fails() {
         .unwrap_or_default();
     assert!(message.contains("/a, /b"), "{message}");
 
-    // An error status is the page answering: it is reported, and not this.
+    // Nor does one that answered with an error status: what was painted is
+    // the error page, not the page named.
+    let refused = [
+        ("/".to_string(), Outcome::Painted),
+        ("/x".to_string(), Outcome::Status(404)),
+        ("/y".to_string(), Outcome::Status(403)),
+    ];
+    let mut report = ok();
+    judge_visit(&mut report, &visit_report(&refused, &[]), true);
+    assert_eq!(report["ok"], false, "{report}");
+    assert_eq!(report["failures"].as_array().map(Vec::len), Some(1));
+    assert_eq!(report["failures"][0]["code"], "visit", "{report}");
+    let message = report["failures"][0]["message"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(message.contains("/x (404), /y (403)"), "{message}");
+    assert!(message.contains("may open it"), "{message}");
+
+    // A page nobody named is reported with its status, and is no failure.
+    let mut report = ok();
+    judge_visit(&mut report, &visit_report(&refused, &[]), false);
+    assert_eq!(report["ok"], true, "{report}");
+
+    // A 404 says nothing about accounts, and a 5xx is one failure, not two.
     let mut report = ok();
     judge_visit(
         &mut report,
-        &visit_report(&[("/x".to_string(), Outcome::Status(404))], &[]),
+        &visit_report(
+            &[
+                ("/x".to_string(), Outcome::Status(404)),
+                ("/z".to_string(), Outcome::Status(500)),
+            ],
+            &[],
+        ),
         true,
     );
-    assert_eq!(report["ok"], true, "{report}");
+    let messages: Vec<&str> = report["failures"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|failure| failure["message"].as_str())
+        .collect();
+    assert_eq!(messages.len(), 2, "{report}");
+    assert!(
+        messages
+            .iter()
+            .all(|message| !message.contains("may open it"))
+    );
+    assert_eq!(messages.iter().filter(|m| m.contains("/z")).count(), 1);
 }
 
 #[test]
@@ -1537,4 +1663,67 @@ fn the_report_says_which_endpoints_were_called() {
     assert!(said.ends_with("GET /api/7, and 2 more\n"), "{said}");
     assert_eq!(describe_api(&json!({ "endpoints": 0 })), "");
     assert_eq!(describe_api(&Value::Null), "");
+}
+
+/// Each distinct backend error is listed once with how often it happened, the
+/// latest last, and only so many of them.
+#[test]
+fn the_report_lists_the_backend_errors() {
+    let error = |target: &str, said: &str| json!({"target": target, "message": said});
+    let said = describe_server_errors(&json!([
+        error("page", "rahti: 500 — one"),
+        error("rpc", "two"),
+        error("page", "rahti: 500 — one"),
+    ]));
+    assert_eq!(
+        said,
+        "Backend: 3 error(s) under this boot\n  rpc: two\n  page: 500 — one ×2\n"
+    );
+    let many: Vec<Value> = (0..7).map(|n| error("page", &format!("no {n}"))).collect();
+    let said = describe_server_errors(&json!(many));
+    assert!(
+        said.contains("  page: no 6\n  and 2 earlier one(s)"),
+        "{said}"
+    );
+    assert!(!said.contains("no 1"), "{said}");
+    assert_eq!(describe_server_errors(&json!([])), "");
+}
+
+/// An entry page that redirects to a page that painted works as written. One
+/// sent to sign in, to a page that did not paint, or named by hand does not.
+#[test]
+fn a_redirect_to_a_painted_page_is_not_a_page_unreached() {
+    use crate::visit::Outcome;
+    let manifest = json!({ "routes": [
+        { "url": "/", "kind": "page" }, { "url": "/{locale}", "kind": "page" },
+        { "url": "/signin", "kind": "page" }, { "url": "/blank", "kind": "page" },
+    ] });
+    let judged = |to: &str, named: bool| {
+        let mut report = json!({
+            "ok": true, "failures": [], "running": true, "stale": false,
+            "pagePolicies": [
+                { "pattern": "/{locale}", "policy": "public" },
+                { "pattern": "/signin", "policy": "sign-in" },
+                { "pattern": "/blank", "policy": "public" },
+            ],
+            "browser": { "routes": [
+                { "route": "/en", "animationFrame": true },
+                { "route": "/signin", "animationFrame": true },
+                { "route": "/blank", "animationFrame": false },
+            ] },
+        });
+        let mut visit = visit_report(&[("/".to_string(), Outcome::Redirected(to.into()))], &[]);
+        mark_landings(&mut visit, &report, &manifest);
+        judge_visit(&mut report, &visit, named);
+        report
+    };
+    assert_eq!(judged("/en", false)["ok"], true);
+    for to in ["/signin", "/en?next=/", "/blank", "/nowhere"] {
+        let report = judged(to, false);
+        assert_eq!(report["ok"], false, "{to}");
+        assert!(report.to_string().contains("--sign-in"), "{to}: {report}");
+    }
+    let named = judged("/en", true);
+    assert_eq!(named["ok"], false);
+    assert!(!named.to_string().contains("--sign-in"), "{named}");
 }

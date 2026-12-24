@@ -10,11 +10,11 @@
 //! older source is one, because applying the edit is the step after this
 //! one. The exit status is zero only when every check that ran passed.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use rahti_build::{dev_server, duplicates, script_check};
+use rahti_build::{dev_server, duplicates, script_check, unheard};
 use serde_json::{Value, json};
 
 use crate::dev_server::{cargo_program, project_root};
@@ -270,20 +270,17 @@ pub(crate) fn static_report(root: &Path) -> Result<Report, String> {
     let built = !build.iter().any(|problem| problem.severity == "error");
     build.extend(backend_problems(root));
     build.extend(cache_problems(root));
+    build.extend(field_notes(root));
     report.finish("fmt", String::new(), fmt_problems(root));
     // What a failed check carries in brackets is what did hold.
-    let clean = if build.is_empty() {
-        "no errors, no warnings"
-    } else {
-        ""
-    };
-    report.finish("build", clean.to_string(), build);
+    report.finish("build", clean_build(&build), build);
     if built {
         report.finish("tests", String::new(), orphan_tests(root));
     }
     let scripts = script_check::run(root);
     if scripts["status"].as_str() != Some("skipped") {
-        let problems = script_problems(&scripts);
+        let mut problems = script_problems(&scripts);
+        problems.extend(socket_notes(root));
         report.finish("scripts", String::new(), problems);
     }
     let (_, duplicates) = duplicates::find(root);
@@ -535,16 +532,12 @@ pub fn run(args: &[&str]) -> Result<(), String> {
     build.extend(refusals);
     build.extend(backend_problems(&root));
     build.extend(cache_problems(&root));
+    build.extend(field_notes(&root));
 
     progress("formatting");
     let fmt = fmt_problems(&root);
     report.finish("fmt", String::new(), fmt);
-    let detail = if build.is_empty() {
-        "no errors, no warnings".to_string()
-    } else {
-        String::new()
-    };
-    report.finish("build", detail, build);
+    report.finish("build", clean_build(&build), build);
 
     if built {
         progress("cargo test");
@@ -565,7 +558,8 @@ pub fn run(args: &[&str]) -> Result<(), String> {
                 scripts["reason"].as_str().unwrap_or("nothing to check"),
             ),
             _ => {
-                let problems = script_problems(&scripts);
+                let mut problems = script_problems(&scripts);
+                problems.extend(socket_notes(&root));
                 report.finish(
                     "scripts",
                     format!("{} template script(s)", scripts["templateScripts"]),
@@ -663,6 +657,88 @@ pub(crate) fn cache_problems(root: &Path) -> Vec<Problem> {
                 .to_string(),
         })
         .collect()
+}
+
+/// One note per field that shows a bound value and has nothing to put what
+/// the user types into it; see [`unheard`]. It fails nothing: the field may be
+/// one nobody edits.
+pub(crate) fn field_notes(root: &Path) -> Vec<Problem> {
+    unheard::find(root)
+        .into_iter()
+        .map(|field| {
+            // HTML reads `readonly` on a text field only.
+            let (state, fixed) = if field.attribute == "checked" || field.element == "select" {
+                ("onchange", "disabled")
+            } else {
+                ("oninput", "readonly")
+            };
+            Problem {
+                step: "build",
+                severity: "note",
+                message: field.message(),
+                line: field.line as u64,
+                column: field.column as u64,
+                file: field.file,
+                code: unheard::CODE.to_string(),
+                next: format!(
+                    "bind it to a state that `{state}` sets, or write `{fixed}` when nobody \
+                     edits it; run: cargo rahti explain {}",
+                    unheard::CODE
+                ),
+            }
+        })
+        .collect()
+}
+
+/// One note per place a `#[socket]` leaves its frames without a type, so the
+/// script that reads or sends them is not checked against the server. It
+/// fails nothing: the socket works, and a mistyped field in its script is
+/// what goes unsaid.
+pub(crate) fn socket_notes(root: &Path) -> Vec<Problem> {
+    let manifest: Value = std::fs::read(root.join(".rahti/manifest.json"))
+        .ok()
+        .and_then(|data| serde_json::from_slice(&data).ok())
+        .unwrap_or_default();
+    let sockets = rahti_build::context::sockets(&manifest).unwrap_or_default();
+    let mut notes: Vec<Problem> = Vec::new();
+    for socket in &sockets {
+        for open in socket["open"].as_array().into_iter().flatten() {
+            let line = open["line"].as_u64().unwrap_or(0);
+            let text = |key: &str| open[key].as_str().unwrap_or_default();
+            notes.push(Problem {
+                step: "scripts",
+                severity: "note",
+                file: relative(root, socket["file"].as_str().unwrap_or("")),
+                line,
+                column: u64::from(line > 0),
+                code: "socket-frames-open".to_string(),
+                message: format!(
+                    "the frames a script {} through `{}` are not typed, so nothing it does \
+                     with them is checked: {}",
+                    text("side"),
+                    socket["name"].as_str().unwrap_or(""),
+                    text("why"),
+                ),
+                next: format!(
+                    "{}; see \"The Rust Signature\" in docs/conventions/websockets.md",
+                    text("next")
+                ),
+            });
+        }
+    }
+    // A helper two sockets share is one place to edit.
+    let mut seen = HashSet::new();
+    notes.retain(|note| seen.insert((note.file.clone(), note.line, note.next.clone())));
+    notes
+}
+
+/// What a build with nothing against it says; a note is not against it.
+fn clean_build(problems: &[Problem]) -> String {
+    if problems.iter().any(Problem::fails) {
+        String::new()
+    } else {
+        "no errors, no warnings".to_string()
+    }
 }
 
 /// Said on stderr, so `--json` leaves one document on stdout.
@@ -778,6 +854,22 @@ fn build_problems(root: &Path) -> Result<Vec<Problem>, String> {
         .filter_map(|line| compiler_problem(line, root))
         .filter(|problem| seen.insert(format!("{problem:?}")))
         .collect();
+    drop_imports_of_refused_templates(&mut problems);
+    problems.extend(
+        rahti_build::catalog_problems(root)
+            .into_iter()
+            .map(|found| Problem {
+                step: "build",
+                severity: "warning",
+                file: found.path,
+                line: found.line,
+                column: 0,
+                code: "catalog".to_string(),
+                message: found.message,
+                next: "fix the call; see \"Numbers\" in docs/conventions/localization.md"
+                    .to_string(),
+            }),
+    );
     if !output.status.success() && !problems.iter().any(|p| p.severity == "error") {
         // Cargo itself refused: a manifest, a lock file, a build script.
         problems.push(Problem {
@@ -792,6 +884,51 @@ fn build_problems(root: &Path) -> Result<Vec<Problem>, String> {
         });
     }
     Ok(problems)
+}
+
+/// Leaves out the unused imports of a file with a refused template. A
+/// template that did not expand uses nothing, so the components it names look
+/// unused, and removing their imports would be the wrong fix. One that is
+/// unused is reported once the template expands.
+pub(crate) fn drop_imports_of_refused_templates(problems: &mut Vec<Problem>) {
+    let refused: HashSet<String> = problems
+        .iter()
+        .filter(|problem| problem.severity == "error" && problem.code.starts_with("RAHTI_"))
+        .map(|problem| problem.file.clone())
+        .collect();
+    problems.retain(|problem| {
+        problem.code != "unused_imports" || !refused.contains(problem.file.as_str())
+    });
+}
+
+/// Where the name an error is about stands, when the error is on a string of
+/// several lines: a script's body, whose `@{name}` rustc can place no closer
+/// than the string. The line and column of the first `@{…}` that names it.
+fn place_in_script(span: &Value, message: &str) -> Option<(u64, u64)> {
+    let first = span["line_start"].as_u64()?;
+    if span["line_end"].as_u64()? <= first {
+        return None;
+    }
+    let name = message.split('`').nth(1)?;
+    if name.is_empty() || !name.chars().all(|c| c.is_alphanumeric() || c == '_') {
+        return None;
+    }
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    for (offset, line) in span["text"].as_array()?.iter().enumerate() {
+        let line = line["text"].as_str()?;
+        for (open, _) in line.match_indices("@{") {
+            let value = &line[open..];
+            let value = &value[..value.find('}').unwrap_or(value.len())];
+            let found = value.match_indices(name).find(|(at, _)| {
+                !value[..*at].ends_with(word) && !value[at + name.len()..].starts_with(word)
+            });
+            if let Some((at, _)) = found {
+                let column = line[..open + at].chars().count() as u64 + 1;
+                return Some((first + offset as u64, column));
+            }
+        }
+    }
+    None
 }
 
 /// The problem in one line of `cargo check --message-format=json`, if that
@@ -833,6 +970,9 @@ pub(crate) fn compiler_problem(line: &str, root: &Path) -> Option<Problem> {
         ),
         None => (String::new(), 0, 0),
     };
+    let (line_number, column) = span
+        .and_then(|span| place_in_script(span, text))
+        .unwrap_or((line_number, column));
     // A warning in a crate outside the project — a path dependency, a
     // checkout of the framework — is not the application's to fix, and
     // cargo would not have shown it for a published dependency at all.
@@ -859,6 +999,15 @@ pub(crate) fn compiler_problem(line: &str, root: &Path) -> Option<Problem> {
         .and_then(|child| child["message"].as_str());
 
     let (code, next) = match (explain, rustc_code) {
+        (None, "") if text.contains("internal compiler error") => (
+            "compiler-crash".to_string(),
+            "the compiler crashed, and no line of yours is at fault: run the same command \
+             again. When it crashes a second time, run it once with CARGO_INCREMENTAL=0 set"
+                .to_string(),
+        ),
+        (None, "E0277") if let Some(next) = prop_without_default(text, &children) => {
+            (rustc_code.to_string(), next)
+        }
         (Some(code), _) => (code.to_string(), format!("cargo rahti explain {code}")),
         (None, "dead_code") => (
             "dead_code".to_string(),
@@ -866,6 +1015,9 @@ pub(crate) fn compiler_problem(line: &str, root: &Path) -> Option<Problem> {
              docs/conventions/configuration-and-tooling.md"
                 .to_string(),
         ),
+        (None, "E0432") if let Some(next) = framework_import(text) => {
+            (rustc_code.to_string(), next)
+        }
         (None, code) if code.starts_with('E') => (
             code.to_string(),
             match help {
@@ -894,6 +1046,70 @@ pub(crate) fn compiler_problem(line: &str, root: &Path) -> Option<Problem> {
         message: text.to_string(),
         next,
     })
+}
+
+/// Framework types that live in a module of `rahti`, for the import that
+/// looks for them at its root. rustc says only that the root has no such name.
+const IN_A_MODULE: &[(&str, &[&str])] = &[
+    ("client", &["Callback", "Prop"]),
+    ("ws", &["Encoded", "Socket", "TypedSocketSender"]),
+    ("auth", &["Session"]),
+    ("cache", &["PageCache"]),
+    ("jobs", &["JobError", "Jobs"]),
+    ("observability", &["Observability"]),
+    ("rate_limit", &["RateLimit"]),
+    ("time", &["AppTime"]),
+];
+
+/// The line to write for "unresolved imports `rahti::Prop`, `rahti::Callback`",
+/// when every name in it is a framework type of another module.
+fn framework_import(text: &str) -> Option<String> {
+    let mut wanted: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for path in text.split('`').skip(1).step_by(2) {
+        let path = path.strip_prefix("crate::").unwrap_or(path);
+        let name = path.strip_prefix("rahti::")?;
+        let (module, _) = IN_A_MODULE
+            .iter()
+            .find(|(_, names)| names.contains(&name))?;
+        wanted.entry(module).or_default().push(name);
+    }
+    let lines: Vec<String> = wanted
+        .into_iter()
+        .map(|(module, mut names)| {
+            names.sort_unstable();
+            match names.as_slice() {
+                [name] => format!("`use crate::rahti::{module}::{name};`"),
+                names => format!("`use crate::rahti::{module}::{{{}}};`", names.join(", ")),
+            }
+        })
+        .collect();
+    (!lines.is_empty()).then(|| format!("write {}", lines.join(" and ")))
+}
+
+/// What to write for a component prop whose type has no `Default`. A tag may
+/// leave out any value the server knows, so each needs one, and rustc names
+/// only the trait. `None` for any other missing `Default`.
+fn prop_without_default(text: &str, children: &[&str]) -> Option<String> {
+    // The props struct `#[component]` writes, or its check at a parameter.
+    children.iter().find(|child| {
+        child.contains("__RahtiP") || child.contains("a_tag_may_leave_out_this_prop")
+    })?;
+    let ty = text
+        .strip_prefix("the trait bound `")?
+        .split_once("Default` is not satisfied")?
+        .0
+        .rsplit_once(": ")?
+        .0;
+    let owned = if ty.starts_with('&') {
+        "take the value owned, of a type that derives `Default`"
+    } else {
+        "derive `Default` on the type"
+    };
+    Some(format!(
+        "a tag may leave this prop out, so its type needs a `Default`: declare the parameter \
+         `Option<{ty}>` and pass `@{{Some(…)}}`, or {owned}; see \"Components\" in \
+         docs/conventions/rendering-and-components.md"
+    ))
 }
 
 /// Whether a path `relative` returned is outside the project: still
@@ -1170,6 +1386,7 @@ pub(crate) fn script_problems(scripts: &Value) -> Vec<Problem> {
         .filter(|_| scripts["status"] == "failed")
         .map(|error| {
             let code = error["code"].as_str().unwrap_or("");
+            let message = error["message"].as_str().unwrap_or("");
             Problem {
                 step: "scripts",
                 severity: "error",
@@ -1177,9 +1394,14 @@ pub(crate) fn script_problems(scripts: &Value) -> Vec<Problem> {
                 line: error["line"].as_u64().unwrap_or(0),
                 column: error["column"].as_u64().unwrap_or(0),
                 code: if code.is_empty() { "script" } else { code }.to_string(),
-                message: error["message"].as_str().unwrap_or("").to_string(),
+                message: message.to_string(),
                 next: if error["line"].as_u64().unwrap_or(0) == 0 {
                     "do what the message says, then run `cargo rahti check` again".to_string()
+                } else if code == "TS2339" && message.contains("'cancelled'") {
+                    "an answer of `pp.rpc` has `cancelled` only when the call can be cancelled: \
+                     pass `{ abortPrevious: true }` or a `signal`, or remove the guard; see \
+                     \"Client Options\" in docs/conventions/rpc-and-uploads.md"
+                        .to_string()
                 } else {
                     "fix the script at that place; see \"Typed Scripts\" in \
                      docs/conventions/pulsepoint.md"
@@ -1441,6 +1663,7 @@ pub(crate) fn server_problems(status: &Value) -> Vec<Problem> {
         .into_iter()
         .flatten()
         .chain(status["performanceNotes"].as_array().into_iter().flatten())
+        .chain(status["serverNotes"].as_array().into_iter().flatten())
     {
         problems.push(problem(
             String::new(),

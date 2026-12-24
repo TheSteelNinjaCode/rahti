@@ -63,7 +63,7 @@ when every id must originate in this process.
 One completed observed request produces one JSON object:
 
 ```json
-{"kind":"request","timestampMs":1789400000000,"level":"info","service":"shop","requestId":"84d9...","method":"GET","path":"/orders/42","status":200,"durationMs":3.42,"slow":false}
+{"durationMs":3.42,"kind":"request","level":"info","method":"GET","path":"/orders/42","requestId":"84d9...","service":"shop","slow":false,"status":200,"timestampMs":1789400000000}
 ```
 
 Rahti records the method and URL path, never the query string, body, cookies,
@@ -90,7 +90,7 @@ router:
 
 ```rust
 use std::time::Duration;
-use rahti::observability::{self, Observability};
+use crate::rahti::observability::{self, Observability};
 
 observability::configure(
     Observability::default()
@@ -118,7 +118,7 @@ The generated router snapshots the policy. Configure it before
 Application code can write a correlated event to the same JSONL stream:
 
 ```rust
-use rahti::serde_json::json;
+use crate::rahti::serde_json::json;
 
 rahti::observability::record_with(
     "info",

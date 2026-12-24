@@ -96,6 +96,7 @@ use axum::response::{IntoResponse, Response};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use hmac::{Hmac, KeyInit, Mac};
+use percent_encoding::percent_decode_str;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -247,7 +248,7 @@ impl AuthSettings {
     }
 
     fn read_env(strict: bool) -> Self {
-        // Before any of the three are read, and idempotent — `db::connect`
+        // Before any of the three are read, and idempotent — `db::connect_if_configured`
         // calls it too, and neither has to know which of them ran first.
         super::env::load_env();
 
@@ -269,12 +270,12 @@ impl AuthSettings {
 
     /// Whether `path` is one of the sign-in pages.
     pub fn is_auth_route(&self, path: &str) -> bool {
-        matches_any(&self.auth_routes, path)
+        covers(&self.auth_routes, path)
     }
 
     /// Whether `path` is reachable without a session.
     pub fn is_public_route(&self, path: &str) -> bool {
-        matches_any(&self.public_routes, path)
+        covers(&self.public_routes, path)
     }
 
     /// Whether `path` needs one.
@@ -288,7 +289,7 @@ impl AuthSettings {
         if self.all_private {
             return !self.is_public_route(path);
         }
-        matches_any(&self.private_routes, path)
+        covers_privately(&self.private_routes, path)
     }
 }
 
@@ -1343,6 +1344,35 @@ fn scope_matches(scope: &str, path: &str) -> bool {
 
 fn matches_any(scopes: &[String], path: &str) -> bool {
     scopes.iter().any(|scope| scope_matches(scope, path))
+}
+
+/// `path` with its escapes read, segment for segment: a slash that arrived
+/// escaped stays `%2F`, since it separates nothing. `None` for a path with no
+/// escape in it, which is nearly every one.
+pub(crate) fn unescaped(path: &str) -> Option<String> {
+    path.contains('%').then(|| {
+        path.split('/')
+            .map(|segment| match percent_decode_str(segment).decode_utf8() {
+                Ok(read) => read.replace('/', "%2F"),
+                Err(_) => segment.to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join("/")
+    })
+}
+
+/// Whether a scope covers `path` as it was sent or as its page reads it.
+fn covers(scopes: &[String], path: &str) -> bool {
+    matches_any(scopes, path) || unescaped(path).is_some_and(|read| matches_any(scopes, &read))
+}
+
+/// Whether a private scope covers `path`. A catch-all page is handed an
+/// escaped slash as a slash, so that reading is private too.
+fn covers_privately(scopes: &[String], path: &str) -> bool {
+    covers(scopes, path)
+        || unescaped(path)
+            .filter(|read| read.contains("%2F"))
+            .is_some_and(|read| matches_any(scopes, &read.replace("%2F", "/")))
 }
 
 /// A redirect target that cannot leave this origin.

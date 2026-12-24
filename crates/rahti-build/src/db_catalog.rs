@@ -337,7 +337,26 @@ struct Usage<'a> {
     tables: &'a mut [Value],
     imports: BTreeMap<String, Vec<String>>,
     locals: BTreeMap<String, String>,
+    /// Queries kept in a variable to be waited on together: where the call
+    /// that sends each one is written.
+    unsent: BTreeMap<String, (String, usize)>,
     function: String,
+    gaps: &'a mut BTreeSet<String>,
+}
+
+/// Whether a call that sends a query reads or writes its table.
+fn direction(method: &str) -> Option<&'static str> {
+    match method {
+        "all" | "one" | "count" | "exists" | "stream" | "fetch_page" => Some("readers"),
+        "exec"
+        | "exec_without_returning"
+        | "exec_with_returning"
+        | "insert"
+        | "save"
+        | "update"
+        | "delete" => Some("writers"),
+        _ => None,
+    }
 }
 
 impl Usage<'_> {
@@ -390,6 +409,35 @@ impl Usage<'_> {
     }
 }
 
+impl Usage<'_> {
+    /// A query this expression sends once it is waited on.
+    fn sent(&mut self, expr: &Expr) {
+        let (base, parts) = chain(expr);
+        let (method, line) = match (parts.last(), base) {
+            (Some(call), _) => (call.method.to_string(), call.method.span().start().line),
+            (None, Expr::Path(path)) => {
+                let kept = path.path.get_ident().map(ToString::to_string);
+                match kept.and_then(|name| self.unsent.get(&name).cloned()) {
+                    Some(kept) => kept,
+                    None => return,
+                }
+            }
+            _ => return,
+        };
+        let Some(kind) = direction(&method) else {
+            return;
+        };
+        let Some(module) = self.source(base) else {
+            return;
+        };
+        if let Some(table) = self.tables.iter_mut().find(|t| t["module"] == module) {
+            table[kind].as_array_mut().unwrap().push(json!({
+                "file":self.file,"line":line,
+                "function":self.function,"method":method,"routes":self.routes}));
+        }
+    }
+}
+
 impl<'a> Visit<'a> for Usage<'_> {
     fn visit_item_fn(&mut self, item: &'a syn::ItemFn) {
         self.function = item.sig.ident.to_string();
@@ -430,6 +478,15 @@ impl<'a> Visit<'a> for Usage<'_> {
                     .and_then(|i| self.source(chain(&i.expr).0))
             });
             self.locals.remove(&key);
+            self.unsent.remove(&key);
+            if let Some(init) = &local.init
+                && let Some(call) = chain(&init.expr).1.last()
+                && direction(&call.method.to_string()).is_some()
+            {
+                let line = call.method.span().start().line;
+                self.unsent
+                    .insert(key.clone(), (call.method.to_string(), line));
+            }
             if let Some(module) = inferred {
                 self.locals.insert(key, module);
             }
@@ -437,28 +494,25 @@ impl<'a> Visit<'a> for Usage<'_> {
     }
     fn visit_expr_await(&mut self, expr: &'a syn::ExprAwait) {
         visit::visit_expr_await(self, expr);
-        let (base, parts) = chain(&expr.base);
-        let Some(call) = parts.last() else { return };
-        let method = call.method.to_string();
-        let kind = match method.as_str() {
-            "all" | "one" | "count" | "exists" | "stream" | "fetch_page" => "readers",
-            "exec"
-            | "exec_without_returning"
-            | "exec_with_returning"
-            | "insert"
-            | "save"
-            | "update"
-            | "delete" => "writers",
-            _ => return,
-        };
-        let Some(module) = self.source(base) else {
-            return;
-        };
-        if let Some(table) = self.tables.iter_mut().find(|t| t["module"] == module) {
-            table[kind].as_array_mut().unwrap().push(
-                json!({"file":self.file,"line":call.method.span().start().line,
-                "function":self.function,"method":method,"routes":self.routes}),
-            );
+        self.sent(&expr.base);
+    }
+    fn visit_macro(&mut self, mac: &'a syn::Macro) {
+        use crate::context::queries::{MacroBody, macro_body};
+        match macro_body(mac) {
+            MacroBody::Awaited(items) => {
+                for item in &items {
+                    self.visit_expr(item);
+                    self.sent(item);
+                }
+            }
+            MacroBody::Values(items) => items.iter().for_each(|item| self.visit_expr(item)),
+            MacroBody::Opaque => {
+                let name = &mac.path.segments.last().unwrap().ident;
+                let line = name.span().start().line;
+                self.gaps
+                    .insert(format!("{}:{line} {name}! was not inspected", self.file));
+            }
+            MacroBody::Nothing => {}
         }
     }
 }
@@ -509,12 +563,6 @@ pub(crate) fn build(scan: &Scan, entries: &[Entry], files: BTreeSet<&str>) -> Va
         let Some(ast) = parse(file, &mut gaps) else {
             continue;
         };
-        let mut named = Vec::new();
-        for item in &ast.items {
-            if let Item::Use(u) = item {
-                crate::shapes::imports(&u.tree, &mut vec![], &mut named, &mut vec![]);
-            }
-        }
         let routes = entries
             .iter()
             .find(|e| e.file == file)
@@ -523,9 +571,11 @@ pub(crate) fn build(scan: &Scan, entries: &[Entry], files: BTreeSet<&str>) -> Va
             file,
             routes,
             tables: &mut tables,
-            imports: named.into_iter().collect(),
+            imports: crate::shapes::file_uses(&ast).into_iter().collect(),
             locals: BTreeMap::new(),
+            unsent: BTreeMap::new(),
             function: String::new(),
+            gaps: &mut gaps,
         };
         usage.visit_file(&ast);
     }

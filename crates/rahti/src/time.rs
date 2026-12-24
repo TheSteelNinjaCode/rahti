@@ -6,7 +6,8 @@
 //!
 //! The types are jiff's. A [`Timestamp`] is an instant, a [`ZonedDateTime`]
 //! is an instant shown in a zone, and a civil [`Date`] or [`DateTime`] is a
-//! wall-clock value with no instant until a zone interprets it. Zone rules
+//! wall-clock value with no instant until a zone interprets it. A [`Span`] is
+//! what is added to one: `today() + 7.days()`, with [`ToSpan`] in scope. Zone rules
 //! come from the host's IANA database when it has one, otherwise from the
 //! copy embedded in the binary, so a zone resolves the same way in a slim
 //! container and on Windows.
@@ -18,7 +19,7 @@ use std::{
 
 use jiff::{SignedDuration, tz::AmbiguousOffset};
 pub use jiff::{
-    Timestamp, ZonedDateTime,
+    Span, Timestamp, ToSpan, ZonedDateTime,
     civil::{Date, DateTime},
     tz::TimeZone,
 };

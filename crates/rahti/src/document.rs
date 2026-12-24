@@ -1,8 +1,7 @@
 //! Writing the framework's own markup into a finished document.
 //!
 //! A root document gains several pieces after its layout has rendered: the
-//! root-layout identity and module preloads at the top of the head, the
-//! managed metadata tags, the metadata template, the loading regions, and in
+//! module preloads at the top of the head, the managed metadata tags, and in
 //! development the diagnostics client. Each piece knows where it goes; none
 //! of them copies the document to get there. They are collected as
 //! [`Insertion`]s against the document as the layout rendered it, and

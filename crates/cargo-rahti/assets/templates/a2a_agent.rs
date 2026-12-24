@@ -1,6 +1,6 @@
 //! The skills this application makes available to other agents.
 
-use rahti::a2a::{self, Agent, Message, Reply, Skill};
+use crate::rahti::a2a::{self, Agent, Message, Reply, Skill};
 
 /// Every skill the Agent Card advertises. A2A has one endpoint and does not
 /// route by skill, so `reply` decides which one a message is for.

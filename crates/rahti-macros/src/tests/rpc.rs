@@ -436,7 +436,7 @@ fn a_generic_that_is_not_a_file_is_a_value() {
 /// serialized whole.
 #[test]
 fn a_stream_is_sent_as_a_stream() {
-    let out = expanded("pub async fn count(to: usize) -> RpcStream { todo!() }");
+    let out = expanded("pub async fn count(to: usize) -> TypedRpcStream<u64> { todo!() }");
     assert!(
         out.contains(":: rahti :: rpc_stream (count (to) . await)"),
         "{out}"
@@ -448,27 +448,27 @@ fn a_stream_is_sent_as_a_stream() {
 /// the `Ok` is the stream.
 #[test]
 fn a_fallible_stream_streams_its_ok_value() {
-    let out = expanded("pub async fn count(to: usize) -> Result<RpcStream> { todo!() }");
+    let out = expanded("pub async fn count(to: usize) -> Result<TypedRpcStream<u64>> { todo!() }");
     assert!(out.contains(":: rahti :: rpc_stream (value)"), "{out}");
     assert!(out.contains("rpc_failed (error)"), "{out}");
 }
 
 #[test]
 fn a_qualified_stream_counts_as_one() {
-    let out = expanded("pub async fn count() -> rahti::RpcStream { todo!() }");
+    let out = expanded("pub async fn count() -> rahti::TypedRpcStream<u64> { todo!() }");
     assert!(out.contains("rpc_stream"), "{out}");
 }
 
 /// Anything else is a value, streams inside it or not.
 #[test]
 fn a_value_is_not_a_stream() {
-    let out = expanded("pub async fn count() -> Vec<RpcStream> { todo!() }");
+    let out = expanded("pub async fn count() -> Vec<TypedRpcStream<u64>> { todo!() }");
     assert!(out.contains("rpc_ok"), "{out}");
     assert!(!out.contains("rpc_stream"), "{out}");
 }
 
 #[test]
-fn a_typed_stream_uses_the_stream_dispatcher() {
+fn a_qualified_fallible_stream_streams_its_ok_value() {
     let out = expanded("pub async fn count() -> Result<rahti::TypedRpcStream<u64>> { todo!() }");
     assert!(out.contains(":: rahti :: rpc_stream (value)"), "{out}");
 }

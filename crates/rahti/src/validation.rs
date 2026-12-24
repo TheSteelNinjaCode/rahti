@@ -4,6 +4,7 @@
 //! rules after deserialization: required text, character lengths, plausible
 //! email syntax, comparisons, allowed values, and application-defined checks.
 
+use std::cmp::Ordering::{Equal, Greater, Less};
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -253,7 +254,8 @@ impl Validator {
         value: &T,
         minimum: T,
     ) -> &mut Self {
-        if value < &minimum {
+        // A NaN is on neither side of a bound, and is refused by both.
+        if !matches!(value.partial_cmp(&minimum), Some(Greater | Equal)) {
             let message = format!("{} must be at least {minimum}.", self.name(field));
             self.errors.add(field, message);
         }
@@ -266,7 +268,7 @@ impl Validator {
         value: &T,
         maximum: T,
     ) -> &mut Self {
-        if value > &maximum {
+        if !matches!(value.partial_cmp(&maximum), Some(Less | Equal)) {
             let message = format!("{} must not exceed {maximum}.", self.name(field));
             self.errors.add(field, message);
         }

@@ -9,7 +9,7 @@ use super::{
     check_identifier, database_config, db_dir,
     iden::{column_variant, enum_name, table_variant, variant},
     pascal,
-    table::{directory, install, migration_file},
+    table::{directory, install, migration_file, note_engine, probe},
 };
 use serde::{
     Deserialize, Deserializer,
@@ -307,6 +307,18 @@ pub(super) fn generate(root: &Path, args: &[&str]) -> Result<(), String> {
     check_identifier(&name)?;
     let migration = migration_file(&migrations, &name)?;
     let module = migration.trim_end_matches(".rs").to_string();
+    match fs::read_to_string(tests.join("db_probe.rs")) {
+        Ok(source) if !source.contains("pub(super) async fn empty") => {
+            return Err(
+                "src/tests/db_probe.rs has no `empty`, which the generated test runs on. Run \
+                 cargo rahti upgrade, and if you have edited the file, cargo rahti upgrade \
+                 --force src/tests/db_probe.rs"
+                    .into(),
+            );
+        }
+        Ok(_) => {}
+        Err(_) => probe(root)?,
+    }
     let mut loaded = vec![(*table, rows.len())];
     loaded.extend(links.iter().filter_map(|link| link.added(&rows)));
     install(
@@ -341,6 +353,7 @@ pub(super) fn generate(root: &Path, args: &[&str]) -> Result<(), String> {
         "Run cargo check, then cargo test --lib {name}. db::migrate() applies it. Commit {file} \
          with the migration and do not edit it afterwards: later rows go in a file of their own."
     );
+    note_engine(&config);
     Ok(())
 }
 
@@ -667,6 +680,16 @@ fn said(value: &Value) -> String {
     said
 }
 
+/// What is wrong with a file, by the row it is in.
+#[derive(Default)]
+struct Problems(BTreeMap<usize, Vec<String>>);
+
+impl Problems {
+    fn add(&mut self, row: usize, problem: String) {
+        self.0.entry(row).or_default().push(problem);
+    }
+}
+
 /// What is wrong with a value for a column of this kind and length.
 fn fault(kind: Kind, length: Option<u64>, value: &Value) -> Option<String> {
     if !kind.holds(value) {
@@ -696,7 +719,7 @@ fn check(
     unique: &[BTreeSet<String>],
     exact: bool,
 ) -> Result<(), String> {
-    let mut problems = Vec::new();
+    let mut problems = Problems::default();
     for set in unique {
         check_set(set, rows, columns, links, &mut problems);
     }
@@ -709,10 +732,12 @@ fn check(
         for (at, row) in rows.iter().enumerate().map(|(at, row)| (at + 1, row)) {
             match row.get(json).filter(|value| !value.is_null()) {
                 None if column.optional => {}
-                None => problems.push(format!("row {at}: `{json}` is missing")),
-                Some(value) if column.lines => problems.extend(
-                    links::not_lines(value).map(|said| format!("row {at}: `{json}` {said}")),
-                ),
+                None => problems.add(at, format!("`{json}` is missing")),
+                Some(value) if column.lines => {
+                    if let Some(said) = links::not_lines(value) {
+                        problems.add(at, format!("`{json}` {said}"));
+                    }
+                }
                 Some(value) if fault(column.kind, column.length, value).is_some() => {
                     let list = match value {
                         Value::Array(_) if column.kind == Kind::Text => {
@@ -720,20 +745,23 @@ fn check(
                         }
                         _ => String::new(),
                     };
-                    problems.push(format!(
-                        "row {at}: `{json}` is {}{list}",
-                        fault(column.kind, column.length, value).unwrap_or_default()
-                    ));
+                    problems.add(
+                        at,
+                        format!(
+                            "`{json}` is {}{list}",
+                            fault(column.kind, column.length, value).unwrap_or_default()
+                        ),
+                    );
                 }
                 Some(value)
                     if column.name == key.name
                         && value.as_str().is_some_and(|text| text.trim().is_empty()) =>
                 {
-                    problems.push(format!("row {at}: `{json}` is blank"));
+                    problems.add(at, format!("`{json}` is blank"));
                 }
                 Some(value) if distinct => {
                     if let Some(first) = seen.insert(value.to_string(), at) {
-                        problems.push(format!("row {at}: `{json}` {value} is also row {first}"));
+                        problems.add(at, format!("`{json}` {value} is also row {first}"));
                     }
                 }
                 Some(_) => {}
@@ -742,11 +770,14 @@ fn check(
         if distinct && column.kind == Kind::Text {
             for (value, other) in alike(&seen) {
                 if column.name == key.name && !exact {
-                    problems.push(format!(
-                        "row {}: `{json}` {value} is {other} of row {}, but for capitals or \
+                    problems.add(
+                        seen[value],
+                        format!(
+                            "`{json}` {value} is {other} of row {}, but for capitals or \
                          the spaces around it. --exact loads both",
-                        seen[value], seen[other]
-                    ));
+                            seen[other]
+                        ),
+                    );
                 } else {
                     println!(
                         "note: `{json}` {other} and {value} differ only in capitals or the \
@@ -758,6 +789,15 @@ fn check(
     }
     links::check(links, rows, &mut problems);
     note_accents(key, rows);
+    let mut problems: Vec<String> = problems
+        .0
+        .into_iter()
+        .flat_map(|(row, found)| {
+            found
+                .into_iter()
+                .map(move |problem| format!("row {row}: {problem}"))
+        })
+        .collect();
     if problems.is_empty() {
         return Ok(());
     }
@@ -798,7 +838,7 @@ fn check_set(
     rows: &[Row],
     columns: &[Column],
     links: &[Link],
-    problems: &mut Vec<String>,
+    problems: &mut Problems,
 ) {
     let mut keys = Vec::new();
     for name in set {
@@ -828,14 +868,17 @@ fn check_set(
         let Some(values) = values else { continue };
         let first = *seen.entry(format!("{values:?}")).or_insert(at);
         if first != at {
-            problems.push(format!(
-                "row {at}: {} {} also row {first}, and the table takes it once",
-                match keys.is_empty() {
-                    true => quoted(set.iter().map(String::as_str)),
-                    false => quoted(keys.iter().copied()),
-                },
-                if keys.len() == 1 { "is" } else { "are" }
-            ));
+            problems.add(
+                at,
+                format!(
+                    "{} {} also row {first}, and the table takes it once",
+                    match keys.is_empty() {
+                        true => quoted(set.iter().map(String::as_str)),
+                        false => quoted(keys.iter().copied()),
+                    },
+                    if keys.len() == 1 { "is" } else { "are" }
+                ),
+            );
         }
     }
 }
@@ -1404,7 +1447,7 @@ fn test_source(file: &str, loaded: &[(&str, usize)], module: &str, name: &str) -
     format!(
         r#"//! `{file}` loads whole, is refused a second time, and rolls back.
 
-use sea_orm::{{ConnectOptions, ConnectionTrait, Database, DatabaseConnection}};
+use sea_orm::{{ConnectionTrait, DatabaseConnection}};
 use sea_orm_migration::prelude::*;
 
 use crate::migrations::Migrator;
@@ -1427,32 +1470,31 @@ async fn count(db: &DatabaseConnection) -> Vec<i64> {{
 }}
 
 /// A database of its own, brought to the migration before this one: what a
-/// later migration does to the rows is not this test's to answer for. It is
-/// in memory because no other test's runtime reaches it.
+/// later migration does to the rows is not this test's to answer for.
 #[tokio::test]
 async fn {name}_once_and_back() {{
-    let mut options = ConnectOptions::new("sqlite::memory:");
-    options.sqlx_logging(false).min_connections(1).max_connections(1);
-    let db = Database::connect(options).await.unwrap();
-    let migrations = Migrator::migrations();
-    let at = migrations
-        .iter()
-        .position(|migration| migration.name() == MIGRATION)
-        .unwrap();
-    Migrator::up(&db, Some(at as u32)).await.unwrap();
-    let before = count(&db).await;
-    let after: Vec<i64> = before.iter().zip(LOADED).map(|(n, (_, added))| n + added).collect();
+    super::db_probe::empty(async |db| {{
+        let migrations = Migrator::migrations();
+        let at = migrations
+            .iter()
+            .position(|migration| migration.name() == MIGRATION)
+            .unwrap();
+        Migrator::up(db, Some(at as u32)).await.unwrap();
+        let before = count(db).await;
+        let after: Vec<i64> = before.iter().zip(LOADED).map(|(n, (_, added))| n + added).collect();
 
-    Migrator::up(&db, Some(1)).await.unwrap();
-    assert_eq!(count(&db).await, after);
+        Migrator::up(db, Some(1)).await.unwrap();
+        assert_eq!(count(db).await, after);
 
-    let again = migrations[at].up(&SchemaManager::new(&db)).await;
-    let refused = again.unwrap_err().to_string();
-    assert!(refused.contains("already holds"), "{{refused}}");
-    assert_eq!(count(&db).await, after);
+        let again = migrations[at].up(&SchemaManager::new(db)).await;
+        let refused = again.unwrap_err().to_string();
+        assert!(refused.contains("already holds"), "{{refused}}");
+        assert_eq!(count(db).await, after);
 
-    Migrator::down(&db, Some(1)).await.unwrap();
-    assert_eq!(count(&db).await, before);
+        Migrator::down(db, Some(1)).await.unwrap();
+        assert_eq!(count(db).await, before);
+    }})
+    .await;
 }}
 "#
     )

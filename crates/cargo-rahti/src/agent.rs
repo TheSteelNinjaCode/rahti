@@ -6,11 +6,13 @@ use std::path::Path;
 pub(crate) fn query(command: &str, args: &[&str]) -> Result<(), String> {
     let mut positional = Vec::new();
     let mut compact = false;
+    let mut full = false;
     let mut root = None;
     let mut words = args.iter();
     while let Some(&word) = words.next() {
         match word {
             "--json" => compact = true,
+            "--full" => full = true,
             "--project" if root.is_none() => {
                 root = Some(
                     *words
@@ -26,6 +28,17 @@ pub(crate) fn query(command: &str, args: &[&str]) -> Result<(), String> {
             }
             other => positional.push(other),
         }
+    }
+    // `--full` asks for the whole of a report that has a short form.
+    let shortened = match command {
+        "context" => !history(&positional),
+        "task" | "impact" | "verification" | "security" | "diagnose" => true,
+        _ => false,
+    };
+    if full && !shortened {
+        return Err(format!(
+            "Unexpected option --full. Run cargo rahti {command} --help."
+        ));
     }
     let start = Path::new(root.unwrap_or("."))
         .canonicalize()
@@ -61,12 +74,7 @@ pub(crate) fn query(command: &str, args: &[&str]) -> Result<(), String> {
             let m: Value = serde_json::from_slice(&manifest)
                 .map_err(|e| format!("Invalid manifest. Run cargo check: {e}"))?;
             let mut v = match (command, positional.as_slice()) {
-                ("context", ["brief", url]) => {
-                    context::brief(&context::route(&m, url, &dev_server::status(&path))?)
-                }
-                ("context", [url]) | ("inspect", [url]) if url.starts_with('/') => {
-                    context::route_at(&path, &m, url)?
-                }
+                ("context", [url]) if url.starts_with('/') => context::route_at(&path, &m, url)?,
                 ("inspect", [kind, name]) => context::inspect(&m, kind, name)?,
                 ("task", [..]) if !positional.is_empty() => {
                     context::task(&path, &m, &positional.join(" "))?
@@ -89,13 +97,25 @@ pub(crate) fn query(command: &str, args: &[&str]) -> Result<(), String> {
     if command != "security" {
         value["projectRoot"] = Value::String(path.display().to_string());
     }
-    if compact {
-        println!("{value}")
-    } else {
-        println!("{value:#}")
+    match context::short(command, &value).filter(|_| !full && shortened) {
+        Some(short) if compact => println!("{}", context::line(&short)),
+        Some(short) => {
+            let mut again = format!("cargo rahti {command}");
+            for word in &positional {
+                again.push_str(&format!(" {word}"));
+            }
+            print!("{}", context::text(&short, &format!("{again} --full")));
+        }
+        None if compact => println!("{value}"),
+        None => println!("{value:#}"),
     }
     if command == "budget" && value["ok"] == false {
         return Err("Performance budget failed. Inspect checks and sample availability.".into());
     }
     Ok(())
+}
+
+/// A saved exercise has no short form.
+fn history(positional: &[&str]) -> bool {
+    matches!(positional, ["history" | "exercise"])
 }

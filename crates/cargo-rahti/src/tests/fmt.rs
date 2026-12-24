@@ -364,3 +364,22 @@ fn a_route_table_that_names_a_deleted_page_is_found() {
     assert!(missing_routes(&root.join("no-project")).is_empty());
     let _ = fs::remove_dir_all(&root);
 }
+
+/// A project that was just created declares a route table no build has written.
+#[test]
+fn a_project_that_was_never_built_is_known_by_its_missing_route_table() {
+    let root = std::env::temp_dir().join(format!("rahti-fmt-unbuilt-{}", std::process::id()));
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        root.join("src/lib.rs"),
+        "mod components;\npub mod routes;\n",
+    )
+    .unwrap();
+    // The declaration alone could be any crate's.
+    assert!(!no_route_table(&root));
+    fs::write(root.join("rahti.config.json"), "{}").unwrap();
+    assert!(no_route_table(&root));
+    fs::write(root.join("src/routes.rs"), "").unwrap();
+    assert!(!no_route_table(&root));
+    fs::remove_dir_all(&root).unwrap();
+}

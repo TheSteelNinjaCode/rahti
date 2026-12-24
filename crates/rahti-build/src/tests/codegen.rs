@@ -355,6 +355,11 @@ fn a_route_mounts_each_method_it_exports() {
         line.contains("axum::routing::MethodFilter::POST, "),
         "{line}"
     );
+    // Any other method is answered in the format the client asked for.
+    assert!(
+        line.contains(".fallback(::rahti::method_not_allowed)"),
+        "{line}"
+    );
 }
 
 /// Cosmetic — axum ranks matches itself — but the file is read by people.

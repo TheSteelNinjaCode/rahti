@@ -454,7 +454,14 @@ where
                 Err(RpcError::plain(-32700, "Invalid JSON payload")),
             );
         }
-        Err(error) => return (error.status(), "Invalid request body").into_response(),
+        Err(error) => {
+            return (
+                error.status(),
+                [(header::CACHE_CONTROL, "no-store")],
+                "Invalid request body",
+            )
+                .into_response();
+        }
     };
     let id = request
         .get("id")

@@ -39,7 +39,7 @@ Read this file first, then only the documents the change touches.
 | `pulsepoint-web-apis.md` | WebGPU, Canvas, workers, WebAssembly, media, libraries, native pickers |
 | `pulsepoint-navigation.md` | SPA navigation, scroll, loading regions, `pp.redirect`, Back |
 | `diagnostics.md` | `.rahti/dev.log`, what `status` exits with, hidden pages, `status --visit` |
-| `stability.md` | what an application builds on, what is experimental, upgrading |
+| `stability.md` | what an application builds on, upgrading |
 | `changelog.md` | what each release changed (this workspace only) |
 | `rpc-and-uploads.md` | `#[rpc]`, errors, component RPCs, streams, files, call checking |
 | `a2a.md` | inbound Agent2Agent |
@@ -104,7 +104,7 @@ Small fixed lists can load in full. See `docs/conventions/application-design.md`
    → rendering-and-components.md "Whether an Attribute Is Written", "Spreading Attributes"
 8. A component is a `#[component]` PascalCase function returning `Html`,
    tag written by name, props as Rust names them (`user_name=@{name}`).
-   With no `<script>` or `pp.props` read it is a server component (no `{…}`);
+   With no `<script>` or `pp.props` read it is a server component (no `{…}` on its tag);
    otherwise a client one. Parameters are props: a serializable value
    (optional, via `Default`), `Prop<T>` for `{…}`, or `Callback<T>` (both
    required unless `Option`).
@@ -141,7 +141,7 @@ Small fixed lists can load in full. See `docs/conventions/application-design.md`
 16. A layout that owns a document declares `pub const ROOT_LAYOUT: bool =
     true;` (`src/app/layout.rs` is a root without it) and places the page
     with `@{children}`. Its `<head>` is served as written; Rahti writes the
-    body as the route's description.
+    body: server-rendered HTML, then the description.
     → routing.md "Root Layouts"
 17. A `loading.rs` takes no arguments and is static markup: no binding,
     handler, `<script>` or client component.
@@ -155,8 +155,9 @@ Small fixed lists can load in full. See `docs/conventions/application-design.md`
     → database.md "Layout"
 20. Reach the connection with `crate::db::db()`, guard with
     `db::is_connected()` where an app may start without one, and never run
-    `db::migrate()` automatically.
-    → database.md "Reaching the Connection", "Migrations Are Not Automatic"
+    `db::migrate()` automatically. Inside a transaction use only it, and a
+    change that may happen once carries its condition in the `UPDATE`.
+    → database.md "Reaching the Connection", "Migrations Are Not Automatic", "Transactions"
 21. A connection string is a credential: `DATABASE_URL` in the ignored
     `.env`, never `rahti.config.json`.
     → database.md "Turning It On"
@@ -190,7 +191,7 @@ Small fixed lists can load in full. See `docs/conventions/application-design.md`
     nothing compiles, downloads or depends on Tauri, an Android SDK or
     `rahti-native`.
     → native-packaging.md "`native/` is yours"; configuration-and-tooling.md "Native Packaging CLI"
-31. A packaged application binds `127.0.0.1` on an OS-assigned port, writes
+31. A packaged application binds `127.0.0.1`, keeps its port when free, writes
     nothing into its installation directory, and generates its session key
     on the device at first launch.
     → native-packaging.md "Where a packaged application keeps things", "The session key"
@@ -294,11 +295,10 @@ Small fixed lists can load in full. See `docs/conventions/application-design.md`
 61. Read whether a native picker is open with `element.matches(":open")`,
     never a flag, and prove it with a browser test.
     → pulsepoint-web-apis.md "Native Pickers and Controls"
-62. What the documents teach at 0.1.0 keeps working to 1.0: a change fixes
-    or adds. Breaking or refusing documented code needs the owner's
-    explicit decision first; an approved break records a `BREAKING` entry
-    and a changelog `### Breaking` title, under its release, in the same
-    change.
+62. Beta keeps one form: a change that replaces a documented form deletes
+    the old one with it (no alias, shim, or reader of an earlier shape) and
+    records a `BREAKING` entry and a changelog `### Breaking` title under
+    its release.
     → stability.md "One Rahti", "The Surface"; workspace-testing.md "Scaffold or upgrade change"
 
 63. Before copying a UI block, look for an existing component. If cards,
@@ -402,17 +402,14 @@ and `changelog.md` ships into new applications through `cargo rahti new`, embedd
 byte-identical to its canonical file here, so after editing a shipped
 document, copy it over its `assets/docs/` twin in the same change.
 
-Document what Rahti implements today: each feature as it works now and how to
-use it. `0.1.0` is the baseline, and what a document teaches keeps working
-to `1.0` (rule 62), so never write about a version before it, what "new"
-versus "existing" projects get, or a planned feature. A coding agent cannot
-tell a history note or an aspiration from a rule.
+Document Rahti as it works today: no document says what an earlier version
+did, what "new" versus "existing" projects get, or a plan; an agent cannot
+tell such a sentence from a rule. Beta keeps one form (rule 62): a change that
+replaces a documented form deletes the old one.
 
-`changelog.md` is the one exception and the only place for that kind of
-sentence: it records what each release changed, stays in this workspace,
-and ships into no application. The same holds for code and its comments: a
-comment says what the code does, never what it replaced, and nothing is
-kept, accepted or read for the sake of a version before `0.1.0`.
+`changelog.md` is the one place for history. It stays in this workspace and
+ships into no application. A code comment says what the code does, never what
+it replaced.
 
 When adding a feature:
 

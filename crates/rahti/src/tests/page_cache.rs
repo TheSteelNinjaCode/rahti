@@ -35,22 +35,19 @@ fn app(
 ) -> Router {
     let state = TestState { policy, store };
     Router::new()
-        .route(
-            "/",
-            get(move || {
-                let calls = calls.clone();
-                async move {
-                    let call = calls.fetch_add(1, Ordering::SeqCst) + 1;
-                    let mut response = Html::from_raw(format!("<p>{call}</p>")).into_response();
-                    if set_cookie {
-                        response
-                            .headers_mut()
-                            .insert(header::SET_COOKIE, HeaderValue::from_static("theme=dark"));
-                    }
+        .fallback(get(move || {
+            let calls = calls.clone();
+            async move {
+                let call = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                let mut response = Html::from_raw(format!("<p>{call}</p>")).into_response();
+                if set_cookie {
                     response
+                        .headers_mut()
+                        .insert(header::SET_COOKIE, HeaderValue::from_static("theme=dark"));
                 }
-            }),
-        )
+                response
+            }
+        }))
         .layer(from_fn_with_state(state, forced_cache))
 }
 
@@ -264,6 +261,44 @@ async fn path_and_tag_revalidation_change_the_generation_key() {
         "MISS"
     );
     assert_eq!(calls.load(Ordering::SeqCst), 3);
+}
+
+/// A request's path arrives percent-encoded, and the application names the
+/// page by the slug it stored: either names the same page.
+#[tokio::test]
+async fn a_path_is_revalidated_however_it_is_written() {
+    let store: Arc<dyn CacheStore> = Arc::new(MemoryStore::with_capacity(32));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let app = app(PageCache::seconds(60), store.clone(), calls.clone(), false);
+    let sent = "/news/se%C3%B1al%20uno";
+    for named in ["/news/señal uno", sent, "/news/se%c3%b1al%20uno"] {
+        request(&app, sent, Method::GET).await;
+        assert_eq!(
+            cache_status(&request(&app, sent, Method::GET).await.0),
+            "HIT"
+        );
+        revalidate(store.as_ref(), PATH_GENERATION_PREFIX, named, valid_path)
+            .await
+            .unwrap();
+        assert_eq!(
+            cache_status(&request(&app, sent, Method::GET).await.0),
+            "MISS",
+            "{named}"
+        );
+    }
+    // An escaped slash separates nothing, so it names another page.
+    revalidate(
+        store.as_ref(),
+        PATH_GENERATION_PREFIX,
+        "/news%2Fseñal uno",
+        valid_path,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        cache_status(&request(&app, sent, Method::GET).await.0),
+        "HIT"
+    );
 }
 
 #[tokio::test]

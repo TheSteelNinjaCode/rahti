@@ -20,7 +20,7 @@ fn names(root: &Path, mut paths: Vec<PathBuf>) -> Vec<String> {
 fn a_recorded_capture_reads_back_with_its_server() {
     let root = project("record");
     assert!(read(&root).is_none());
-    capture(&root).record(&root, "boot-7");
+    capture(&root).record(&root, "boot-7", &[]);
     let baseline = read(&root).expect("the record");
     assert_eq!(baseline.boot, "boot-7");
     assert_eq!(
@@ -43,7 +43,7 @@ fn edited_files_are_told_from_the_record() {
     // Read a while ago, so the files written below are newer on any clock.
     taken.at -= Duration::from_secs(60);
     fs::write(root.join("src/app/page.rs"), "fn page() {}").unwrap();
-    taken.record(&root, "boot-1");
+    taken.record(&root, "boot-1", &[]);
     let baseline = read(&root).unwrap();
     assert_eq!(
         names(&root, baseline.edited(&root, &watched)),
@@ -52,7 +52,7 @@ fn edited_files_are_told_from_the_record() {
 
     let mut taken = capture(&root);
     taken.at += Duration::from_secs(60);
-    taken.record(&root, "boot-1");
+    taken.record(&root, "boot-1", &[]);
     let baseline = read(&root).unwrap();
     assert!(baseline.edited(&root, &watched).is_empty());
 

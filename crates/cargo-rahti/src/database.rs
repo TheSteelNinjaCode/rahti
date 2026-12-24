@@ -173,6 +173,8 @@ fn probe(root: &Path, args: &[&str]) -> Result<Value, String> {
             "--nocapture",
         ])
         .env_remove("DATABASE_URL")
+        // It reads SQLite's own catalog.
+        .env_remove("RAHTI_TEST_DATABASE_URL")
         .env("RAHTI_DB_PROBE", input.to_string())
         .output()
         .map_err(|e| e.to_string())?;

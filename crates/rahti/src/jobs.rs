@@ -214,18 +214,15 @@ impl Jobs {
         self
     }
 
-    /// Register one named handler and its deserialized payload type.
-    pub fn handler<T, F, Fut>(mut self, name: impl Into<String>, handler: F) -> Self
+    /// Register a closure under `name`, for this crate's tests: a handler
+    /// that captures the counters a test reads.
+    #[cfg(test)]
+    pub(crate) fn handler<T, F, Fut>(mut self, name: impl Into<String>, handler: F) -> Self
     where
         T: DeserializeOwned + Send + 'static,
         F: Fn(T) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<(), JobError>> + Send + 'static,
     {
-        let name = name.into();
-        assert!(
-            valid_name(&name),
-            "rahti: invalid background-job name `{name}`"
-        );
         let erased = Arc::new(move |value: Value| -> JobFuture {
             match serde_json::from_value::<T>(value) {
                 Ok(payload) => Box::pin(handler(payload)),
@@ -234,7 +231,7 @@ impl Jobs {
                 }),
             }
         });
-        self.register(name, erased, Overrides::default());
+        self.register(name.into(), erased, Overrides::default());
         self
     }
 
@@ -331,7 +328,7 @@ impl Jobs {
     }
 
     /// Start workers on the current Tokio runtime.
-    pub fn start(self) -> JobQueue {
+    fn start(self) -> JobQueue {
         self.start_with_shutdown(true)
     }
 
@@ -506,20 +503,9 @@ impl JobQueue {
         self.backend.durable().map(|durable| durable.store.clone())
     }
 
-    /// Wait for bounded capacity, then enqueue a serializable payload.
-    ///
-    /// A durable queue never waits: at capacity it answers
-    /// [`EnqueueError::Full`], because the bound belongs to a shared store.
-    pub async fn enqueue<T: Serialize>(
-        &self,
-        name: &str,
-        payload: T,
-    ) -> Result<JobId, EnqueueError> {
-        self.submit(self.job(name, payload)?).await
-    }
-
-    /// Enqueue immediately or report backpressure without waiting.
-    pub async fn try_enqueue<T: Serialize>(
+    /// What a schedule submits when occurrences may overlap: the job stored
+    /// as `name`, accepted now or refused as backpressure, never waited for.
+    pub(crate) async fn try_enqueue<T: Serialize>(
         &self,
         name: &str,
         payload: T,
@@ -529,11 +515,10 @@ impl JobQueue {
             .ok_or(EnqueueError::Closed)
     }
 
-    /// Enqueue unless a queued or active job already owns `key`.
-    ///
-    /// The key is released only after the job reaches a terminal outcome.
-    /// `Ok(None)` means another job already owns it.
-    pub async fn try_enqueue_unique<T: Serialize>(
+    /// What a schedule submits otherwise: the same, unless a queued or
+    /// active job already owns `key`, which answers `Ok(None)`. The key is
+    /// released only after the job reaches a terminal outcome.
+    pub(crate) async fn try_enqueue_unique<T: Serialize>(
         &self,
         key: &str,
         name: &str,
@@ -549,14 +534,16 @@ impl JobQueue {
         NewJob::new(name, payload).map_err(EnqueueError::Serialize)
     }
 
-    /// Accept a built job, waiting for capacity on a memory queue.
+    /// Accept a built job, waiting for capacity on a memory queue. A job
+    /// with a unique key is never waited for, and one whose key another job
+    /// already owns is [`EnqueueError::Duplicate`].
     pub async fn submit(&self, job: NewJob) -> Result<JobId, EnqueueError> {
         self.check(&job)?;
         let Backend::Memory(sender) = &self.backend else {
-            return self.submit_now(job).await?.ok_or(EnqueueError::Closed);
+            return self.submit_now(job).await?.ok_or(EnqueueError::Duplicate);
         };
         if job.unique_key.is_some() {
-            return self.submit_now(job).await?.ok_or(EnqueueError::Closed);
+            return self.submit_now(job).await?.ok_or(EnqueueError::Duplicate);
         }
         let permit = sender
             .clone()
@@ -1409,6 +1396,7 @@ async fn attempt_once(
         id: envelope.id.clone(),
         name: envelope.name.clone(),
         attempt,
+        last_attempt: attempt >= registered.policy.attempts,
         origin_request_id: envelope.origin_request_id.clone(),
     };
     let future = CURRENT_JOB.scope(context, async {
@@ -1713,14 +1701,6 @@ fn panic_message(value: Box<dyn std::any::Any + Send>) -> String {
         .unwrap_or_else(|| "non-string panic payload".to_string())
 }
 
-fn valid_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 64
-        && name
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
-}
-
 fn valid_key(key: &str) -> bool {
     !key.is_empty() && key.len() <= 128 && !key.bytes().any(|byte| byte == 0)
 }
@@ -1761,6 +1741,8 @@ pub struct JobContext {
     pub id: JobId,
     pub name: String,
     pub attempt: u32,
+    /// Whether an error now fails the job, whatever kind it is.
+    pub last_attempt: bool,
     pub origin_request_id: Option<String>,
 }
 
@@ -1814,6 +1796,8 @@ pub enum EnqueueError {
     Full,
     Closed,
     InvalidKey,
+    /// [`Queue::submit`] was handed a job whose unique key another job owns.
+    Duplicate,
     Serialize(serde_json::Error),
     Store(JobStoreError),
     NotStarted,
@@ -1826,6 +1810,9 @@ impl fmt::Display for EnqueueError {
             Self::Full => formatter.write_str("background-job queue is full"),
             Self::Closed => formatter.write_str("background-job queue is shutting down"),
             Self::InvalidKey => formatter.write_str("background-job unique key is invalid"),
+            Self::Duplicate => {
+                formatter.write_str("another background job already owns this unique key")
+            }
             Self::Serialize(error) => write!(
                 formatter,
                 "background-job payload could not be serialized: {error}"
@@ -1877,6 +1864,17 @@ mod tests {
         value: usize,
     }
 
+    /// Hand `payload` to the handler registered as `name`, waiting for
+    /// capacity on a memory queue as a `#[job]`'s `enqueue` does.
+    async fn enqueue<T: Serialize>(
+        queue: &JobQueue,
+        name: &str,
+        payload: T,
+    ) -> Result<JobId, EnqueueError> {
+        let job = NewJob::new(name, payload).map_err(EnqueueError::Serialize)?;
+        queue.submit(job).await
+    }
+
     #[tokio::test]
     async fn runs_typed_jobs_and_exposes_context() {
         let seen = Arc::new(AtomicUsize::new(0));
@@ -1893,7 +1891,9 @@ mod tests {
                 }
             })
             .start_with_shutdown(false);
-        queue.enqueue("count", Payload { value: 7 }).await.unwrap();
+        enqueue(&queue, "count", Payload { value: 7 })
+            .await
+            .unwrap();
         queue.shutdown().await;
         assert_eq!(seen.load(Ordering::Relaxed), 7);
         assert_eq!(queue.metrics().succeeded, 1);
@@ -1920,13 +1920,34 @@ mod tests {
                 Err(JobError::discard("permanent"))
             })
             .start_with_shutdown(false);
-        queue.enqueue("retry", ()).await.unwrap();
-        queue.enqueue("discard", ()).await.unwrap();
+        enqueue(&queue, "retry", ()).await.unwrap();
+        enqueue(&queue, "discard", ()).await.unwrap();
         queue.shutdown().await;
         let metrics = queue.metrics();
         assert_eq!(metrics.succeeded, 1);
         assert_eq!(metrics.failed, 1);
         assert_eq!(metrics.retried, 1);
+    }
+
+    #[tokio::test]
+    async fn a_handler_knows_its_last_attempt() {
+        let seen = Arc::new(StdMutex::new(Vec::new()));
+        let told = seen.clone();
+        let queue = Jobs::new()
+            .attempts(3)
+            .backoff(Duration::from_millis(1), Duration::from_millis(2))
+            .handler("fails", move |_: ()| {
+                let told = told.clone();
+                async move {
+                    let job = context().unwrap();
+                    told.lock().unwrap().push((job.attempt, job.last_attempt));
+                    Err(JobError::retry("again"))
+                }
+            })
+            .start_with_shutdown(false);
+        enqueue(&queue, "fails", ()).await.unwrap();
+        queue.shutdown().await;
+        assert_eq!(*seen.lock().unwrap(), [(1, false), (2, false), (3, true)]);
     }
 
     #[tokio::test]
@@ -1963,12 +1984,12 @@ mod tests {
                 }
             })
             .handler("timeout", |_: ()| async {
-                sleep(Duration::from_millis(50)).await;
+                std::future::pending::<()>().await;
                 Ok(())
             })
             .start_with_shutdown(false);
-        queue.enqueue("panic-once", ()).await.unwrap();
-        queue.enqueue("timeout", ()).await.unwrap();
+        enqueue(&queue, "panic-once", ()).await.unwrap();
+        enqueue(&queue, "timeout", ()).await.unwrap();
         queue.shutdown().await;
         let metrics = queue.metrics();
         assert_eq!(metrics.succeeded, 1);
@@ -1988,7 +2009,7 @@ mod tests {
                 Ok(())
             })
             .start_with_shutdown(false);
-        queue.enqueue("slow", ()).await.unwrap();
+        enqueue(&queue, "slow", ()).await.unwrap();
         queue.shutdown().await;
         let metrics = queue.metrics();
         assert_eq!(metrics.abandoned, 1);
@@ -2016,9 +2037,9 @@ mod tests {
             .start_with_shutdown(false);
 
         let first_started = started.notified();
-        queue.enqueue("blocked", ()).await.unwrap();
+        enqueue(&queue, "blocked", ()).await.unwrap();
         first_started.await;
-        queue.enqueue("blocked", ()).await.unwrap();
+        enqueue(&queue, "blocked", ()).await.unwrap();
         assert!(matches!(
             queue.try_enqueue("blocked", ()).await,
             Err(EnqueueError::Full)
@@ -2108,7 +2129,9 @@ mod tests {
                 Err(JobError::discard("no such order"))
             })
             .start_with_shutdown(false);
-        queue.enqueue("refuse", Payload { value: 7 }).await.unwrap();
+        enqueue(&queue, "refuse", Payload { value: 7 })
+            .await
+            .unwrap();
         queue.shutdown().await;
         let status = queue.status().await;
         assert!(!status.durable);
@@ -2145,7 +2168,9 @@ mod tests {
                 }
             })
             .start_with_shutdown(false);
-        queue.enqueue("count", Payload { value: 1 }).await.unwrap();
+        enqueue(&queue, "count", Payload { value: 1 })
+            .await
+            .unwrap();
 
         eventually(async || store.counts().await.unwrap().failed == 1).await;
         queue.shutdown().await;
@@ -2257,7 +2282,7 @@ mod tests {
                 }
             })
             .start_with_shutdown(false);
-        queue.enqueue("slow", ()).await.unwrap();
+        enqueue(&queue, "slow", ()).await.unwrap();
         started.notified().await;
         queue.shutdown().await;
 
@@ -2307,7 +2332,7 @@ mod tests {
             .poll_interval(Duration::from_millis(5))
             .handler("refuse", |_: ()| async { Err(JobError::discard("no")) })
             .start_with_shutdown(false);
-        queue.enqueue("refuse", ()).await.unwrap();
+        enqueue(&queue, "refuse", ()).await.unwrap();
 
         eventually(async || store.counts().await.unwrap().discarded == 1).await;
         eventually(async || store.counts().await.unwrap().discarded == 0).await;
@@ -2496,7 +2521,9 @@ mod tests {
             .expect("a queue");
 
         assert!(!queue.is_durable());
-        queue.enqueue("count", Payload { value: 4 }).await.unwrap();
+        enqueue(&queue, "count", Payload { value: 4 })
+            .await
+            .unwrap();
         sleep(Duration::from_millis(20)).await;
         assert_eq!(seen.load(Ordering::Relaxed), 4, "the job ran in memory");
         assert_eq!(

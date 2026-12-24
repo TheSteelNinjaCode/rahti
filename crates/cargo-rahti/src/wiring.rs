@@ -6,13 +6,12 @@
 //! project's path dependency with a version that may not be published, and
 //! rewriting a `.env` would overwrite credentials.
 //!
-//! That is a rule about *replacing* a file, and it was read for a while as a
-//! rule about touching one at all — so `cargo rahti upgrade --db` wrote
-//! `src/db.rs`, which opens with `use sea_orm::…`, and then printed the two
-//! `cargo add` commands that would make it compile. A tool that breaks the
-//! build and leaves instructions has not finished, and the error the author
-//! actually sees is `unresolved import sea_orm`, several minutes after the
-//! note scrolled past.
+//! That is a rule about *replacing* a file, not about touching one.
+//! `cargo rahti upgrade --db` writes `src/db.rs`, which opens with
+//! `use sea_orm::…`, and a manifest left as it was would not compile it. A
+//! tool that breaks the build and leaves instructions has not finished: the
+//! error the author sees is `unresolved import sea_orm`, several minutes
+//! after the note scrolled past.
 //!
 //! So the feature an upgrade adds is wired up the rest of the way here, by
 //! the smallest edit that does it: a dependency appended to the end of
@@ -40,22 +39,10 @@ pub fn with_dependency(manifest: &str, name: &str, line: &str) -> Option<String>
     Some(append_to_table(manifest, "[dependencies]", line))
 }
 
-/// The manifest with `line` added to `[dev-dependencies]`, or `None` if a
-/// dependency called `name` is already declared — in any table, because a
-/// crate the author already depends on outright is available to the tests
-/// without a second declaration.
-pub fn with_dev_dependency(manifest: &str, name: &str, line: &str) -> Option<String> {
-    let table = format!("[dev-dependencies.{name}]");
-    if declares(manifest, name) || manifest.lines().any(|l| l.trim() == table) {
-        return None;
-    }
-    Some(append_to_table(manifest, "[dev-dependencies]", line))
-}
-
 /// The manifest with `line` added to `[dev-dependencies]` unless that table
-/// already declares `name`. Unlike [`with_dev_dependency`], a crate declared
-/// in `[dependencies]` still gains the line: it is how a test build adds a
-/// feature to a dependency the application ships without.
+/// already declares `name`. A crate declared in `[dependencies]` still gains
+/// the line: it is how a test build adds a feature to a dependency the
+/// application ships without.
 pub fn with_test_feature(manifest: &str, name: &str, line: &str) -> Option<String> {
     if declares_in(manifest, "dev-dependencies", name) {
         return None;
@@ -89,27 +76,6 @@ fn declares_in(manifest: &str, table: &str, name: &str) -> bool {
         }
     }
     false
-}
-
-/// The manifest with the scaffold's development profile at its end, or `None`
-/// when it already says anything about profiles.
-///
-/// Any profile the author wrote is a decision — a `[profile.dev]` with other
-/// settings, a `[profile.release]`, a `[profile]` table written inline — and a
-/// second `[profile.dev]` beside theirs is a manifest cargo refuses to parse.
-/// So this adds the profile only to a manifest that has none.
-pub fn with_dev_profile(manifest: &str) -> Option<String> {
-    let has_profile = manifest.lines().any(|line| {
-        let line = line.trim();
-        line.starts_with("[profile") || line.starts_with("profile.")
-    });
-    if has_profile {
-        return None;
-    }
-    let mut out = manifest.trim_end().to_string();
-    out.push_str("\n\n");
-    out.push_str(t::DEV_PROFILE);
-    Some(out)
 }
 
 /// Whether `[dependencies]` names `name`, in either form cargo accepts.
@@ -222,80 +188,6 @@ pub(crate) fn with_rahti_feature(manifest: &str, feature: &str) -> Result<Option
         out.push('\n');
     }
     Ok(Some(out))
-}
-
-/// The manifest with the `browser-test` feature on a `rahti` line of
-/// `[dev-dependencies]`, which is what `src/tests/browser.rs` and the `open()`
-/// helper compile against.
-///
-/// A manifest that declares `rahti` there already gains the feature on that
-/// line. One that does not gains the line `cargo rahti new` writes: the
-/// `[dependencies]` value — the same version or the same checkout, with the
-/// features it has — and `browser-test` beside them. `Ok(None)` when the
-/// feature is already there; `Err` names a shape this will not guess at.
-pub fn with_browser_test(manifest: &str) -> Result<Option<String>, String> {
-    const FEATURE: &str = "browser-test";
-
-    let mut lines: Vec<String> = manifest.lines().map(str::to_string).collect();
-    let mut table = String::new();
-    let mut runtime: Option<String> = None;
-    let mut test: Option<usize> = None;
-
-    for (at, line) in lines.iter().enumerate() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') {
-            table = trimmed.trim_matches(|c| c == '[' || c == ']').to_string();
-            if table == "dependencies.rahti" || table == "dev-dependencies.rahti" {
-                return Err(format!("`rahti` is declared as a [{table}] table"));
-            }
-            continue;
-        }
-        let Some(value) = trimmed
-            .strip_prefix("rahti")
-            .and_then(|rest| rest.trim_start().strip_prefix('='))
-        else {
-            continue;
-        };
-        let value = value.trim();
-        if value.starts_with('{') && !value.ends_with('}') {
-            return Err(format!(
-                "the `rahti` dependency in [{table}] spans more than one line"
-            ));
-        }
-        match table.as_str() {
-            "dependencies" => runtime = Some(value.to_string()),
-            "dev-dependencies" => test = Some(at),
-            _ => {}
-        }
-    }
-
-    let amended = match test {
-        Some(at) => {
-            let (key, value) = lines[at]
-                .split_once('=')
-                .map(|(key, value)| (key.to_string(), value.trim().to_string()))
-                .expect("the line was found by its `=`");
-            if declares_feature(&value, FEATURE) {
-                return Ok(None);
-            }
-            lines[at] = format!("{key}= {}", t::with_feature(&value, FEATURE));
-            let mut out = lines.join("\n");
-            if manifest.ends_with('\n') {
-                out.push('\n');
-            }
-            out
-        }
-        None => {
-            let runtime =
-                runtime.ok_or_else(|| "Cargo.toml has no `rahti` dependency".to_string())?;
-            append_to_table(
-                manifest,
-                "[dev-dependencies]",
-                &format!("rahti = {}", t::with_feature(&runtime, FEATURE)),
-            )
-        }
-    };
-    Ok(Some(amended))
 }
 
 /// Whether a dependency value already lists the `ws` feature. Quoted, so a

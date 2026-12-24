@@ -94,3 +94,18 @@ fn robots_noindex_shorthand_renders_noindex_nofollow() {
         "{html}"
     );
 }
+
+/// The page in other languages: one link a tag, merged by tag, escaped.
+#[test]
+fn alternates_merge_by_language() {
+    let mut metadata = Metadata::new().alternates([("en", "/en"), ("fr", "/fr")]);
+    metadata.merge(Metadata::new().alternate("fr", "/fr/a?b=1&c=2"));
+    let html = inject("<html><head></head><body></body></html>".into(), metadata);
+    assert!(
+        html.contains(
+            "<link rel=\"alternate\" hreflang=\"en\" href=\"/en\" />\
+             <link rel=\"alternate\" hreflang=\"fr\" href=\"/fr/a?b=1&amp;c=2\" />"
+        ),
+        "{html}"
+    );
+}

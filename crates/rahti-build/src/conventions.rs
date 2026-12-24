@@ -6,6 +6,8 @@
 //! heading — and answers with the one that matches, so `cargo rahti docs`
 //! and the MCP `docs` tool hand over a screen of text, not a file.
 
+mod topics;
+
 use std::fs;
 use std::path::Path;
 
@@ -123,6 +125,51 @@ fn words(text: &str) -> Vec<String> {
         .filter(|word| !word.is_empty())
         .map(str::to_string)
         .collect()
+}
+
+/// Compare all meaningful words, including qualifiers like "Android".
+/// Keep punctuation within identifiers, and accept the wrappers printed
+/// by status, PulsePoint and HTTP tools.
+fn topic_key(question: &str) -> Vec<String> {
+    let mut words = asked_words(question);
+    if let Some(first) = words.first() {
+        if matches!(first.as_str(), "[pp-error]" | "[pp-warn]") {
+            return vec![first.trim_matches(['[', ']']).to_string()];
+        }
+        if let Some(code) = first
+            .strip_prefix("note[")
+            .and_then(|s| s.strip_suffix(']'))
+        {
+            return vec![code.to_string()];
+        }
+        if first == "http"
+            && words
+                .get(1)
+                .is_some_and(|w| w.len() == 3 && w.bytes().all(|c| c.is_ascii_digit()))
+        {
+            words.remove(0);
+        }
+    }
+    words.retain(|w| !matches!(w.as_str(), "why" | "this" | "measure" | "find"));
+    words.sort_unstable();
+    words
+}
+
+fn owner(question: &str) -> Option<(&'static str, &'static str)> {
+    use std::collections::BTreeMap;
+    use std::sync::LazyLock;
+
+    static INDEX: LazyLock<BTreeMap<Vec<String>, (&str, &str)>> = LazyLock::new(|| {
+        topics::TOPICS
+            .iter()
+            .flat_map(|&(doc, heading, terms)| {
+                terms
+                    .iter()
+                    .map(move |term| (topic_key(term), (doc, heading)))
+            })
+            .collect()
+    });
+    INDEX.get(&topic_key(question)).copied()
 }
 
 /// How well a heading answers a topic; zero when it does not.
@@ -246,6 +293,9 @@ fn word_hits(asked: &str, text: &str, stems: &[String]) -> (usize, bool) {
 /// How well a section answers a search: which of the asked words it holds,
 /// and a score to order sections that hold the same number.
 fn query_match<'a>(section: &Section, asked: &'a [String]) -> (Vec<&'a str>, usize) {
+    if asked.is_empty() {
+        return (Vec::new(), 0);
+    }
     let text = section.text.to_lowercase();
     let stems = stems(&text);
     let heading = section.heading.to_lowercase();
@@ -322,6 +372,17 @@ pub fn lookup(all: &[Section], request: &Request<'_>) -> Value {
             .filter(|(by_topic, _, _)| *by_topic > 0)
             .map(|(by_topic, by_query, section)| (by_topic + by_query, section))
             .collect();
+    }
+    // Prefer the owning section to incidental mentions. An exact topic
+    // still wins, and an absent optional guide leaves normal search intact.
+    if let Some((document, heading)) = topic.or(query).and_then(owner)
+        && let Some(&target) = within
+            .iter()
+            .find(|s| s.document == document && s.heading == heading)
+        && !topic.is_some_and(|name| scored.iter().any(|(_, s)| topic_score(s, name) == 1_000))
+    {
+        scored.retain(|(_, s)| s.document != document || s.heading != heading);
+        scored.push((usize::MAX, target));
     }
     if scored.is_empty() && !asked.is_empty() {
         let found: Vec<(Vec<&str>, usize, &Section)> = within

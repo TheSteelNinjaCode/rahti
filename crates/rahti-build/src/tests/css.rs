@@ -8,7 +8,7 @@ fn css() -> Css {
     Css {
         entry: "src/app/globals.css".into(),
         output: "public/css/styles.css".into(),
-        version: "4.3.3".into(),
+        version: "4.3.5".into(),
         download: false,
         minify: false,
         sha256: None,
@@ -78,9 +78,9 @@ fn the_checksum_key_matches_the_asset() {
 /// bumped `version` is not served the previous download.
 #[test]
 fn the_cache_name_is_version_stamped() {
-    let name = binary_name("4.3.3");
-    assert!(name.starts_with("tailwindcss-4.3.3"), "got {name}");
-    assert_ne!(binary_name("4.3.3"), binary_name("4.4.0"));
+    let name = binary_name("4.3.5");
+    assert!(name.starts_with("tailwindcss-4.3.5"), "got {name}");
+    assert_ne!(binary_name("4.3.5"), binary_name("4.4.0"));
 }
 
 // ------------------------------------------------------------------ minify

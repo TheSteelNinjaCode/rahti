@@ -206,7 +206,7 @@ impl Html {
     /// `html!` renders a single parent element, so a list built in a loop is
     /// several `Html` values rather than one. This is how they become the one
     /// value a `children` argument takes — the pieces land side by side
-    /// wherever `{pp.props.children}` puts them, inside whatever element the component
+    /// wherever `@{children}` puts them, inside whatever element the component
     /// wraps them in.
     pub fn concat<I: IntoIterator<Item = Html>>(parts: I) -> Self {
         let mut parts = parts.into_iter();
@@ -671,6 +671,7 @@ impl<T: serde::Serialize + ?Sized> RenderJs for T {
              `Serialize` impl returned an error, or a map in it has a key that is not a \
              string. `NaN` and the infinities are not the cause: they are written as `null`.",
         );
+        super::exact::notice::<T>("a script reads", &body);
         neutralise_script_breakouts_into(&body, out);
     }
 }

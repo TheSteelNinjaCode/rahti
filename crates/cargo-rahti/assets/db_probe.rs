@@ -1,11 +1,18 @@
 //! Isolated test database for cargo rahti db and generated round-trip tests.
-use rahti::serde_json::{Value, json};
+use crate::rahti::serde_json::{Value, json};
 use sea_orm::{
     ConnectOptions, ConnectionTrait, Database, DatabaseConnection, DbBackend, QueryResult,
     Statement, TransactionTrait,
 };
 use sea_orm_migration::MigratorTrait;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// Names a PostgreSQL or MySQL test server, `postgres://` or `mysql://`, to
+/// run the generated tests on instead of SQLite. Its account has to be able
+/// to create a database. DATABASE_URL is never read.
+const SERVER: &str = "RAHTI_TEST_DATABASE_URL";
 
 struct Scratch(std::path::PathBuf);
 
@@ -15,35 +22,104 @@ impl Drop for Scratch {
     }
 }
 
+/// `run` on a database of its own with every migration applied.
 pub(super) async fn isolated<T>(run: impl AsyncFnOnce(&DatabaseConnection) -> T) -> T {
-    scratch(async |db| {
+    empty(async |db| {
         crate::migrations::Migrator::up(db, None).await.unwrap();
         run(db).await
     })
     .await
 }
 
-// The probe's own fixture is portable. Application migrations may be
-// PostgreSQL-specific, so reserve them for explicit schema and lookup probes.
-async fn scratch<T>(run: impl AsyncFnOnce(&DatabaseConnection) -> T) -> T {
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let path = std::env::temp_dir().join(format!("rahti-probe-{}-{nonce}.db", std::process::id()));
-    std::fs::File::create_new(&path).unwrap();
-    let _scratch = Scratch(path.clone());
-    let url = format!(
-        "sqlite://{}?mode=rw",
-        path.display().to_string().replace('\\', "/")
-    );
+/// `run` on a database of its own with nothing in it: a new one on the test
+/// server, dropped afterwards, or a SQLite file when none is named.
+pub(super) async fn empty<T>(run: impl AsyncFnOnce(&DatabaseConnection) -> T) -> T {
+    let server = std::env::var(SERVER).unwrap_or_default();
+    if server.is_empty() {
+        return scratch(run).await;
+    }
+    let scheme = server.split_once("://").map_or("", |(scheme, _)| scheme);
+    let options = match scheme {
+        "postgres" | "postgresql" => "",
+        "mysql" | "mariadb" => " CHARACTER SET utf8mb4",
+        _ => panic!("{SERVER} has to start with postgres:// or mysql://"),
+    };
+    let name = format!("rahti_test_{}", unique());
+    let admin = connect(&server).await;
+    admin
+        .execute_unprepared(&format!("CREATE DATABASE {name}{options}"))
+        .await
+        .unwrap();
+    let db = connect(&on(&server, &name)).await;
+    let result = caught(run(&db)).await;
+    db.close().await.unwrap();
+    admin
+        .execute_unprepared(&format!("DROP DATABASE {name}"))
+        .await
+        .unwrap();
+    admin.close().await.unwrap();
+    result.unwrap_or_else(|panic| resume_unwind(panic))
+}
+
+/// The server's address with another database in it.
+fn on(server: &str, database: &str) -> String {
+    let (address, options) = match server.split_once('?') {
+        Some((address, options)) => (address, format!("?{options}")),
+        None => (server, String::new()),
+    };
+    let host = address.find("://").unwrap() + 3;
+    let end = address[host..]
+        .find('/')
+        .map_or(address.len(), |at| host + at);
+    format!("{}/{database}{options}", &address[..end])
+}
+
+/// What the future returns, or what it panicked with, so that a failed test
+/// leaves no database behind.
+async fn caught<T>(run: impl Future<Output = T>) -> std::thread::Result<T> {
+    let mut run = std::pin::pin!(run);
+    std::future::poll_fn(|context| {
+        match catch_unwind(AssertUnwindSafe(|| run.as_mut().poll(context))) {
+            Ok(poll) => poll.map(Ok),
+            Err(panic) => std::task::Poll::Ready(Err(panic)),
+        }
+    })
+    .await
+}
+
+async fn connect(url: &str) -> DatabaseConnection {
     let mut options = ConnectOptions::new(url);
     options
         .sqlx_logging(false)
         .min_connections(1)
         .max_connections(2)
         .acquire_timeout(Duration::from_secs(10));
-    let db = Database::connect(options).await.unwrap();
+    // The address can hold a password, and some errors repeat it.
+    Database::connect(options)
+        .await
+        .unwrap_or_else(|error| panic!("{}", error.to_string().replace(url, "the test database")))
+}
+
+fn unique() -> String {
+    static COUNT: AtomicU32 = AtomicU32::new(0);
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis();
+    let count = COUNT.fetch_add(1, Ordering::Relaxed);
+    format!("{nonce}_{}_{count}", std::process::id())
+}
+
+// The probe reads SQLite's own catalog and plans, whatever server is named.
+async fn scratch<T>(run: impl AsyncFnOnce(&DatabaseConnection) -> T) -> T {
+    let path = std::env::temp_dir().join(format!("rahti-probe-{}.db", unique()));
+    std::fs::File::create_new(&path).unwrap();
+    let _scratch = Scratch(path.clone());
+    let db = connect(&format!(
+        "sqlite://{}?mode=rw",
+        path.display().to_string().replace('\\', "/")
+    ))
+    .await;
     let result = run(&db).await;
     db.close().await.unwrap();
     drop(_scratch);
@@ -158,7 +234,7 @@ async fn explain(db: &DatabaseConnection, request: &Value) -> Value {
 }
 
 async fn contention(db: &DatabaseConnection) -> Value {
-    use rahti::database_metrics::{acquire, measure, transaction};
+    use crate::rahti::database_metrics::{acquire, measure, transaction};
     let pool = db.get_sqlite_connection_pool();
     let first = pool.acquire().await.unwrap();
     let second = pool.acquire().await.unwrap();
@@ -198,6 +274,18 @@ async fn contention(db: &DatabaseConnection) -> Value {
     })
     .await;
     json!({"poolLimit":2,"holdMs":25,"acquisition":timings.acquisition,"transactions":timings.transactions})
+}
+
+#[test]
+fn a_test_database_replaces_the_one_in_the_servers_address() {
+    for (server, expected) in [
+        ("mysql://root@db:33", "mysql://root@db:33/t"),
+        ("mysql://root@db/", "mysql://root@db/t"),
+        ("postgres://u:p@db/app?ssl=no", "postgres://u:p@db/t?ssl=no"),
+        ("postgres://u@db?host=/run", "postgres://u@db/t?host=/run"),
+    ] {
+        assert_eq!(on(server, "t"), expected);
+    }
 }
 
 #[tokio::test]

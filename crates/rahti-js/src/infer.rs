@@ -238,7 +238,7 @@ impl<'a> Visit<'a> for Catches<'_> {
 }
 
 /// The calls a handler makes that hand its event on: for
-/// `add(event)`, `("add", 0)`; for `move(id, e)`, `("move", 1)`.
+/// `add(event)`, `("add", 0)`; for `move(id, event)`, `("move", 1)`.
 ///
 /// `event_names` are the names the handler knows its event by. Only a call
 /// to a plain name with the bare event as an argument counts.

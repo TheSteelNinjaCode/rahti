@@ -96,6 +96,57 @@ async fn a_part_with_nothing_in_it_is_an_empty_file() {
     assert!(file.bytes().await.expect("readable").is_empty());
 }
 
+/// The files of one request share the memory: what fits stays, the rest goes
+/// to one temporary file, and each reads back as itself, whichever way it is
+/// read. The file goes with the last of them.
+#[tokio::test]
+async fn small_files_share_the_memory_of_a_request() {
+    let [a, b, c, d] = [("a", 600), ("b", 600), ("c", 400), ("d", 600)].map(|(s, n)| s.repeat(n));
+    let mut shelf = Shelf::new(1000);
+    let mut files = Vec::new();
+    // The last is too little to be worth a place on disk.
+    for text in [a.as_str(), &b, &c, "", &d, "tiny"] {
+        let part = ok(spool(1024, 1000, &[text.as_bytes()]).await);
+        assert!(!part.is_spilled(), "it is small");
+        let Ok(body) = shelf.place(part.body.clone()).await else {
+            panic!("no place for {text:?}");
+        };
+        files.push((text, RpcFile { body, ..part }));
+    }
+    assert!(shelf.close().await.is_ok());
+
+    let on_disk: Vec<_> = files.iter().map(|(_, file)| file.is_spilled()).collect();
+    assert_eq!(on_disk, [false, true, false, false, true, false]);
+    let shared = |file: &RpcFile| match &file.body {
+        FileBody::Shelved { shelf, .. } => shelf._file.path().expect("a path").clone(),
+        _ => panic!("expected one on the shelf"),
+    };
+    let path = shared(&files[1].1);
+    assert_eq!(path, shared(&files[4].1), "one file for both");
+
+    for (text, file) in &files {
+        assert_eq!(file.len(), text.len());
+        assert_eq!(file.text().await.expect("read").as_deref(), Some(*text));
+        let read = read_all(file.reader().await.expect("a reader")).await;
+        assert_eq!(read.expect("read"), text.as_bytes());
+        let to = scratch("shelf");
+        file.copy_to(&to).await.expect("copied");
+        assert_eq!(std::fs::read(&to).expect("there"), text.as_bytes());
+        let _ = std::fs::remove_file(&to);
+    }
+
+    // Saving one takes nothing from the others.
+    let to = scratch("shelf-saved");
+    files.remove(1).1.save(&to).await.expect("saved");
+    assert_eq!(std::fs::read(&to).expect("there"), b.as_bytes());
+    let _ = std::fs::remove_file(&to);
+    let last = files.remove(3).1;
+    assert_eq!(last.text().await.expect("read").as_deref(), Some(&*d));
+
+    drop(last);
+    assert!(!path.exists(), "the temporary file outlived the request");
+}
+
 // -------------------------------------------------------------------- reading
 
 /// Both sides read back the same, which is the whole promise of the type: a
@@ -159,7 +210,7 @@ async fn saving_a_spilled_file_moves_it() {
     let file = ok(spool(1 << 20, 4, &[b"contents worth keeping"]).await);
     let from = match &file.body {
         FileBody::Spilled(spilled) => spilled.path().expect("a path").clone(),
-        FileBody::Memory(_) => panic!("expected a spilled file"),
+        _ => panic!("expected a spilled file"),
     };
     let to = scratch("saved");
 
@@ -227,12 +278,24 @@ async fn a_dropped_file_takes_its_temporary_file_with_it() {
     let file = ok(spool(1 << 20, 4, &[b"transient"]).await);
     let path = match &file.body {
         FileBody::Spilled(spilled) => spilled.path().expect("a path").clone(),
-        FileBody::Memory(_) => panic!("expected a spilled file"),
+        _ => panic!("expected a spilled file"),
     };
     assert!(path.exists());
 
     drop(file);
     assert!(!path.exists(), "the temporary file outlived the upload");
+}
+
+/// An upload cut off or refused part way leaves nothing on disk.
+#[tokio::test]
+async fn a_part_that_never_finished_leaves_no_file() {
+    let mut spool = Spool::new(1 << 20);
+    assert!(spool.push(Bytes::from_static(b"cut off"), 4).await.is_ok());
+    let path = spool.path().expect("it went to disk");
+    assert!(path.exists());
+
+    drop(spool);
+    assert!(!path.exists(), "what arrived is still on disk");
 }
 
 /// Clones share the file, so it is the last one out that deletes it.
@@ -241,7 +304,7 @@ async fn a_clone_keeps_the_temporary_file_alive() {
     let file = ok(spool(1 << 20, 4, &[b"shared"]).await);
     let path = match &file.body {
         FileBody::Spilled(spilled) => spilled.path().expect("a path").clone(),
-        FileBody::Memory(_) => panic!("expected a spilled file"),
+        _ => panic!("expected a spilled file"),
     };
 
     let clone = file.clone();
@@ -283,10 +346,8 @@ fn the_per_file_limit_is_never_more_than_the_body_limit() {
 /// Two spilled parts of one upload cannot land on the same path.
 #[tokio::test]
 async fn every_spilled_part_gets_its_own_file() {
-    let (first, _a) = create_spill_file().await.expect("a file");
-    let (second, _b) = create_spill_file().await.expect("a file");
+    let (_a, first) = create_spill_file().await.expect("a file");
+    let (_b, second) = create_spill_file().await.expect("a file");
 
-    assert_ne!(first, second);
-    let _ = std::fs::remove_file(&first);
-    let _ = std::fs::remove_file(&second);
+    assert_ne!(first.path().unwrap(), second.path().unwrap());
 }

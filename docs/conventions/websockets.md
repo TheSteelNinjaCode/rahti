@@ -2,7 +2,8 @@
 
 An rpc is a question with one answer, and a stream is an answer that arrives
 in pieces. A socket is the third shape: both sides may speak, at any time,
-for as long as the page is open.
+for as long as the page is open. It also takes none of the six connections a
+browser opens to one address, where every open stream takes one.
 
 WebSockets are optional. The `#[socket]` attribute and the `rahti::ws` module
 exist only when the application's `rahti` dependency enables the `ws` cargo
@@ -25,7 +26,7 @@ socket wire is compiled, and tokio-tungstenite is not a dependency.
 ## The Rust Signature
 
 ```rust
-use rahti::ws::Socket;
+use crate::rahti::ws::Socket;
 
 #[socket]
 pub async fn chat(room: String, mut socket: Socket) -> rahti::Result<()> {
@@ -44,13 +45,19 @@ Rules:
   handshake with a 401 unless the browser carries a session. There is no
   other argument.
 - The function must be `async` — the conversation only exists behind
-  `.await`.
+  `.await`. A function `#[socket]` cannot serve is refused as
+  `RAHTI_SOCKET_FORM`.
 - The last parameter is the `Socket`. Everything before it arrives in the
   connection's first frame, read by the parameter's own name: owned
-  deserializable types, `Option<T>` for an optional argument. The frame is
+  deserializable types (`RAHTI_SOCKET_ARGUMENT` for any other), `Option<T>`
+  for an optional argument. The frame is
   JSON end to end, so a value has to be JSON of the parameter's type — a
-  number sent as a string is not converted. A missing or mistyped argument
-  is an error frame, then the close, and the handler does not run. In a
+  number sent as a string is not converted. An integer past
+  ±9,007,199,254,740,991 loses digits in JavaScript in either direction, so
+  such an id travels as a decimal string. A missing or mistyped argument
+  is an error frame, then the close, and the handler does not run. The frame
+  says where and why, as an rpc's refusal does, and never the value:
+  `first.to[1]`: expected a whole number from 0 to 255, received a string. In a
   template's script the name and arguments of `pp.socket("name", { … })` are
   type-checked against the `#[socket]` by `cargo rahti restart` (see "Typed
   Scripts" in `pulsepoint.md`), and so are its frames: the script's `send`
@@ -60,9 +67,23 @@ Rules:
   type, a string, or a direct echo such as
   `while let Some(n) = socket.recv::<u32>().await? { socket.send(&n).await; }`.
   The echo types both directions as `number` when the socket and value
-  names are unambiguous. A direction the handler reads with `text()` or an
-  untyped `recv()`, or that it hands the socket or its sender to other code
-  for, is open.
+  names are unambiguous. A variant written out, `Frame::Moved { … }`, is a
+  frame of its enum. A direction the handler reads with `text()` or an
+  untyped `recv()`, or that it hands the socket to other code for, is open:
+  the script is not checked there. `cargo rahti check` names
+  each such line but `text()` as `note[socket-frames-open]`. Close it with a
+  type the build can read:
+
+  ```rust
+  let sender = socket.typed_sender::<RoomEvent>();   // hand other code this, not the socket
+  let said = socket.recv::<RoomCommand>().await?;    // not `recv()`
+  let event: RoomEvent = next_event().await;         // then `socket.send(&event)`
+  ```
+
+  Each works the same inside an arm of `tokio::select!`. In the script, a
+  function of its own takes the frame as `Rahti.Frame<"name">`:
+  `/** @param {Rahti.Frame<"chat_room">} post */`.
+
 - Return nothing, or `rahti::Result<()>`. A socket answers through its
   frames, so a returned value would have nowhere to go — the macro refuses
   one. An `Err` reaches the browser as an error frame, then the close. It is
@@ -70,6 +91,8 @@ Rules:
   an expected refusal, logged as a warning, and its message is public; a 5xx
   is logged as an error, and outside development the browser receives the
   generic message, never the diagnostic.
+- A handler that panics ends the way an `Err` with a 5xx does: an error frame,
+  then the close. `onError` runs and no reconnect follows.
 - The original function remains callable from Rust, but only the wire builds
   a `Socket` — there is no way to construct one by hand.
 
@@ -90,10 +113,12 @@ component rpc names are.
   connection closing, which is how every conversation eventually ends; the
   natural loop is `while let Some(v) = socket.recv().await?`. `Err` is a
   frame that does not fit `T`, and `?` in a fallible handler sends it back
-  as the error frame.
+  as the error frame. It names the part that does not fit from `frame`, as
+  `frame.to`, and never the value.
 - `socket.send(&value).await` — one frame out. Returns `false` once the
   browser is gone; that is the signal to stop producing, not an error, the
-  same contract as `RpcSender::send`.
+  same contract as `TypedRpcSender::send`. A value that cannot be serialized is
+  `false` too, and that one is logged as an error.
 - `socket.text().await` — the next frame as it arrived, for a handler that
   reads it itself.
 - The build follows a socket passed directly to a named helper in the same
@@ -102,23 +127,27 @@ component rpc names are.
   The contract lists such `helpers` with source lines. An unresolved
   direct handoff leaves both frame directions open.
 - `socket.typed_sender::<Post>()` returns a cloneable
-  `rahti::ws::TypedSocketSender<Post>`. Use it for broadcast lists and
-  background tasks. Its `send(&post).await` takes the declared serializable
+  `rahti::ws::TypedSocketSender<Post>`. Use it for a background task that
+  answers this one browser. Its `send(&post).await` takes the declared serializable
   type, and `is_open()` checks the connection. The build includes `Post`
-  in the browser receive contract even if another function sends it.
-  A separate untyped sender leaves that direction open.
-- `socket.sender()` — a cloneable `SocketSender` another task may hold. A
-  chat room is a list of these: keep one per connection in shared state, and
-  a send that returns `false` is a connection to forget.
+  in the browser receive contract even if another function sends it. A
+  task that sends several types holds one sender for each, or one sender
+  of an enum with a variant for each.
+- `rahti::ws::Encoded<Post>` — one frame for many browsers, written as JSON
+  once. `send(&post)` takes it like a `Post`, and the script receives a
+  `Post`. See "Broadcast: One Message, Every Browser".
 - `socket.is_open()` — whether the connection is open, without sending.
 - `socket.close().await` — say goodbye first. Dropping the socket closes the
   connection too, so a handler that returns is a conversation that ends:
   both close with the normal code 1000, and the browser does not reconnect.
-- Each direction buffers 32 frames. A full input queue pauses reads while
-  the pump continues to forward replies and listen for shutdown.
-  `send` waits while a slow browser's
-  buffer is full, so a broadcast over many senders spawns a task or sets a
-  timeout per sender, and a handler that only sends still drains `recv`.
+- Each direction buffers 32 frames, and the frames a handler has not read
+  hold less than twice the message limit together (see "The Message Limit").
+  A full input queue pauses reads while the pump continues to forward replies
+  and listen for shutdown. `send` waits while a slow browser's buffer is
+  full, up to the 40 seconds "A Browser That Is Gone" names, so a handler
+  that only sends still drains `recv`. Frames one task sends arrive in order;
+  between two tasks there is none. See "Broadcast: One Message, Every
+  Browser".
 - `rahti::auth::session()` answers inside a handler the way it does in an
   rpc: the session is read at the handshake and scoped around the
   conversation. `sign_in`/`sign_out` do not work here — there is no response
@@ -165,8 +194,16 @@ argument frame. The buffer holds at most 256 frames; `sock.send` returns
 `false` if it is full or the handle is permanently closed. `sock.close()`
 ends the handle without reconnecting. Its `readyState` reports `CONNECTING`
 while a reconnect is waiting. A text frame that is not JSON reaches
-`onMessage` as the raw string. `onError` also runs once when the first
-connection never opens, and not for a failed reconnect.
+`onMessage` as the raw string.
+
+`onError` receives what ended the conversation: the server's error frame, or
+once a first connection that never opens, and not a failed reconnect. After
+an error frame no reconnect follows and `sock.send` returns `false`, so say
+on the page that it stopped. `onClose` runs after `onError`: set the page's
+text there only when `willReconnect` is `true`, or "disconnected" replaces the
+reason the server gave. A socket with no `onError` logs its failure as
+`[PP-ERROR] Socket "…" failed and has no onError`, which fails
+`cargo rahti status`, as an rpc failure nobody catches does.
 
 A quiet connection sends `{"__pp":"ping"}` every 25 seconds by default.
 Rahti answers with `{"__pp":"pong"}` before the ping reaches a `#[socket]`
@@ -225,6 +262,42 @@ path itself:
   reloads it, and the socket reconnects to the new process. Development
   diagnostics are off in this mode too.
 
+## The Message Limit
+
+One message from the browser, the arguments included, may be 1 MiB: what an
+rpc's JSON may be. `RAHTI_MAX_SOCKET` in `.env` sets another limit in bytes
+for every socket, and `rahti::ws::max_socket()` returns the one in effect.
+What the server sends has no limit of its own.
+
+A quiet connection costs about 25 KiB. One that carried a large frame, either
+way, keeps a buffer of that size until it closes: a first message of 1 MB to
+1,000 browsers holds 1 GB. Send a long history from the page or an rpc, and
+over the socket what changes after it.
+
+A larger message is refused with an error frame that names the limit, then
+close code 1009. `onError` runs, no reconnect follows, the handler's `recv`
+returns `Ok(None)`, and the server logs a warning. Send data the size of a
+file through an rpc as an `RpcFile`, and announce it over the socket by its
+id. Raising the limit raises the memory each connection may hold with it.
+
+## A Browser That Is Gone
+
+A closed tab says goodbye and the handler's `recv` returns `Ok(None)` at
+once. A phone that lost its network says nothing. The server therefore pings
+a connection that has been silent for 20 to 40 seconds, and drops it when
+the next 20 pass without an answer: `recv` returns `Ok(None)` and `send`
+returns `false`. Every WebSocket client answers a ping by itself, so a page
+that is only quiet stays connected.
+
+A browser can also stay connected and stop reading, as a tab paused in a
+debugger or a suspended phone does. A frame it does not take within 40
+seconds, and one second more for each 16 KiB of the frame, drops the
+connection the same way, so a slow connection still gets a large frame. A
+page whose connection was dropped reconnects when it runs again.
+
+The browser's side of the same check is `heartbeatInterval`. A handler that
+waits on something else than the socket asks with `socket.is_open()`.
+
 ## The Wire
 
 - The connection is `GET /__pulsepoint/ws?name=<function>` upgraded to a
@@ -274,33 +347,117 @@ or replace the runtime session check.
 A handler's `Socket` speaks to the one browser that connected, so an echo
 answers privately and two tabs never hear each other. That is the default on
 purpose — a socket is a conversation. A chat room is the other shape, and it
-is built out of `socket.sender()`: keep one cloned sender per connection in
-shared state, and a broadcast is a walk down the list.
+is a `tokio::sync::broadcast` channel of `Encoded<Post>`: one sender for the
+room, and each handler subscribes and passes on what it hears.
 
 ```rust
-fn room() -> &'static Mutex<Vec<SocketSender>> {
-    static ROOM: OnceLock<Mutex<Vec<SocketSender>>> = OnceLock::new();
-    ROOM.get_or_init(|| Mutex::new(Vec::new()))
+use crate::rahti::ws::{Encoded, Socket};
+use tokio::sync::broadcast::{self, error::RecvError};
+
+fn room() -> &'static broadcast::Sender<Encoded<Post>> {
+    static ROOM: OnceLock<broadcast::Sender<Encoded<Post>>> = OnceLock::new();
+    ROOM.get_or_init(|| broadcast::channel(256).0)
 }
 
 #[socket]
 pub async fn chat_room(name: String, mut socket: Socket) -> Result<()> {
-    room().lock().unwrap().push(socket.sender());
-    while let Some(said) = socket.recv::<Said>().await? {
-        broadcast(&name, said.text).await; // send on every sender in the room
+    let mut posts = room().subscribe();
+    loop {
+        tokio::select! {
+            said = socket.recv::<Said>() => match said? {
+                // An `Err` is a room with nobody in it.
+                Some(said) => { let _ = room().send(Encoded::new(Post::new(&name, said.text))); }
+                None => return Ok(()),
+            },
+            post = posts.recv() => match post {
+                Ok(post) => {
+                    let post: Encoded<Post> = post;
+                    if !socket.send(&post).await { return Ok(()); }
+                }
+                // This browser fell more than 256 posts behind.
+                Err(RecvError::Lagged(_)) => { socket.send(&Post::missed()).await; }
+                Err(RecvError::Closed) => return Ok(()),
+            },
+        }
     }
-    Ok(())
 }
 ```
 
-Two rules keep it honest:
+`Encoded::new(post)` writes the JSON once, however many browsers hear it. A
+channel of `Post` writes it again for each one, and a channel of `String` or
+`RawValue` leaves the script unchecked. Name the type where the frame is
+heard, `let post: Encoded<Post> = post;`, and `onMessage` receives a `Post`.
+The value is still there to read: `post.author` is the `Post`'s own field, and
+a type that borrows cannot be in a channel, so its fields are owned.
 
-- Clone the list out from under the lock before sending — a `Mutex` guard
-  must not be held across an `.await`.
-- A send that returns `false` is a browser that left; prune on that answer
-  (`senders.retain(SocketSender::is_open)`) rather than keeping a ledger.
+What the channel gives, and a list of senders does not:
 
-The room state is the application's, like the database: Rahti provides the
-senders and says nothing about how they are grouped. Rooms-by-name is a
-`HashMap<String, Vec<SocketSender>>` keyed by an argument from the first
-frame; the shape above is the one-room case.
+- **Order.** Every browser hears the posts in the order the room took them. A
+  task spawned for each send keeps none: two tasks race, and the later frame
+  often arrives first.
+- **A slow browser is alone.** Its handler waits, and nobody else's. Sending
+  down a list one browser at a time stops at a browser that is gone for up to
+  40 seconds.
+- **No list to keep.** A handler that returns drops its subscription. A list
+  that forgets a browser by its user or client id also forgets the connection
+  that browser came back on, once the old one ends.
+
+Subscribe before reading the state the browser starts from, so that nothing
+falls between the two. Where a missed frame would leave the page wrong, as in
+a shared drawing, number the frames and answer `Lagged` with the current
+state. A frame for everyone but its author carries the author's id, and the
+handler skips its own with `if post.author == me { continue; }`.
+
+Where each frame replaces the one before it, as positions in a game, a
+cursor or a price do, use `tokio::sync::watch` instead: it keeps the newest
+value only. A slow browser then skips what is out of date instead of
+receiving it late, and one that just connected has the current value at once.
+
+```rust
+let mut frames = room.subscribe();          // watch::Receiver<Encoded<Frame>>
+frames.mark_changed();                      // the current frame comes first
+loop {
+    tokio::select! {
+        changed = frames.changed() => {
+            if changed.is_err() { return Ok(()); }
+            let frame: Encoded<Frame> = frames.borrow_and_update().clone();
+            if !socket.send(&frame).await { return Ok(()); }
+        }
+        pose = socket.recv::<Pose>() => match pose? {
+            Some(pose) => room_moved(id, pose),
+            None => return Ok(()),
+        },
+    }
+}
+```
+
+`send` on the channel does not wait, so an rpc or a job announces the same
+way. The room is the application's, like the database: rooms by name are a
+`HashMap<String, broadcast::Sender<Encoded<Post>>>` keyed by an argument from the
+first frame.
+
+A room made for a name someone sent is also removed, or the map grows for
+ever. Subscribe and leave under the map's lock, and leave in a `Drop`, which
+runs however the handler ends:
+
+```rust
+struct Seat {
+    name: String,
+    posts: broadcast::Receiver<Encoded<Post>>,
+}
+
+impl Drop for Seat {
+    fn drop(&mut self) {
+        let mut rooms = rooms();        // the map's MutexGuard
+        // `posts` is dropped after this body, so this seat still counts.
+        if rooms.get(&self.name).is_some_and(|room| room.receiver_count() == 1) {
+            rooms.remove(&self.name);
+        }
+    }
+}
+```
+
+Keep the receiver inside the guard. Beside it, as in `let (seat, mut posts)`,
+it is dropped first, the last count of one is somebody else's, and the room
+is removed while they are in it: whoever joins next is in another room. Test
+it with one browser that stays while another leaves and comes back.

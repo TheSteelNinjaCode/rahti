@@ -42,7 +42,15 @@ when the exact text is intentionally safe, stable, and useful to every client.
 `with_public_message` keeps a detailed operational diagnostic while replacing
 only the client text.
 
-`Error::message()` returns the diagnostic for server-side decisions. It is not
+`Error::public` also says that the answer was meant. In development `cargo
+rahti status` reports a 5xx given with it as `note[public-error]`, and fails on
+every other 5xx, one that `with_public_message` words included: a failure with
+polite text is still a failure. The log level, the metrics and the
+status sent are the same for both.
+
+`Error::message()` returns the diagnostic for server-side decisions, and
+`error.to_string()` writes the same text, for a log line or a job's
+`JobError::retry(error.to_string())`. It is not
 a value to copy into a response. `Error::status()` is its HTTP status and
 `Error::details()` the value `with_details` attached (see "RPC Failures"),
 `None` without one, so a test can assert both:
@@ -108,6 +116,33 @@ If no boundary owns a failed page, or an unwrapped `route.rs` returns
 shape is also the safe fallback when rendering a layout or boundary panics;
 it is not wrapped in the document that just failed.
 
+### Errors for an API client
+
+Rahti answers some requests before any handler of yours runs. A client that
+asks for JSON gets those answers in the same problem shape:
+
+| Answer | Asks for JSON | Everyone else |
+| --- | --- | --- |
+| 404, no route and no public file | `application/problem+json` | the root `not-found.rs`, or an empty 404 without one |
+| 405, a method the `route.rs` does not export, with `Allow` | `application/problem+json` | an empty body |
+| 429, the rate limit, with `Retry-After` | `application/problem+json` | a small HTML page |
+
+A client asks for JSON when its `Accept` names `application/json` or an
+`application/…+json` type and does not name `text/html`. `*/*` or no `Accept`,
+which is what `fetch` and `curl` send on their own, gets the last column, so
+send the header:
+
+```javascript
+const response = await fetch("/api/orders/42", {
+    headers: { Accept: "application/json" },
+});
+```
+
+A failure your own handler returns is a problem whatever the client asked for,
+and an extractor's rejection, such as the 400 `axum::Json` answers for a
+malformed body, keeps axum's plain text. Take the extractor as a `Result` to
+word that one yourself.
+
 ## RPC Failures
 
 An RPC keeps the PulsePoint wire rather than becoming an HTML page or Problem
@@ -128,9 +163,11 @@ under `details`. Details reach the RPC wire only: a page boundary, a Problem
 Details response, and a socket error frame carry the message without them.
 
 The browser receives a `PulsePoint.RuntimeRpcError`: `message` contains `error`,
+or the `detail` of a Problem Details body, as application middleware that
+refuses a call with `rahti::Error` answers;
 `status` contains the HTTP status, `errors` contains the validation field map
 or `{}`, `requestId` contains the correlation id or `null`, and `body` contains
-the parsed JSON response. A 401 or 403 that carries no `error` text reads
+the parsed JSON response. A 401 or 403 that carries neither text reads
 `Authentication required` or `Permission denied`; the response is in `body`.
 
 Structured details follow the same exposure rule as the message: unexpected

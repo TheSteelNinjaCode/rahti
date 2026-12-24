@@ -102,7 +102,7 @@ fn functions_in<'a>(items: &'a [Item], out: &mut Vec<&'a syn::ItemFn>) {
             Item::Fn(f)
                 if f.attrs
                     .iter()
-                    .any(|a| a.path().segments.last().is_some_and(|s| s.ident == "job")) =>
+                    .any(|a| crate::scanner::is_attribute(a, "job")) =>
             {
                 out.push(f)
             }
@@ -134,7 +134,11 @@ fn describe(function: &syn::ItemFn, file: &str) -> Value {
     let mut name = function_name.clone();
     let (mut attempts, mut timeout_secs, mut backoff_ms, mut max_backoff_ms) =
         (None, None, None, None);
-    for attribute in function.attrs.iter().filter(|a| a.path().is_ident("job")) {
+    for attribute in function
+        .attrs
+        .iter()
+        .filter(|a| crate::scanner::is_attribute(a, "job"))
+    {
         // An attribute with a bad argument is refused by `#[job]` itself.
         let _ = attribute.parse_nested_meta(|meta| {
             let value = meta.value()?;

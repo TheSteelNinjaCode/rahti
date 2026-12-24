@@ -14,9 +14,9 @@
 //! ```ignore
 //! pub async fn __rahti_socket_chat(__args: Map<String, Value>, __socket: Socket) {
 //!     let room = match rahti::ws::arg::<String>(&__args, "chat", "room") { … };
-//!     let __sender = __socket.sender();
+//!     let __failure = rahti::ws::error_sender(&__socket);
 //!     if let Err(error) = chat(room, __socket).await {
-//!         rahti::ws::failed(&__sender, error).await;
+//!         rahti::ws::failed(&__failure, error).await;
 //!     }
 //! }
 //! ```
@@ -136,13 +136,13 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> Result<TokenStream, Error
 
     let names = params.iter().map(|param| &param.name);
     let call = quote! { #name(#(#names,)* __socket).await };
-    // Only the fallible shape keeps a sender: the handler consumes the
-    // socket, and the error frame has to travel on something.
+    // Only the fallible shape keeps an error sender: the handler consumes
+    // the socket, and the error frame has to travel on something.
     let answer = if fallible {
         quote! {
-            let __sender = __socket.sender();
+            let __failure = ::rahti::ws::error_sender(&__socket);
             if let ::core::result::Result::Err(error) = #call {
-                ::rahti::ws::failed(&__sender, error).await;
+                ::rahti::ws::failed(&__failure, error).await;
             }
         }
     } else {
@@ -278,8 +278,8 @@ fn parse_params(stream: TokenStream, func: &Ident) -> Result<(Vec<Param>, Ident)
                     msg: format!(
                         "rahti: `{func}` takes two `Socket` parameters, \
                          `{first}` and `{name}`, and a connection is one wire.\n  \
-                         Take one `Socket`; clone `socket.sender()` inside the \
-                         function when another task needs to send."
+                         Take one `Socket`; give another task that sends \
+                         `socket.typed_sender::<T>()`."
                     ),
                 });
             }

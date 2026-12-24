@@ -65,7 +65,7 @@ Rules that hold for every hook:
 ## Hooks
 
 A script's `pp` holds the thirteen hooks and four utilities above. A web API is
-used directly — `fetch`, `setTimeout`, `document`. The ten do the work of
+used directly — `fetch`, `setTimeout`, `document`. They do the work of
 React's other hooks too, and `html!` answers any other `pp.name` with what
 to write (`RAHTI_UNKNOWN_HOOK`):
 
@@ -112,7 +112,9 @@ html! {
   renders in a row driven only by state set inside `pp.effect`, PulsePoint
   drops the next render and logs `[PP-ERROR] Maximum update depth exceeded
   for <x-…> (…)`, which reaches `.rahti/dev.log`. The cause is a missing
-  dependency array or a dependency rebuilt each render.
+  dependency array or a dependency rebuilt each render. Each event, timer or
+  mount starts a new count, so an effect that updates another component once
+  per click or message never adds up to it.
 - That counter follows a chain only while it stays *synchronously inside* a
   passive effect. It does cross a component boundary: a child effect that
   calls a parent's callback, which sets the parent's state, is counted,
@@ -554,6 +556,11 @@ html! {
 }
 ```
 
+- Put what may fail in a child component, as `<ReportChart />` is above. A
+  binding that fails in the boundary's own markup is still there when the
+  fallback shows, `hidden` or not: it is read and fails again on every later
+  render, each failure logs a `[PP-ERROR]`, and `cargo rahti status` fails on
+  it.
 - A throw in a descendant's render or effects bubbles up the component
   ancestry to the nearest boundary. Uncaught, a render failure logs
   `[PP-ERROR] Render of <x-…> (…) failed`, and an effect or cleanup failure

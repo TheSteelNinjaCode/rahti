@@ -10,9 +10,11 @@ use std::fmt;
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
 use axum::extract::Request;
+use axum::http::Method;
 use axum::response::Response;
 use futures_util::FutureExt;
 use tower::Service;
@@ -166,17 +168,36 @@ impl Around for RequestPipeline {
         // The last step decides when the route runs, so a copy of it waits
         // behind the chain.
         let mut route = inner.clone();
+        // While developing, whether a page's request reached its route.
+        let watched =
+            (!rpc && request.method() == Method::GET && crate::dev::recording()).then(|| {
+                (
+                    request.uri().path().to_string(),
+                    Arc::<AtomicBool>::default(),
+                )
+            });
+        let reached = watched.as_ref().map(|(_, reached)| reached.clone());
         let dispatch = Next {
             steps: self.steps.clone(),
             index: 0,
             terminal: Some(Box::new(move |request| {
+                if let Some(reached) = reached {
+                    reached.store(true, Ordering::Relaxed);
+                }
                 Box::pin(route.call(request).map(infallible))
             })),
         }
         .run(request);
         Box::pin(async move {
             Ok(match AssertUnwindSafe(dispatch).catch_unwind().await {
-                Ok(response) => response,
+                Ok(response) => {
+                    if let Some((path, reached)) = watched
+                        && !reached.load(Ordering::Relaxed)
+                    {
+                        crate::dev::record_answered(&path, response.status());
+                    }
+                    response
+                }
                 Err(panic) => panicked(panic, rpc),
             })
         })

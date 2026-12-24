@@ -3,7 +3,10 @@
 ## Configuration Source
 
 `rahti.config.json` is the project configuration and scaffold ledger. The
-schema its `$schema` key names documents and validates its shape.
+schema its `$schema` key names documents its shape, and an editor validates
+the file against it. The build reads the keys it knows and ignores any
+other, so a misspelled key takes its default with no message: check a key's
+spelling against the schema.
 
 ```json
 {
@@ -130,6 +133,40 @@ or a reverse proxy points at that port and moving off it silently would break
 the deployment without anything reporting it. A `PORT` that is not a number
 from 0 to 65535 stops the server the same way.
 
+### Serving and stopping
+
+`main.rs` ends in `rahti::serve(listener, app.router).await`. It answers
+requests until the process is told to stop, gives each one its peer's address
+for the rate limiter, and returns once the requests already accepted are
+answered. What tells it is Ctrl+C, `cargo rahti stop`, or the signal a service
+manager sends: `SIGTERM` on Linux and macOS, which `docker stop`, systemd and
+Kubernetes use, and Ctrl+Break, a closed console or a system shutdown on
+Windows.
+
+A request that may change something is finished even when its client leaves:
+the handler of a `POST`, `PUT`, `PATCH` or `DELETE` runs to its end, for up to
+five minutes, and its answer is dropped. A tab closed on a save leaves no
+half of it. A `GET` nobody waits for is stopped where it is. When the server
+stops, it waits up to five seconds for the work whose client has left.
+
+An answer may come before the request is complete: a refused upload, an
+expired session, a spent rate limit. The server goes on reading what is left
+and discards it, for up to five minutes, because a browser reads no answer
+before it has sent its whole request: closed on it, the page would see
+`Failed to fetch` in place of the 401, 413 or 422. While the server is
+stopping, that too is 5 seconds.
+
+A client that stops in the middle is disconnected after 60 seconds: one that
+takes no byte of its response, sends no byte of its request's body, or has not
+finished the request's head. While the server is stopping, 5 seconds are
+enough, so a paused download does not keep the server from stopping. A slow
+client that takes or sends something is waited for, and so is an application
+that is still working on an answer, however long it takes. A browser that keeps
+its connection for the next request keeps it, and so does a quiet WebSocket.
+
+A `main.rs` that calls `axum::serve` itself, for a listener of its own, waits
+for a paused client until that client leaves.
+
 ## Static Files
 
 Contents of the configured public directory are served from URL root:
@@ -151,7 +188,7 @@ an ignored `.env`; a real environment variable always wins over the file.
 `AUTH_SECRET`, `AUTH_COOKIE_NAME`, and `SESSION_LIFETIME_HOURS` are read the
 same way, by `rahti::auth` — see `authentication.md` for what each does. The
 first two are generated per project by `cargo rahti new`; the third is
-optional. In production a missing or placeholder `AUTH_SECRET` stops the server
+optional, and the scaffold sets it to 8. In production a missing or placeholder `AUTH_SECRET` stops the server
 rather than falling back. None of the three belongs in `rahti.config.json` —
 the auth policy is code, in `src/auth.rs`, and the secret is a credential.
 
@@ -169,6 +206,7 @@ host, with an optional port, and no path, query, or credentials, such as
 HTTP on the loopback. Every feature that has to name the application's
 address reads this one variable:
 
+- `rahti::i18n::alternates` starts each language's URL with it;
 - the Agent2Agent card advertises `APP_URL` followed by `/a2a`;
 - the HTTP MCP endpoint answers requests addressed to the host `APP_URL`
   names, and admits that origin for browser-based clients.
@@ -219,14 +257,16 @@ generated values only when the project enables that feature.
 | `HOST` | `server.host` | Runtime listener-address override. Unset, a configured wildcard binds the loopback in development mode. |
 | `PORT` | `server.port` | Runtime listener-port override. |
 | `RAHTI_PUBLIC_DIR` | `app.public` | Runtime public-assets directory override. |
-| `RAHTI_MAX_JSON` | `1048576` | Maximum RPC JSON payload, and multipart part that is not a file, in bytes. |
+| `RAHTI_MAX_JSON` | `1048576` | Maximum RPC JSON payload in bytes, and maximum of the arguments sent beside a file, all of them together. |
+| `RAHTI_MAX_SOCKET` | `1048576` | Maximum size of one message a browser sends over a `#[socket]`, in bytes. |
 | `RAHTI_MAX_UPLOAD` | `134217728` | Maximum total RPC upload request in bytes. |
 | `RAHTI_MAX_FILE` | `0` | Per-file upload limit in bytes; zero means the total request limit. |
-| `RAHTI_SPILL_THRESHOLD` | `262144` | Bytes retained in memory before an upload spills to disk. |
+| `RAHTI_MAX_FILE_COUNT` | `1000` | Maximum number of files in one RPC upload request; zero means no limit. |
+| `RAHTI_SPILL_THRESHOLD` | `262144` | Bytes of files one upload request keeps in memory, all of them together, before they spill to disk. |
 | `RAHTI_SPILL_DIR` | OS temporary directory | Private directory for spilled uploads. |
 | `RAHTI_DEV` | build profile | `1`, `true`, `on` or `yes` enables development behavior; any other value disables it. |
 | `RAHTI_TAILWIND` | binary lookup | Path to a Tailwind CLI executable, read by the build script from the process environment, not from `.env`. |
-| `RAHTI_BROWSER` | browser search | Browser executable for the browser test suite; see `testing.md`. |
+| `RAHTI_BROWSER` | browser search | Browser executable for the browser test suite and `cargo rahti status --visit`; see `testing.md`. |
 | `RAHTI_BROWSER_REQUIRED` | unset | Any value but `0` or empty makes a missing browser fail a browser test instead of skipping it. |
 | `RAHTI_MCP_TOKEN` | MCP projects only | Distinct bearer credential for the HTTP MCP endpoint. |
 | `RAHTI_MCP_ALLOWED_ORIGINS` | `APP_URL` | Comma-separated full origins allowed for browser MCP clients, in place of `APP_URL`. |
@@ -250,12 +290,35 @@ An upload size that is not a whole number of bytes is ignored: the default
 applies and an `upload-config` warning is recorded.
 
 `rahti::load_env()` is the one `.env` reader for the process. It is called by
-`AppTime::from_env`, `AuthSettings::from_env`, `rahti::listen`, and the
+`AppTime::from_env`, `AuthSettings::from_env`, `rahti::listen`, `rahti::app_url`, and the
 application's `db::connect_if_configured`, is idempotent, and never overwrites
 a variable the environment already carries.
 
 Explicit application routes win. Public files are the router fallback, and
 the root 404 runs only when neither claims a path.
+
+### Files the Application Stores
+
+A file the running application writes for anybody to load, such as a product
+photo, goes in `public/uploads/`, and a page links it by its plain path,
+`/uploads/…`. The scaffold makes the folder. Its own `.gitignore` keeps the
+folder in Git and what is stored in it out.
+
+In development a page reloads when a file under `public/` changes, and loses
+its state and the answers it waits for. A file Git ignores is stored data and
+reloads nothing. The rules are those of every `.gitignore` from the file's
+folder up to the repository's, read as Git reads them, and an edit to one
+needs no restart. A `.css`, `.js` or `.mjs` file is always an edit: a build
+tool writes those, and its output is often left out of Git.
+
+- To store files in another folder under `public/`, add it to `.gitignore`.
+- Anybody can open what is there. A private file goes outside `public/` and
+  is sent by a `route.rs` that checks who asks.
+- Choose the name and the extension yourself, from content you checked. See
+  "Uploads" in `security.md`, and "Buffered/Spilled Files: `RpcFile`" in
+  `rpc-and-uploads.md` for the handler.
+- `cargo rahti build --static` and a native package carry the whole public
+  folder, with what development stored in it. Empty the folder first.
 
 ### Versioned asset URLs
 
@@ -302,6 +365,7 @@ In production the URL carries a version of the whole public directory:
 - Use it only for files that ship with the application. A file the running
   application writes or replaces, such as an upload, is not in the version:
   link it by its plain path.
+  See "Files the Application Stores".
 - Do not write `/_rahti/v/…` by hand or store a versioned URL: the version
   belongs to one build. The plain path keeps working beside it.
 - `/_rahti/v/` is reserved. Versioned requests are exempt from the rate
@@ -496,7 +560,7 @@ Under `plain` the build refuses an entry with a line that starts with
 
 Tailwind configuration:
 
-- `version` pins the standalone release, `4.3.3` when omitted;
+- `version` pins the standalone release, `4.3.5` when omitted;
 - `download` allows the build to fetch a missing binary;
 - `minify` controls deterministic output style;
 - `sha256` maps platform keys such as `windows-x64` to trusted hashes.
@@ -504,9 +568,10 @@ Tailwind configuration:
 Binary lookup order is `RAHTI_TAILWIND`, the cached binary in `.rahti/bin`,
 `tailwindcss` on `PATH`, and then a download when `download` is true.
 `RAHTI_TAILWIND` is read from the build's process environment. With no binary
-the build warns and the committed output is served. A configured hash
-mismatch is fatal; a platform with no `sha256` entry downloads unverified and
-the build prints the hash to pin.
+the build warns and the committed output is served. A download whose
+hash differs from the configured one is fatal; a platform with no `sha256`
+entry downloads unverified and the build prints the hash to pin. A binary
+one of the first three lookups finds is run as it is.
 
 Tailwind scans this project's own sources. Class names are authored in
 `src/app/` and `src/components/`, which the build already watches, so a
@@ -533,7 +598,9 @@ other value disables it.
 
 Rahti injects a dev client into page HTML, watches public files, swaps changed
 stylesheets, reloads for other changes, and forwards browser warnings/errors
-to `.rahti/dev.log`. Dev event streams listen to the framework shutdown signal
+to `.rahti/dev.log`. A file `.gitignore` leaves out of Git is data the
+application stored, and writing one reloads nothing; see "Files the
+Application Stores". Dev event streams listen to the framework shutdown signal
 so Ctrl+C can complete graceful server shutdown.
 
 The client reloads the page when the server it loaded from has been replaced.
@@ -563,8 +630,10 @@ cargo dev
 ```
 
 It starts the server and then watches the source of every package in the
-workspace (`src/`, `Cargo.toml`, `build.rs`), `rahti.config.json`, `.env`,
-and the translation catalogs.
+workspace and of every package outside it that one of them depends on by path
+(`src/`, `Cargo.toml`, `build.rs`), `rahti.config.json`, `.env`, and the
+translation catalogs. `cargo rahti restart` and `status` read the same files,
+so an edit to a crate beside the project makes its server stale too.
 
 An edit that changes only what is inside `html! { … }` — text, elements,
 literal attributes and classes, a `{…}` binding, a handler, the `<script>`
@@ -643,18 +712,25 @@ development diagnostic log; none are application input or shipped assets.
 
 Run `cargo check` after editing source to refresh the manifest. These queries
 read the last build. They never compile the application or drive a browser.
-Use `--json` for compact output, or omit it for indented JSON. Each accepts
-`--project <directory>`, which applies to that invocation only.
+Each accepts `--project <directory>`, which applies to that invocation only.
+
+`security`, `task`, `impact`, `verification`, `context <path>` and `diagnose`
+answer short: the three findings most worth a look, each with its `code`,
+file, line and next step, then a summary of what the report holds.
+`moreFindings` counts the rest. `--json` prints the same as one line of JSON
+with `findings` first. `--full` prints everything the report read, as JSON.
+Read the short form first and ask for `--full` when a name in it needs its
+schema, call sites or references. The other queries always answer in full.
 
 ```text
-cargo rahti security [table] --json
+cargo rahti security [table]
 cargo rahti capabilities --json
-cargo rahti task orders invoice --json
+cargo rahti task orders invoice
 cargo rahti budget /orders document queries=3 lastMs=200 --json
-cargo rahti impact src/components/order_card.rs --json
-cargo rahti verification --json
-cargo rahti context brief /orders/7 --json
-cargo rahti context /orders/7 --json
+cargo rahti impact src/components/order_card.rs
+cargo rahti verification
+cargo rahti context /orders/7
+cargo rahti context /orders/7 --full
 cargo rahti inspect file src/app/orders/[id]/page.rs
 cargo rahti inspect component OrderCard
 cargo rahti inspect rpc save_order
@@ -663,6 +739,33 @@ cargo rahti inspect job send_receipt
 cargo rahti inspect table invoice
 cargo rahti diagnose
 ```
+
+### Findings
+
+A finding is a place to read, chosen from the source and from what this
+server has measured. It is not a verdict: open the line before changing it.
+
+| `code` | What it found |
+| --- | --- |
+| `browser-error` | A page reported a problem at a template's line. |
+| `unguarded-write` | A write to a table from an rpc that needs no session. |
+| `db-failure`, `slow-route`, `route-regression`, `large-page`, other `db-` codes | A measurement `diagnostics.md` describes. |
+| `split-writes` | Two writes or more of one function that commit one by one, so a failure between them leaves half saved. |
+| `query-in-loop`, `write-in-loop` | A statement sent once for each turn of a loop. |
+| `whole-table-read` | `.all()` with no filter, key or limit. The table that points at the most others comes first. |
+| `sequential-reads` | Reads that wait for each other and use nothing of each other's answer. |
+| `guard-review` | An rpc without `auth` on a private page. |
+| `open-contract`, `unresolved` | A type or a component this could not read. |
+| `not-inspected` | A macro that waits on something this could not read. |
+| `no-test`, `not-painted` | A route no test names, or no browser has shown. |
+
+Queries are followed from a page or an rpc through the local functions and
+methods it awaits, in any file, and inside `join!` and `try_join!`. A query
+found that way has `calledFrom`, the call that leads to it. What is behind
+`select!`, a macro of your own or a trait object is not followed. No finding
+means that none of these forms was read, not that the route is fast.
+
+### Reading the reports
 
 Use `capabilities` to check the tool version, transport and supported queries.
 MCP exposes the same report through `context` with `{"kind":"capabilities"}`.
@@ -708,8 +811,8 @@ before relying on observations. An unchanged manifest records the start of
 the latest generator scan. This timestamp does not prove compilation or
 test success. For `withoutCurrentPaint`, choose safe
 concrete URLs, check sign-in requirements and use `cargo rahti status --visit`.
-An unpainted private page has a `private-visit` recommendation. Route and
-brief context expose the same instructions as `privateVisit`. Public JSON
+An unpainted private page has a `private-visit` recommendation. Route
+context exposes the same instructions as `privateVisit`. Public JSON
 page RPCs named sign_in, signin, log_in, login or authenticate on installed
 sign-in routes are candidates. A unique candidate supplies the suggested
 step and payload shape. Resolve ambiguous or custom flows manually.
@@ -718,9 +821,9 @@ and the per-visit `authenticatedPaint` confirmation.
 A frame in one matching visit establishes neither branch coverage nor success.
 Review browser problems and run the normal checks. These queries run no tests.
 
-Start with `brief` for owning files, symbol locations, auth flags,
-contract gaps, browser counts and server freshness. Use the full route
-for schemas, call sites and test references. `diagnose.suspectSites`
+A route's short form has its findings, owning files, symbol locations, auth
+flags, contract gaps, browser counts and server freshness. Use `--full` for
+schemas, call sites and test references. In `diagnose --full`, `suspectSites`
 ranks up to ten unambiguous browser source locations by distinct routes
 then report count. A recurring location can be a symptom.
 
@@ -733,17 +836,19 @@ visits using the same static, dynamic and catch-all precedence as status.
 An empty visit list proves nothing. Open the real URL with
 `cargo rahti status --visit /orders/7`.
 
-For database applications, `database.tables` gives candidate usage counts.
+For database applications, `database.tables` in the short JSON lists names.
+Use `--full` for candidate read and write site counts. Both views include
+`database.samples`. The short `database.queries` counts candidate sites.
 Inspect a table by name for columns, declared relations, migration evidence
 and direct call sites. See "Table inspection" in `database.md`.
 
 Both route views include `performance` grouped by page pattern. See
 "Route performance" in `diagnostics.md`. The full view also lists
-`serverCalls` for direct awaited calls to local functions resolved from the
-indexed Rust files. Each entry gives the `caller`, enclosing `function`,
+`serverCalls`, the awaited calls to local functions and methods, followed
+from the route's files through each function they reach. Each entry gives the `caller`, enclosing `function`,
 await `line`, target `file`, declared `name` and declaration line `definedAt`.
-The target joins `files` as a reading hint. The call may be in a helper,
-branch or RPC. Method calls, macro bodies and indirect calls can be missed.
+`concurrent` marks a call inside a `join!`, and `inLoop` one in a loop. The
+call may be in a helper, branch or RPC. Indirect calls can be missed.
 These sites are static hints and carry no runtime arguments or timings.
 
 The `calls` inventory records `kind` as `tag` for markup, `clientTag` for a
@@ -811,6 +916,12 @@ cargo install rahti-mcp
 rahti-mcp --project /path/to/project
 ```
 
+If local MCP is unavailable, check the command on PATH and the working
+directory in the client configuration. Run `cargo rahti status` to see
+missing commands, then `cargo rahti capabilities --json` for the local
+tooling. Use `cargo rahti docs` and `cargo rahti context /path` directly
+while diagnosing the client connection.
+
 It exposes project summaries, routes, components, RPCs, sockets, database
 artifacts, bounded recent diagnostics, the generated manifest, public
 configuration, and these convention documents. It validates generated file
@@ -863,7 +974,8 @@ and database source locations. An optional target selects one table.
 See security.md "Agent evidence" for scope, privacy and unknowns.
 
 Call `context` with `{"project":"shop","target":"/orders/7"}`. The default
-kind is `route`. Use `brief` with a route target for a smaller index. Use `file`, `component`, `rpc`, `socket` or `job` for a named
+kind is `route`. The reports answer short, as the CLI's do. Add `"full":true` for
+everything one read. Use `file`, `component`, `rpc`, `socket` or `job` for a named
 target, and `summary` or `diagnose` without a target. On local stdio
 use `{"kind":"exercise","project":"shop"}` without a target for the
 latest summary explicitly saved by `--share`. Use kind `history` for
@@ -1018,8 +1130,10 @@ FAILED: 1 problem(s). Fix them and run `cargo rahti check` again.
 Every problem is one record: where it is, a code, the message, and `next`,
 the command to run or the edit to make. The code is a `RAHTI_…` refusal, a
 rustc error code or lint name, a TypeScript `TS…` code, or the kind of
-problem (`fmt`, `cargo`, `test`, `test-not-compiled`, `script`, `stale`,
-`browser`, `unresolved`, `jobs`, `db-backend`, `cache-never-applies`). The
+problem (`fmt`, `cargo`, `compiler-crash`, `catalog`, `test`,
+`test-not-compiled`, `script`, `stale`, `stale-browser`, `browser`,
+`unresolved`, `server`, `jobs`, `db-backend`, `cache-never-applies`,
+`test-filter`). The
 exit status is zero
 only when every check that ran passed; a skipped check is not a failure.
 
@@ -1053,11 +1167,39 @@ A note is also how the check says what it could not cover:
 - `collapsed`, under `server`: a page painted with content no one can see,
   inside an element of almost no height. See "Content That Collapsed" in
   `diagnostics.md`.
+- `component-box`, under `server`: a component's tag is the flex or grid item
+  where its root was written to be. See "Component Tags in a Layout" in
+  `diagnostics.md`.
+- `unreadable`, under `server`: a page shows text in almost the colour of what
+  is behind it, in one colour scheme or both. See "Text That Cannot Be Read"
+  in `diagnostics.md`.
 - `redirected`, under `server`: a page route answered with a redirect and
   was never loaded, as a private page does without a session.
+- `answered-early`, under `server`: application middleware answered a page's
+  URL itself, so the page behind it was never loaded.
 - `server-value-open`, under `scripts`: a server value a script reads has no
   type the check can hold it to. See "Typed server values" in
   `pulsepoint.md`.
+- `socket-frames-open`, under `scripts`: a `#[socket]` sends or reads frames
+  whose type the build cannot tell, so the script that handles them is not
+  checked. The note is at the Rust line that leaves it open. See "The Rust
+  Signature" in `websockets.md`.
+- `open-streams`, under `server`: the streamed rpcs one browser held open left
+  it no connection for another call, so the page waits without an error. See
+  "How Many Streams at Once" in `rpc-and-uploads.md`.
+- `over-budget`, under `server`: a page's scripts called the server more often
+  than production's default request budget admits, which development's does.
+  See "Choosing the budget" in `rate-limiting.md`.
+- `rounded-integer`, under `server`: the server sent a script an integer past
+  9,007,199,254,740,991, whose last digits the browser changes. See "Integers
+  a Browser Rounds" in `pulsepoint.md`.
+- `public-error`, under `server`: the application answered a 5xx with
+  `Error::public`, which says it was meant. See "Choosing an Error" in
+  `error-handling.md`.
+- `RAHTI_UNHANDLED_FIELD`, under `build`: a field shows a bound value and no
+  handler takes what the user types, so the next render undoes it. See "Form
+  Controls" in `pulsepoint.md`. It is quiet about a field that is `readonly`
+  or `disabled`, that takes a spread, or whose template a helper function builds.
 - `picker-untested`, under `tests`: a template changes how a native picker
   opens or closes and no test reads a picker's state. See "Testing a Picker"
   in `pulsepoint-web-apis.md`.
@@ -1131,21 +1273,37 @@ cargo rahti docs --in rules             # one document's full outline
 cargo rahti docs upload limit --json    # the same answer as JSON
 ```
 
-The words are matched against headings first and then against the text of
-every section. A word is found as a whole word, in its other forms (`wrap`
+Use the reported code or a short description of the problem. For example,
+`cargo rahti docs page response time` opens "Route performance",
+`cargo rahti docs count queries` opens "Database query evidence" when
+installed, and `cargo rahti docs pp-for` opens "Lists". For compiler
+refusals use `cargo rahti explain <CODE>`. For a starting checklist use
+`cargo rahti docs AI debugging workflow`.
+
+An exact heading wins. A recognized symptom, status or API name selects
+its owning section before partial headings and body matches. The whole
+set of terms must match after filler words are removed. Word order does
+not matter. For example, `why is this page slow` and `slow page` agree.
+A leading `note[code]`, `[PP-ERROR]` or `[PP-WARN]` selects the code
+even when the message follows. Try the short symptom
+alone if a longer question misses. `--in` restricts every step to that
+document. If the target guide is absent, normal search still applies.
+
+Other words are matched against headings and then against section text.
+A word is found as a whole word, in its other forms (`wrap`
 finds `wrapping` and `wrapped`), and, less strongly, by a word used for the
 same thing: `bindings`, `props` and `attributes`; `input` and `field`;
 `wrap`, `reusable` and `component`. Words that ask nothing (`how`, `do`,
 `an`) are set aside, and a word written as code (`pp-ref`, `pp.state`) is
 found as written.
 
-The answer is the best section that holds every word, with its `file:line`,
+A text search returns the best section that holds every word, with its `file:line`,
 the headings directly below it, and up to eight other matches by name, so a
 second call can ask for one of those. A section longer than 12,000
-characters is cut and says so.
+UTF-8 bytes is cut at a character boundary and says so.
 
-When no section holds every word, no section is printed. The five nearest
-are listed instead, each with its `file:line` and the words it does hold,
+When a text search finds no section holding every word, no section is printed.
+The five nearest are listed instead, each with its `file:line` and the words it does hold,
 and the command to read the first:
 
 ```text
@@ -1429,11 +1587,12 @@ For a coding agent:
 
 Git Bash on Windows rewrites an argument that starts with `/` into a path
 under its own installation. A command that takes routes (`status`, `context`,
-`inspect`, `budget`, `task`, `stress`, `profile`, `generate`, `docs`) reads
+`budget`, `task`, `stress`, `profile`, `generate`, `docs`) reads
 such an argument as the route that was typed, so `cargo rahti context /orders`
-means the same in every shell. One form cannot be told from a drive: a route
-whose first segment is a single letter, `/a/orders`. Put
-`MSYS_NO_PATHCONV=1` before the command for that one.
+means the same in every shell. A route whose first segment is one letter,
+`/t/orders`, reaches the command as `T:/orders` and is read as the route when
+the machine has no drive `T:`. When it has one, as with `/c/orders`, put
+`MSYS_NO_PATHCONV=1` before the command.
 
 ### Formatting authored markup
 
@@ -1461,7 +1620,8 @@ leaves the project as it was. rustfmt reads every `mod` declaration and
 stops at one whose file is missing, and the generated
 `src/components/mod.rs` keeps naming a deleted component until a build
 rewrites it; `cargo rahti fmt` with no paths rewrites the generated
-component modules first.
+component modules first. In a project that was never built it builds once,
+because the build writes `src/routes.rs`.
 
 The formatter uses four spaces per nesting level. Nested elements and
 sibling elements occupy separate lines; short elements containing only text
@@ -1477,9 +1637,8 @@ inside quoted text. Move complicated browser logic into a named script
 function manually; formatting never changes scope, hooks, or directives.
 
 Rust comments are retained. An element with comments inside its opening tag
-is preserved as authored. A block containing bare unquoted text is left
-untouched because its whitespace can affect rendered output. Use quoted
-text when authoring markup that should be automatically formatted. A block
+is preserved as authored. A block holding text that is not one quoted
+string is left as authored: the build refuses it (`RAHTI_UNQUOTED_TEXT`). A block
 inside a `macro_rules!` template that writes a metavariable in its markup —
 `<$el>`, `title=$label`, `$text` — is also left as authored: its markup is
 only complete once the macro expands.
@@ -1490,21 +1649,24 @@ supported markup is reported before any files are written.
 Formatting an already formatted file produces no changes. Embedded JavaScript
 and CSS use their authored formatting; no JavaScript tooling is required.
 
+### Every command
+
 ```text
 cargo rahti new <name> [--tailwind] [--db [backend]] [--ws] [--mcp] [--a2a] [--local <path>]
 cargo rahti build --static [--out <directory>]
-cargo rahti upgrade [-n|--dry-run] [-f|--force [path...]] [--db [backend]] [--ws] [--mcp] [--a2a]
+cargo rahti upgrade [--dry-run] [--force [path...]] [--db [backend]] [--ws] [--mcp] [--a2a]
 cargo rahti fmt [--check] [path...]
 cargo rahti dev [--timeout <seconds>]
 cargo rahti restart [--build] [--timeout <seconds>]
 cargo rahti stop [--timeout <seconds>]
-cargo rahti status [--json] [--visit [path...] [--sign-in <path> <rpc> <json>]...]
-cargo rahti clean [-n|--dry-run] [--older-than <days>] [--all]
+cargo rahti status [--json] [--revoke-session] [--visit [path...] [--screenshot [--full-page]] [--viewport <WxH>] [--browser-session [--wait <seconds>] | --sign-in <path> <rpc> <json>...]]
+cargo rahti clean [--dry-run] [--older-than <days>] [--all]
 cargo rahti check [--test <name-filter>] [--json]
 cargo rahti stress <rpc|socket> <name> [options]
 cargo rahti profile <path> [options]
 cargo rahti test --journeys <file.json> [--trace] [--share] [--repro] [--minimize]
-cargo rahti context <path> | brief <path> | exercise | history [--project <dir>] [--json]
+cargo rahti context <path> [--project <dir>] [--json] [--full]
+cargo rahti context exercise | history [--project <dir>] [--json]
 cargo rahti inspect <file|component|rpc|socket|job|table> <name> [--project <dir>] [--json]
 cargo rahti db verify postgres [--json]
 cargo rahti db verify | contention | snapshot | compare | history [--json]
@@ -1512,11 +1674,12 @@ cargo rahti db explain <table> <column>... [--json]
 cargo rahti db plan <postgres|mysql> [--json]
 cargo rahti db compare-plans <postgres|mysql> <before.json> <after.json> [--json]
 cargo rahti capabilities [--project <dir>] [--json]
-cargo rahti impact <file> [--project <dir>] [--json]
-cargo rahti verification [--project <dir>] [--json]
-cargo rahti task <keywords...> [--project <dir>] [--json]
+cargo rahti impact <file> [--project <dir>] [--json] [--full]
+cargo rahti verification [--project <dir>] [--json] [--full]
+cargo rahti task <keywords...> [--project <dir>] [--json] [--full]
 cargo rahti budget <pattern> <mode> <metric=maximum>... [--project <dir>] [--json]
-cargo rahti diagnose [--project <dir>] [--json]
+cargo rahti security [table] [--project <dir>] [--json] [--full]
+cargo rahti diagnose [--project <dir>] [--json] [--full]
 cargo rahti docs [words...] [--in <document>] [--json]
 cargo rahti explain [<CODE>] [--json]
 cargo rahti generate page <route> [--rpc <name>]
@@ -1534,7 +1697,8 @@ cargo rahti --version | -V
 ```
 
 That is every command; the options of `stress` and `profile` are in "Local
-browser exercises" in `testing.md`. `cargo rahti <command> --help` prints
+browser exercises" in `testing.md`, and those of `status --visit` in
+"Visiting Pages" in `diagnostics.md`. `cargo rahti <command> --help` prints
 that command's part of the usage text. An option a command does not list is an error.
 `build` has one job, the static site, and is always written
 `cargo rahti build --static`; the server binary is cargo's own
@@ -1552,6 +1716,18 @@ Each command has one job, and no two do the same one:
 | `status` | judge the server: current, which routes loaded, what they reported |
 | `stop`, `clean` | end the server; remove stale build output |
 | `build --static` | render the site to files |
+| `new`, `upgrade` | write a project; refresh its unedited scaffold files |
+| `dev` | run the server and apply each edit as it is saved |
+| `capabilities` | list the queries this version answers; works before `cargo check` |
+| `context`, `inspect` | read the last build: one URL's layouts, components, contracts and evidence; every declaration of a name |
+| `task` | rank the routes a task's words name |
+| `impact`, `verification` | what a file reaches; which routes and guards no test or paint covers |
+| `security` | where each write is guarded, before a private review |
+| `diagnose` | contract gaps and what no browser exercised |
+| `budget` | fail when a route's latest measurement exceeds a limit |
+| `stress`, `profile`, `test --journeys` | exercise a running server: one call repeated, a page's cycles, a click-through |
+| `db` | verify, plan and compare the database's queries |
+| `native` | package the application; see `native-packaging.md` |
 
 The order for an edit is `check`, `restart`, load the routes, `status`. A project `<name>` is ASCII letters, digits, `-`
 and `_`, and does not start with a digit. `generate job` and
@@ -1682,20 +1858,11 @@ the render contract and output safety rules.
   requirement you wrote to float — a caret, a wildcard, a pre-release — which
   is you asking for something other than one exact version. A shape it cannot
   read is reported with the line rather than guessed at.
-- `upgrade` appends the scaffold's development profile to a `Cargo.toml` that
-  declares no profile at all: `[profile.dev]` with `debug =
-  "line-tables-only"`, no debug info for dependencies, optimized response
-  encoders, and optimized build scripts and macros. That is what keeps a restart's link short and `html!`
-  expansion fast, and the first build after it recompiles every dependency
-  once. A manifest with any `[profile…]` table of its own is left as written,
-  and so is a project inside another workspace, where cargo reads profiles
-  from the workspace root alone.
 - `upgrade` never regenerates `Cargo.toml` or `.env` from a template — that
   would undo your dependencies, a `--local` path dependency, or a real
   credential — but it does amend them, by the smallest edit that makes the
   files it just wrote compile and run: the version pins above, `sea-orm` and
-  `sea-orm-migration` appended to `[dependencies]`, `http-body-util` and
-  `tower` appended to `[dev-dependencies]` for the test suite,
+  `sea-orm-migration` appended to `[dependencies]`,
   `features = ["ws"]`, `features = ["mcp"]` and `features = ["a2a"]` folded
   into the `rahti` line,
   `DATABASE_URL` added above what is already in an existing `.env`. It writes
@@ -1709,25 +1876,24 @@ the render contract and output safety rules.
   so running it any number of times is the same as running it once. A shape
   it cannot read — a `[dependencies.rahti]` table, a dependency spread over
   several lines — is reported with the line to add rather than guessed at.
-- Upgrade rewrites/removes only files whose current hash still matches the
+- Upgrade rewrites only files whose current hash still matches the
   scaffold ledger. Edited files are preserved and reported. Line endings are
-  not an edit: a file git checked out with CRLF still matches the LF hash the
-  scaffold recorded, so a Windows clone keeps receiving fixes.
+  not an edit: a file matches the
+  hash the scaffold recorded with LF or CRLF in either of them, so a clone on
+  any system keeps receiving fixes.
 - `public/js/pp-reactive-v2.min.js` and `public/js/pp.d.ts` are the
   framework's in every project and are always replaced, whatever the ledger
   says: a bundle that matches no recorded hash is an older runtime, and
   `html!` compiles for the current one. Never edit either file.
-- `upgrade` finishes what it adds. When `src/tests/browser.rs` arrives in a
-  project, `Cargo.toml` gains the `browser-test` feature on a `rahti` line of
-  `[dev-dependencies]`, an edited `src/tests/mod.rs` gains `mod browser;`,
-  and an edited `src/tests/support.rs` gains the `open()` helper. Each is
-  reported as `wired`. What it cannot add — a `support.rs` with no `setup()`,
-  a project with no `src/tests/mod.rs` — it prints with the exact lines.
+- `upgrade` finishes what it adds. When `src/tests/db_probe.rs` arrives in a
+  project, an edited `src/tests/mod.rs` gains `mod db_probe;`, reported as
+  `wired`.
 - `--force` takes edited files back anyway, which is how a project that
   diverged from the scaffold rejoins it. Bare, it takes the framework's own
   files — `src/main.rs`, `src/lib.rs`, `build.rs`, `.cargo/config.toml`, the
   convention documents, the PulsePoint assets — and leaves an edited
-  `README.md`, `.vscode/settings.json`, and
+  `README.md`, `.vscode/settings.json`, `public/js/app.js`,
+  `public/llms.txt`, `public/favicon.ico`, `public/uploads/.gitignore`, and
   everything else under `src/`. `src/lib.rs` holds `initialize_application`,
   your startup policy: preview with `--dry-run` and re-apply your edits to
   it afterwards. The rest of `src/` is left, because that is your editor and your application, and a flag
@@ -1748,7 +1914,8 @@ the render contract and output safety rules.
   Name it to take it: `--force docs/conventions/localization.md` writes the
   template and records it, or only records it when the text already matches.
 - In `rahti.config.json`, `upgrade` rewrites only what it owns:
-  `upgradedWith` and the `scaffold` ledger. Everything else — the port, the
+  `upgradedWith`, the `scaffold` ledger, and the key of a feature `--db`,
+  `--ws`, `--mcp` or `--a2a` adds. Everything else — the port, the
   app directory, any CSS setting, `createdWith` — stays exactly as it was.
 - `upgrade` and `upgrade --dry-run` print the changes to act on between the
   version the project was last at (`upgradedWith`, or `createdWith` in a
@@ -1776,8 +1943,8 @@ the render contract and output safety rules.
   `Used in: no file of this project.` means the source was searched and
   holds none. `Not in source:` names where else the change shows: a
   command's output, a file `upgrade` wrote, or the checks below. An entry
-  is a break the maintainers approved as an exception to the beta rule, so
-  most upgrades list none; write the form the section teaches.
+  is a form a release replaced: the earlier form is gone from that release,
+  so write the form the section teaches.
   `stability.md` says what an application builds on.
 - `upgrade` ends by checking the project it upgraded: the build with every
   target, formatting, script types, and client code written twice — the
@@ -1807,8 +1974,9 @@ cargo rahti native icon  <image> [--background <colour>]
 cargo rahti native dev   --target windows|android [--device <name>] [--detach]
 cargo rahti native build --target windows
 cargo rahti native build --target android [--format apk|aab] [--debug] [--abi <abi>] [--device <serial>]
-cargo rahti native status [--wait] [--json]
+cargo rahti native status [--wait | --timeout <seconds>] [--json]
 cargo rahti native devices [--json]
+cargo rahti native emulator [<avd>]
 cargo rahti native screenshot [--target windows|android] [--json]
 cargo rahti native open [<path>] [--target windows|android]
 cargo rahti native logs [--target windows|android] [--lines <n>]
@@ -1816,8 +1984,10 @@ cargo rahti native logs [--target windows|android] [--lines <n>]
 
 `cargo rahti native …` is forwarded by `cargo-rahti` to the installed helper;
 `cargo rahti-native …` reaches it directly through cargo's own subcommand
-dispatch. When the helper is not installed, `cargo rahti native` prints the
-line that installs it and installs nothing.
+dispatch, and nothing compares versions there. When the helper is not
+installed, or is of another release line than `cargo-rahti` (`0.3.x` beside
+`0.4.x`), `cargo rahti native` runs nothing, prints the line that installs the
+one that fits, and exits `1`. It installs nothing.
 
 - `init` writes `rahti.native.json`, `rahti.native.schema.json` and the
   application-owned Tauri shell under `native/`. It uses the same hash-ledger
@@ -1847,6 +2017,20 @@ line that installs it and installs nothing.
 `native/` is excluded from the project workspace, so `cargo check --workspace`
 in a web project never resolves a Tauri dependency. Full rules, paths and
 security model: `native-packaging.md`.
+
+## Importing Rahti
+
+`src/lib.rs` re-exports the framework, `pub use rahti;`, and a file of the
+application imports through it:
+
+```rust
+use crate::rahti::{Html, html};
+use crate::rahti::auth::AuthSettings;
+```
+
+A file outside the application crate reaches the framework through the
+application's name. `src/main.rs` and the native shell write
+`use my_app::rahti;`.
 
 ## Dead Code
 
@@ -1929,7 +2113,17 @@ What the lint does not report, and why:
   `cargo rahti restart` and `status`: each template script as the type checker
   reads it, and the check's last result.
 - `.rahti/exercise.json` - bounded local browser exercise history.
+- `.rahti/database-history.json` - bounded history of `cargo rahti db`
+  comparisons, read by `cargo rahti db history`.
 - `.rahti/exercise.lock` - serializes local summary writes.
+- `.rahti/tests.lock` - held while `cargo rahti check` runs the tests, so
+  two checks never relink one test executable.
+- `.rahti/dev.log` - what the pages and the server of a development run
+  reported; see `diagnostics.md`.
+- `.rahti/dev-server.log` - the output of a server `cargo rahti restart`
+  started.
+- `.rahti/screenshots/` - the PNGs of `cargo rahti status --visit
+  --screenshot`.
 - `.rahti/dev-server.json` - written by the running development server.
 - `.rahti/dev-compiled.json` and `.rahti/dev-watch.json` - written by
   `cargo rahti restart` and `cargo rahti dev`: the source the running server

@@ -64,11 +64,19 @@ pub struct Sources {
     files: HashMap<PathBuf, Option<Rc<syn::File>>>,
     /// Every file a shape was read from, so the build reruns when one changes.
     pub read: BTreeSet<PathBuf>,
+    /// Every method of the crate, once something asked for one.
+    methods: Option<Methods>,
 }
+
+/// Where each method is declared, by its type's name and its own.
+type Methods = HashMap<(String, String), Vec<(PathBuf, syn::Signature)>>;
 
 impl Sources {
     fn file(&mut self, path: &Path) -> Option<Rc<syn::File>> {
         if let Some(parsed) = self.files.get(path) {
+            if parsed.is_some() {
+                self.read.insert(path.to_path_buf());
+            }
             return parsed.clone();
         }
         let parsed = std::fs::read_to_string(path)
@@ -427,6 +435,7 @@ impl<'a> Scope<'a> {
                     _ => false,
                 })
                 .cloned()
+                .or_else(|| functions.then(|| icon(items, name)).flatten())
         })
         .flatten()
     }
@@ -446,11 +455,7 @@ impl<'a> Scope<'a> {
 
     pub(crate) fn component_path(&mut self, path: &[String]) -> Option<(PathBuf, String)> {
         let (file, function) = self.local_function(path)?;
-        function
-            .attrs
-            .iter()
-            .any(|attr| attr.path().is_ident("component"))
-            .then(|| (file, function.sig.ident.to_string()))
+        crate::components::is_component(&function).then(|| (file, function.sig.ident.to_string()))
     }
 
     pub(crate) fn local_function(&mut self, path: &[String]) -> Option<(PathBuf, syn::ItemFn)> {
@@ -464,6 +469,76 @@ impl<'a> Scope<'a> {
                 _ => None,
             },
             Located::External(_) => None,
+        }
+    }
+
+    /// The signature of the method `name` of the type called `ty`, wherever
+    /// in the crate its `impl` is written. Two types of one name with the
+    /// method are told apart by nothing here, so neither is named.
+    pub(crate) fn local_method(
+        &mut self,
+        ty: &str,
+        name: &str,
+    ) -> Option<(PathBuf, syn::Signature)> {
+        if self.sources.methods.is_none() {
+            let mut found = Methods::new();
+            // Looking a method up reads the crate; only a file that holds the
+            // answer is one the build depends on.
+            let read = self.sources.read.clone();
+            if let Some(root) = self.root.clone() {
+                self.collect_methods(&root, 0, &mut found);
+            }
+            self.sources.read = read;
+            self.sources.methods = Some(found);
+        }
+        let known = self.sources.methods.as_ref()?;
+        let [only] = known.get(&(ty.to_string(), name.to_string()))?.as_slice() else {
+            return None;
+        };
+        let (file, sig) = only.clone();
+        self.sources.read.insert(file.clone());
+        Some((file, sig))
+    }
+
+    fn collect_methods(&mut self, module: &Module, depth: usize, out: &mut Methods) {
+        if depth > MAX_DEPTH {
+            return;
+        }
+        let read = self.items(module, |items| {
+            let mut modules = Vec::new();
+            let mut methods = Vec::new();
+            for item in items {
+                match item {
+                    Item::Mod(item) => modules.push(item.ident.to_string()),
+                    Item::Impl(item) => {
+                        let Type::Path(own) = &*item.self_ty else {
+                            continue;
+                        };
+                        let Some(own) = own.path.segments.last() else {
+                            continue;
+                        };
+                        for part in &item.items {
+                            if let syn::ImplItem::Fn(f) = part {
+                                let key = (own.ident.to_string(), f.sig.ident.to_string());
+                                methods.push((key, f.sig.clone()));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            (modules, methods)
+        });
+        let Some((modules, methods)) = read else {
+            return;
+        };
+        for (key, sig) in methods {
+            out.entry(key).or_default().push((module.file.clone(), sig));
+        }
+        for name in modules {
+            if let Some(child) = self.child(module, &name) {
+                self.collect_methods(&child, depth + 1, out);
+            }
         }
     }
 
@@ -880,6 +955,11 @@ impl<'a> Scope<'a> {
                             serde.default || container.default || is_option(&field.ty)
                         }
                     };
+                    // A field left out when it is `None` is never `null`.
+                    let text = match serde.skipped_none && direction == Direction::Send {
+                        true => text.strip_suffix(" | null").unwrap_or(&text).to_string(),
+                        false => text,
+                    };
                     let mark = if optional { "?" } else { "" };
                     properties.push(format!("{}{mark}: {text}", property(&name)));
                 }
@@ -979,6 +1059,8 @@ fn builtin(name: &str, args: &[Ts]) -> Option<Ts> {
 fn external(name: &str, args: &[Ts]) -> Ts {
     match name {
         "Value" | "Json" | "JsonValue" => ("unknown".to_string(), true),
+        // A socket's frame for many browsers, `rahti::ws::Encoded<T>`.
+        "Encoded" => first(args),
         "DateTime"
         | "DateTimeUtc"
         | "DateTimeWithTimeZone"
@@ -1025,7 +1107,41 @@ fn property(name: &str) -> String {
     }
 }
 
+// ----- components a macro writes -----------------------------------------
+
+/// The component an `icon! { ArrowRight { … } }` of `rahti-icons` declares,
+/// as the function the macro writes. Its props are the macro's to say.
+fn icon(items: &[Item], name: &str) -> Option<Item> {
+    use proc_macro2::{Delimiter, TokenTree};
+    items.iter().find_map(|item| {
+        let Item::Macro(item) = item else { return None };
+        if item.mac.path.segments.last()?.ident != "icon" {
+            return None;
+        }
+        let trees: Vec<TokenTree> = item.mac.tokens.clone().into_iter().collect();
+        trees.windows(2).find_map(|pair| {
+            let [TokenTree::Ident(ident), TokenTree::Group(body)] = pair else {
+                return None;
+            };
+            (ident == name && body.delimiter() == Delimiter::Brace).then(|| {
+                syn::parse_quote! { #[component] pub fn #ident() -> Html {} }
+            })
+        })
+    })
+}
+
 // ----- `use` declarations ------------------------------------------------
+
+/// Each name the file's own `use` items bind, with the path it stands for.
+pub(crate) fn file_uses(file: &syn::File) -> Vec<(String, Vec<String>)> {
+    let mut named = Vec::new();
+    for item in &file.items {
+        if let Item::Use(item) = item {
+            imports(&item.tree, &mut Vec::new(), &mut named, &mut Vec::new());
+        }
+    }
+    named
+}
 
 pub(crate) fn imports(
     tree: &UseTree,
@@ -1112,6 +1228,8 @@ struct Serde {
     skip: bool,
     /// `skip_serializing_if`: the key may be absent.
     skipped_when: bool,
+    /// The same, with `Option::is_none` as the test.
+    skipped_none: bool,
     default: bool,
     flatten: bool,
     transparent: bool,
@@ -1174,7 +1292,11 @@ impl Serde {
                     "skip" => out.skip = true,
                     "skip_serializing" if send => out.skip = true,
                     "skip_deserializing" if !send => out.skip = true,
-                    "skip_serializing_if" => out.skipped_when = true,
+                    "skip_serializing_if" => {
+                        out.skipped_none = value
+                            .is_some_and(|test| test.replace(' ', "").ends_with("Option::is_none"));
+                        out.skipped_when = true;
+                    }
                     "default" => out.default = true,
                     "flatten" => out.flatten = true,
                     "transparent" => out.transparent = true,

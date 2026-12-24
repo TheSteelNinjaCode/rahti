@@ -89,8 +89,8 @@ request. The scaffolded `src/tests/support.rs` gives the suite three helpers
 built on it:
 
 ```rust
+pub(super) use crate::rahti::testing::Client;
 pub(super) use axum::http::StatusCode;
-pub(super) use rahti::testing::Client;
 
 /// A browser over the real router, with nothing in it yet.
 pub(super) async fn browser() -> Client {
@@ -430,11 +430,17 @@ Because the migrations run in `setup()`, any test that touches an entity
 also proves the migration creates what the entity expects — a disagreement
 between the two fails on the first query.
 
+A project on PostgreSQL or MySQL can run the tests of its tables and loaded
+data on a server of that engine; see "Generated tests on PostgreSQL or MySQL"
+in `database.md`.
+
 ## Browser Tests
 
 End a browser test with `browser.expect_no_errors().await.unwrap();`.
 It waits for outstanding requests and rendering to settle, then checks
-console errors and uncaught exceptions since launch. `browser.errors()`
+what `browser.errors()` holds since launch: console errors, uncaught
+exceptions, and requests the server answered with 500 or more, which a page
+that catches them shows nowhere else. `browser.errors()`
 is an immediate snapshot of events received so far. For a delayed task
 or a long-lived connection, first wait for the result you expect.
 
@@ -512,6 +518,8 @@ application is served beside the browser that loads it.
 - `goto`, `click`, `double_click`, `click_at`, `move_mouse`, `press`,
   `key_down`/`key_up` (hold a key), and `type_text` produce trusted input,
   the same kind a person does.
+- `goto` takes a URL, or a path once a page is shown: `goto("/teams/7")` is
+  that page of the same server.
 - `click` and `double_click` scroll the matching element into view and wait
   for a stable, unobstructed centre across animation frames before sending
   input. This lets SPA scroll restoration finish without invalidating the
@@ -526,11 +534,17 @@ application is served beside the browser that loads it.
   `attribute(selector, name)` is one of its attributes, `None` when it does
   not carry it. Both are an `Err` naming the selector when nothing matches.
 - `wait_for_text(selector, text)` waits until the element shows exactly that
-  text, and when it gives up says what the element showed instead. Wait for
+  text, whole, and when it gives up says what the element showed instead. For a
+  part of it, wait on a condition:
+  `wait_for("document.querySelector('output')?.textContent.includes('active')")`. Wait for
   what an rpc or an effect changes; never read it straight after the click.
-- `eval::<T>(js)` reads a value back; `wait_for(js)` polls a condition for up
+- `eval::<T>(js)` reads a value back, and `eval::<()>(js)` runs statements for
+  what they do; `wait_for(js)` polls a condition for up
   to 30 seconds and, when it gives up, names the condition and any page
-  errors. `wait_for_within(js, timeout)` takes its own limit. The default
+  errors. `wait_for_within(js, timeout)` takes its own limit. A wait that fails
+  names the page the browser is on: `/signin` there means the test's account was
+  signed out, often by another test that ends every session of it, so give each
+  of the two an account of its own. The default
   limit is `rahti::browser::TIMEOUT`, which also bounds each protocol
   command.
 - `settle()` waits until every `fetch` and XHR the page sent has been
@@ -546,11 +560,15 @@ application is served beside the browser that loads it.
   native picker the way a user's gesture allows. See "Native Pickers and
   Controls" in `pulsepoint-web-apis.md` for a test that holds a picker's
   behaviour.
-- `errors()` is every console error, uncaught exception and Content Security
-  Policy violation so far. End a journey by asserting it is empty: a script or
-  handler the page's policy blocked fails the test there. `console()` is
-  everything the console said and every uncaught error so far, each a
-  `level` and a `text`.
+- `errors()` is every console error, uncaught exception, Content Security
+  Policy violation and request answered with 500 or more so far. End a journey
+  by asserting it is empty: a script or handler the page's policy blocked
+  fails the test there, and so does an rpc that failed on the server when the
+  page caught it: ``POST http://127.0.0.1:52100/ (rpc `save`) answered 500``.
+  A 4xx is an answer the page is written for and is not an error here; assert
+  what the page shows for it. A test that causes a 500 on purpose asserts that
+  `errors()` holds that one entry. `console()` is everything the console said
+  and all of these errors so far, each a `level` and a `text`.
 - `RAHTI_BROWSER` names a browser executable when the search does not find
   one. Without a browser, `launch` answers `None` and the test returns early,
   so the suite still passes on a machine that has none. Set
@@ -754,6 +772,10 @@ Use 1–50 cycles in the same page. PulsePoint render counts and phase times
 cover the exercise after initial mount when the runtime exposes its perf
 hooks. A full navigation replaces the document and its render counters.
 With no steps the browser samples an idle page.
+
+Add `--db-delay <ms>`, up to 1000, to measure the page as if its database
+were that far away; see "A database that is further away" in `database.md`.
+Add `--browser-session` or `--sign-in <path> <rpc> <json>` for a private page.
 
 ### Server process memory
 

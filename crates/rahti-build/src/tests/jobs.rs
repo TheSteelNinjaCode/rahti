@@ -95,3 +95,14 @@ fn two_jobs_cannot_share_a_stored_name() {
     .unwrap();
     check_names(&scan(&root).jobs);
 }
+
+#[test]
+fn a_job_written_by_its_path_keeps_its_options() {
+    let function: syn::ItemFn = syn::parse_str(
+        "#[rahti::job(name = \"mail.send\", attempts = 5)] async fn send(id: i64) {}",
+    )
+    .unwrap();
+    let job = describe(&function, "src/jobs.rs");
+    assert_eq!(job["name"], "mail.send");
+    assert_eq!(job["attempts"], 5);
+}

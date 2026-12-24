@@ -49,8 +49,9 @@ one is a build error. A regional directory may hold only the messages that
 differ and rely on its fallback chain for the rest.
 
 Files may be nested further. The build watches, parses, and embeds them in the
-application binary. Invalid Fluent and duplicate message identifiers within
-one locale fail the build. Runtime deployment and native packaging therefore
+application binary. Invalid Fluent and a message or term declared twice within
+one locale fail the build; a message and a term share one set of names, so
+`brand` and `-brand` in one locale are refused too. Runtime deployment and native packaging therefore
 do not read catalogs from the installation directory.
 
 ## Routes and Locale Selection
@@ -84,7 +85,7 @@ to a canonical localized URL:
 
 ```rust
 use axum::response::Redirect;
-use rahti::i18n::localized_path;
+use crate::rahti::i18n::localized_path;
 
 pub async fn page() -> Redirect {
     Redirect::temporary(&localized_path("/"))
@@ -112,7 +113,7 @@ Read the active locale and translate in any page, component, layout, metadata
 function, error boundary, API, or RPC reached during the request:
 
 ```rust
-use rahti::i18n::{Argument, locale, t, t_with};
+use crate::rahti::i18n::{Argument, locale, t, t_with};
 
 let current = locale();
 let heading = t_with("welcome", &[("name", Argument::from("Ada"))]);
@@ -128,6 +129,36 @@ convert. `t` and `t_with` return a message's value: a Fluent attribute
 message id. Fluent
 selects the locale's plural category. Interpolated values carry Unicode
 directionality isolation.
+
+### Numbers
+
+A number a message writes as `{ $count }` is shown as Rust writes it, `12345`
+in every locale. `NUMBER` writes it as the message's locale does, with its
+separators, grouping and digits:
+
+```ftl
+people = { NUMBER($count) ->
+    [one] { NUMBER($count) } person
+   *[other] { NUMBER($count) } people
+}
+total = Total: { NUMBER($amount, minimumFractionDigits: 2, maximumFractionDigits: 2) }
+founded = Founded in { NUMBER($year, useGrouping: "false") }
+```
+
+`12345` reads `12,345` in English, `12.345` in German and `12 345` in Finnish.
+The call still selects the plural form. Its options:
+
+| Option | Value |
+| --- | --- |
+| `minimumFractionDigits`, `maximumFractionDigits` | a number; at most 3 digits are written when no maximum is named, and halves round away from zero |
+| `minimumIntegerDigits` | a number; pads with zeros |
+| `useGrouping` | `"false"` leaves out the group separators |
+| `type` | `"ordinal"` selects by the ordinal forms (`1st`, `2nd`) |
+
+A catalog has no other function. Write a currency's sign and its place in the
+message, and format a date in Rust and pass it as text. `cargo rahti check`
+fails on a call or an option Rahti does not read, with the catalog's
+`file:line`, because its message would show its key.
 
 `locale`, `t`, `t_with`, and `localized_path` panic when the process has not
 built an i18n-enabled router: a project with no `i18n` object, or a unit test
@@ -173,6 +204,10 @@ as one a page offers a link to.
 The localization layer is the outermost layer of each route group: it
 surrounds the auth guard, the application request pipeline, metadata and
 layouts, so `metadata()` and application middleware may call `t`. Every localized dynamic response receives `Content-Language`.
+
+Name a page's other languages with
+`Metadata::new().alternates(rahti::i18n::alternates("/about"))`; see "Language
+Alternates" in `metadata-and-seo.md`.
 
 ## Links, Authentication, RPCs, and Caching
 
@@ -229,7 +264,7 @@ control while removing repetition for locale-only pages.
 ## Failure Modes
 
 - Invalid configuration, locale identifiers, Fluent syntax, duplicate message
-  identifiers, or missing locale directories fail the build.
+  or term identifiers, or missing locale directories fail the build.
 - A first segment that names no configured locale on a locale-segment route
   falls through to public files and then the root 404.
 - A missing message walks the configured fallback chain and ultimately

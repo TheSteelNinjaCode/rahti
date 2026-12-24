@@ -103,6 +103,135 @@ async fn argument_contract_errors_are_structured_and_do_not_echo_input() {
     }
 }
 
+/// A value inside an argument is named by where it is and what was expected
+/// there, and never repeated.
+#[tokio::test]
+async fn a_value_inside_an_argument_is_named_by_its_place() {
+    #[derive(Debug, serde::Deserialize)]
+    #[expect(dead_code, reason = "read by the derive alone")]
+    struct Item {
+        label: String,
+        cost: i64,
+    }
+    #[derive(Debug, serde::Deserialize)]
+    #[serde(tag = "kind", rename_all = "camelCase")]
+    #[expect(dead_code, reason = "read by the derive alone")]
+    enum Step {
+        Move { from: i32, to: i32 },
+        End,
+    }
+    #[derive(Debug, serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    enum Mode {
+        Fast,
+        Slow,
+    }
+    async fn refused<T: serde::de::DeserializeOwned + std::fmt::Debug>(
+        value: &str,
+    ) -> (String, String) {
+        let call = parsed(call("save", &format!(r#"{{"arg":{value}}}"#))).await;
+        let body = body_of(call.arg::<T>("arg").unwrap_err()).await;
+        assert!(!body.contains("private"), "{body}");
+        let body: Value = serde_json::from_str(&body).unwrap();
+        let error = body["error"].as_str().unwrap();
+        let line = error.lines().next().unwrap();
+        let (_, problem) = line.split_once("argument: ").unwrap();
+        (
+            body["path"].as_str().unwrap().to_string(),
+            problem.to_string(),
+        )
+    }
+    let said = |path: &str, problem: &str| (path.to_string(), problem.to_string());
+
+    assert_eq!(
+        refused::<Vec<Item>>(r#"[{"label":"a","cost":1},{"label":"b","cost":"private"}]"#).await,
+        said(
+            "arg[1].cost",
+            "`arg[1].cost`: expected a whole number, received a string."
+        )
+    );
+    assert_eq!(
+        refused::<Vec<Item>>(r#"[{"label":"a"}]"#).await,
+        said("arg[0]", "`arg[0]` has no `cost`.")
+    );
+    assert_eq!(
+        refused::<Item>(r#"{"label":"a","cost":null}"#).await,
+        said(
+            "arg.cost",
+            "`arg.cost`: expected a whole number, received null."
+        )
+    );
+    // The type of the argument itself, where the kinds alone would agree.
+    assert_eq!(
+        refused::<u8>("300").await,
+        said(
+            "arg",
+            "`arg`: expected a whole number from 0 to 255, received a number outside that range."
+        )
+    );
+    assert_eq!(
+        refused::<Option<u8>>("1.5").await,
+        said(
+            "arg",
+            "`arg`: expected a whole number from 0 to 255, received a number with a fraction."
+        )
+    );
+    // JavaScript's `1e21` is a whole number, and past every integer type.
+    for number in ["1e21", "-1e21"] {
+        assert_eq!(
+            refused::<i64>(number).await,
+            said(
+                "arg",
+                "`arg`: expected a whole number, received a number outside that range."
+            )
+        );
+    }
+    assert_eq!(
+        refused::<Item>("4").await,
+        said(
+            "arg",
+            "`arg`: expected an object (`Item`), received a number."
+        )
+    );
+    // A tag and a bare variant list what they can be, not what was sent.
+    assert_eq!(
+        refused::<Vec<Step>>(r#"[{"kind":"end"},{"kind":"private"}]"#).await,
+        said(
+            "arg[1].kind",
+            "`arg[1].kind`: no such variant, expected `move` or `end`."
+        )
+    );
+    assert_eq!(
+        refused::<Mode>(r#""private""#).await,
+        said("arg", "`arg`: no such variant, expected `fast` or `slow`.")
+    );
+    // Another kind altogether is still said by the kinds.
+    assert_eq!(
+        refused::<Vec<Item>>("true").await,
+        said("arg", "expected an array, received boolean.")
+    );
+    // A map's key is the caller's own text.
+    assert_eq!(
+        refused::<std::collections::HashMap<String, u8>>(r#"{"private words":"x"}"#)
+            .await
+            .0,
+        "arg.…"
+    );
+    // A type that refuses in its own words may repeat the value.
+    #[derive(Debug)]
+    struct Code;
+    impl<'de> serde::Deserialize<'de> for Code {
+        fn deserialize<D: serde::Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
+            let text = String::deserialize(from)?;
+            Err(serde::de::Error::custom(format!("bad code {text}")))
+        }
+    }
+    assert_eq!(
+        refused::<Code>(r#""private""#).await,
+        said("arg", "expected a `Code`, received string.")
+    );
+}
+
 /// The expected type is told in JSON's words, never as a compiler path.
 #[test]
 fn an_expected_type_is_named_without_rust_paths() {
@@ -154,6 +283,24 @@ async fn a_payload_that_is_not_an_object_is_refused() {
     let (status, body) = refused(call("greet", "[1, 2]")).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert!(body.contains("not a JSON object"), "{body}");
+}
+
+/// A value nested deeper than JSON is read says so: "not a JSON object" sent
+/// its reader looking for a mistake in the arguments' names.
+#[tokio::test]
+async fn a_payload_that_cannot_be_read_says_why() {
+    let deep = format!("{{\"tree\": {}{}}}", "[".repeat(200), "]".repeat(200));
+    for (payload, words) in [
+        (deep.as_str(), "recursion limit exceeded"),
+        ("{\"count\": ", "EOF while parsing"),
+    ] {
+        let Err(refused) = RpcCall::from_request(call("save", payload)).await else {
+            panic!("{words}: the payload was read");
+        };
+        let body = to_bytes(refused.into_body(), usize::MAX).await.unwrap();
+        let body = String::from_utf8_lossy(&body);
+        assert!(body.contains(words), "{body}");
+    }
 }
 
 /// Arguments over the JSON limit are a 413 that names both ways past it:
@@ -636,6 +783,45 @@ async fn a_missing_file_is_reported_against_its_name() {
     );
 }
 
+/// `new FormData(form)` holds a part for a file input nobody chose a file in,
+/// with no name and nothing in it. That is no file, in every form an rpc takes
+/// one; an empty file somebody did choose is a file.
+#[tokio::test]
+async fn an_unchosen_file_input_is_no_file() {
+    let form = [("note", None, "hi"), ("upload", Some(""), "")];
+    let mut call = parsed(upload("receive", &form)).await;
+    assert!(call.files("upload").expect("a list").is_empty());
+    assert!(call.optional_file("upload").expect("optional").is_none());
+    call.file("upload").expect_err("a required file is missing");
+
+    let mut call = RpcCall::from_request_streaming(upload("store", &form), "upload")
+        .await
+        .expect("a call");
+    assert_eq!(call.arg::<String>("note").ok(), Some("hi".to_string()));
+    call.upload("upload").expect_err("nothing to stream");
+
+    let empty = [("upload", Some("empty.txt"), "")];
+    let mut call = parsed(upload("receive", &empty)).await;
+    let file = call.file("upload").expect("an empty file is a file");
+    assert!(file.is_empty());
+    let mut call = RpcCall::from_request_streaming(upload("store", &empty), "upload")
+        .await
+        .expect("a call");
+    assert!(call.upload("upload").is_ok());
+
+    // Bytes with no name are still bytes, and none of them is lost.
+    let nameless = [("upload", Some(""), "abc")];
+    let mut call = RpcCall::from_request_streaming(upload("store", &nameless), "upload")
+        .await
+        .expect("a call");
+    let mut stream = call.upload("upload").expect("the bytes");
+    let mut read = Vec::new();
+    while let Some(chunk) = stream.chunk().await.expect("a chunk") {
+        read.extend_from_slice(&chunk);
+    }
+    assert_eq!(read, b"abc");
+}
+
 /// An upload names itself, and the name is whatever the browser was told.
 /// Joining that onto a directory unfiltered is how a file lands elsewhere.
 #[test]
@@ -654,6 +840,18 @@ fn a_reported_name_is_reduced_to_something_safe() {
     assert_eq!(
         file("my report (1).pdf").safe_name().as_deref(),
         Some("my_report__1_.pdf")
+    );
+    // A file system takes 255 bytes, and the application adds its own.
+    assert_eq!(
+        file(&format!("{}.pdf", "a".repeat(400))).safe_name(),
+        Some(format!("{}.pdf", "a".repeat(116)))
+    );
+    // Windows opens a device for these.
+    assert_eq!(file("NUL.txt").safe_name().as_deref(), Some("_NUL.txt"));
+    assert_eq!(file("com1").safe_name().as_deref(), Some("_com1"));
+    assert_eq!(
+        file("console.log").safe_name().as_deref(),
+        Some("console.log")
     );
     assert_eq!(file("..").safe_name(), None);
     assert_eq!(file("").safe_name(), None);
@@ -681,6 +879,7 @@ async fn a_large_file_spills_on_its_way_in() {
         file: 1 << 20,
         spill_at: 64,
         value: DEFAULT_MAX_JSON,
+        files: 1000,
     };
     let mut call = parsed_within(
         upload(
@@ -703,6 +902,105 @@ async fn a_large_file_spills_on_its_way_in() {
     assert_eq!(file.text().await.expect("readable"), Some(big));
 }
 
+/// Many small files are one large upload: only the first of them stay in
+/// memory, and a handler reads each as it was sent.
+#[tokio::test]
+async fn many_small_files_do_not_stay_in_memory() {
+    let limits = Limits {
+        file: 1 << 20,
+        spill_at: 1000,
+        value: DEFAULT_MAX_JSON,
+        files: 1000,
+    };
+    let texts: Vec<String> = (0..50).map(|n| format!("{n:0300}")).collect();
+    let parts: Vec<_> = texts
+        .iter()
+        .map(|text| ("upload", Some("small.txt"), text.as_str()))
+        .collect();
+    let mut call = parsed_within(upload("receive", &parts), limits).await;
+
+    let files = call.files("upload").expect("fifty of them");
+    assert_eq!(files.iter().filter(|file| !file.is_spilled()).count(), 3);
+    for (file, text) in files.iter().zip(&texts) {
+        assert_eq!(file.text().await.expect("readable").as_ref(), Some(text));
+    }
+}
+
+/// The bytes of small files go to disk and their names stay in memory, so
+/// their number has a limit. A file input nobody used is not counted.
+#[tokio::test]
+async fn more_files_than_the_limit_are_refused_with_the_way_to_send_them() {
+    let limits = Limits {
+        file: 1 << 20,
+        spill_at: 1000,
+        value: DEFAULT_MAX_JSON,
+        files: 3,
+    };
+    let status = async |parts: &[(&str, Option<&str>, &str)]| {
+        let (head, body) = upload("receive", parts).into_parts();
+        let req = Request::from_parts(head, body);
+        match RpcCall::from_multipart_within("receive".to_string(), req, limits).await {
+            Ok(mut call) => (
+                StatusCode::OK,
+                call.files("upload")
+                    .map_or(0, |files| files.len())
+                    .to_string(),
+            ),
+            Err(res) => (res.status(), body_of(res).await),
+        }
+    };
+    let one = ("upload", Some("a.txt"), "x");
+    let unused = ("other", Some(""), "");
+    let nameless = ("upload", Some(""), "x");
+
+    assert_eq!(
+        status(&[one, one, unused, one, unused]).await,
+        (StatusCode::OK, "3".to_string())
+    );
+    for fourth in [one, nameless] {
+        let (code, body) = status(&[one, one, one, fourth]).await;
+        assert_eq!(code, StatusCode::PAYLOAD_TOO_LARGE);
+        for word in [
+            "more than 3 files",
+            "slice(at, at + 3)",
+            "RAHTI_MAX_FILE_COUNT",
+        ] {
+            assert!(body.contains(word), "{word}: {body}");
+        }
+    }
+}
+
+/// The parser holds the lines before a part's content until they end, so a
+/// name that goes on is refused before it is whole.
+#[tokio::test]
+async fn a_name_that_does_not_end_is_refused() {
+    let long = "n".repeat(300);
+    let endless = "n".repeat(1 << 20);
+    for (name, expected) in [
+        (&long, StatusCode::OK),
+        (&endless, StatusCode::PAYLOAD_TOO_LARGE),
+    ] {
+        // In pieces, as a connection gives it.
+        let (head, body) = upload("receive", &[("upload", Some(name), "x")]).into_parts();
+        let whole = to_bytes(body, usize::MAX).await.unwrap();
+        let read = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = read.clone();
+        let pieces: Vec<Bytes> = whole.chunks(4096).map(Bytes::copy_from_slice).collect();
+        let body = Body::from_stream(futures_util::stream::iter(pieces.into_iter().map(
+            move |piece| {
+                counted.fetch_add(piece.len(), std::sync::atomic::Ordering::Relaxed);
+                Ok::<_, std::io::Error>(piece)
+            },
+        )));
+        let req = Request::from_parts(head, body);
+        let answer = RpcCall::from_multipart("receive".to_string(), req).await;
+        let status = answer.map_or_else(|res| res.status(), |_| StatusCode::OK);
+        assert_eq!(status, expected);
+        let read = read.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(read <= 32 * 1024, "{read} bytes were read");
+    }
+}
+
 /// The body limit is shared, so without a per-file cap one part of a
 /// `FileList` can spend the whole allowance.
 #[tokio::test]
@@ -711,6 +1009,7 @@ async fn a_file_over_the_per_file_limit_is_refused() {
         file: 8,
         spill_at: 4,
         value: DEFAULT_MAX_JSON,
+        files: 1000,
     };
     let req = upload(
         "receive",
@@ -743,6 +1042,7 @@ async fn a_value_part_is_capped_small() {
         file: 1 << 20,
         spill_at: 4,
         value: 8,
+        files: 1000,
     };
     let req = upload("receive", &[("note", None, "far more than eight bytes")]);
     let (parts, body) = req.into_parts();
@@ -757,6 +1057,76 @@ async fn a_value_part_is_capped_small() {
 
     assert_eq!(res.status(), StatusCode::PAYLOAD_TOO_LARGE);
     assert!(body_of(res).await.contains("without a filename"));
+}
+
+/// The arguments beside a file share one limit, names included, as they do
+/// in a JSON payload; the files do not count against it.
+#[tokio::test]
+async fn the_values_beside_a_file_share_one_limit() {
+    let limits = Limits {
+        file: 1 << 20,
+        spill_at: 1 << 20,
+        value: 20,
+        files: 1000,
+    };
+    let status = async |parts: &[(&str, Option<&str>, &str)]| {
+        let (head, body) = upload("receive", parts).into_parts();
+        let req = Request::from_parts(head, body);
+        match RpcCall::from_multipart_within("receive".to_string(), req, limits).await {
+            Ok(_) => (StatusCode::OK, String::new()),
+            Err(res) => (res.status(), body_of(res).await),
+        }
+    };
+    let file = "f".repeat(4096);
+
+    // Twenty bytes to the letter, with a file many times that in between.
+    let fits = [
+        ("a", None, "123456789"),
+        ("upload", Some("big.bin"), file.as_str()),
+        ("b", None, "123456789"),
+    ];
+    assert_eq!(status(&fits).await.0, StatusCode::OK);
+
+    // Each is within it alone.
+    let over = [("a", None, "123456789"), ("b", None, "1234567890")];
+    let (code, said) = status(&over).await;
+    assert_eq!(code, StatusCode::PAYLOAD_TOO_LARGE);
+    assert!(said.contains("than 20 bytes together, and `b`"), "{said}");
+    assert!(said.contains(MAX_JSON_ENV), "{said}");
+
+    // Nothing but names.
+    let names = [("a_long_name", None, ""), ("another_one", None, "")];
+    assert_eq!(status(&names).await.0, StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+/// The same on the way to a file that is streamed.
+#[tokio::test]
+async fn the_values_in_front_of_a_streamed_file_share_one_limit() {
+    let half = "x".repeat(DEFAULT_MAX_JSON / 2);
+    let over = [
+        ("a", None, half.as_str()),
+        ("b", None, half.as_str()),
+        ("upload", Some("a.txt"), "abc"),
+    ];
+    let res = RpcCall::from_request_streaming(upload("store", &over), "upload")
+        .await
+        .expect_err("over the limit");
+    assert_eq!(res.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let said = body_of(res).await;
+    assert!(said.contains("together, and `b`"), "{said}");
+
+    // Another file on the way is read past, whatever it weighs.
+    let big = "x".repeat(DEFAULT_MAX_JSON + 1);
+    let other = [
+        ("cover", Some("cover.bin"), big.as_str()),
+        ("a", None, half.as_str()),
+        ("upload", Some("a.txt"), "abc"),
+    ];
+    let mut call = RpcCall::from_request_streaming(upload("store", &other), "upload")
+        .await
+        .expect("a call");
+    assert_eq!(call.arg::<String>("a").ok(), Some(half));
+    assert!(call.upload("upload").is_ok());
 }
 
 // ------------------------------------------------------- streaming uploads
@@ -793,6 +1163,47 @@ async fn a_streamed_file_is_handed_over_unread() {
     }
     assert_eq!(total, 100_000);
     assert_eq!(stream.read_so_far(), 100_000);
+}
+
+/// The parser takes no more of the body than the reader has asked for: what
+/// waits, waits in the connection and not in memory.
+#[tokio::test]
+async fn a_streamed_file_is_not_read_ahead() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const PIECE: usize = 1000;
+    let body = form(&[
+        ("note", None, "hi"),
+        ("upload", Some("big.bin"), &"x".repeat(200 * PIECE)),
+    ]);
+    let taken = std::sync::Arc::new(AtomicUsize::new(0));
+    let count = taken.clone();
+    let pieces: Vec<Bytes> = body
+        .into_bytes()
+        .chunks(PIECE)
+        .map(Bytes::copy_from_slice)
+        .collect();
+    // Every piece is ready the moment it is asked for.
+    let ready = futures_util::stream::iter(pieces).map(move |piece| {
+        count.fetch_add(1, Ordering::Relaxed);
+        Ok::<_, std::io::Error>(piece)
+    });
+    let (parts, _) = upload("store", &[]).into_parts();
+    let req = Request::from_parts(parts, Body::from_stream(ready));
+
+    let mut call = RpcCall::from_request_streaming(req, "upload")
+        .await
+        .expect("a call");
+    let mut file = call.upload("upload").expect("the file");
+    let mut read = 0;
+    while let Some(chunk) = file.chunk().await.expect("a chunk") {
+        // Counted with the chunk itself: a parser that read ahead hands over
+        // all it gathered as one.
+        let held = taken.load(Ordering::Relaxed) * PIECE - read;
+        assert!(held <= 3 * PIECE, "{held} bytes held at {read}");
+        read += chunk.len();
+    }
+    assert_eq!(read, 200 * PIECE);
 }
 
 /// Straight to disk, which is what the type is for.
@@ -878,6 +1289,55 @@ async fn a_streamed_file_over_the_limit_stops_partway() {
     );
 }
 
+/// The parts in front of a streamed file are held, so the request's own limit
+/// is what keeps a call from sending them without end.
+#[tokio::test]
+async fn the_request_limit_covers_a_streamed_upload_on_both_sides_of_the_file() {
+    use axum::extract::DefaultBodyLimit;
+    use axum::routing::post;
+    use tower::ServiceExt as _;
+
+    let router = axum::Router::new().route(
+        "/uploader",
+        post(|req: Request<Body>| async {
+            let mut call = match RpcCall::from_request_streaming(req, "upload").await {
+                Ok(call) => call,
+                Err(refused) => return refused,
+            };
+            let mut file = call.upload("upload").expect("the file");
+            loop {
+                match file.chunk().await {
+                    Ok(Some(_)) => {}
+                    Ok(None) => return StatusCode::OK.into_response(),
+                    Err(e) => return json_error(e.status(), e.to_string()),
+                }
+            }
+        }),
+    );
+    let router = router.layer(DefaultBodyLimit::max(64 * 1024));
+    let send = async |parts: &[(&str, Option<&str>, &str)]| {
+        let answer = router.clone().oneshot(upload("store", parts)).await;
+        let answer = answer.expect("an answer");
+        (answer.status(), body_of(answer).await)
+    };
+
+    let note = "x".repeat(16 * 1024);
+    let file = ("upload", Some("a.bin"), note.as_str());
+    let (status, _) = send(&[("a", None, &note), file]).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let names = ["a", "b", "c", "d", "e"];
+    let mut parts: Vec<_> = names.iter().map(|n| (*n, None, note.as_str())).collect();
+    parts.push(file);
+    let (status, body) = send(&parts).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{body}");
+    assert!(body.contains(MAX_UPLOAD_ENV), "{body}");
+
+    let (status, body) = send(&[("upload", Some("a.bin"), &note.repeat(5))]).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{body}");
+    assert!(body.contains(MAX_UPLOAD_ENV), "{body}");
+}
+
 /// The hazard the whole design is arranged around: a payload with the file
 /// first leaves everything behind it unreachable, and saying "you did not
 /// send `note`" would send someone looking in the wrong place.
@@ -957,14 +1417,14 @@ async fn a_streamed_file_can_still_be_collected() {
 /// response read here would be racing whatever `shutdown::tests` is doing on
 /// another thread. What [`rpc_stream`] adds — the wire, the marker — is
 /// asserted on its own below.
-async fn chunks_of(stream: RpcStream) -> Vec<String> {
+async fn chunks_of<T>(stream: TypedRpcStream<T>) -> Vec<String> {
     stream.chunks.collect().await
 }
 
 /// `text/event-stream`, and marked as an rpc answer so no layer replaces it.
 #[tokio::test]
 async fn a_stream_answers_on_the_wire_the_client_reads() {
-    let res = rpc_stream(RpcStream::from_iter([1, 2, 3]));
+    let res = rpc_stream(TypedRpcStream::from_iter([1, 2, 3]));
 
     assert_eq!(res.status(), StatusCode::OK);
     let content_type = res
@@ -992,7 +1452,7 @@ async fn a_stream_answers_on_the_wire_the_client_reads() {
 async fn a_finished_stream_closes_its_response() {
     let body = tokio::time::timeout(
         std::time::Duration::from_secs(5),
-        body_of(rpc_stream(RpcStream::from_iter([1]))),
+        body_of(rpc_stream(TypedRpcStream::from_iter([1]))),
     )
     .await
     .expect("the response ends when the pieces run out");
@@ -1004,7 +1464,7 @@ async fn a_finished_stream_closes_its_response() {
 /// parses out of a `data:` line.
 #[tokio::test]
 async fn every_piece_is_one_json_value() {
-    let chunks = chunks_of(RpcStream::from_iter([
+    let chunks = chunks_of(TypedRpcStream::from_iter([
         serde_json::json!({ "at": 1, "label": "one" }),
         serde_json::json!({ "at": 2, "label": "two" }),
     ]))
@@ -1019,11 +1479,11 @@ async fn every_piece_is_one_json_value() {
 
 #[tokio::test]
 async fn a_channel_carries_what_is_sent_through_it() {
-    let (send, stream) = RpcStream::channel(4);
+    let (send, stream) = TypedRpcStream::channel(4);
 
     tokio::spawn(async move {
         for at in 1..=3 {
-            assert!(send.send(serde_json::json!({ "at": at })).await);
+            assert!(send.send(&serde_json::json!({ "at": at })).await);
         }
     });
 
@@ -1037,11 +1497,22 @@ async fn a_channel_carries_what_is_sent_through_it() {
 /// the browser navigated away, or the call was aborted.
 #[tokio::test]
 async fn sending_into_a_stream_nobody_reads_says_so() {
-    let (send, stream) = RpcStream::channel(1);
+    let (send, stream) = TypedRpcStream::<u32>::channel(1);
     drop(stream);
 
-    assert!(!send.send(1).await);
+    assert!(!send.send(&1).await);
     assert!(!send.is_open());
+}
+
+/// A producer that has nothing to send still learns that the browser left.
+#[tokio::test]
+async fn a_silent_producer_is_told_when_the_reader_leaves() {
+    let (send, stream) = TypedRpcStream::<u32>::channel(1);
+    let producer = tokio::spawn(async move { send.closed().await });
+    tokio::task::yield_now().await;
+    assert!(!producer.is_finished());
+    drop(stream);
+    producer.await.unwrap();
 }
 
 /// There is no way to say "this piece failed" on a wire the client reads as a
@@ -1056,21 +1527,25 @@ async fn a_piece_that_cannot_be_written_ends_the_stream() {
     let broken = std::collections::HashMap::from([((1, 2), 3)]);
 
     assert_eq!(
-        chunks_of(RpcStream::from_iter([ok])).await,
+        chunks_of(TypedRpcStream::from_iter([ok])).await,
         vec![r#"{"at":1}"#]
     );
-    assert!(chunks_of(RpcStream::from_iter([broken])).await.is_empty());
+    assert!(
+        chunks_of(TypedRpcStream::from_iter([broken]))
+            .await
+            .is_empty()
+    );
 }
 
 #[tokio::test]
 async fn a_stream_with_nothing_in_it_is_an_empty_answer() {
     assert!(
-        chunks_of(RpcStream::from_iter(Vec::<u8>::new()))
+        chunks_of(TypedRpcStream::from_iter(Vec::<u8>::new()))
             .await
             .is_empty()
     );
     assert_eq!(
-        rpc_stream(RpcStream::from_iter(Vec::<u8>::new())).status(),
+        rpc_stream(TypedRpcStream::from_iter(Vec::<u8>::new())).status(),
         StatusCode::OK
     );
 }
@@ -1101,7 +1576,7 @@ async fn typed_channel_serializes_events_and_observes_disconnect() {
     let (tx, stream) = TypedRpcStream::<u32>::channel(1);
     assert!(tx.clone().send(&42).await);
     drop(tx);
-    assert_eq!(chunks_of(stream.into()).await, ["42"]);
+    assert_eq!(chunks_of(stream).await, ["42"]);
     let (tx, stream) = TypedRpcStream::<u32>::channel(1);
     drop(stream);
     assert!(!tx.is_open());

@@ -57,6 +57,20 @@ fn typed_and_custom_rules_join_the_same_error_bag() {
     }
 }
 
+/// Text such as "NaN" parses as a number, and no bound may let it through.
+#[test]
+fn a_bound_refuses_what_is_not_a_number() {
+    let mut validator = Validator::new();
+    validator
+        .min_value("least", &f64::NAN, 0.0)
+        .max_value("most", &f64::NAN, 10.0)
+        .min_value("low", &0.0, 0.0)
+        .max_value("high", &10.0, 10.0);
+    let errors = validator.finish().expect_err("invalid");
+    assert!(errors.has("least") && errors.has("most"));
+    assert!(!errors.has("low") && !errors.has("high"));
+}
+
 #[test]
 fn validated_returns_the_original_value_after_success() {
     let mut validator = Validator::new();

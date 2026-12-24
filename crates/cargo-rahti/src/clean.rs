@@ -31,7 +31,7 @@ pub(crate) fn options(args: &[&str]) -> Result<Options, String> {
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         match *arg {
-            "--dry-run" | "-n" => options.dry_run = true,
+            "--dry-run" => options.dry_run = true,
             "--all" => options.all = true,
             "--older-than" => {
                 let days: u64 = args

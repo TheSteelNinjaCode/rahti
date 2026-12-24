@@ -67,16 +67,6 @@ pub struct Prop {
     pub close: String,
 }
 
-/// What a handler may call its event and the element it fired on, beside
-/// `event` itself, with what each is.
-const EVENT_ALIASES: [(&str, &str); 5] = [
-    ("e", "event"),
-    ("$event", "event"),
-    ("target", "event.target"),
-    ("currentTarget", "event.currentTarget"),
-    ("el", "event.currentTarget"),
-];
-
 /// The markup of every template in a file, by where the string literal of
 /// the script it belongs to starts: `(line, column)`. A template with no
 /// script is a client component's, its markup read against its props, and
@@ -167,7 +157,7 @@ fn block(
             continue;
         };
         let body = match source.kind {
-            ClientKind::Handler => handler(source, &code, &declared),
+            ClientKind::Handler => handler(source, &code),
             // What is shown as text is held to what text can show.
             ClientKind::Expression if source.text => {
                 format!("((/** @param {{Rahti.Text}} __text */ (__text) => {{}})({code}));")
@@ -285,10 +275,9 @@ fn loop_header(directive: &str, bound: &mut Vec<String>) -> Option<String> {
     }
 }
 
-/// A handler as the function the runtime calls: the element as `this`, the
-/// event as `event`, and the other names a handler may use for them — except
-/// one the script declares itself, which is the script's.
-fn handler(source: &ClientSource, code: &str, declared: &[String]) -> String {
+/// A handler as the function the runtime calls: the element as `this` and
+/// the event as `event`.
+fn handler(source: &ClientSource, code: &str) -> String {
     let element = serde_json::Value::String(source.element.clone().unwrap_or_default());
     let event = source
         .attribute
@@ -296,28 +285,6 @@ fn handler(source: &ClientSource, code: &str, declared: &[String]) -> String {
         .and_then(|name| name.strip_prefix("on"))
         .unwrap_or_default();
     let event = serde_json::Value::String(event.to_string());
-    // Only the names the handler uses, so that none is left declared and
-    // unread for a checker to report.
-    let word = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$';
-    let uses = |name: &str| {
-        code.match_indices(name).any(|(at, _)| {
-            !code[..at]
-                .chars()
-                .next_back()
-                .is_some_and(|c| word(c) || c == '.')
-                && !code[at + name.len()..].starts_with(word)
-        })
-    };
-    let aliases: Vec<String> = EVENT_ALIASES
-        .iter()
-        .filter(|(name, _)| !declared.iter().any(|declared| declared == name) && uses(name))
-        .map(|(name, value)| format!("{name} = {value}"))
-        .collect();
-    let aliases = if aliases.is_empty() {
-        String::new()
-    } else {
-        format!("const {}; ", aliases.join(", "))
-    };
     // An expression may be a function — `onclick={save}`, `oninput={(e) =>
     // setName(e.target.value)}` — which the runtime calls with the event:
     // written as an argument, its parameter takes the event's type.
@@ -336,7 +303,7 @@ fn handler(source: &ClientSource, code: &str, declared: &[String]) -> String {
     };
     format!(
         "(/** @this {{Rahti.ElementOf<{element}>}} @param {{Rahti.On<{element}, {event}>}} event */ \
-         function (event) {{ {aliases}{body} }});"
+         function (event) {{ {body} }});"
     )
 }
 

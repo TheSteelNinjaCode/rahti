@@ -105,12 +105,16 @@ pub fn inventory(
     }
     let mut references = crate::context::references::References::default();
     let mut context = json!({"version":1,"files":{}});
-    for file in entries
+    let mut pending: std::collections::VecDeque<String> = entries
         .iter()
-        .filter(|entry| entry.kind != Kind::Route)
         .map(|entry| &entry.file)
         .chain(templates)
-    {
+        .cloned()
+        .collect();
+    let mut seen: std::collections::BTreeSet<String> = pending.iter().cloned().collect();
+    // A file a function is waited on in is read too, and what it waits on:
+    // the query a page is slow for is often two files away.
+    while let Some(file) = &pending.pop_front() {
         let Some((source, parsed)) = fs::read_to_string(file).ok().and_then(|source| {
             let parsed = syn::parse_file(&source).ok()?;
             Some((source, parsed))
@@ -145,6 +149,15 @@ pub fn inventory(
             .and_then(|e| e.urls.first())
             .map(String::as_str);
         context["files"][file]["references"] = json!(references.sites(&parsed, url));
+        let helpers: Vec<String> = context["files"][file]["blocks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|block| block["awaits"].as_array().into_iter().flatten())
+            .filter_map(|call| call["file"].as_str())
+            .map(str::to_string)
+            .collect();
+        pending.extend(helpers.into_iter().filter(|file| seen.insert(file.clone())));
     }
 
     // Every struct the module generated beside the routes can name, with its
@@ -193,7 +206,7 @@ pub(crate) fn callable(file: &syn::File) -> Vec<String> {
                 if function
                     .attrs
                     .iter()
-                    .any(|attr| attr.path().is_ident("component")) =>
+                    .any(|attr| crate::scanner::is_attribute(attr, "component")) =>
             {
                 names.push(function.sig.ident.to_string());
             }
@@ -210,7 +223,13 @@ pub(crate) fn callable(file: &syn::File) -> Vec<String> {
 fn functions_in<'a>(items: &'a [Item], out: &mut Vec<&'a syn::ItemFn>) {
     for item in items {
         match item {
-            Item::Fn(f) if f.attrs.iter().any(|a| a.path().is_ident("rpc")) => out.push(f),
+            Item::Fn(f)
+                if f.attrs
+                    .iter()
+                    .any(|a| crate::scanner::is_attribute(a, "rpc")) =>
+            {
+                out.push(f)
+            }
             Item::Mod(m) => {
                 if let Some((_, items)) = &m.content {
                     functions_in(items, out);
@@ -302,14 +321,12 @@ fn describe(function: &syn::ItemFn, shapes: &mut Scope) -> Value {
     let fallible = inner(&output, "Result");
     let success = fallible.unwrap_or(&output);
     let event = inner(success, "TypedRpcStream");
-    let streaming = event.is_some() || outer(success).is_some_and(|s| s.ident == "RpcStream");
+    let streaming = event.is_some();
     let mut chunk = Value::Null;
     let (response_status, response_type) = if let Some(ty) = event {
         let shape = shapes.shape(ty, Direction::Send);
         chunk = json!({"rustType":type_name(ty),"typescript":shape.typescript,"schemaStatus":shape.status.label()});
         (shape.status.label(), Value::Null)
-    } else if streaming {
-        ("stream", Value::Null)
     } else {
         let shape = shapes.shape(success, Direction::Send);
         (shape.status.label(), json!(shape.typescript))
@@ -323,7 +340,8 @@ fn describe(function: &syn::ItemFn, shapes: &mut Scope) -> Value {
         "name": signature.ident.to_string(),
         "line": signature.ident.span().start().line,
         "column": signature.ident.span().start().column + 1,
-        "authRequired": function.attrs.iter().any(|a| a.path().is_ident("rpc") && a.meta.to_token_stream().to_string().replace(' ', "") == "rpc(auth)"),
+        "authRequired": function.attrs.iter().any(|a| crate::scanner::is_attribute(a, "rpc")
+            && a.meta.require_list().is_ok_and(|list| list.tokens.to_string() == "auth")),
         "parameters": parameters,
         "payload": { "typescript": payload,
             "schemaStatus": if payload_resolved { "resolved" } else { "partial" } },

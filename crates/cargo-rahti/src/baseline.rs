@@ -4,9 +4,10 @@
 //! between the file as that server compiled it and the file as it reads now,
 //! so each command that starts a server records what it built from:
 //! `.rahti/dev-compiled.json` holds the server's boot, when the source was
-//! read, and every Rust file of the project's own package. `cargo rahti
-//! restart` reads it back to tell which files were edited since, and whether
-//! those edits need a build.
+//! read, every Rust file of the project's own package, and the directories of
+//! the other packages it is built from. `cargo rahti restart` reads it back to
+//! tell which files were edited since, and whether those edits need a build;
+//! `cargo rahti status` reads the directories.
 //!
 //! The record is taken before the build starts, so an edit made while it ran
 //! is an edit since.
@@ -18,7 +19,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-const PATH: &str = ".rahti/dev-compiled.json";
+const PATH: &str = rahti_build::dev_server::COMPILED_PATH;
 
 /// The project's Rust source as it read at one moment.
 pub(crate) struct Capture {
@@ -65,8 +66,9 @@ fn name(root: &Path, path: &Path) -> String {
 }
 
 impl Capture {
-    /// Record this as what the server of `boot` was compiled from.
-    pub(crate) fn record(&self, root: &Path, boot: &str) {
+    /// Record this as what the server of `boot` was compiled from, with the
+    /// source of `packages`.
+    pub(crate) fn record(&self, root: &Path, boot: &str, packages: &[PathBuf]) {
         let sources: serde_json::Map<String, Value> = self
             .sources
             .iter()
@@ -76,8 +78,17 @@ impl Capture {
             .at
             .duration_since(UNIX_EPOCH)
             .map_or(0, |since| since.as_millis());
-        let record =
-            json!({ "boot": boot, "readAtMs": u64::try_from(at).unwrap_or(0), "sources": sources });
+        let packages: Vec<String> = packages
+            .iter()
+            .filter(|package| *package != root)
+            .map(|package| package.to_string_lossy().replace('\\', "/"))
+            .collect();
+        let record = json!({
+            "boot": boot,
+            "readAtMs": u64::try_from(at).unwrap_or(0),
+            "packages": packages,
+            "sources": sources,
+        });
         // A record that cannot be written costs the next edit a build.
         let _ = fs::write(root.join(PATH), record.to_string());
     }

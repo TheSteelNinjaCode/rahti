@@ -113,7 +113,7 @@ fn development_host(host: &str, dev: bool) -> Option<&'static str> {
 /// Bind the address the environment names, or the one `routes.rs` configures.
 ///
 /// Returns the listener, or exits the process with an explanation — the same
-/// contract the rest of startup (`db::connect`, the auth policy) holds to: a
+/// contract the rest of startup (`db::connect_if_configured`, the auth policy) holds to: a
 /// server that cannot start says why once, without a backtrace.
 pub async fn listen(host: &str, port: u16) -> TcpListener {
     let listener = bind(host, port).await;
@@ -125,7 +125,7 @@ pub async fn listen(host: &str, port: u16) -> TcpListener {
 async fn bind(host: &str, port: u16) -> TcpListener {
     // Both variables may come from a `.env`, so the file has to be in the
     // environment before either is read. Idempotent, and startup calls it
-    // from `db::connect` and the auth policy too.
+    // from `db::connect_if_configured` and the auth policy too.
     crate::load_env();
 
     let host = match from_env(HOST_ENV) {

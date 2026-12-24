@@ -10,7 +10,14 @@ Keep visible spaces inside quoted text. See "Formatting authored markup" in
 `configuration-and-tooling.md` for the scope and preservation rules.
 
 A template is markup written as Rust tokens: `html! { … }`. Only a `<script>`
-or `<style>` body is a string — one raw string literal.
+or `<style>` body is a string — one raw string literal. A template handed
+over as a string of HTML is refused (`RAHTI_TEMPLATE_STRING`), and so is a
+body written as tokens or with fewer than two `#`s (`RAHTI_SCRIPT_BODY`).
+Markup that is not well formed, such as a tag never closed or an unquoted
+literal attribute, is refused as `RAHTI_MARKUP`. Text is one quoted string:
+words written without quotes, a bare number, and strings side by side are
+refused with the string to write (`RAHTI_UNQUOTED_TEXT`). A space beside a
+tag or a binding is typed inside the string, `"Hello "<b>"world"</b>`.
 
 ```rust
 html! {
@@ -45,7 +52,10 @@ dialects stand out from the HTML:
   so a space that belongs on the page goes inside the quotes. Inside the
   quotes a `<`, `>` or bare `&` is escaped for you, and a character reference
   such as `&lt;` or `&amp;` passes through as written. Write a literal brace
-  as `&#123;`/`&#125;`.
+  as `&#123;`/`&#125;`. A quoted attribute value of an element follows the same
+  rules: `title="Terms &amp; &#123;name&#125;"` is `Terms & {name}`. On a
+  component's tag a quoted value is a Rust string, handed over as written, so
+  write the characters themselves there: `<Card title="Terms & {name}" />`.
 - **Attributes** are written as in HTML. A literal value is a quoted string,
   `class="card"`; a PulsePoint binding is a braced expression, `hidden={!open}`;
   a server value is `@{…}`, `href=@{url}`. A handler is a binding,
@@ -125,13 +135,14 @@ number.
 ## Roots, Raw-Text Elements, and Attributes
 
 An `html!` block produces one rooted markup value. A document doctype may
-precede the document root. Void elements are self-closing in authored markup.
+precede the document root. A root layout writes `<html>` literally: a
+component tag where `<html>` goes is refused (`RAHTI_DOCUMENT_ROOT`). Void elements are self-closing in authored markup.
 
 Attribute forms:
 
 ```rust
 <a href=@{url}>@{label}</a>
-<input value={name} oninput={setName(target.value)} />
+<input value={name} oninput={setName(event.currentTarget.value)} />
 ```
 
 A PulsePoint binding is a braced expression; a server value is `@{…}`.
@@ -146,7 +157,10 @@ and `:` for a namespace prefix — `data-user-id`, `aria-label`, `xlink:href`,
 
 ### Whether an Attribute Is Written
 
-An `@{…}` value decides whether its attribute appears at all.
+An `@{…}` value decides whether its attribute appears at all. It is the
+whole value, unquoted: inside a quoted value, `class="card @{kind}"`, it
+would be text and is refused (`RAHTI_SERVER_VALUE_IN_TEXT`), so mixed text is
+built in Rust.
 
 | Value | Renders |
 | --- | --- |
@@ -385,6 +399,8 @@ compiled binding runs that binding.
   or framework-authored markup. Its braces are not escaped, and the runtime
   evaluates a `{…}` in it when that is a bare name in scope or the exact source
   of a binding some template compiled — so never pass request data through it.
+  A template has no `dangerouslySetInnerHTML` attribute
+  (`RAHTI_INNER_HTML`).
 - `Html::empty()` represents no output.
 - `Html::concat(iter)` joins several `Html` fragments in order.
 - `Option<T: Render>` renders its value or nothing.
@@ -416,6 +432,10 @@ the runtime reads with its own scanner rather than the HTML parser, so a
 value's braces are escaped one layer, `&#123;`, and a brace reference
 written in the markup is shown as a brace. `<head>` is served as written and
 parsed once, and shows `&#123;` as a brace too.
+
+That holds in a form field. Stored text goes in as `<input value=@{text} />`
+or `<textarea>@{text}</textarea>`, braces and all: the field shows it as it
+was stored, submits it unchanged, and keeps what the user types.
 
 ## Components
 
@@ -518,7 +538,8 @@ is `Default` not implemented, "required by a bound in
 parameter. Derive `Default` on a struct a component takes. A parameter such
 as `&User`, `&Vec<T>` or `impl Fn` has none: declare it as an `Option`
 (`user: Option<&User>`, passed as `user=@{Some(&user)}`), or call the
-component with the call form.
+component with the call form. `cargo rahti check` says the same beside
+rustc's error.
 The other prop mistakes fail with rustc's ordinary struct-literal errors: an
 unknown one is "no field named", a doubled one is "specified more than
 once". Behind the tag, `#[component]` generates a hidden props struct
@@ -834,6 +855,45 @@ refused (`RAHTI_HANDLER_ON_COMPONENT`); a component tells its writer through
 a callback, see "Callback props" in `pulsepoint.md`. A prop no parameter
 takes is a compile error at the tag.
 
+### A Component's Tag Has a Box
+
+A client component renders inside its own tag, `<x-side-bar>` for `SideBar`,
+and that tag is an element with a box. As a child of a flex or grid container
+it is the item, and the component's root is a block inside it. What the root
+asks of the container then does nothing: `flex-1`, `col-span-2`, or the
+`min-h-0` that lets a pane inside it scroll. A list that should scroll grows
+to its full height instead.
+
+Give the tag no box, in the application's stylesheet, and the root is the
+item:
+
+```css
+x-side-bar { display: contents; }
+```
+
+The rule belongs to a component written to be laid out by its parent, such as
+a sidebar, a pane or a card in a grid. A server component adds no tag, so its
+root is always the item.
+
+A layout and a page have a tag too, `<pulse-route-0>` for the root layout and
+one more for each file below it. Put a flex or grid layout on an element of
+the layout rather than on `<body>`, and give the tag around the page no box
+where the page is meant to fill the space:
+
+```rust
+<body>
+    <div class="flex min-h-screen flex-col">
+        <Header />
+        <div class="flex min-h-0 flex-1 flex-col [&>*]:contents">@{children}</div>
+    </div>
+</body>
+```
+
+`[&>*]:contents` applies to every child of its element, so that element holds
+`@{children}` alone. `cargo rahti status` measures each painted page and names
+a tag that took its root's place as `note[component-box]`, with the rule to
+write; see "Component Tags in a Layout" in `diagnostics.md`.
+
 ## Composition
 
 A server component may render a component tag as its whole output:
@@ -893,7 +953,8 @@ Children are not implicit in the function: declare `children: Html`, then
 write `@{children}` where they render. It is the only form that places
 them, in a server component and a client component alike; in a client
 component `html!` writes it as the `<slot>` the browser places them at, and
-an authored `<slot>` is refused (`RAHTI_SLOT`). At the call site they are
+an authored `<slot>` is refused (`RAHTI_SLOT`), and so is
+`{pp.props.children}` (`RAHTI_CHILDREN_AS_PROP`). At the call site they are
 what sits between the tags: markup, text, other component tags, `@{…}`
 values, or several siblings, joined in order:
 

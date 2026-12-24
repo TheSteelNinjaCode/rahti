@@ -85,6 +85,10 @@ async fn a_click_retries_when_pending_scroll_restoration_moves_its_target() {
         return;
     };
     browser.goto(&format!("http://{address}/")).await.unwrap();
+    // A path is of the same server.
+    browser.goto("/?again=1").await.unwrap();
+    let shown: String = browser.eval("location.href").await.unwrap();
+    assert_eq!(shown, format!("http://{address}/?again=1"));
     browser.click("#target").await.unwrap();
     assert!(
         browser
@@ -175,8 +179,58 @@ async fn failures_say_what_went_wrong() {
         .await
         .unwrap_err();
     assert!(waited.0.contains("never became true"), "{waited}");
+    assert!(waited.0.contains("the browser is on "), "{waited}");
 
     assert!(Key::of("NotAKey").is_err());
+}
+
+/// A page that catches a failed request throws nothing and logs nothing. An
+/// answer of 500 or more is an error all the same, named by the rpc that got
+/// it; an answer the page is written for, such as a 422, is not.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_failure_the_page_caught_is_an_error() {
+    let app = Router::new()
+        .route("/", get(|| async { Html("<p id=said></p>") }))
+        .route("/answers/{status}", get(answer).post(answer));
+    async fn answer(
+        axum::extract::Path(status): axum::extract::Path<u16>,
+    ) -> (axum::http::StatusCode, Html<&'static str>) {
+        let status = axum::http::StatusCode::from_u16(status).unwrap();
+        (status, Html("<p>the answer</p>"))
+    }
+    let addr = serve(app).await;
+    let Some(mut browser) = Browser::launch().await.expect("the browser starts") else {
+        return;
+    };
+    let ask = |status: u16| {
+        format!(
+            "fetch('/answers/{status}', {{ method: 'POST', headers: {{ 'x-pp-function': 'save' }} }})\
+             .then((answer) => answer.status)"
+        )
+    };
+    browser.goto(&format!("http://{addr}/")).await.unwrap();
+    for expected in [401, 404, 422, 429] {
+        assert_eq!(browser.eval::<u16>(&ask(expected)).await.unwrap(), expected);
+    }
+    browser.expect_no_errors().await.unwrap();
+
+    assert_eq!(browser.eval::<u16>(&ask(500)).await.unwrap(), 500);
+    let errors = browser.errors();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(errors[0].level, "error");
+    assert_eq!(
+        errors[0].text,
+        format!("POST http://{addr}/answers/500 (rpc `save`) answered 500")
+    );
+    let failure = browser.expect_no_errors().await.unwrap_err().to_string();
+    assert!(failure.contains("(rpc `save`) answered 500"), "{failure}");
+
+    // The page itself, which no script asked for.
+    browser.goto("/answers/503").await.unwrap();
+    assert_eq!(
+        browser.errors().last().unwrap().text,
+        format!("GET http://{addr}/answers/503 answered 503")
+    );
 }
 
 /// `RAHTI_BROWSER_REQUIRED` turns a missing browser from a skip into a
@@ -501,7 +555,7 @@ async fn settle_waits_for_the_answer_an_optimistic_update_is_still_owed() {
         .route(
             "/move",
             post(|| async {
-                tokio::time::sleep(Duration::from_millis(300)).await;
+                tokio::time::sleep(Duration::from_millis(2000)).await;
                 StatusCode::CONFLICT
             }),
         )
@@ -614,4 +668,330 @@ async fn the_development_client_reports_collapsed_content() {
     assert_eq!(reported[0]["cause"], "flex-shrink");
     assert_eq!(reported[1]["element"], "main#pane");
     assert_eq!(reported[1]["count"], 1);
+}
+
+/// A component's or a route's tag is an element with a box: in a flex or grid
+/// container it is the item, and what its root asked of that container has no
+/// effect. The development client reports each place it shows, and none where
+/// the tag has no box, the author gave the tag a layout, or nothing is lost.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_development_client_reports_a_component_tag_laid_out_in_place_of_its_root() {
+    const PAGE: &str = r#"<!doctype html><html><head><style>
+        * { box-sizing: border-box } body { margin: 0 }
+        .flex { display: flex } .column { flex-direction: column } .grid { display: grid }
+        .grow { flex: 1 1 0%; min-height: 0 } .wide { grid-column: span 2 }
+        .scroll { overflow-y: auto } .rows { height: 4000px }
+        .cols { grid-template-columns: 1fr 1fr 1fr }
+        .contents { display: contents }
+    </style><script>DEV_CLIENT</script></head><body>
+    <div id="shell" class="grid" style="height:300px;grid-template-rows:minmax(0,1fr)">
+        <x-side-bar><nav class="flex column"><div class="grow scroll list"><p class="rows">1</p></div></nav></x-side-bar>
+    </div>
+    <div id="row" class="flex" style="width:800px"><b>a</b>
+        <x-search-box><x-field><input class="grow" /></x-field></x-search-box></div>
+    <div id="cards" class="grid cols"><x-card><p class="wide one">1</p></x-card><x-card><p class="wide one">2</p></x-card></div>
+    <div id="page" class="flex column" style="height:400px"><pulse-route-0><main class="grow">page</main></pulse-route-0></div>
+
+    <div class="grid cols"><x-plain class="contents"><p class="wide">placed</p></x-plain></div>
+    <div class="grid" style="height:300px"><x-plain class="contents"><nav class="scroll"><p class="rows">1</p></nav></x-plain></div>
+    <div class="flex" style="width:800px"><x-plain class="flex" style="flex:1"><p class="grow">fills</p></x-plain></div>
+    <div class="flex"><x-plain><p>small</p></x-plain></div>
+    <div class="flex" style="width:100px"><b style="flex:none;width:90px">b</b><x-plain><p class="grow" style="width:10px">x</p></x-plain></div>
+    <div class="grid" style="height:300px"><x-plain><nav class="scroll" style="height:200px"><p class="rows">1</p></nav></x-plain></div>
+    <div class="grid" style="height:300px;overflow-y:auto"><x-plain><div style="overflow-x:auto"><p class="rows">1</p></div></x-plain></div>
+    <div><x-plain><p class="grow wide">in a block</p></x-plain></div>
+    </body></html>"#;
+    let page = PAGE.replace("DEV_CLIENT", include_str!("../dev.js"));
+    let (sent, mut received) = tokio::sync::mpsc::unbounded_channel::<serde_json::Value>();
+    let app = Router::new()
+        .route("/", get(move || async { Html(page) }))
+        .route(
+            "/__rahti/dev/log",
+            axum::routing::post(
+                move |axum::Json(body): axum::Json<serde_json::Value>| async move {
+                    let _ = sent.send(body);
+                },
+            ),
+        );
+    let addr = serve(app).await;
+    let Some(mut browser) = Browser::launch().await.expect("the browser starts") else {
+        return;
+    };
+    browser.goto(&format!("http://{addr}/")).await.unwrap();
+
+    let mut reported = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while reported.is_empty() {
+        let batch = tokio::time::timeout_at(deadline, received.recv())
+            .await
+            .expect("the page reports its component tags")
+            .unwrap();
+        let entries = batch.as_array().unwrap().clone();
+        reported.extend(
+            entries
+                .into_iter()
+                .filter(|e| e["level"] == "component-box"),
+        );
+    }
+    // Every element of one load is reported in one batch.
+    let told: Vec<String> = reported
+        .iter()
+        .map(|e| {
+            let text = |name: &str| e[name].as_str().unwrap_or("-").to_string();
+            format!(
+                "{} {} {} {} {} ×{}",
+                text("tag"),
+                text("container"),
+                text("element"),
+                text("cause"),
+                text("property"),
+                e["count"]
+            )
+        })
+        .collect();
+    assert_eq!(
+        told,
+        [
+            "x-side-bar div#shell.grid div.grow.scroll.list grew - ×1",
+            "x-search-box div#row.flex input.grow property flex-grow ×1",
+            "x-card div#cards.grid.cols p.wide.one property grid-column ×2",
+            "pulse-route-0 div#page.flex.column main.grow property flex-grow ×1",
+        ]
+    );
+    assert_eq!(reported[0]["containerHeight"], 300);
+    assert!(reported[0]["height"].as_u64().unwrap() >= 4000);
+}
+
+/// The development client reports text in almost the colour behind it, with
+/// the element that paints that colour, in the scheme it is shown in. What it
+/// cannot be sure of, and what is faint on purpose, it leaves alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_development_client_reports_text_nobody_can_read() {
+    const PAGE: &str = r##"<!doctype html><html><head><script>DEV_CLIENT</script><style>
+    body { background: #0a0a0a; color: #ededed; margin: 0 }
+    .white { background: #fff } .dark { color: #171717 }
+    .hero { position: relative; height: 80px } .hero .art { position: absolute; inset: 0; background: #000 }
+    .hero > p { position: relative }
+    .glass { background: rgb(255 255 255 / 0.98) }
+    .clip { background-image: linear-gradient(red, blue); background-clip: text }
+    .sr { position: absolute; width: 1px; height: 1px; overflow: hidden }
+    </style></head><body>
+    <p>readable on the page</p>
+    <article class="white"><h3 class="name">one</h3><h3 class="name">two</h3></article>
+    <section class="white" id="modern"><b style="color: oklch(98% 0 0)">an oklch colour</b></section>
+    <aside class="glass">nearly opaque white</aside>
+    <article class="white dark"><p>its own text colour</p></article>
+    <article class="white"><button disabled>a disabled control</button></article>
+    <article class="white"><i aria-hidden="true">decoration</i></article>
+    <article class="white"><i style="visibility: hidden">hidden</i></article>
+    <article class="white"><i class="sr">for a screen reader</i></article>
+    <article class="white"><b class="clip">a gradient</b></article>
+    <article class="white"><b style="text-shadow: 0 0 2px #000">a shadow</b></article>
+    <article class="white hero"><x-art><div class="art"></div></x-art><p>over the art</p></article>
+    <article class="white"><b style="color: #d1d5dc">faint and there</b></article>
+    <div style="position: absolute; top: 900px">out of the flow</div>
+    </body></html>"##;
+    let page = PAGE.replace("DEV_CLIENT", include_str!("../dev.js"));
+    let (sent, mut received) = tokio::sync::mpsc::unbounded_channel::<serde_json::Value>();
+    let app = Router::new()
+        .route("/", get(move || async { Html(page) }))
+        .route(
+            "/__rahti/dev/log",
+            axum::routing::post(
+                move |axum::Json(body): axum::Json<serde_json::Value>| async move {
+                    let _ = sent.send(body);
+                },
+            ),
+        );
+    let addr = serve(app).await;
+    let Some(mut browser) = Browser::launch().await.expect("the browser starts") else {
+        return;
+    };
+    browser.goto(&format!("http://{addr}/")).await.unwrap();
+
+    let mut reported = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while reported.is_empty() {
+        let batch = tokio::time::timeout_at(deadline, received.recv())
+            .await
+            .expect("the page reports its unreadable text")
+            .unwrap();
+        let entries = batch.as_array().unwrap().clone();
+        reported.extend(entries.into_iter().filter(|e| e["level"] == "unreadable"));
+    }
+    // Every text of one load is reported in one batch.
+    let told: Vec<String> = reported
+        .iter()
+        .map(|e| {
+            let text = |name: &str| e[name].as_str().unwrap_or("-").to_string();
+            format!(
+                "{} {} {} {} ×{}",
+                text("element"),
+                text("color"),
+                text("surface"),
+                text("background"),
+                e["count"]
+            )
+        })
+        .collect();
+    assert_eq!(
+        told,
+        [
+            "h3.name #ededed article.white #ffffff ×2",
+            "b #f8f8f8 section#modern.white #ffffff ×1",
+            "aside.glass #ededed body #fafafa ×1",
+        ]
+    );
+    assert_eq!(reported[0]["ratio"], 1.17);
+    assert!(["dark", "light"].contains(&reported[0]["scheme"].as_str().unwrap()));
+}
+
+#[test]
+fn a_wait_for_a_part_of_a_text_is_told_what_to_write() {
+    assert_eq!(part_of_the_text("output", "active", "1 idle"), "");
+    assert_eq!(part_of_the_text("output", "active", " active "), "");
+    let told = part_of_the_text("output", "active", "3 active");
+    assert!(told.contains("compares the whole text"), "{told}");
+    assert!(
+        told.contains(
+            r#"browser.wait_for("document.querySelector(\"output\")?.textContent.includes(\"active\")")"#
+        ),
+        "{told}"
+    );
+}
+
+/// A browser opens six connections to one address. A stream for each tab took
+/// one each, and the seventh tab never loaded. One tab listens for all, and
+/// when it goes another takes over. The frames stand for the tabs.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_development_clients_of_a_browser_share_one_stream() {
+    use axum::response::sse::{Event, Sse};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio_stream::wrappers::BroadcastStream;
+
+    const TABS: &str = r##"<!doctype html><html><head><title>all</title></head><body><script>
+        for (let k = 0; k < 8; k++) {
+            const tab = document.createElement("iframe");
+            tab.src = "/tab?" + k;
+            document.body.append(tab);
+        }
+        window.each = (read) => [...document.querySelectorAll("iframe")].map((tab) => read(tab.contentWindow));
+    </script></body></html>"##;
+    let tab = r##"<!doctype html><html><head><link rel="stylesheet" href="/none.css">
+        <script>DEV_CLIENT</script></head><body>shown</body></html>"##
+        .replace("DEV_CLIENT", include_str!("../dev.js"));
+
+    let opened = Arc::new(AtomicUsize::new(0));
+    let boot = Arc::new(AtomicUsize::new(1));
+    let (said, _) = tokio::sync::broadcast::channel::<(&'static str, &'static str)>(16);
+    let events = {
+        let (opened, boot, said) = (opened.clone(), boot.clone(), said.clone());
+        move || async move {
+            opened.fetch_add(1, Ordering::SeqCst);
+            let first = Event::default()
+                .event("boot")
+                .data(boot.load(Ordering::SeqCst).to_string());
+            let rest = BroadcastStream::new(said.subscribe())
+                .filter_map(async |said| said.ok())
+                .map(|(name, data)| Event::default().event(name).data(data));
+            let all = tokio_stream::once(first).chain(rest);
+            Sse::new(all.map(Ok::<_, std::convert::Infallible>))
+        }
+    };
+    let app = Router::new()
+        .route("/", get(|| async { Html(TABS) }))
+        .route("/tab", get(move || async { Html(tab) }))
+        .route("/none.css", get(|| async { "" }))
+        .route("/__rahti/dev", get(events));
+    let addr = serve(app).await;
+    let Some(mut browser) = Browser::launch().await.expect("the browser starts") else {
+        return;
+    };
+    browser.goto(&format!("http://{addr}/")).await.unwrap();
+    let shown = "each((tab) => tab.document.body?.textContent.includes('shown') && !!tab.document.querySelector('link')).every(Boolean)";
+    browser.wait_for(shown).await.unwrap();
+    let listening = async |opens: usize| {
+        for _ in 0..200 {
+            if opened.load(Ordering::SeqCst) == opens && said.receiver_count() == 1 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!(
+            "{} streams were opened and {} are open",
+            opened.load(Ordering::SeqCst),
+            said.receiver_count()
+        );
+    };
+    listening(1).await;
+
+    // What one hears, all of them do.
+    said.send(("css", "now")).unwrap();
+    browser
+        .wait_for("each((tab) => tab.document.querySelector('link').href.includes('rahti-dev=')).every(Boolean)")
+        .await
+        .unwrap();
+
+    // The tab that listens goes, whichever it is, and another takes over.
+    browser
+        .eval::<()>("void [...document.querySelectorAll('iframe')].slice(0, 7).forEach((tab) => tab.remove())")
+        .await
+        .unwrap();
+    for k in 0..7 {
+        browser
+            .eval::<()>(&format!("{{ const tab = document.createElement('iframe'); tab.src = '/tab?late{k}'; document.body.append(tab); }}"))
+            .await
+            .unwrap();
+    }
+    browser.wait_for(shown).await.unwrap();
+    let opens = opened.load(Ordering::SeqCst);
+    assert!(opens <= 2, "{opens} streams were opened");
+    listening(opens).await;
+
+    // A tab opened while a build is failing is told of it too.
+    said.send(("build", r#"{"state":"failed","message":"no such name"}"#))
+        .unwrap();
+    let failing = "each((tab) => tab.document.querySelector('#rahti-dev-build')?.textContent.includes('no such name')).every(Boolean)";
+    browser.wait_for(failing).await.unwrap();
+    browser
+        .eval::<()>("{ const tab = document.createElement('iframe'); tab.src = '/tab?last'; document.body.append(tab); }")
+        .await
+        .unwrap();
+    browser
+        .wait_for(&format!("{shown} && {failing}"))
+        .await
+        .unwrap();
+
+    // Another server answers: every page is stale, and loads again.
+    browser
+        .eval::<()>("void each((tab) => { tab.old = true; })")
+        .await
+        .unwrap();
+    boot.store(2, Ordering::SeqCst);
+    said.send(("boot", "2")).unwrap();
+    browser
+        .wait_for(&format!(
+            "{shown} && each((tab) => !tab.old).every(Boolean)"
+        ))
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_statement_run_for_its_effect_may_come_to_anything() {
+    let Some((mut browser, url)) = page().await else {
+        return;
+    };
+    browser.goto(&url).await.unwrap();
+    for statement in [
+        "setTimeout(() => {}, 0)",
+        "'text'",
+        "({ a: 1 })",
+        "undefined",
+    ] {
+        browser.eval::<()>(statement).await.unwrap();
+    }
+    assert!(browser.eval::<()>("missing()").await.is_err());
+    assert!(browser.eval::<bool>("1").await.is_err());
 }

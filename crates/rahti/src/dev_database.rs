@@ -38,6 +38,9 @@ pub struct Summary {
     pub transactions: Option<Timing>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub returned_rows: Option<u64>,
+    /// Present only while `cargo rahti profile --db-delay` runs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub simulated: Option<Simulated>,
     pub elapsed_ms: f64,
     #[serde(skip)]
     trace: Option<String>,
@@ -53,6 +56,127 @@ pub struct Summary {
     pub groups: Vec<QueryGroup>,
     #[serde(skip)]
     rpc: Option<&'static str>,
+}
+
+/// What a simulated distance to the database cost one operation.
+#[derive(Default, Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Simulated {
+    /// Connections taken from the pool, each of which waited once.
+    pub trips: u64,
+    /// Trips that waited for an earlier one: what running reads together
+    /// removes. Four reads sent at once are one.
+    pub in_a_row: u64,
+    /// How long at least one trip was under way.
+    pub waited_ms: f64,
+    #[serde(skip)]
+    active: usize,
+    #[serde(skip)]
+    since: Option<std::time::Instant>,
+}
+
+/// The distance being simulated: how far, until when, and what ran under it.
+struct Distance {
+    delay: Duration,
+    until: std::time::Instant,
+    samples: Vec<Value>,
+}
+static FAR: AtomicBool = AtomicBool::new(false);
+static DISTANCE: Mutex<Option<Distance>> = Mutex::new(None);
+/// A tool that dies while it measures leaves no server slow for longer.
+const LEASE: Duration = Duration::from_secs(600);
+const MAX_DELAY_MS: u64 = 1000;
+
+/// Wait as long as a trip to a distant database takes, when
+/// `cargo rahti profile --db-delay` asked this development server to. The
+/// pool in `src/db.rs` calls it for each connection it hands out; at any
+/// other time, and in a release build, it returns at once.
+pub async fn simulated_trip() {
+    if !cfg!(debug_assertions) || !FAR.load(Ordering::Relaxed) {
+        return;
+    }
+    let Some(delay) = distance() else { return };
+    let trip = Trip::start();
+    tokio::time::sleep(delay).await;
+    drop(trip);
+}
+
+fn distance() -> Option<Duration> {
+    let mut held = DISTANCE.lock().ok()?;
+    match &*held {
+        Some(far) if std::time::Instant::now() < far.until => Some(far.delay),
+        _ => {
+            FAR.store(false, Ordering::Relaxed);
+            *held = None;
+            None
+        }
+    }
+}
+
+/// One trip, ended when it is dropped, so a cancelled one ends too.
+struct Trip {
+    /// Its place in the longest chain it can be part of: one more than the
+    /// last place that had ended when it began. Counted, not read off a
+    /// clock, which a busy machine stretches.
+    place: u64,
+}
+impl Trip {
+    fn start() -> Self {
+        let place = CURRENT.try_with(|c| {
+            let mut trace = c.borrow_mut();
+            let far = trace.summary.simulated.get_or_insert_default();
+            far.trips += 1;
+            far.active += 1;
+            far.since.get_or_insert_with(std::time::Instant::now);
+            far.in_a_row + 1
+        });
+        Trip {
+            place: place.unwrap_or(1),
+        }
+    }
+}
+impl Drop for Trip {
+    fn drop(&mut self) {
+        let _ = CURRENT.try_with(|c| {
+            let mut trace = c.borrow_mut();
+            let Some(far) = &mut trace.summary.simulated else {
+                return;
+            };
+            far.in_a_row = far.in_a_row.max(self.place);
+            far.active = far.active.saturating_sub(1);
+            if far.active == 0
+                && let Some(since) = far.since.take()
+            {
+                far.waited_ms += since.elapsed().as_secs_f64() * 1000.;
+            }
+        });
+    }
+}
+
+/// Start simulating a distance of `ms` for each trip, or end it with 0.
+/// Answers what ran since the last call.
+pub(super) fn simulate(ms: u64) -> Result<Value, &'static str> {
+    if ms > MAX_DELAY_MS {
+        return Err("a simulated database delay is at most 1000 ms");
+    }
+    let mut held = DISTANCE.lock().map_err(|_| "the delay is unavailable")?;
+    let before = held.take();
+    if ms > 0 {
+        *held = Some(Distance {
+            delay: Duration::from_millis(ms),
+            until: std::time::Instant::now() + LEASE,
+            samples: Vec::new(),
+        });
+    }
+    FAR.store(ms > 0, Ordering::Relaxed);
+    Ok(json!({"instrumented":ENABLED.load(Ordering::Relaxed),
+        "samples":before.map(|far| far.samples).unwrap_or_default()}))
+}
+
+/// Whether measurements taken now are of a simulated distance. They are kept
+/// apart, so a page is not reported slow for a delay a tool asked for.
+pub(super) fn far() -> bool {
+    FAR.load(Ordering::Relaxed)
 }
 
 /// Within one sample, ordered by cumulative time. Ordinals start at one.
@@ -406,6 +530,16 @@ async fn capture<F: Future>(route: &str, mode: &str, traced: bool, future: F) ->
             "omitted":summary.queries.saturating_sub(summary.timeline.len() as u64)}),
         );
     }
+    if far() {
+        if let Ok(mut held) = DISTANCE.lock()
+            && let Some(far) = &mut *held
+            && far.samples.len() < 256
+        {
+            far.samples
+                .push(json!({"route":key.0,"mode":key.1,"sample":summary}));
+        }
+        return result;
+    }
     if enabled
         && let Ok(mut last) = LAST.lock()
         && (last.len() < 128 || last.contains_key(&key))
@@ -427,7 +561,8 @@ pub(super) fn report() -> Value {
         })
         .unwrap_or_default();
     let traces = TRACES.lock().map(|q| q.clone()).unwrap_or_default();
-    json!({"traces":traces,"instrumented":ENABLED.load(Ordering::Relaxed),"coverage":"partial","samples":samples})
+    let delay = distance().map(|delay| delay.as_millis() as u64);
+    json!({"simulatedDelayMs":delay,"traces":traces,"instrumented":ENABLED.load(Ordering::Relaxed),"coverage":"partial","samples":samples})
 }
 
 pub(super) fn clear() {
@@ -442,6 +577,58 @@ pub(super) fn clear() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The one test of the process-wide distance: reads one after another
+    /// cost a trip each, reads together cost one, and nothing measured under
+    /// it reaches the ordinary evidence.
+    #[cfg(debug_assertions)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_simulated_distance_counts_the_trips_that_wait_for_each_other() {
+        measure(simulated_trip()).await;
+        assert!(simulate(5000).is_err());
+        simulate(20).unwrap();
+        assert_eq!(report()["simulatedDelayMs"], 20);
+        let ((), apart) = measure(async {
+            for _ in 0..4 {
+                simulated_trip().await;
+            }
+        })
+        .await;
+        let (_, together) = measure(async {
+            simulated_trip().await;
+            tokio::join!(simulated_trip(), simulated_trip(), simulated_trip())
+        })
+        .await;
+        // Two chains side by side are as long as one of them.
+        let (_, chains) = measure(async {
+            let chain = || async {
+                simulated_trip().await;
+                simulated_trip().await;
+            };
+            tokio::join!(chain(), chain())
+        })
+        .await;
+        ENABLED.store(true, Ordering::Relaxed);
+        track("/far", "document", simulated_trip()).await;
+        ENABLED.store(false, Ordering::Relaxed);
+        let ran = simulate(0).unwrap();
+        // Recording is process-wide, so another test's request may be there too.
+        let far = ran["samples"]
+            .as_array()
+            .and_then(|samples| samples.iter().find(|sample| sample["route"] == "/far"))
+            .expect("the measured request is reported");
+        assert_eq!(far["sample"]["simulated"]["trips"], 1);
+        assert!(!report()["samples"].to_string().contains("/far"));
+        assert!(report()["simulatedDelayMs"].is_null());
+
+        let (apart, together) = (apart.simulated.unwrap(), together.simulated.unwrap());
+        assert_eq!((apart.trips, apart.in_a_row), (4, 4));
+        assert_eq!((together.trips, together.in_a_row), (4, 2));
+        let chains = chains.simulated.unwrap();
+        assert_eq!((chains.trips, chains.in_a_row), (4, 2));
+        let (_, near) = measure(simulated_trip()).await;
+        assert!(near.simulated.is_none());
+    }
 
     #[cfg(debug_assertions)]
     #[tokio::test]

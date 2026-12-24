@@ -282,10 +282,6 @@ fn published_names(text: &str, out: &mut BTreeSet<String>) {
 /// Every template script under `src/`, in file order.
 pub fn collect(root: &Path) -> Vec<Script> {
     let contracts = fs::read_to_string(root.join(crate::script_check::CONTRACTS_PATH)).ok();
-    // A newer CLI can check an older application whose bundled runtime
-    // declarations only accept the three original type arguments.
-    let typed_routes = fs::read_to_string(root.join("public/js/pp.d.ts"))
-        .is_ok_and(|source| source.contains("export type RouteParams ="));
     let mut files = Vec::new();
     rust_files(&root.join("src"), &mut files);
     files.sort();
@@ -297,7 +293,7 @@ pub fn collect(root: &Path) -> Vec<Script> {
         let Ok(source) = fs::read_to_string(&path) else {
             continue;
         };
-        if !source.contains("<script>") && !source.contains("#[component]") {
+        if !source.contains("<script>") && !source.contains("component]") {
             continue;
         }
         let file = path
@@ -348,11 +344,7 @@ pub fn collect(root: &Path) -> Vec<Script> {
     let mut scripts = Vec::new();
     for (path, file, found, markup, contexts) in read {
         let mut values = Values {
-            route: if typed_routes {
-                route_type(&file)
-            } else {
-                String::new()
-            },
+            route: route_type(&file),
             markup: &markup,
             contexts: &contexts,
             declared: &declared,
@@ -361,6 +353,7 @@ pub fn collect(root: &Path) -> Vec<Script> {
         for (index, literal) in found.into_iter().enumerate() {
             let generated = format!("{DIR}/{}.{index}.js", file_stem(&file));
             if let Some(script) = project(
+                root,
                 &file,
                 generated,
                 &literal,
@@ -526,9 +519,91 @@ fn route_type(file: &str) -> String {
     format!(", {{{}}}{extra}", fields.join("; "))
 }
 
+/// The relative files a script's JSDoc imports a type from, each named from
+/// the file the script is written in, as the edit that names it from the
+/// checked copy. A specifier that leads to no file from there is left as it
+/// is written.
+fn imports(body: &[char], root: &Path, file: &str) -> Vec<(usize, usize, String)> {
+    let text: String = body.iter().collect();
+    let here = root.join(file);
+    let Some(here) = here.parent() else {
+        return Vec::new();
+    };
+    let mut edits = Vec::new();
+    for (at, call) in text.match_indices("import(") {
+        // The check reads types in comments; an `import()` in code is the
+        // browser's, which knows no Rust file.
+        let before = &text[..at];
+        let in_comment = match (before.rfind("/*"), before.rfind("*/")) {
+            (Some(opened), Some(closed)) => opened > closed,
+            (opened, _) => opened.is_some(),
+        };
+        let start = at + call.len();
+        let Some(quote) = text[start..].chars().next() else {
+            break;
+        };
+        if !in_comment || !matches!(quote, '"' | '\'') {
+            continue;
+        }
+        let start = start + 1;
+        let Some(length) = text[start..].find([quote, '\n']) else {
+            continue;
+        };
+        let specifier = &text[start..start + length];
+        if !specifier.starts_with("./") && !specifier.starts_with("../") {
+            continue;
+        }
+        let Some(found) = types_file(here, specifier)
+            .as_deref()
+            .and_then(|found| from_root(found, root))
+        else {
+            continue;
+        };
+        // The copy is written two directories below the project.
+        let named = format!("../../{found}");
+        if named != specifier {
+            let start = text[..start].chars().count();
+            edits.push((start, start + specifier.chars().count(), named));
+        }
+    }
+    edits
+}
+
+/// The path `specifier` names from `here`, when a file TypeScript would read
+/// for it is there: itself, or with `.js`, `.d.ts` or `.ts` after it.
+fn types_file(here: &Path, specifier: &str) -> Option<PathBuf> {
+    let named = here.join(specifier);
+    let there = named.is_file()
+        || [".js", ".d.ts", ".ts"].iter().any(|extension| {
+            let mut file = named.clone().into_os_string();
+            file.push(extension);
+            Path::new(&file).is_file()
+        })
+        || named.with_extension("d.ts").is_file();
+    there.then_some(named)
+}
+
+/// `path` as the project names it, with its `.` and `..` followed; `None`
+/// for one outside `root`.
+fn from_root(path: &Path, root: &Path) -> Option<String> {
+    use std::path::Component;
+    let mut parts: Vec<String> = Vec::new();
+    for part in path.strip_prefix(root).ok()?.components() {
+        match part {
+            Component::Normal(name) => parts.push(name.to_string_lossy().into_owned()),
+            Component::ParentDir => {
+                parts.pop()?;
+            }
+            _ => {}
+        }
+    }
+    Some(parts.join("/"))
+}
+
 /// The file for one script, or `None` for a body that is not a raw string
 /// (which `html!` refuses) or that opts out with `// @ts-nocheck`.
 fn project(
+    root: &Path,
     file: &str,
     generated: String,
     literal: &Literal,
@@ -645,7 +720,7 @@ fn project(
     let characters: Vec<char> = body.chars().collect();
     // The types the template already states, written where the script left
     // them out. See `inferred`.
-    let edits = inferred(
+    let mut edits = inferred(
         &characters,
         values
             .markup
@@ -653,6 +728,8 @@ fn project(
             .filter(|_| contracts.is_some())
             .map_or(&[][..], Vec::as_slice),
     );
+    edits.extend(imports(&characters, root, file));
+    edits.sort_by_key(|(start, ..)| *start);
     let mut edit = 0;
     let mut at = 0;
     while at < characters.len() {
@@ -805,8 +882,8 @@ fn project(
     })
 }
 
-/// The names a handler knows its event by.
-const EVENT_NAMES: [&str; 3] = ["event", "e", "$event"];
+/// The name a handler knows its event by.
+const EVENT_NAMES: [&str; 1] = ["event"];
 
 /// What the written file says in place of the script's own text, so that a
 /// type the template already states is not one the author has to repeat:

@@ -76,7 +76,7 @@ fn what_the_block_supplies_is_known() {
         <p hidden={domains.length === 0 || !open}>{pp.props.title}</p>
         <button onclick={setOpen(!open)}>"Toggle"</button>
         <button onclick={load()}>"Reload"</button>
-        <input oninput={setOpen(event.target.value !== "" && e && el && currentTarget)} />
+        <input oninput={setOpen(event.target.value !== "" && event.currentTarget)} />
         <template pp-for="(domain, index) in domains.filter((domain) => domain.name)">
             <li key={domain.id} onclick={setOpen(index > 0)}>
                 {index}
@@ -190,6 +190,54 @@ fn a_window_member_named_like_state_is_not_read_bare() {
         found(
             "",
             r#"const here = location.pathname; history.back(); scrollTo(0, 0); alert(here);"#
+        )
+        .is_empty()
+    );
+}
+
+/// A handler's event is `event`. Another name for it, or for the element, is
+/// a name nothing supplies, and the refusal gives what to write. A function
+/// written as the handler names its own parameter, and a name the script
+/// declares is the script's.
+#[test]
+fn a_handler_reads_its_event_as_event_only() {
+    let markup = r#"<input oninput={setOpen(e && $event && target && currentTarget && el)} />"#;
+    assert_eq!(
+        found(markup, LOAD),
+        [
+            "handler e",
+            "handler $event",
+            "handler target",
+            "handler currentTarget",
+            "handler el"
+        ]
+    );
+    for (name, written) in [
+        ("e", "`event`"),
+        ("$event", "`event`"),
+        ("target", "`event.target`"),
+        ("currentTarget", "`event.currentTarget`"),
+        ("el", "`event.currentTarget`"),
+    ] {
+        let message = crate::authoring::unknown_name("handler", name, &[], "");
+        assert!(message.contains("RAHTI_UNKNOWN_NAME"), "{message}");
+        assert!(message.contains(&format!("write {written}.")), "{message}");
+    }
+    // In a binding the name is an ordinary one.
+    let message = crate::authoring::unknown_name("binding", "target", &[], "");
+    assert!(!message.contains("A handler's event"), "{message}");
+
+    assert!(
+        found(
+            r#"<input oninput={(e) => setOpen(e.target.value !== "")} />"#,
+            LOAD
+        )
+        .is_empty()
+    );
+    assert!(
+        found(
+            r#"<input oninput={setOpen(target === "panel")} />"#,
+            "const [open, setOpen] = pp.state(false); const target = \"panel\";"
         )
         .is_empty()
     );

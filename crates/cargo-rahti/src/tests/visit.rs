@@ -13,21 +13,36 @@ fn the_pages_to_visit_come_from_the_report() {
             { "code": "build-output" },
         ],
     });
-    let (open, needs_url) = targets(&report);
+    let (open, needs_url) = targets(&report, None);
     assert_eq!(open, ["/about", "/", "/teams/7"]);
     assert_eq!(needs_url, ["/teams/{id}", "/docs/{*rest}"]);
+}
+
+/// A localized page is opened in the default locale, which the project names.
+/// Any other parameter still needs a URL, and is shown as the route is.
+#[test]
+fn a_localized_page_is_visited_in_the_default_locale() {
+    let report = json!({
+        "browser": { "coverage": { "untested": [
+            "/", "/{locale}", "/{locale}/about", "/{lang}/news", "/{locale}/posts/{id}", "/{localeish}"
+        ] } },
+        "notes": [{ "code": "no-frame", "routes": ["/en"] }],
+    });
+    let (open, needs_url) = targets(&report, Some("en"));
+    assert_eq!(open, ["/", "/en", "/en/about", "/en/news"]);
+    assert_eq!(needs_url, ["/{locale}/posts/{id}", "/{localeish}"]);
 }
 
 /// A report with nothing untested and nothing unpainted opens nothing; one
 /// without coverage (no manifest) opens only what was unpainted.
 #[test]
 fn a_covered_report_opens_nothing() {
-    assert_eq!(targets(&json!({ "notes": [] })), (vec![], vec![]));
+    assert_eq!(targets(&json!({ "notes": [] }), None), (vec![], vec![]));
     let report = json!({
         "browser": { "coverage": null },
         "notes": [{ "code": "no-frame", "cause": "visible", "routes": ["/x"] }],
     });
-    assert_eq!(targets(&report).0, ["/x"]);
+    assert_eq!(targets(&report, None).0, ["/x"]);
 }
 
 /// A page that answers is painted; one that redirects says where it went;
@@ -151,7 +166,8 @@ fn sign_in_values_go_only_to_this_machine() {
 }
 
 /// `--sign-in` calls the page's rpc in the browser that then visits, so a
-/// private page is reached; wrong values stop the visit with the rpc's name
+/// private page is reached, once the sign-in page has been painted; wrong
+/// values stop the visit with the rpc's name
 /// and status, never the values. Needs a browser, like the test above.
 #[test]
 fn a_visit_signs_in_through_the_pages_rpc() {
@@ -196,7 +212,9 @@ fn a_visit_signs_in_through_the_pages_rpc() {
                 reply(
                     &mut stream,
                     "200 OK\r\nContent-Type: text/html",
-                    "<!doctype html><title>s</title><script>window.pp = { rpc: (name, args) => \
+                    "<!doctype html><title>s</title><script>let shown = false; \
+                     requestAnimationFrame(() => { shown = true; }); \
+                     window.pp = { rpc: (name, args) => !shown ? Promise.reject({ status: 409 }) : \
                      fetch('/rpc', { method: 'POST', body: JSON.stringify({ name, ...args }) }) \
                      .then((r) => { if (!r.ok) throw { status: r.status }; return r.json(); }) };\
                      </script>",

@@ -26,6 +26,7 @@ fn an_error_carries_a_status_and_a_message() {
     let err = Error::new(StatusCode::NOT_FOUND, "no such customer");
     assert_eq!(err.status(), StatusCode::NOT_FOUND);
     assert_eq!(err.message(), "no such customer");
+    assert_eq!(err.to_string(), "no such customer");
 }
 
 /// The usual case for `.map_err(Error::internal)?`.
@@ -66,6 +67,34 @@ fn expected_client_errors_and_explicit_public_server_errors_keep_their_message()
         "The service is temporarily unavailable"
     );
     assert_eq!(mapped.message(), "upstream connection refused");
+}
+
+/// Only `Error::public` says the application meant the answer. A public
+/// message put over an internal failure leaves it a failure.
+#[test]
+fn only_error_public_is_deliberate() {
+    assert!(
+        Error::public(StatusCode::SERVICE_UNAVAILABLE, "Back shortly")
+            .0
+            .deliberate
+    );
+    assert!(
+        Error::public(StatusCode::SERVICE_UNAVAILABLE, "Back shortly")
+            .with_details(serde_json::json!({ "retry": 5 }))
+            .0
+            .deliberate
+    );
+    assert!(
+        !Error::internal("refused")
+            .with_public_message("Try later")
+            .0
+            .deliberate
+    );
+    assert!(
+        !Error::new(StatusCode::SERVICE_UNAVAILABLE, "upstream")
+            .0
+            .deliberate
+    );
 }
 
 #[test]
@@ -259,4 +288,74 @@ fn an_error_is_one_pointer_wide() {
         std::mem::size_of::<crate::Result<()>>(),
         std::mem::size_of::<usize>()
     );
+}
+
+/// JSON named and no HTML: that is an API client. A browser, a client that
+/// takes anything, and an rpc keep the answers they have.
+#[test]
+fn only_a_client_that_asks_for_json_gets_a_problem() {
+    let asks = |values: &[&str]| {
+        let mut headers = HeaderMap::new();
+        for value in values {
+            headers.append(axum::http::header::ACCEPT, value.parse().unwrap());
+        }
+        wants_problem(&headers)
+    };
+    assert!(asks(&["application/json"]));
+    assert!(asks(&["application/problem+json"]));
+    assert!(asks(&["Application/JSON; charset=utf-8, text/plain, */*"]));
+    assert!(asks(&["text/plain", "application/vnd.acme+json;q=0.5"]));
+    assert!(!asks(&[]));
+    assert!(!asks(&["*/*"]));
+    assert!(!asks(&["text/html, application/json"]));
+    assert!(!asks(&["application/json;q=0"]));
+    assert!(!asks(&["application/jsonish"]));
+
+    let mut rpc = HeaderMap::new();
+    rpc.insert(
+        axum::http::header::ACCEPT,
+        "application/json".parse().unwrap(),
+    );
+    rpc.insert(crate::rate_limit::RPC_HEADER, "save".parse().unwrap());
+    assert!(!wants_problem(&rpc));
+}
+
+/// A method a `route.rs` does not export names the ones it does, in either
+/// format.
+#[tokio::test]
+async fn a_method_the_route_lacks_is_a_problem_for_an_api_client() {
+    use tower::ServiceExt;
+    let app = axum::Router::new().route(
+        "/notes",
+        axum::routing::get(|| async { "notes" })
+            .merge(axum::routing::post(|| async { "added" }))
+            .fallback(method_not_allowed),
+    );
+    for (accept, kind) in [
+        ("application/json", Some("application/problem+json")),
+        ("*/*", None),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                axum::http::Request::delete("/notes")
+                    .header(axum::http::header::ACCEPT, accept)
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(
+            response.headers()[axum::http::header::ALLOW],
+            "GET,HEAD,POST"
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get(axum::http::header::CONTENT_TYPE)
+                .map(|value| value.to_str().unwrap()),
+            kind
+        );
+    }
 }

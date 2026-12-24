@@ -698,7 +698,12 @@ enum Written {
 pub fn prop<T: Serialize + ?Sized>(value: &T) -> PropValue {
     match serde_json::to_value(value) {
         Ok(serde_json::Value::String(text)) => PropValue(Written::Text(text)),
-        Ok(value) => PropValue(Written::Json(Cow::Owned(json_binding(&value)))),
+        Ok(value) => {
+            if super::exact::watching() {
+                super::exact::notice::<T>("a component is given", &value.to_string());
+            }
+            PropValue(Written::Json(Cow::Owned(json_binding(&value))))
+        }
         // A map keyed by something other than a string has no JSON.
         Err(_) => PropValue(Written::Json(Cow::Borrowed("null"))),
     }

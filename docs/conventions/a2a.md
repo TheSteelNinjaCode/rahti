@@ -54,7 +54,7 @@ endpoint, Agent Card path and protocol version, or `null` — and MCP
 advertised to clients, and the handler that answers:
 
 ```rust
-use rahti::a2a::{self, Agent, Message, Reply, Skill};
+use crate::rahti::a2a::{self, Agent, Message, Reply, Skill};
 
 const SKILLS: &[Skill] = &[Skill {
     id: "application-info",
@@ -138,7 +138,7 @@ Return `Reply::task` when the work should not hold the request open. The
 closure returns the `rahti::Result<Reply>` that becomes the task's result:
 
 ```rust
-use rahti::a2a::{Message, Reply};
+use crate::rahti::a2a::{Message, Reply};
 
 async fn reply(message: Message) -> rahti::Result<Reply> {
     if message.text != "report" {
@@ -308,6 +308,12 @@ and extended Agent Cards are not offered.
 
 ## Failures
 
+When an agent appears unavailable, first check the configured endpoint
+and discovery response. A connection failure occurs before a JSON-RPC
+reply. For a received response, inspect HTTP status and then the JSON-RPC
+error. Check "Calling another agent" for client errors. A timeout cannot
+establish whether a remote action completed. Avoid replaying writes.
+
 Transport failures are HTTP statuses. Everything after a parsed JSON body is
 HTTP 200 with a JSON-RPC `error`, on a streaming method too; A2A errors carry
 a `data` entry whose `reason` is the name below and whose `domain` is
@@ -324,7 +330,7 @@ a `data` entry whose `reason` is the name below and whose `domain` is
 | Unknown method | `-32601` |
 | Invalid message, `pageSize`, `pageToken`, `status`, `historyLength`, or a missing task `id` | `-32602` |
 | The handler returned a 4xx `Err` | `-32602` with the handler's message |
-| A file part, or output modes with neither `text/plain` nor `application/json` | `-32005` `CONTENT_TYPE_NOT_SUPPORTED` |
+| A file part, a part with both `text` and `data` or with neither, or output modes with neither `text/plain` nor `application/json` | `-32005` `CONTENT_TYPE_NOT_SUPPORTED` |
 | A task `id`, `taskId` or `referenceTaskIds` entry the caller does not own | `-32001` `TASK_NOT_FOUND` |
 | `CancelTask` on a finished task | `-32002` `TASK_NOT_CANCELABLE` |
 | A message addressed to an existing `taskId`, `SubscribeToTask` on a finished task, `GetExtendedAgentCard` | `-32004` `UNSUPPORTED_OPERATION` |
@@ -349,7 +355,7 @@ Windows, `cc` elsewhere). An application without `a2a-client` compiles none
 of it.
 
 ```rust
-use rahti::a2a::{Client, Outgoing};
+use crate::rahti::a2a::{Client, Outgoing};
 
 let client = Client::discover("https://partner.example.com")
     .await?
@@ -387,7 +393,9 @@ a task `task_id`, `state`, `note` (its status message) and `is_running()`;
 
 Every failure — a transport error, a non-2xx status, a JSON-RPC error — is a
 private `rahti::Error` with a 5xx status, so a remote agent's error text is
-logged and never shown to this application's own caller by `?`. Everything a
+logged and never shown to this application's own caller by `?`. A task the
+remote agent ran and failed is not one of them: `send` returns `Ok` with
+`state` `TASK_STATE_FAILED`, so read `state` before using `text`. Everything a
 remote agent returns is untrusted input: validate it before acting on it, and
 render it only as escaped text. Keep each partner's token in the ignored
 `.env` or the deployment environment and read it with `std::env::var`. Each

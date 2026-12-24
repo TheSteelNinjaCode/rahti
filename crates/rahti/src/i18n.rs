@@ -8,8 +8,14 @@ use axum::extract::{MatchedPath, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
+use fixed_decimal::{SignedRoundingMode, UnsignedRoundingMode};
 use fluent_bundle::concurrent::FluentBundle;
+use fluent_bundle::types::FluentNumber;
 use fluent_bundle::{FluentArgs, FluentResource, FluentValue};
+use icu_decimal::input::Decimal;
+use icu_decimal::options::{DecimalFormatterOptions, GroupingStrategy};
+use icu_decimal::{DecimalFormatter, DecimalFormatterPreferences};
+use icu_locale_core::Locale;
 use unic_langid::LanguageIdentifier;
 
 /// One build-validated Fluent file embedded in the application binary.
@@ -84,6 +90,87 @@ macro_rules! number_argument {
 
 number_argument!(i8, i16, i32, i64, isize, u8, u16, u32, u64, usize, f32, f64);
 
+/// The most fraction digits `NUMBER` writes when a message names no maximum,
+/// as `Intl.NumberFormat` does.
+const FRACTION_DIGITS: usize = 3;
+/// The most digits a message can ask `NUMBER` for, on either side.
+const MAX_DIGITS: usize = 20;
+
+/// `NUMBER($count)` in a catalog: a number written as the catalog's locale
+/// writes it, with its separators, grouping and digits.
+struct Numbers {
+    grouped: DecimalFormatter,
+    plain: DecimalFormatter,
+}
+
+impl Numbers {
+    fn new(locale: &str) -> Self {
+        let locale: Locale = locale.parse().unwrap_or(Locale::UNKNOWN);
+        let formatter = |strategy: GroupingStrategy| {
+            DecimalFormatter::try_new(
+                DecimalFormatterPreferences::from(&locale),
+                DecimalFormatterOptions::from(strategy),
+            )
+            .expect("the number data compiled into the binary covers every locale")
+        };
+        Self {
+            grouped: formatter(GroupingStrategy::Auto),
+            plain: formatter(GroupingStrategy::Never),
+        }
+    }
+
+    /// The value the function returns: still a number, so a selector picks its
+    /// plural form, carrying its text for [`number_text`]. What is no number
+    /// is returned as it came.
+    fn call<'a>(&self, positional: &[FluentValue<'a>], named: &FluentArgs) -> FluentValue<'a> {
+        let Some(value) = positional.first() else {
+            return FluentValue::Error;
+        };
+        let FluentValue::Number(number) = value else {
+            return value.clone();
+        };
+        let mut number = number.clone();
+        number.options.merge(named);
+        // The text travels in an option nothing else reads.
+        number.options.currency = self.text(&number);
+        FluentValue::Number(number)
+    }
+
+    /// `None` for what has no digits, such as an infinity.
+    fn text(&self, number: &FluentNumber) -> Option<String> {
+        let options = &number.options;
+        let mut decimal: Decimal = number.value.to_string().parse().ok()?;
+        let least = options.minimum_fraction_digits.unwrap_or(0).min(MAX_DIGITS);
+        let most = options
+            .maximum_fraction_digits
+            .unwrap_or(FRACTION_DIGITS)
+            .clamp(least, MAX_DIGITS);
+        decimal.round_with_mode(
+            -(most as i16),
+            SignedRoundingMode::Unsigned(UnsignedRoundingMode::HalfExpand),
+        );
+        decimal.absolute.trim_end();
+        decimal.absolute.pad_end(-(least as i16));
+        if let Some(digits) = options.minimum_integer_digits {
+            decimal.absolute.pad_start(digits.min(MAX_DIGITS) as i16);
+        }
+        let formatter = if options.use_grouping {
+            &self.grouped
+        } else {
+            &self.plain
+        };
+        Some(formatter.format(&decimal).to_string())
+    }
+}
+
+/// How a bundle writes a value: the text `NUMBER` gave it, or Fluent's own.
+fn number_text<M>(value: &FluentValue, _: &M) -> Option<String> {
+    match value {
+        FluentValue::Number(number) => number.options.currency.clone(),
+        _ => None,
+    }
+}
+
 #[derive(Clone)]
 struct Context {
     state: I18nState,
@@ -110,6 +197,30 @@ fn default_context() -> Option<Context> {
             state,
             explicit: false,
         })
+}
+
+/// One locale's messages, and the function they can call.
+fn bundle(locale: &str, sources: &[&'static str]) -> Bundle {
+    let language = locale
+        .parse::<LanguageIdentifier>()
+        .expect("rahti-build validated the i18n locale");
+    let mut bundle = FluentBundle::new_concurrent(vec![language]);
+    bundle.set_use_isolating(true);
+    let numbers = Numbers::new(locale);
+    bundle
+        .add_function("NUMBER", move |positional, named| {
+            numbers.call(positional, named)
+        })
+        .expect("a new bundle holds no function");
+    bundle.set_formatter(Some(number_text));
+    for source in sources {
+        let resource = FluentResource::try_new(source.to_string())
+            .expect("rahti-build validated the Fluent resource");
+        bundle
+            .add_resource(Arc::new(resource))
+            .expect("rahti-build rejected duplicate Fluent message and term identifiers");
+    }
+    bundle
 }
 
 /// Build runtime state from the sources emitted by `rahti-build`.
@@ -149,18 +260,7 @@ pub fn state(
 
     let mut bundles = HashMap::new();
     for locale in &supported {
-        let language = locale
-            .parse::<LanguageIdentifier>()
-            .expect("rahti-build validated the i18n locale");
-        let mut bundle = FluentBundle::new_concurrent(vec![language]);
-        bundle.set_use_isolating(true);
-        for source in grouped.remove(locale).unwrap_or_default() {
-            let resource = FluentResource::try_new(source.to_string())
-                .expect("rahti-build validated the Fluent resource");
-            bundle
-                .add_resource(Arc::new(resource))
-                .expect("rahti-build rejected duplicate Fluent message identifiers");
-        }
+        let bundle = bundle(locale, &grouped.remove(locale).unwrap_or_default());
         bundles.insert(locale.clone(), bundle);
     }
 
@@ -394,13 +494,18 @@ pub fn policy_path(path: &str) -> &str {
                 return path;
             }
             // `/<locale>` alone, or `/<locale>/…`: the rest is the route.
-            match path
-                .strip_prefix('/')
-                .and_then(|rest| rest.strip_prefix(context.locale.as_str()))
-            {
-                Some("") => "/",
-                Some(rest) if rest.starts_with('/') => rest,
-                _ => path,
+            // The router reads a locale however it is spelled, `/ES/account`
+            // among them, so it is compared as the router compares it.
+            let Some(inner) = path.strip_prefix('/') else {
+                return path;
+            };
+            let first = inner.split('/').next().unwrap_or(inner);
+            if canonical(first) != context.locale {
+                return path;
+            }
+            match &inner[first.len()..] {
+                "" => "/",
+                rest => rest,
             }
         })
         .unwrap_or(path)
@@ -478,6 +583,40 @@ fn translate(context: &Context, key: &str, arguments: &[(&str, Argument)]) -> St
         }
     }
     key.to_string()
+}
+
+/// Every language's URL of the page at `path`, for
+/// [`Metadata::alternates`](crate::Metadata::alternates): each configured
+/// locale, then `x-default`, the default locale's URL. `path` is written with
+/// or without a locale. The URLs are absolute when [`crate::app_url`] knows
+/// the origin, which a search engine requires of them.
+pub fn alternates(path: &str) -> Vec<(String, String)> {
+    let context = CURRENT
+        .try_with(Clone::clone)
+        .ok()
+        .or_else(default_context)
+        .expect("rahti::i18n::alternates() called before an i18n-enabled router was built");
+    let inner = &context.state.0;
+    let path = path.trim_start_matches('/');
+    let rest = match path.split_once('/') {
+        Some((first, rest)) if inner.supported.contains(&canonical(first)) => rest,
+        None if inner.supported.contains(&canonical(path)) => "",
+        _ => path,
+    };
+    let origin = crate::app_url().unwrap_or_default();
+    let url = |locale: &str| {
+        if rest.is_empty() {
+            format!("{origin}/{locale}")
+        } else {
+            format!("{origin}/{locale}/{rest}")
+        }
+    };
+    inner
+        .locales
+        .iter()
+        .map(|locale| (locale.clone(), url(locale)))
+        .chain([("x-default".to_string(), url(&inner.default))])
+        .collect()
 }
 
 /// Prefix an application path with the current locale.

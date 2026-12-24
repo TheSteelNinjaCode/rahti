@@ -11,7 +11,7 @@
 //! attribute by whether it is there. So a value decides, through
 //! [`Render::attribute_presence`], and [`attribute`] acts on the answer.
 //!
-//! The second is **spread**. `<svg class="…" {...pp.props.attrs}>` takes a set of
+//! The second is **spread**. `<svg class="…" @{..attrs}>` takes a set of
 //! attributes computed in Rust, and neither the names nor how many there are
 //! can be spelled in a literal tag. An element carrying one builds its open tag
 //! through an [`AttrList`] instead, which is also what gives a spread the
@@ -335,15 +335,23 @@ impl AttrList {
         self.put(name, escaped);
     }
 
+    /// Write an attribute the author typed in quotes. `html!` escaped it when
+    /// it compiled the template, keeping the character references written in
+    /// it.
+    #[doc(hidden)]
+    pub fn set_quoted(&mut self, name: &str, escaped: &str) {
+        self.put(name, escaped.to_string());
+    }
+
     /// Take an attribute off, whatever wrote it.
     pub fn unset(&mut self, name: &str) {
         self.entries.retain(|(existing, _)| existing != name);
     }
 
-    /// Write an attribute from a `{pp.props.…}` value, which decides for
-    /// itself whether it is written at all. An absent one removes what came
-    /// before, so `{...pp.props.attrs} hidden={pp.props.hidden}`, with
-    /// `hidden` `false`, ends up not hidden.
+    /// Write an attribute from an `@{…}` value, which decides for itself
+    /// whether it is written at all. An absent one removes what came
+    /// before, so `@{..attrs} hidden=@{hidden}`, with `hidden` `false`, ends
+    /// up not hidden.
     pub fn value<T: Render + ?Sized>(&mut self, name: &str, value: &T, boolean: bool) {
         match value.attribute_presence(boolean) {
             Presence::Absent => self.unset(name),

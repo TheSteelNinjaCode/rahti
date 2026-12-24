@@ -172,6 +172,17 @@ fn a_name_that_is_not_a_literal_is_refused_with_the_form_to_write() {
     assert!(msg.contains("`pp.rpc()` names no `#[rpc]`"), "{msg}");
 }
 
+/// The options are an object, and a boolean written in their place is
+/// refused with the option it stood for. An options object is not.
+#[test]
+fn a_boolean_for_the_options_is_refused_with_the_object_to_write() {
+    let msg = refused(&script("pp.rpc(\"a\", {}, true);"));
+    assert!(msg.contains("rahti[RAHTI_RPC_OPTIONS]"), "{msg}");
+    assert!(msg.contains("`true` is not one"), "{msg}");
+    assert!(msg.contains("`{ abortPrevious: true }`"), "{msg}");
+    checked(&script("pp.rpc(\"a\", {}, { abortPrevious: true });"));
+}
+
 /// A literal written in either quote, or as a plain template, is a literal.
 #[test]
 fn a_literal_name_in_any_quote_is_not_refused() {
@@ -269,7 +280,7 @@ fn reading_a_field_the_response_does_not_have_is_refused() {
 
     // Past the cancelled marker, a field the response lacks is still refused.
     let guarded = read_refused(&script(
-        "async function save() { const r = await pp.rpc(\"save\", { name }, true); if (r?.cancelled) return; setId(r.contact_id); }",
+        "async function save() { const r = await pp.rpc(\"save\", { name }, { abortPrevious: true }); if (r?.cancelled) return; setId(r.contact_id); }",
     ))
     .expect("a refusal");
     assert!(guarded.contains("no field `contact_id`"), "{guarded}");
@@ -300,7 +311,7 @@ fn ordinary_reads_of_a_response_are_not_refused() {
         "const r = await pp.rpc(\"save\", { name }); use(other.contact_id, r.contactId);",
         // The marker a cancelled call answers with, as the documents teach
         // it, ahead of the response's own fields.
-        "const r = await pp.rpc(\"save\", { name }, true); if (r?.cancelled) return; use(r.contactId);",
+        "const r = await pp.rpc(\"save\", { name }, { abortPrevious: true }); if (r?.cancelled) return; use(r.contactId);",
         "const r = await pp.rpc(\"save\", { name }, { signal }); if (r.cancelled) return; use(r.owner);",
     ] {
         let source = script(&format!("async function save() {{ {body} }}"));

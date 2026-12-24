@@ -51,7 +51,7 @@ than in a `main` Android would have no way to reach.
 src/lib.rs::initialize_application
         |
         +--> src/main.rs        binds HOST:PORT, the web deployment
-        +--> native/src/lib.rs  binds 127.0.0.1:0, the packaged application
+        +--> native/src/lib.rs  binds 127.0.0.1, the packaged application
 ```
 
 ## Workspace Crates
@@ -122,7 +122,8 @@ The server runtime exports:
   the negotiated plan header in their response future;
 - `jobs`: typed `#[job]` handlers registered at link time, one installed queue
   in memory or over a `JobStore`, explicit backpressure, retry/backoff and
-  attempt timeouts, leased claiming, a store conformance test, request-origin
+  attempt timeouts, leased claiming, a store conformance test, a unique job
+  that joins a transaction on every backend, request-origin
   correlation, fixed-cardinality counters, timed removal of kept failures,
   a checked install that asks the store whether it is ready and falls back to
   memory (or refuses, after `require_store`), a `job-store` readiness check,
@@ -137,7 +138,8 @@ The server runtime exports:
   conversion and half-open local-day query bounds, kept deliberately separate
   from absolute expiry and duration clocks;
 - `i18n`: immutable embedded Fluent catalogs, request-task-local locale
-  selection, fallback lookup, plural/select formatting, localized path
+  selection, fallback lookup, plural/select formatting, `NUMBER` (`icu_decimal`
+  with its compiled Unicode data), localized path
   construction, document direction, and `Content-Language`;
 - `cache`: typed JSON caching over a replaceable asynchronous byte-store
   contract, with expiration and invalidation plus a bounded process-local LRU
@@ -148,7 +150,7 @@ The server runtime exports:
   `rahti::Result`;
 - link-time component RPC registration;
 - behind the optional `ws` cargo feature: `rahti::ws` — the socket endpoint,
-  the `Socket`/`SocketSender` conversation types, link-time socket
+  the `Socket`/`TypedSocketSender` conversation types, link-time socket
   registration, same-origin handshake check, bounded queues that drain
   replies under input pressure, and PulsePoint heartbeat replies (see
   `websockets.md`);
@@ -165,6 +167,8 @@ The server runtime exports:
 - public-directory resolution;
 - in-process static export through the real application router, including
   guarded output ownership, public-asset copying, and a route-by-route report;
+- `stalled`: how long a browser may leave a socket frame or a streamed rpc's
+  event unread, and the watch that lets go of such a stream;
 - `listen`: the server's listener — `PORT` and `HOST` override the configured
   address so a deployment needs no code change, a configured wildcard binds
   the loopback in dev mode so a development server stays on its machine, and
@@ -173,9 +177,14 @@ The server runtime exports:
 - `local_url`: where to open a browser for a listener, printing a wildcard
   bind address as the loopback of its own family (`127.0.0.1`, `[::1]`)
   because `0.0.0.0` is not a destination and `localhost` names both families;
+- `serve`: answering on that listener until the process is told to stop, with
+  the peer's address on every request; a client that stops
+  reading its response or sending its request never holds the shutdown, and a
+  request that may change something is finished when its client leaves;
 - development reload routes, the token-protected status and shutdown routes
   tooling reads from `.rahti/dev-server.json`, and graceful-shutdown
-  coordination — `shutdown_signal` for Ctrl+C or a request from inside the process, and
+  coordination — `shutdown_signal` for Ctrl+C, a service manager's signal or a
+  request from inside the process, and
   `begin_shutdown` for a host that says when instead of waiting to be told,
   which is every native package;
 - in the development client, a simulated native bridge: `?rahti-native=android`
@@ -193,7 +202,9 @@ The server runtime exports:
   fast asset reload as the web host. Android cannot read the host directory,
   so `cargo-rahti-native` watches it on the development machine and rebuilds,
   reinstalls and restarts with a new embedded tree. A release host forces
-  development mode off, leaving the reload routes and watcher inert;
+  development mode off, leaving the reload routes and watcher inert. A file
+  a `.gitignore` leaves out of Git is stored data and reloads nothing, unless
+  it is a stylesheet or a script;
 - `testing::Client`: a cookie-keeping browser over the generated router for
   application tests — sessions, CSRF tokens and `pp.rpc` calls carried from
   one request to the next (see `testing.md`);
@@ -325,7 +336,8 @@ On every relevant Cargo build it:
   `#[socket]` as TypeScript declarations, one namespace per file under
   `Rahti`, in the form the runtime's `PulsePoint.ComponentRuntime` takes,
   with `Rahti.Response<"name">` and `Rahti.Payload<"name">` naming any rpc's
-  response and payload, and each socket's frames typed from its handler's
+  response and payload, `Rahti.Frame<"name">` what a socket's script
+  receives, and each socket's frames typed from its handler's
   `recv::<T>()` and `send(&…)`;
 - when `db` is configured, generates `src/models/mod.rs` and
   `src/migrations/mod.rs` — including the `Migrator` — without depending on
@@ -389,8 +401,8 @@ file the tag is written in.
 
 - `cargo rahti fmt [--check] [path...]` formats authored `html!` nesting and
   attribute lists while preserving expressions, raw strings, comments, and
-  attribute order. It excludes generated sources and leaves blocks with
-  source-sensitive bare text untouched. It runs rustfmt over the same
+  attribute order. It excludes generated sources and leaves a block the
+  build refuses for unquoted text as authored. It runs rustfmt over the same
   files first, so it is the one formatting command.
 
 - MCP diagnostic summaries restrict output to categories and template
@@ -403,12 +415,15 @@ file the tag is written in.
   report whether it runs the current source. On Windows the server is created
   through WMI so it outlives an agent's job object. `restart` and `stop` take
   `--timeout <seconds>` (60 by default); `status --json` prints the report as
-  JSON. The server's output goes to `.rahti/dev-server.log`. `restart` and
+  JSON. The server's output goes to `.rahti/dev-server.log`, and both quote
+  its end for a server that crashed. `restart` and
   `status` also report the type errors `tsc -p jsconfig.json` finds in the
   templates' scripts and in `public/js/` modules, and exit non-zero on one.
   `status` exits `0` exactly when its report is `ok`: a failure is no server,
-  stale source, a script type error, an error a loaded page reported, or a
-  failed job store, and a note is never one. `restart` ends by sweeping
+  a server that crashed, source that does not compile, stale source, a script
+  type error, an error a loaded page reported, a route with an error not
+  loaded since, a backend error, a failed job store, or a visit that reached
+  nothing or a named path that answered with a 4xx, and a note is never one. `restart` ends by sweeping
   stale build output and the build directories of dependency versions
   `Cargo.lock` no longer names.
 - `cargo rahti clean [--dry-run] [--older-than <days>] [--all]` runs that
@@ -421,7 +436,8 @@ file the tag is written in.
   reported, as one list of problems, each with a file and line, a code and
   a next step. A server on older source is a note, which fails nothing.
 - `cargo rahti docs [words...] [--in <document>]` prints one section of the
-  project's convention documents, by heading or by search
+  project's convention documents. Exact headings, recognized symptoms and
+  diagnostic codes, then ordinary search guide CLI and MCP lookup
   (`rahti-build`'s `conventions.rs`); `cargo rahti explain <CODE>` prints a
   refusal code's entry (`rahti-js`' `explain.rs`): the rule, a wrong form
   beside the right one, and the section that teaches it.
@@ -521,8 +537,8 @@ workspace run:
 - `AppPaths`: where an installed application's data, config, cache, database,
   uploads, spill directory, logs and staged assets are, per platform — and the
   rule that none of them is inside the installation directory;
-- `EmbeddedServer`: a `127.0.0.1` listener on an OS-assigned port, with no API
-  to bind anything else, and `RunningServer` with a bounded graceful shutdown
+- `EmbeddedServer`: a `127.0.0.1` listener on the port of the last launch, or
+  an OS-assigned one when that is taken, with no API to bind anything else, and `RunningServer` with a bounded graceful shutdown
   that also fires Rahti's shutdown broadcast;
 - the per-installation session key: generated on the device at first launch,
   DPAPI-encrypted on Windows, restored into `AUTH_SECRET` before the auth
@@ -609,11 +625,11 @@ The current implementation covers:
   panes including positions at the origin. Rebuilt panes can opt into
   preserving their offset on push with `data-preserve-scroll="true"`.
 - `Browser::expect_no_errors` waits for settling before checking console
-  errors and uncaught exceptions.
+  errors, uncaught exceptions and requests answered with 500 or more.
 - nested layouts, nearest error boundaries, root 404, and unwrapped API routes;
 - typed static and request-specific metadata inherited from root layout through
   nested layouts to the page, including titles and templates, descriptions,
-  canonical links, robots directives, Open Graph and Twitter fields, with the
+  canonical links, language alternates, robots directives, Open Graph and Twitter fields, with the
   managed head synchronized after same-document navigation;
 - `loading.rs` files: static markup rendered once at startup, listed in
   every description with its folder path, and shown in the browser for the
@@ -672,14 +688,19 @@ The current implementation covers:
   `pulsepoint.md` and its companion guides (hooks, performance, web APIs,
   navigation), with native event bindings evaluated only when events fire,
   including long names such as `onlostpointercapture`;
-- JSON RPCs, fallible RPCs, component dispatch, CSRF, server streaming,
-  uploads with progress, buffered/spilled files, and direct streaming uploads;
+- JSON RPCs, fallible RPCs, component dispatch, CSRF, server streaming whose
+  producer can wait for its reader to leave,
+  uploads with progress, a limit of files per request,
+  buffered/spilled files, direct streaming uploads, and `attachment` for a
+  download's name;
 - optional WebSockets behind rahti's `ws` feature: `#[socket]` functions in
   pages and components, one app-wide endpoint dispatching by name from the
   link-time registry, arguments as the connection's first frame, a same-origin
   handshake check, `#[socket(auth)]` refusing the upgrade without a session,
-  shutdown-aware connections, and cloneable `SocketSender`s so shared state
-  can broadcast one message to every open connection — chosen at
+  shutdown-aware connections, a size limit per message, a drop of browsers
+  that went silent or stopped reading, cloneable `TypedSocketSender`s, and rooms
+  over a `tokio::sync::broadcast` channel of `Encoded` frames, each written
+  as JSON once, which each handler reads — chosen at
   `cargo rahti new --ws`, and absent from a project that did not ask;
 - static asset fallback, configurable public directory, development reload,
   CSS hot swapping, browser/backend diagnostic capture, graceful shutdown;
@@ -696,7 +717,8 @@ The current implementation covers:
   generator reads the entities through `rahti_build::db_catalog`;
 - an optional SeaORM database: a scaffold choice of backend, generated module
   wiring for `src/models/` and a generated `Migrator` for `src/migrations/`,
-  and a process-wide connection reached without handler state — the framework
+  and a process-wide connection reached without handler state, with pool
+  settings for a file or for a server across a network — the framework
   itself depends on no ORM. The application forwards development metrics
   to bounded per-operation summaries. Agent context includes static query
   candidates, measured samples and advisory database findings. The build
@@ -738,7 +760,8 @@ The current implementation covers:
   run concurrently under a common timeout;
 - error handling that sends page failures and panics to the nearest boundary,
   preserves the RPC error wire format, emits Problem Details for unbounded HTTP
-  failures, redacts private server diagnostics in production, correlates the
+  failures and, to a client that asks for JSON, for the 404, 405 and 429 no
+  handler answers, redacts private server diagnostics in production, correlates the
   response with its request, and prevents failures from being cached; the
   bundled PulsePoint client exposes structured `RuntimeRpcError` fields and client
   component error boundaries;
@@ -810,7 +833,9 @@ The current implementation covers:
   `Callback` outside an `Option` that a tag leaves out is a const panic at
   the tag (`RAHTI_PROP_MISSING`, from the component's
   `rahti::client::Required` list); a `pp.props.name` no parameter declares
-  is refused in the component (`RAHTI_PROP_UNDECLARED`), and so is a
+  is refused in the component (`RAHTI_PROP_UNDECLARED`), any `pp.props`
+  read in a route file (`RAHTI_PROPS_IN_ROUTE_FILE`), `pp.props.children`
+  anywhere (`RAHTI_CHILDREN_AS_PROP`), and so is a
   script's `@typedef … Props` (`RAHTI_PROPS_TYPEDEF`) and a `Prop` or
   `Callback` on a server component (`RAHTI_BINDING_ON_SERVER_COMPONENT`).
   A tag's Rust value is held to its parameter's type where it is written,
@@ -833,7 +858,8 @@ The current implementation covers:
 - a status verdict: `cargo rahti status` exits `0` exactly when nothing
   failed, and its report carries `ok`, `failures` and `notes`;
 - a verdict that says what it covers: `browser.coverage` and `note[untested]`
-  list the manifest's pages nothing loaded under the boot, and a route's
+  list the manifest's pages nothing loaded under the boot,
+  `note[answered-early]` those application middleware answered for, and a route's
   errors are carried across a restart as `carried` records, failing `status`
   as `unresolved` until the route loads again;
 - browser problems listed once each, errors first, with a count, the routes,
@@ -846,17 +872,33 @@ The current implementation covers:
   the page was shown and whether an animation frame ran, and `status`,
   `check` and MCP `browser_status` note the routes tested on a page that was
   not painted (`no-frame`, with the cause `hidden`, `left` or `visible`);
+- component tags in a layout: on each painted page the development client also
+  finds a component's or a route's tag that is the item of a flex or grid
+  container in place of its root, where a root's `flex-grow` or grid
+  placement does nothing or a scroller grew past the container;
+  `component_box_note` in `rahti-build` words the note and the rule to write;
 - collapsed content: the development client measures each painted page and
   `status`, `check` and MCP note an element of almost no height over its own
   content (`collapsed`), with the flex column that shrank it as the cause;
+- unreadable text: the development client compares each text's colour with the
+  one behind it, `status --visit` shows each page in both colour schemes, and
+  `unreadable_note` in `rahti-build` names the element and its surface;
+- rounded integers: a development server reads what it sends to scripts
+  (`exact.rs`), and `rounded_note` in `rahti-build` names an integer past the
+  browser's limit with its Rust type and field;
+- streams that leave a browser no connection: `crates/rahti/src/open_streams.rs`
+  counts what each browser holds open while a development server records;
+- calls production would refuse: a development server counts the calls of each
+  page's scripts against production's default budget, and `over_budget_note` in
+  `rahti-build` names the page;
 - API coverage: the development server counts the answers of each declared
   endpoint, and `status` and MCP `server_status` say which nothing called;
 - routes typed in Git Bash on Windows, which rewrites them into file paths,
   read by the CLI as they were typed;
 - pages loaded on request: `cargo rahti status --visit` opens the untested
   and unpainted routes, or the paths it is given, in a headless Chrome or
-  Edge driven over the DevTools protocol, then reports, failing when it
-  reached nothing it was sent to; `--sign-in` signs it in first through the
+  Edge driven over the DevTools protocol, localized ones in the default
+  locale, then reports, failing when it reached nothing it was sent to; `--sign-in` signs it in first through the
   application's own sign-in rpc, `--browser-session` requests a temporary
   in-memory local session handoff approved in the user's open browser tab
   (redeemed via single-use localhost token, revocable with `--revoke-session`
@@ -868,7 +910,7 @@ The current implementation covers:
   test reads;
 - a release record: `changelog.md`, which stays in this workspace, lists
   each release's breaking changes, `stability.md` the surface an application
-  builds on and what is experimental, and `cargo rahti upgrade` names the
+  builds on, and `cargo rahti upgrade` names the
   project files a crossed change touches;
 - browser-script type-checking: a `public/js/` script that starts with
   `// @ts-check` is checked against the scaffolded `jsconfig.json` and
@@ -895,7 +937,9 @@ The current implementation covers:
   attributes, and `style={cssText}` for a dynamic style;
 - `cargo rahti fmt` for Rust and authored `html!` markup, and
   `cargo rahti generate page`, `generate component`, `generate job`,
-  `generate job-store` and `generate session-store`, with read-only help
+  `generate table`, `generate data`, `generate db-probe`, `generate
+  job-store`, `generate session-store` and `generate native-routes`, with
+  read-only help
   at any argument position after `generate`;
 - debug locations for bindings and component calls in renderer failures,
   including the writer of forwarded children when known;
@@ -906,6 +950,9 @@ The current implementation covers:
   reaches the element as a prop its root carries, evaluated in the caller's
   scope, and shared functions live in a typed module
   under `public/js/`;
+- fields that lose what is typed: `cargo rahti check` notes a field that
+  shows a bound value with no handler to take an edit
+  (`RAHTI_UNHANDLED_FIELD`);
 - an agent's working loop in the CLI: `cargo rahti check` for one verdict
   with a next step per problem, `cargo rahti docs` for one section of the
   convention documents, and `cargo rahti explain` for a refusal's code, with
@@ -932,11 +979,18 @@ The current implementation covers:
   saved execution plan comparisons, transport-aware capability discovery,
   reverse file impact and route
   verification plans with test filters, callable guards and paint gaps,
-  direct awaited helper locations, development page timings by pattern and
+  short reports that start with ranked findings (`--full` for the rest),
+  queries followed through awaited helpers, methods and joins to whole-table
+  reads, reads that could go together and writes that commit one by one,
+  development page timings by pattern and
   mode, document size, advisory performance findings, component declarations,
   Rust calls and candidate references, script
-  bindings, same-module socket helpers, typed delegated frames and typed stream event schemas.
+  bindings, same-module socket helpers, typed delegated frames and typed stream event schemas; `cargo rahti check`
+  names each line that leaves a socket's frames untyped, as
+  `note[socket-frames-open]`.
   Stdio callers can select a project configured by the launcher;
+- a simulated distance to the database for one `profile`, which counts the
+  trips each request made and how many waited for an earlier one;
 - explicit local browser exercises through `stress`, `profile` and
   `test --journeys` for bounded calls, browser and process memory, render
   samples, cross-document UI assertions, opt-in failure replay and
@@ -962,7 +1016,7 @@ The current implementation covers:
 - optional native packaging for Windows and Android: the existing application's
   Rust backend compiled for the platform, serving the existing generated router
   on a loopback socket to a system WebView, with packaged application paths, a
-  per-installation session key, a launch-scoped loopback gate, and a five-entry
+  per-installation session key, a launch-scoped loopback gate, and a thirteen-entry
   native command allowlist, and development reload for application Rust and
   assets — opt-in through a separate `cargo-rahti-native` install and an
   application-owned `native/` shell, and absent from a project that did not

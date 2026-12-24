@@ -10,6 +10,7 @@
 
 mod app_url;
 mod assets;
+mod attachment;
 mod attrs;
 pub mod auth;
 pub mod authorization;
@@ -24,6 +25,7 @@ mod dev;
 mod document;
 mod env;
 mod error;
+mod exact;
 pub mod hot;
 mod html;
 pub mod i18n;
@@ -35,6 +37,7 @@ pub mod memory;
 mod metadata;
 mod middleware;
 pub mod observability;
+mod open_streams;
 mod preload;
 pub mod rate_limit;
 mod registry;
@@ -45,10 +48,12 @@ mod rpc;
 pub mod rpc_check;
 pub mod schedule;
 pub mod security;
+mod serve;
 #[doc(hidden)]
 pub mod shape;
 mod shutdown;
 mod ssr;
+mod stalled;
 mod static_export;
 mod statics;
 pub mod testing;
@@ -63,27 +68,32 @@ pub use rahti_mcp as mcp;
 #[cfg(feature = "a2a")]
 pub mod a2a;
 
+/// The application's one public origin, `APP_URL`.
+pub use app_url::{APP_URL_ENV, app_url};
 /// Versioned asset URLs: `asset("/css/styles.css")` is a URL the browser
 /// keeps without revalidating until a deploy changes a public file. The
 /// generated router installs the version and the route that answers it.
-pub use app_url::{APP_URL_ENV, app_url};
 pub use assets::{asset, install as install_assets, routes as asset_routes};
-/// The auth layer, under the name generated code calls it by — beside `csrf`
-/// and `revalidate`, which is where it sits in the router.
-/// Attributes decided at runtime: whether one is written, and what a
-/// `{...pp.props.spread}` brings. `AttrList` and `attribute` are what `html!` expands
+/// The header that makes a response a download with a name of its own.
+pub use attachment::attachment;
+/// Attributes decided at runtime: whether one is written, and what an
+/// `@{..attrs}` spread brings. `AttrList` and `attribute` are what `html!` expands
 /// into; `Attrs` and `Attributes` are what an application writes.
 pub use attrs::{AttrList, Attributes, Attrs, Presence, attribute};
+/// The auth layer, under the name generated code calls it by — beside `csrf`
+/// and `revalidate`, which is where it sits in the router.
 pub use auth::layer as auth_guard;
 /// Brotli or gzip over every response the generated router sends.
 pub use compression::layer as compression;
 pub use dev::database as database_metrics;
 pub use dev::{DEV_ENV, revalidate, routes as dev_routes};
 /// `.env` into the process environment, once. Called by `AuthSettings::from_env`
-/// and by the application's `db::connect`, so a project reaches its variables
+/// and by the application's `db::connect_if_configured`, so a project reaches its variables
 /// whether or not it has a database.
 pub use env::load_env;
-pub use error::{Error, ErrorInfo, ErrorSource, Result, apply_error, panic_response};
+pub use error::{
+    Error, ErrorInfo, ErrorSource, Result, apply_error, method_not_allowed, panic_response,
+};
 pub use html::{Html, PageBody, Render, RenderJs, guard_binding_dollar};
 pub use layout::{
     apply_layout, apply_layout_metadata, apply_root_layout, apply_root_layout_metadata,
@@ -109,10 +119,11 @@ pub use rate_limit::{layer as rate_limit, state as rate_limit_state};
 pub use registry::{RpcEntry, RpcHandler, check_rpc_names, dispatch as dispatch_registered};
 pub use rpc::{
     __rpc_extensions, __rpc_scope, RpcArgument, RpcBody, RpcCall, RpcResponse, RpcReturn,
-    RpcSender, RpcStream, TypedRpcSender, TypedRpcStream, csrf, rpc_extension, rpc_failed,
-    rpc_name, rpc_ok, rpc_panic_response, rpc_stream, rpc_unknown,
+    TypedRpcSender, TypedRpcStream, csrf, rpc_extension, rpc_failed, rpc_name, rpc_ok,
+    rpc_panic_response, rpc_stream, rpc_unknown,
 };
 pub use security::layer as security_headers;
+pub use serve::serve;
 pub use shutdown::{
     Shutdown, begin as begin_shutdown, signal as shutdown_signal, watch as watch_shutdown,
 };
@@ -122,9 +133,10 @@ pub use static_export::{
 };
 pub use statics::{PUBLIC_DIR_ENV, public_dir, public_files};
 pub use upload::{
-    DEFAULT_MAX_FILE, DEFAULT_MAX_JSON, DEFAULT_MAX_UPLOAD, DEFAULT_SPILL_THRESHOLD, MAX_FILE_ENV,
-    MAX_JSON_ENV, MAX_UPLOAD_ENV, RpcFile, RpcFileReader, RpcUpload, SPILL_DIR_ENV,
-    SPILL_THRESHOLD_ENV, max_file, max_json, max_upload, spill_dir, spill_threshold,
+    DEFAULT_MAX_FILE, DEFAULT_MAX_FILE_COUNT, DEFAULT_MAX_JSON, DEFAULT_MAX_UPLOAD,
+    DEFAULT_SPILL_THRESHOLD, MAX_FILE_COUNT_ENV, MAX_FILE_ENV, MAX_JSON_ENV, MAX_UPLOAD_ENV,
+    RpcFile, RpcFileReader, RpcUpload, SPILL_DIR_ENV, SPILL_THRESHOLD_ENV, max_file,
+    max_file_count, max_json, max_upload, spill_dir, spill_threshold,
 };
 pub use validation::{VALIDATION_STATUS, Validate, ValidationErrors, ValidationResult, Validator};
 

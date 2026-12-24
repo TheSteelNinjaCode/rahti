@@ -7,10 +7,11 @@
 //!
 //! So a part is not read whole. It is spooled: chunks accumulate in memory
 //! until they pass [`spill_threshold`], and a part that passes it opens a
-//! temporary file and keeps going on disk. Small parts — which is most of
-//! them — never touch the filesystem and cost exactly what they did before;
-//! a large one costs the threshold, whatever its size. Memory stops being a
-//! function of the upload.
+//! temporary file and keeps going on disk. The small files of a request share
+//! that much memory between them: the ones past it go to disk too, one after
+//! the other in a single temporary file ([`Shelf`]), since a file each would
+//! let one request make a million. Memory is not a function of the upload,
+//! however it is divided.
 //!
 //! What the handler gets back is the same [`RpcFile`] either way. Where the
 //! bytes actually are is the difference between [`RpcFile::save`] renaming a
@@ -28,7 +29,9 @@
 //! ## Cleaning up
 //!
 //! A spilled file is deleted when the last [`RpcFile`] holding it is
-//! dropped, which is the end of the request whether it succeeded or not.
+//! dropped, which is the end of the request whether it succeeded or not. One
+//! that never became an `RpcFile`, because the upload was refused or cut off,
+//! goes with the [`Spool`] that was writing it.
 //! [`RpcFile::save`] takes the file away from that by renaming it, so the
 //! saved file is not deleted behind the handler's back.
 
@@ -61,16 +64,28 @@ pub const DEFAULT_MAX_UPLOAD: usize = 128 * 1024 * 1024;
 /// spend the whole allowance and the rest arrive empty.
 pub const DEFAULT_MAX_FILE: usize = 0;
 
+/// How many files one request may carry, when nothing says otherwise.
+///
+/// The bytes of a small file go to disk, its name and its place in the list
+/// do not: a million empty files would hold 155 MB. More files than this are
+/// sent as several calls, which also gives the page a progress to show.
+pub const DEFAULT_MAX_FILE_COUNT: usize = 1000;
+
+/// How long the lines before one part's content may be: its field's name, its
+/// file's name and its type. An operating system's longest file name is a
+/// tenth of it.
+pub(crate) const MAX_PART_HEAD: usize = 16 * 1024;
+
 /// Where a part stops being held and starts being written.
 ///
-/// 256 KiB is chosen so the parts that are not really files — the string
-/// values `FormData` writes beside them, small images, a JSON blob — stay
-/// in memory and cost no syscalls, while anything big enough for its size
-/// to matter goes to disk.
+/// What the files of one request may hold between them, too. 256 KiB is
+/// chosen so the ones that are not really files — a small image, a JSON blob
+/// — stay in memory and cost no syscalls, while anything big enough for its
+/// size to matter goes to disk.
 pub const DEFAULT_SPILL_THRESHOLD: usize = 256 * 1024;
 
-/// How large an RPC's JSON arguments may be, and each multipart part that is
-/// not a file, when nothing says otherwise.
+/// How large an RPC's JSON arguments may be, and the ones sent beside a file
+/// together, when nothing says otherwise.
 ///
 /// Arguments are one object built in the browser. Generous for that, and
 /// small enough that a misdirected upload is refused rather than buffered:
@@ -84,6 +99,8 @@ pub const MAX_JSON_ENV: &str = "RAHTI_MAX_JSON";
 pub const MAX_UPLOAD_ENV: &str = "RAHTI_MAX_UPLOAD";
 /// Read instead of [`DEFAULT_MAX_FILE`], in bytes.
 pub const MAX_FILE_ENV: &str = "RAHTI_MAX_FILE";
+/// Read instead of [`DEFAULT_MAX_FILE_COUNT`]: a number of files, not bytes.
+pub const MAX_FILE_COUNT_ENV: &str = "RAHTI_MAX_FILE_COUNT";
 /// Read instead of [`DEFAULT_SPILL_THRESHOLD`], in bytes.
 pub const SPILL_THRESHOLD_ENV: &str = "RAHTI_SPILL_THRESHOLD";
 /// Where spilled files are written. The system temporary directory when unset.
@@ -104,8 +121,8 @@ pub fn max_upload() -> usize {
     *VALUE.get_or_init(|| size_from_env(MAX_UPLOAD_ENV).unwrap_or(DEFAULT_MAX_UPLOAD))
 }
 
-/// The limit on an RPC's JSON arguments, and on a part that is not a file:
-/// never more than [`max_upload`], which bounds the whole body.
+/// The limit on an RPC's JSON arguments, and on the ones sent beside a file
+/// together: never more than [`max_upload`], which bounds the whole body.
 pub fn max_json() -> usize {
     static VALUE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *VALUE.get_or_init(|| {
@@ -126,6 +143,18 @@ pub fn max_file() -> usize {
             limit => limit.min(max_upload()),
         },
     )
+}
+
+/// How many files one request may carry. Zero in the environment is no limit
+/// but the request's size.
+pub fn max_file_count() -> usize {
+    static VALUE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *VALUE.get_or_init(|| {
+        match size_from_env(MAX_FILE_COUNT_ENV).unwrap_or(DEFAULT_MAX_FILE_COUNT) {
+            0 => usize::MAX,
+            count => count,
+        }
+    })
 }
 
 /// Where a part stops being held in memory.
@@ -149,7 +178,7 @@ pub fn spill_dir() -> PathBuf {
 ///
 /// A value that is not a number is a misconfiguration rather than a request
 /// for the default, so it is said out loud instead of quietly ignored.
-fn size_from_env(name: &str) -> Option<usize> {
+pub(crate) fn size_from_env(name: &str) -> Option<usize> {
     let raw = std::env::var(name).ok()?;
     let raw = raw.trim();
     if raw.is_empty() {
@@ -168,6 +197,36 @@ fn size_from_env(name: &str) -> Option<usize> {
     }
 }
 
+/// What a multipart body that stopped arriving is answered with: 413 for one
+/// that reached the request's limit, 400 for one that was cut short.
+pub(crate) fn multer_status(error: &multer::Error) -> StatusCode {
+    let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(error) = cause {
+        if error.is::<http_body_util::LengthLimitError>() {
+            return StatusCode::PAYLOAD_TOO_LARGE;
+        }
+        cause = error.source();
+    }
+    StatusCode::BAD_REQUEST
+}
+
+/// The message beside that status. The parser's own words for a body over the
+/// limit are that it could not parse one, which sends the reader to the form.
+pub(crate) fn stopped_early(
+    what: &str,
+    status: StatusCode,
+    error: &dyn std::fmt::Display,
+) -> String {
+    if status == StatusCode::PAYLOAD_TOO_LARGE {
+        return format!(
+            "rahti: the upload that carries `{what}` is larger than {} MiB.\n  \
+             {MAX_UPLOAD_ENV} is how large a whole request may be.",
+            max_upload() / (1024 * 1024)
+        );
+    }
+    format!("rahti: `{what}` did not arrive whole — {error}.")
+}
+
 /// What the multipart loop is allowed to do with one part.
 ///
 /// Resolved once per call rather than read out of the environment at every
@@ -179,9 +238,11 @@ pub(crate) struct Limits {
     pub file: usize,
     /// Where a file stops being held and starts being written.
     pub spill_at: usize,
-    /// The most a part with no filename may weigh. It becomes a string, so
-    /// this is small and it never spills.
+    /// The most the parts with no filename may weigh together, their names
+    /// included. They become strings, so this is small and none ever spills.
     pub value: usize,
+    /// The most files one request may carry.
+    pub files: usize,
 }
 
 impl Limits {
@@ -190,14 +251,16 @@ impl Limits {
             file: max_file(),
             spill_at: spill_threshold(),
             value,
+            files: max_file_count(),
         }
     }
 
-    /// What one part gets, which depends on whether it is a file.
-    pub(crate) fn for_part(&self, is_file: bool) -> (usize, usize) {
+    /// What one part gets, which depends on whether it is a file. A value
+    /// gets what the ones before it `left`.
+    pub(crate) fn for_part(&self, is_file: bool, left: usize) -> (usize, usize) {
         match is_file {
             true => (self.file, self.spill_at),
-            false => (self.value, usize::MAX),
+            false => (left, usize::MAX),
         }
     }
 }
@@ -227,6 +290,13 @@ pub(crate) enum FileBody {
     /// an `RpcFile` clones — and counted, because the last one out deletes
     /// it.
     Spilled(Arc<Spilled>),
+    /// A small file whose request had no memory left for it: `len` bytes of
+    /// the temporary file it shares with the others like it.
+    Shelved {
+        shelf: Arc<Shelved>,
+        at: u64,
+        len: usize,
+    },
 }
 
 impl FileBody {
@@ -234,8 +304,55 @@ impl FileBody {
         match self {
             FileBody::Memory(bytes) => bytes.len(),
             FileBody::Spilled(file) => file.len,
+            FileBody::Shelved { len, .. } => *len,
         }
     }
+}
+
+/// The temporary file the small files of one request share, kept open: they
+/// are read from it by position, and opening it for each costs far more than
+/// reading one. The handle is first, so that it is closed before the file is
+/// deleted.
+#[derive(Debug)]
+pub(crate) struct Shelved {
+    handle: std::fs::File,
+    _file: Spilled,
+}
+
+impl Shelved {
+    /// One of the files on it. It is small, or it would have a file of its
+    /// own, so it is read whole.
+    async fn read(self: &Arc<Self>, at: u64, len: usize) -> io::Result<Bytes> {
+        let shelf = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            let mut bytes = vec![0; len];
+            read_exact_at(&shelf.handle, &mut bytes, at)?;
+            Ok(Bytes::from(bytes))
+        })
+        .await
+        .map_err(io::Error::other)?
+    }
+}
+
+#[cfg(unix)]
+fn read_exact_at(file: &std::fs::File, bytes: &mut [u8], at: u64) -> io::Result<()> {
+    std::os::unix::fs::FileExt::read_exact_at(file, bytes, at)
+}
+
+#[cfg(windows)]
+fn read_exact_at(file: &std::fs::File, mut bytes: &mut [u8], mut at: u64) -> io::Result<()> {
+    while !bytes.is_empty() {
+        match std::os::windows::fs::FileExt::seek_read(file, bytes, at) {
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(read) => {
+                bytes = &mut bytes[read..];
+                at += read as u64;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 /// A part that went to disk.
@@ -285,8 +402,10 @@ impl RpcFile {
     }
 
     /// The reported name reduced to something that cannot escape a directory:
-    /// no path, no `..`, and nothing outside letters, digits, `.`, `-` and
-    /// `_`. `None` when nothing usable is left.
+    /// no path, no `..`, and nothing outside ASCII letters, digits, `.`, `-`
+    /// and `_`, in at most 120 characters. `None` when nothing usable is left.
+    /// Keep [`RpcFile::name`] for what a person reads, and give it back with
+    /// [`crate::attachment`].
     ///
     /// Joining an unfiltered upload name onto a directory is how a file ends
     /// up written somewhere else entirely, so this is separate from
@@ -319,7 +438,7 @@ impl RpcFile {
     /// [`RpcFile::reader`] already do the right thing on both sides — but
     /// worth being able to assert in a test.
     pub fn is_spilled(&self) -> bool {
-        matches!(self.body, FileBody::Spilled(_))
+        !matches!(self.body, FileBody::Memory(_))
     }
 
     /// Every byte, at once.
@@ -333,6 +452,7 @@ impl RpcFile {
         match &self.body {
             FileBody::Memory(bytes) => Ok(bytes.clone()),
             FileBody::Spilled(file) => Ok(Bytes::from(tokio::fs::read(file.path()?).await?)),
+            FileBody::Shelved { shelf, at, len } => shelf.read(*at, *len).await,
         }
     }
 
@@ -341,7 +461,7 @@ impl RpcFile {
     pub async fn into_bytes(self) -> io::Result<Bytes> {
         match self.body {
             FileBody::Memory(bytes) => Ok(bytes),
-            FileBody::Spilled(_) => self.bytes().await,
+            FileBody::Spilled(_) | FileBody::Shelved { .. } => self.bytes().await,
         }
     }
 
@@ -372,6 +492,9 @@ impl RpcFile {
                     _spilled: Arc::clone(file),
                 }
             }
+            FileBody::Shelved { shelf, at, len } => {
+                Source::Memory(io::Cursor::new(shelf.read(*at, *len).await?))
+            }
         }))
     }
 
@@ -390,9 +513,10 @@ impl RpcFile {
     /// A spilled file is *renamed* into place when it can be, which moves no
     /// bytes at all and is why this consumes `self`: after the rename there
     /// is no temporary file left to read. When a rename is not possible —
-    /// the destination is on another filesystem, or a clone of this file is
-    /// still alive somewhere — it falls back to a streaming copy, which
-    /// still never holds more than a buffer.
+    /// the destination is on another filesystem, a clone of this file is
+    /// still alive somewhere, or it is a small one that shares its temporary
+    /// file with others — it is copied, without holding more than a buffer
+    /// of a large one.
     ///
     /// [`RpcFile::copy_to`] is the same thing for a handler that wants to
     /// keep reading afterwards.
@@ -402,6 +526,7 @@ impl RpcFile {
         let shared = match self.body {
             FileBody::Memory(bytes) => return tokio::fs::write(path, &bytes).await,
             FileBody::Spilled(shared) => shared,
+            shelved @ FileBody::Shelved { .. } => return copy_file(&shelved, path).await,
         };
 
         // Unique means nothing else can read it afterwards, which is what
@@ -449,7 +574,7 @@ impl Spilled {
 fn safe_name(reported: &str) -> Option<String> {
     let base = reported.rsplit(['/', '\\']).next().unwrap_or(reported);
 
-    let cleaned: String = base
+    let cleaned: Vec<char> = base
         .chars()
         .map(|c| match c {
             c if c.is_ascii_alphanumeric() => c,
@@ -459,8 +584,25 @@ fn safe_name(reported: &str) -> Option<String> {
         .collect();
 
     // A name that is only dots is `.` or `..` — a directory, not a file.
-    let cleaned = cleaned.trim_matches('.').to_string();
-    (!cleaned.is_empty()).then_some(cleaned)
+    // One longer than a file system takes is cut, and keeps its ending.
+    let cleaned = crate::attachment::shorten(cleaned);
+    let cleaned = cleaned.trim_matches('.');
+    // Windows opens a device for these names, whatever ending they have.
+    let stem = cleaned.split('.').next().unwrap_or_default();
+    let device = ["con", "prn", "aux", "nul"]
+        .iter()
+        .any(|name| stem.eq_ignore_ascii_case(name))
+        || (stem.len() == 4
+            && stem.is_ascii()
+            && ["com", "lpt"]
+                .iter()
+                .any(|name| stem[..3].eq_ignore_ascii_case(name))
+            && stem.ends_with(|c: char| c.is_ascii_digit()));
+    match cleaned {
+        "" => None,
+        name if device => Some(format!("_{name}")),
+        name => Some(name.to_string()),
+    }
 }
 
 /// Write a body out without holding it, whichever side it is on.
@@ -473,6 +615,97 @@ async fn copy_file(body: &FileBody, path: &Path) -> io::Result<()> {
             tokio::io::copy(&mut from, &mut to).await?;
             to.flush().await
         }
+        FileBody::Shelved { shelf, at, len } => {
+            tokio::fs::write(path, shelf.read(*at, *len).await?).await
+        }
+    }
+}
+
+/// Hands a multipart parser one piece of the body at a time.
+///
+/// `multer` takes whatever the connection has ready each time it is asked for
+/// anything, whether it needs more or not. Where the disk or the handler is
+/// slower than the network, the upload then gathers in the parser's memory.
+/// The body behind this answers "not yet" until [`Feed::next`] sees the
+/// parser come to a halt over it, and then gives one piece.
+#[derive(Clone, Default)]
+pub(crate) struct Feed(Arc<std::sync::Mutex<Hunger>>);
+
+#[derive(Default)]
+struct Hunger {
+    /// The parser asked for more and was told to wait.
+    asked: bool,
+    /// It may take one piece.
+    may_take: bool,
+    /// What it took since [`Feed::head`] began, in bytes.
+    taken: usize,
+}
+
+impl Feed {
+    fn hunger(&self) -> std::sync::MutexGuard<'_, Hunger> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// The body to give the parser.
+    pub(crate) fn body<S, E>(&self, mut body: S) -> impl Stream<Item = Result<Bytes, E>> + use<S, E>
+    where
+        S: Stream<Item = Result<Bytes, E>> + Unpin,
+    {
+        let feed = self.clone();
+        futures_util::stream::poll_fn(move |cx| {
+            let mut hunger = feed.hunger();
+            if !hunger.may_take {
+                hunger.asked = true;
+                return Poll::Pending;
+            }
+            let piece = Pin::new(&mut body).poll_next(cx);
+            hunger.may_take = piece.is_pending();
+            if let Poll::Ready(Some(Ok(piece))) = &piece {
+                hunger.taken += piece.len();
+            }
+            piece
+        })
+    }
+
+    /// Wait for the lines before the next part's content. `None` is a part
+    /// whose lines go on past [`MAX_PART_HEAD`]: the parser holds them until
+    /// they end, and nothing else bounds a name.
+    pub(crate) async fn head<F: Future>(&self, reading: F) -> Option<F::Output> {
+        self.hunger().taken = 0;
+        self.feed(reading, MAX_PART_HEAD).await
+    }
+
+    /// Wait for what the parser is reading, feeding it as it runs out.
+    pub(crate) async fn next<F: Future>(&self, reading: F) -> F::Output {
+        self.hunger().taken = 0;
+        self.feed(reading, usize::MAX)
+            .await
+            .expect("nothing takes this much")
+    }
+
+    /// Feed the parser until it has read, or asks for more than `most`.
+    async fn feed<F: Future>(&self, reading: F, most: usize) -> Option<F::Output> {
+        let mut reading = std::pin::pin!(reading);
+        std::future::poll_fn(|cx| {
+            loop {
+                self.hunger().asked = false;
+                if let Poll::Ready(read) = reading.as_mut().poll(cx) {
+                    return Poll::Ready(Some(read));
+                }
+                let mut hunger = self.hunger();
+                if hunger.asked && !hunger.may_take && hunger.taken >= most {
+                    return Poll::Ready(None);
+                }
+                if !hunger.asked || hunger.may_take {
+                    // It waits for the connection, which wakes it.
+                    return Poll::Pending;
+                }
+                hunger.may_take = true;
+            }
+        })
+        .await
     }
 }
 
@@ -513,7 +746,10 @@ pub struct RpcUpload {
     content_type: Option<String>,
     limit: usize,
     read: usize,
+    /// A piece read before the handler was given the file.
+    ahead: Option<Bytes>,
     field: multer::Field<'static>,
+    feed: Feed,
     /// The parser the field came out of. Not used again — held because
     /// dropping it early would be dropping the request body the field is
     /// still reading from.
@@ -523,7 +759,9 @@ pub struct RpcUpload {
 impl RpcUpload {
     pub(crate) fn new(
         field: multer::Field<'static>,
+        ahead: Option<Bytes>,
         parser: Box<multer::Multipart<'static>>,
+        feed: Feed,
         limit: usize,
     ) -> Self {
         RpcUpload {
@@ -531,7 +769,9 @@ impl RpcUpload {
             content_type: field.content_type().map(|m| m.to_string()),
             limit,
             read: 0,
+            ahead,
             field,
+            feed,
             _parser: parser,
         }
     }
@@ -569,14 +809,12 @@ impl RpcUpload {
 
     /// The next piece, or `None` at the end of the file.
     pub async fn chunk(&mut self) -> crate::Result<Option<Bytes>> {
-        let chunk = match self.field.chunk().await {
-            Ok(chunk) => chunk,
-            Err(e) => {
-                return Err(Error::new(
-                    StatusCode::BAD_REQUEST,
-                    format!("rahti: `{}` did not arrive whole — {e}.", self.name),
-                ));
-            }
+        let chunk = match self.ahead.take() {
+            Some(chunk) => Some(chunk),
+            None => self.feed.next(self.field.chunk()).await.map_err(|e| {
+                let status = multer_status(&e);
+                Error::new(status, stopped_early(&self.name, status, &e))
+            })?,
         };
 
         let Some(chunk) = chunk else { return Ok(None) };
@@ -713,8 +951,9 @@ pub(crate) struct Spool {
     /// What a part may weigh before it is refused.
     limit: usize,
     /// Where it goes once it passes [`spill_threshold`]. `None` while it is
-    /// still small enough to be held.
-    file: Option<(PathBuf, tokio::io::BufWriter<tokio::fs::File>)>,
+    /// still small enough to be held. The writer is first, so that it is
+    /// closed before a spool that never finished deletes the file.
+    file: Option<(tokio::io::BufWriter<tokio::fs::File>, Spilled)>,
     held: Vec<u8>,
     len: usize,
 }
@@ -755,7 +994,7 @@ impl Spool {
         }
 
         // Already on disk: keep going there.
-        if let Some((_, writer)) = &mut self.file {
+        if let Some((writer, _)) = &mut self.file {
             writer.write_all(&chunk).await?;
             return Ok(());
         }
@@ -768,14 +1007,17 @@ impl Spool {
 
         // The chunk that tipped it over: open the file, hand it what was
         // held, and carry on from there.
-        let (path, file) = create_spill_file().await?;
-        let mut writer = tokio::io::BufWriter::new(file);
+        let (writer, _) = self.file.insert(create_spill_file().await?);
         writer.write_all(&self.held).await?;
         writer.write_all(&chunk).await?;
         self.held = Vec::new();
-        self.held.shrink_to_fit();
-        self.file = Some((path, writer));
         Ok(())
+    }
+
+    /// Where it is on disk, once it is.
+    #[cfg(test)]
+    pub(crate) fn path(&self) -> Option<PathBuf> {
+        self.file.as_ref().and_then(|(_, file)| file.path.clone())
     }
 
     /// How much has been taken so far.
@@ -788,15 +1030,13 @@ impl Spool {
     pub(crate) async fn finish(mut self) -> Result<FileBody, SpoolError> {
         match self.file.take() {
             None => Ok(FileBody::Memory(Bytes::from(self.held))),
-            Some((path, mut writer)) => {
+            Some((mut writer, mut file)) => {
                 // A buffered writer that is dropped without this loses
                 // whatever was still in the buffer, silently.
                 writer.flush().await?;
                 writer.shutdown().await?;
-                Ok(FileBody::Spilled(Arc::new(Spilled {
-                    path: Some(path),
-                    len: self.len,
-                })))
+                file.len = self.len;
+                Ok(FileBody::Spilled(Arc::new(file)))
             }
         }
     }
@@ -807,14 +1047,84 @@ impl Spool {
     }
 }
 
-/// Open a temporary file nobody else is going to pick.
+/// Where the small files of one request go: into the memory they share while
+/// there is some left, and after that into one temporary file, one behind the
+/// other.
+pub(crate) struct Shelf {
+    /// The memory left, of what was [`spill_threshold`].
+    left: usize,
+    file: Option<(tokio::io::BufWriter<tokio::fs::File>, Arc<Shelved>)>,
+    /// How much the temporary file holds.
+    len: u64,
+}
+
+impl Shelf {
+    pub(crate) fn new(memory: usize) -> Self {
+        Shelf {
+            left: memory,
+            file: None,
+            len: 0,
+        }
+    }
+
+    /// Find a place for a part that has arrived whole. One that went to a
+    /// file of its own stays there.
+    pub(crate) async fn place(&mut self, body: FileBody) -> Result<FileBody, SpoolError> {
+        let FileBody::Memory(bytes) = body else {
+            return Ok(body);
+        };
+        if let Some(left) = self.left.checked_sub(bytes.len()) {
+            self.left = left;
+            return Ok(FileBody::Memory(bytes));
+        }
+        // A file of a few bytes takes less than the `RpcFile` naming it.
+        if bytes.len() <= size_of::<RpcFile>() {
+            return Ok(FileBody::Memory(bytes));
+        }
+
+        let (writer, shelf) = match &mut self.file {
+            Some(open) => open,
+            closed => {
+                let (writer, file) = create_spill_file().await?;
+                let handle = writer.get_ref().try_clone().await?.into_std().await;
+                closed.insert((
+                    writer,
+                    Arc::new(Shelved {
+                        handle,
+                        _file: file,
+                    }),
+                ))
+            }
+        };
+        writer.write_all(&bytes).await?;
+        let at = self.len;
+        self.len += bytes.len() as u64;
+        Ok(FileBody::Shelved {
+            shelf: Arc::clone(shelf),
+            at,
+            len: bytes.len(),
+        })
+    }
+
+    /// Finish the temporary file, before any part of it is read.
+    pub(crate) async fn close(self) -> Result<(), SpoolError> {
+        if let Some((mut writer, _)) = self.file {
+            writer.flush().await?;
+            writer.shutdown().await?;
+        }
+        Ok(())
+    }
+}
+
+/// Open a temporary file nobody else is going to pick, deleted when what is
+/// returned is dropped.
 ///
 /// The name is random rather than a counter because the spill directory is
 /// shared with every other process on the machine, and `create_new` turns a
 /// collision into an error rather than into two uploads writing over each
 /// other. The randomness comes from the operating system, the same place
 /// CSRF tokens come from.
-async fn create_spill_file() -> io::Result<(PathBuf, tokio::fs::File)> {
+async fn create_spill_file() -> io::Result<(tokio::io::BufWriter<tokio::fs::File>, Spilled)> {
     let dir = spill_dir();
 
     for _ in 0..8 {
@@ -825,12 +1135,19 @@ async fn create_spill_file() -> io::Result<(PathBuf, tokio::fs::File)> {
         let path = dir.join(format!("rahti-upload-{name}.part"));
 
         match tokio::fs::OpenOptions::new()
+            .read(true)
             .write(true)
             .create_new(true)
             .open(&path)
             .await
         {
-            Ok(file) => return Ok((path, file)),
+            Ok(file) => {
+                let spilled = Spilled {
+                    path: Some(path),
+                    len: 0,
+                };
+                return Ok((tokio::io::BufWriter::new(file), spilled));
+            }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
         }

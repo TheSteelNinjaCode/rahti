@@ -222,7 +222,8 @@ fn client_component(
     if let Ok(mut parsed) = rahti_js::template::parse(markup.stream()) {
         // Reported beside the whole expansion, so the template is still
         // the client component's and this is the one error.
-        if let Err(err) = check_reads(&parsed.client_code, name, &names) {
+        let has_children = params.iter().any(|(param, _)| param == "children");
+        if let Err(err) = check_reads(&parsed.client_code, name, &names, has_children) {
             refused = to_compile_error_item(&err, rahti_js::explain::default::COMPONENT);
         }
         if let Some(err) =
@@ -468,6 +469,7 @@ fn check_reads(
     code: &[rahti_js::template::ClientSource],
     name: &str,
     params: &[String],
+    has_children: bool,
 ) -> Result<(), Error> {
     use rahti_js::template::ClientKind;
     let declared: Vec<String> = params
@@ -494,15 +496,13 @@ fn check_reads(
             .as_ref()
             .and_then(|tokens| token_named(tokens.clone(), prop))
             .unwrap_or(source.span);
-        return Err(Error {
-            span,
-            msg: crate::authoring::prop_undeclared(
-                name,
-                prop,
-                params,
-                &crate::rpc_calls::Locator::new(source).line_at(at.start),
-            ),
-        });
+        let place = crate::rpc_calls::Locator::new(source).line_at(at.start);
+        let msg = if prop == "children" {
+            crate::authoring::children_as_prop(&format!("`{name}`"), has_children, &place)
+        } else {
+            crate::authoring::prop_undeclared(name, prop, params, &place)
+        };
+        return Err(Error { span, msg });
     }
     Ok(())
 }

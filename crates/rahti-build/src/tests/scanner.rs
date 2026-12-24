@@ -701,7 +701,6 @@ fn top_level_group_layouts_are_roots_of_their_own() {
 /// nothing below the layout. Only the build knows the layout is a root, so
 /// only the build can refuse it.
 #[test]
-#[should_panic(expected = "root layout with no `@{children}`")]
 fn a_root_layout_without_children_is_refused() {
     let tree = Tree::new("root-nochildren");
     tree.page("page.rs").file(
@@ -710,7 +709,35 @@ fn a_root_layout_without_children_is_refused() {
          \x20   html! {r##\"<html><body>@{Html::concat([children])}</body></html>\"##}\n\
          }\n",
     );
-    scan(tree.path());
+    // Reported with the rest of the compile, not by failing the build script,
+    // and named by the file and line of the layout's template.
+    let scanned = scan(tree.path());
+    let [refusal] = scanned.refusals.as_slice() else {
+        panic!("one refusal: {:?}", scanned.refusals);
+    };
+    assert!(
+        refusal.starts_with("rahti[RAHTI_ROOT_LAYOUT_CHILDREN]: the root layout at "),
+        "{refusal}"
+    );
+    assert!(
+        refusal.contains("layout.rs:2 has no `@{children}`"),
+        "{refusal}"
+    );
+    assert_eq!(scanned.entries.len(), 2, "the routes are still scanned");
+}
+
+/// `{pp.props.children}` is refused by `html!` where it is written, so the
+/// build adds no second error for the same line.
+#[test]
+fn a_root_layout_reading_children_as_a_prop_is_left_to_the_macro() {
+    let tree = Tree::new("root-prop-children");
+    tree.page("page.rs").file(
+        "layout.rs",
+        "pub fn layout(children: Html) -> Html {\n\
+         \x20   html! { <html><body>{pp.props.children}</body></html> }\n\
+         }\n",
+    );
+    assert_eq!(scan(tree.path()).refusals, Vec::<String>::new());
 }
 
 #[test]
@@ -729,7 +756,6 @@ fn a_root_layout_placing_its_children_is_kept() {
 /// A `@{children}` named in a comment is prose, not markup — it satisfies
 /// nothing.
 #[test]
-#[should_panic(expected = "root layout with no `@{children}`")]
 fn children_in_a_comment_do_not_count() {
     let tree = Tree::new("root-comment-children");
     tree.page("page.rs").file(
@@ -739,7 +765,7 @@ fn children_in_a_comment_do_not_count() {
          \x20   html! {r##\"<html><body>@{Html::concat([children])}</body></html>\"##}\n\
          }\n",
     );
-    scan(tree.path());
+    assert_eq!(scan(tree.path()).refusals.len(), 1);
 }
 
 /// A page with no document of its own, in an app that has two: navigating to
@@ -1003,6 +1029,18 @@ fn a_page_without_its_function_is_refused() {
     scan(tree.path());
 }
 
+/// A file of another encoding is said to be one, not to lack its function.
+#[test]
+#[should_panic(expected = "page.rs:2 is not UTF-8 text")]
+fn a_page_of_another_encoding_is_named() {
+    let tree = Tree::new("latin1page");
+    tree.file("page.rs", "");
+    let mut source = b"// one\n// caf".to_vec();
+    source.extend(b"\xe9\npub async fn page() -> Html { todo!() }");
+    std::fs::write(tree.path().join("page.rs"), source).unwrap();
+    scan(tree.path());
+}
+
 #[test]
 #[should_panic(
     expected = "declares `async fn page() -> Html`, which the generated router cannot call: it is private"
@@ -1163,4 +1201,44 @@ fn a_convention_file_directly_under_native_is_refused() {
     if let Err(payload) = result {
         std::panic::resume_unwind(payload);
     }
+}
+
+/// `#[rahti::rpc]` compiles like `#[rpc]`, so it is one: left out of the scan
+/// it would have no route and answer 404. `auth` survives the path.
+#[test]
+fn an_attribute_written_by_its_path_is_found_with_its_auth() {
+    let tree = Tree::new("attribute-paths");
+    tree.file(
+        "page.rs",
+        "#[rahti::rpc]\npub async fn open_one() {}\n\
+         #[crate::rahti::rpc(auth)]\npub async fn private_one() {}\n\
+         #[::rahti::socket(auth)] pub async fn room(socket: Socket) {}\n\
+         #[crate::rahti::socket]\npub async fn hall(socket: Socket) {}\n\
+         #[other::rpc]\npub async fn not_ours() {}\n",
+    );
+    let file = tree.path().join("page.rs").to_string_lossy().into_owned();
+    let found = |callables: Vec<Callable>| -> Vec<(String, bool)> {
+        callables.into_iter().map(|c| (c.name, c.auth)).collect()
+    };
+    assert_eq!(
+        found(rpc_callables(&file)),
+        [("open_one".into(), false), ("private_one".into(), true)]
+    );
+    assert_eq!(
+        found(socket_callables(&file)),
+        [("room".into(), true), ("hall".into(), false)]
+    );
+}
+
+#[test]
+fn an_attribute_of_another_crate_is_not_ours() {
+    let is = |source: &str, name: &str| {
+        let function: syn::ItemFn = syn::parse_str(&format!("{source} fn f() {{}}")).unwrap();
+        is_attribute(&function.attrs[0], name)
+    };
+    assert!(is("#[rpc(auth)]", "rpc"));
+    assert!(is("#[rahti::job(attempts = 3)]", "job"));
+    assert!(is("#[crate::rahti::component]", "component"));
+    assert!(!is("#[other::rpc]", "rpc"));
+    assert!(!is("#[rahti::rpc]", "socket"));
 }

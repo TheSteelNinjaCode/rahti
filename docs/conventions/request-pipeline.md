@@ -20,7 +20,7 @@ response and unwinds in reverse order.
 use axum::extract::Request;
 use axum::http::HeaderValue;
 use axum::response::Response;
-use rahti::request_pipeline::{Next, RequestPipeline};
+use crate::rahti::request_pipeline::{Next, RequestPipeline};
 
 async fn request_marker(request: Request, next: Next) -> Response {
     let mut response = next.run(request).await;
@@ -109,6 +109,27 @@ That response is final application content: page layouts, page caching, body
 parsing, and the handler do not run. Framework security headers still apply.
 Return the response shape the caller expects—normally JSON for an RPC or API
 and HTML or a redirect for a page.
+
+For an RPC or an API, a `rahti::Error` turned into a response is that JSON.
+Its message is what the script catches, as `failure.message` beside
+`failure.status`:
+
+```rust
+async fn suspended_teams(request: Request, next: Next) -> Response {
+    if request.method() == axum::http::Method::POST && team_is_suspended(&request) {
+        return rahti::Error::public(
+            axum::http::StatusCode::LOCKED,
+            "This team is suspended.",
+        )
+        .into_response();
+    }
+    next.run(request).await
+}
+```
+
+While developing, `cargo rahti status` lists a page whose URL the middleware
+answered itself as `note[answered-early]`: the page behind it was never sent,
+so nothing is known about it.
 
 Do not use a short circuit to recreate authentication, authorization, CSRF, or
 rate limiting. Rahti owns those boundaries, and their dedicated APIs preserve

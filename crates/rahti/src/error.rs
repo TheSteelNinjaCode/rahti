@@ -15,12 +15,12 @@
 use std::any::Any;
 use std::fmt::Display;
 
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 
 use super::html::{Html, PageBody};
 
-const UNEXPECTED_ERROR: &str = "An unexpected error occurred.";
+pub(crate) const UNEXPECTED_ERROR: &str = "An unexpected error occurred.";
 
 #[cfg(test)]
 #[path = "tests/error.rs"]
@@ -34,7 +34,10 @@ pub struct ErrorSource(pub String);
 /// A page failure.
 ///
 /// Deliberately does not implement [`std::error::Error`], so that
-/// `From<E: Error>` stays available for `?`.
+/// `From<E: Error>` stays available for `?`. It does implement [`Display`],
+/// which writes [`Error::message`]: the diagnostic, private text of a 5xx
+/// included. That is what a log line or a job's failure wants, and never an
+/// answer to a client.
 ///
 /// The fields live behind one allocation, so the value is a single pointer:
 /// a `rahti::Result<T>` stays small, and Clippy's `result_large_err` has
@@ -48,6 +51,9 @@ struct ErrorInner {
     message: String,
     public_message: Option<String>,
     details: Option<serde_json::Value>,
+    /// Built by [`Error::public`]: an answer the application chose to give,
+    /// rather than something that went wrong.
+    deliberate: bool,
 }
 
 impl Error {
@@ -60,6 +66,7 @@ impl Error {
             public_message: (!status.is_server_error()).then(|| message.clone()),
             message,
             details: None,
+            deliberate: false,
         }))
     }
 
@@ -75,7 +82,8 @@ impl Error {
     ///
     /// Prefer [`Error::new`] for expected 4xx failures and [`Error::internal`]
     /// for unexpected failures. This constructor is for deliberate public
-    /// 5xx explanations such as a maintenance response.
+    /// 5xx explanations such as a maintenance response, and `cargo rahti
+    /// status` reports one as a note rather than a failure.
     pub fn public(status: StatusCode, message: impl Display) -> Self {
         let message = message.to_string();
         Error(Box::new(ErrorInner {
@@ -83,6 +91,7 @@ impl Error {
             public_message: Some(message.clone()),
             message,
             details: None,
+            deliberate: true,
         }))
     }
 
@@ -134,15 +143,20 @@ impl Error {
     }
 
     pub(crate) fn record(&self, target: &str) {
-        super::dev::record_server(
-            if self.0.status.is_server_error() {
-                "error"
-            } else {
-                "warn"
-            },
-            target,
-            &format!("rahti: {} — {}", self.0.status, self.0.message),
-        );
+        let message = format!("rahti: {} — {}", self.0.status, self.0.message);
+        if !self.0.status.is_server_error() {
+            super::dev::record_server("warn", target, &message);
+        } else if self.0.deliberate {
+            super::dev::record_deliberate(target, &message);
+        } else {
+            super::dev::record_server("error", target, &message);
+        }
+    }
+}
+
+impl Display for Error {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.message())
     }
 }
 
@@ -221,7 +235,55 @@ pub fn panic_response(err: Box<dyn Any + Send + 'static>) -> Response {
     problem_response(StatusCode::INTERNAL_SERVER_ERROR, client_message)
 }
 
-fn problem_response(status: StatusCode, detail: String) -> Response {
+/// Whether the client asked for JSON and not for a page: an `Accept` that
+/// names `application/json` or an `application/…+json` type, and no HTML.
+/// A browser names HTML, and `*/*` alone asks for nothing in particular, so
+/// both keep the HTML answer. An rpc has a JSON shape of its own.
+pub(crate) fn wants_problem(headers: &HeaderMap) -> bool {
+    if headers.contains_key(super::rate_limit::RPC_HEADER) {
+        return false;
+    }
+    let mut json = false;
+    let ranges = headers
+        .get_all(axum::http::header::ACCEPT)
+        .into_iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','));
+    for range in ranges {
+        let mut parts = range.split(';');
+        let media = parts.next().unwrap_or_default().trim().to_ascii_lowercase();
+        let refused = parts.any(|parameter| {
+            parameter
+                .trim()
+                .strip_prefix("q=")
+                .and_then(|quality| quality.parse::<f32>().ok())
+                == Some(0.0)
+        });
+        if refused {
+            continue;
+        }
+        if matches!(media.as_str(), "text/html" | "application/xhtml+xml") {
+            return false;
+        }
+        json |= media
+            .strip_prefix("application/")
+            .is_some_and(|kind| kind == "json" || kind.ends_with("+json"));
+    }
+    json
+}
+
+/// What a `route.rs` answers for a method it does not export: 405, with the
+/// methods it has in `Allow`, which the router writes.
+pub async fn method_not_allowed(headers: HeaderMap) -> Response {
+    let status = StatusCode::METHOD_NOT_ALLOWED;
+    if wants_problem(&headers) {
+        problem_response(status, "This path does not answer this method.".into())
+    } else {
+        status.into_response()
+    }
+}
+
+pub(crate) fn problem_response(status: StatusCode, detail: String) -> Response {
     let mut body = serde_json::Map::new();
     body.insert(
         "type".into(),

@@ -115,8 +115,12 @@ fn a_bare_force_takes_the_framework_and_leaves_the_app() {
     let options = Options::parse(&["--force"]).expect("a bare force");
     assert!(options.forces("src/main.rs"));
     assert!(options.forces("docs/conventions/routing.md"));
+    assert!(options.forces("public/js/main.js"));
     assert!(!options.forces("src/app/page.rs"));
     assert!(!options.forces("src/models/invoice.rs"));
+    for own in ["public/js/app.js", "public/llms.txt", "public/favicon.ico"] {
+        assert!(!options.forces(own), "{own}");
+    }
 }
 
 /// Named paths take exactly what they name, application file or not: that is
@@ -256,6 +260,26 @@ fn template() -> Vec<(String, Vec<u8>)> {
     vec![(DOC.to_string(), b"the template".to_vec())]
 }
 
+/// An existing project gets the folder for stored files, unless it has one.
+#[test]
+fn the_uploads_folder_is_added_and_never_put_over_one_in_use() {
+    let options = Options::parse(&[]).unwrap();
+    let files = vec![(UPLOADS_IGNORE.to_string(), b"*\n".to_vec())];
+
+    let root = project_with(&[("public/js/main.js", "")]);
+    let (adds, ledger) = plan(&root, &files, &Ledger::new(), &options);
+    assert_eq!(adds.added, [UPLOADS_IGNORE]);
+    assert!(ledger.contains_key(UPLOADS_IGNORE));
+
+    // A project that already keeps files there may have committed some, and
+    // the rule would hide the next one from Git.
+    let root = project_with(&[("public/uploads/seed.png", "")]);
+    let (leaves, ledger) = plan(&root, &files, &Ledger::new(), &options);
+    assert!(leaves.added.is_empty());
+    assert_eq!(leaves.yours, [UPLOADS_IGNORE]);
+    assert!(!ledger.contains_key(UPLOADS_IGNORE));
+}
+
 /// A file on disk under a template's name, with no ledger entry, is the
 /// author's to an ordinary upgrade — nothing says the scaffold wrote it.
 #[test]
@@ -271,9 +295,8 @@ fn an_unrecorded_file_is_left_alone() {
     assert!(!ledger.contains_key(DOC));
 }
 
-/// Naming it is how it is taken back. Before, the named force was never
-/// consulted for an unrecorded file, which left it reported as kept on every
-/// run with no spelling that could adopt it.
+/// Naming it is how it is taken back: an unrecorded file nobody can name
+/// would be reported as kept on every run, with no spelling that adopts it.
 #[test]
 fn naming_an_unrecorded_file_takes_it() {
     let root = project_with(&[(DOC, "an older copy")]);
@@ -344,6 +367,35 @@ fn a_current_file_with_other_line_endings_is_not_rewritten() {
 
     assert_eq!(plan.current, [DOC]);
     assert!(!plan.writes(DOC));
+}
+
+/// The other way round: a ledger that holds the hash of a CRLF document, in a
+/// clone that has LF. Calling it the author's froze every document there.
+#[test]
+fn a_clone_with_lf_of_a_document_recorded_with_crlf_is_still_the_scaffolds() {
+    let root = project_with(&[(DOC, "an older copy\nof the scaffold\n")]);
+    let recorded = recorded_as("an older copy\r\nof the scaffold\r\n");
+    let options = Options::parse(&[]).unwrap();
+
+    let (plan, ledger) = plan(&root, &template(), &recorded, &options);
+
+    assert!(plan.yours.is_empty(), "{:?}", plan.yours);
+    assert_eq!(plan.updated, [DOC]);
+    assert_eq!(ledger[DOC], sha256::hex(b"the template"));
+}
+
+/// The documents are embedded with whatever line endings the checkout that
+/// built this tool had. A project is given LF, so an upgrade records a hash
+/// its next run recognizes.
+#[test]
+fn every_text_file_of_the_scaffold_is_written_with_lf() {
+    let files = project_files("demo", true, Some(Backend::Sqlite), true, true, true, None);
+    for (path, contents) in files {
+        assert!(
+            path.ends_with(".ico") || !contents.windows(2).any(|pair| pair == b"\r\n"),
+            "{path} has CRLF line endings"
+        );
+    }
 }
 
 /// An edit is still an edit, whatever its line endings.
@@ -640,11 +692,10 @@ fn the_manifest_and_env_are_wired_to_the_config() {
 
     let config = Config::read(&root).expect("a readable project");
 
-    // A dry run computes the same answer and writes none of it. Four lines:
-    // the sea-orm pair for the database, and the test suite's two
-    // dev-dependencies, which every project is brought up to.
+    // A dry run computes the same answer and writes none of it. Two lines:
+    // the sea-orm pair for the database.
     let previewed = wire(&root, &config, &Plan::default(), true).expect("a preview");
-    assert_eq!(previewed.dependencies.len(), 4);
+    assert_eq!(previewed.dependencies.len(), 2);
     assert!(previewed.ws_feature);
     assert_eq!(previewed.env, vec![".env".to_string()]);
     assert!(
@@ -667,9 +718,6 @@ fn the_manifest_and_env_are_wired_to_the_config() {
     assert!(manifest.contains("sea-orm ="), "{manifest}");
     assert!(manifest.contains("sea-orm-migration ="), "{manifest}");
     assert!(manifest.contains("features = [\"ws\"]"), "{manifest}");
-    assert!(manifest.contains("[dev-dependencies]"), "{manifest}");
-    assert!(manifest.contains("tower ="), "{manifest}");
-    assert!(manifest.contains("http-body-util ="), "{manifest}");
     assert!(env.contains("DATABASE_URL=\"sqlite://"), "{env}");
     assert!(env.contains("AUTH_SECRET=\"abc\""), "{env}");
 
@@ -791,160 +839,6 @@ fn a_bundle_the_ledger_does_not_recognise_is_replaced() {
 
 // ------------------------------------------------------- the browser tests
 
-/// A project whose tests are its own gains `src/tests/browser.rs`, and with
-/// it everything that file needs to be compiled and to compile: the feature
-/// on the dev-dependency, the `mod` line, and the `open()` helper.
-#[test]
-fn an_added_browser_test_is_wired_into_the_authors_suite() {
-    let root = project_with(&[
-        (
-            "Cargo.toml",
-            "[package]\nname = \"demo\"\n\n[dependencies]\n\
-             rahti = { version = \"0.0.7\", features = [\"ws\"] }\n\n\
-             [dev-dependencies]\ntower = \"0.5\"\nhttp-body-util = \"0.1\"\n",
-        ),
-        (
-            "src/tests/mod.rs",
-            "mod support;\nuse support::*;\n\nmod pages;\nmod rpc;\n",
-        ),
-        ("src/tests/support.rs", "pub(super) async fn setup() {}\n"),
-    ]);
-    let mut ledger = Ledger::new();
-    ledger.insert("build.rs".to_string(), sha256::hex(b""));
-    crate::new::write_config(&root, true, None, false, false, false, &ledger)
-        .expect("a written config");
-    let config = Config::read(&root).expect("a readable project");
-    let plan = Plan {
-        added: vec![BROWSER_TESTS.to_string()],
-        yours: vec![TESTS_MOD.to_string(), TESTS_SUPPORT.to_string()],
-        ..Plan::default()
-    };
-
-    // A dry run says all of it and writes none of it.
-    let previewed = wire(&root, &config, &plan, true).expect("a preview");
-    assert!(previewed.browser_feature);
-    assert_eq!(previewed.tests.len(), 2, "{:?}", previewed.tests);
-    assert!(
-        !fs::read_to_string(root.join(TESTS_MOD))
-            .unwrap()
-            .contains("mod browser;")
-    );
-
-    let wiring = wire(&root, &config, &plan, false).expect("a wired project");
-    assert!(wiring.manual.is_empty());
-    let manifest = fs::read_to_string(root.join("Cargo.toml")).unwrap();
-    assert!(
-        manifest.contains(&format!(
-            "[dev-dependencies]\ntower = \"0.5\"\nhttp-body-util = \"0.1\"\n\
-             rahti = {{ version = \"{VERSION}\", features = [\"browser-test\", \"ws\"] }}\n"
-        )),
-        "{manifest}"
-    );
-    assert_eq!(
-        fs::read_to_string(root.join(TESTS_MOD)).unwrap(),
-        "mod support;
-use support::*;
-
-mod browser;
-mod pages;
-mod rpc;
-",
-        "in the order rustfmt keeps, so the file stays formatted"
-    );
-    let support = fs::read_to_string(root.join(TESTS_SUPPORT)).unwrap();
-    assert!(
-        support.starts_with("pub(super) async fn setup() {}\n\n/// A real, headless browser"),
-        "{support}"
-    );
-    assert!(
-        support.contains("pub(super) async fn open(url: &str)"),
-        "{support}"
-    );
-
-    // Wired once: a second run finds nothing to do.
-    let again = wire(&root, &config, &plan, false).expect("a second run");
-    assert!(again.is_empty(), "a second run changed something");
-    assert_eq!(
-        fs::read_to_string(root.join(TESTS_SUPPORT)).unwrap(),
-        support
-    );
-
-    // A suite with no `setup()` is not one `open()` can be added to, and a
-    // project with no collector compiles no test file: both are said, with
-    // the lines, and neither is guessed at.
-    fs::write(root.join(TESTS_SUPPORT), "// my own harness\n").unwrap();
-    fs::remove_file(root.join(TESTS_MOD)).unwrap();
-    let wiring = wire(&root, &config, &plan, false).expect("a wired project");
-    let _ = fs::remove_dir_all(&root);
-    assert_eq!(wiring.manual.len(), 2);
-    assert!(wiring.manual[0].line.contains("mod browser;"));
-    assert!(wiring.manual[1].line.contains("async fn open("));
-}
-
-/// A project without browser tests is given no browser driver to compile.
-#[test]
-fn a_project_without_browser_tests_gains_no_driver() {
-    let root = project_with(&[(
-        "Cargo.toml",
-        "[package]\nname = \"demo\"\n\n[dependencies]\nrahti = \"0.0.7\"\n",
-    )]);
-    let mut ledger = Ledger::new();
-    ledger.insert("build.rs".to_string(), sha256::hex(b""));
-    crate::new::write_config(&root, true, None, false, false, false, &ledger)
-        .expect("a written config");
-    let config = Config::read(&root).expect("a readable project");
-    // The author deleted the file: recorded, and gone.
-    let plan = Plan {
-        deleted: vec![BROWSER_TESTS.to_string()],
-        ..Plan::default()
-    };
-    let wiring = wire(&root, &config, &plan, false).expect("a wired project");
-    let manifest = fs::read_to_string(root.join("Cargo.toml")).unwrap();
-    let _ = fs::remove_dir_all(&root);
-    assert!(!wiring.browser_feature);
-    assert!(!manifest.contains("browser-test"), "{manifest}");
-}
-
-/// A project whose own browser tests open their browser another way is not
-/// given `open()`: nothing would call it, and an unused function is a
-/// warning the upgrade would have added.
-#[test]
-fn a_suite_that_never_calls_open_is_not_given_it() {
-    let root = project_with(&[
-        (
-            "Cargo.toml",
-            "[package]\nname = \"demo\"\n\n[dependencies]\nrahti = \"0.0.7\"\n\n\
-             [dev-dependencies]\nrahti = { version = \"0.0.7\", features = [\"browser-test\"] }\n",
-        ),
-        ("src/tests/mod.rs", "mod support;\n\nmod browser;\n"),
-        ("src/tests/support.rs", "pub(super) async fn setup() {}\n"),
-        (
-            "src/tests/browser.rs",
-            "async fn launch() -> Option<rahti::browser::Browser> { None }\n",
-        ),
-    ]);
-    let mut ledger = Ledger::new();
-    ledger.insert("build.rs".to_string(), sha256::hex(b""));
-    crate::new::write_config(&root, true, None, false, false, false, &ledger)
-        .expect("a written config");
-    let config = Config::read(&root).expect("a readable project");
-    let plan = Plan {
-        yours: vec![
-            TESTS_MOD.to_string(),
-            TESTS_SUPPORT.to_string(),
-            BROWSER_TESTS.to_string(),
-        ],
-        ..Plan::default()
-    };
-
-    let wiring = wire(&root, &config, &plan, false).expect("a wired project");
-    let support = fs::read_to_string(root.join(TESTS_SUPPORT)).unwrap();
-    let _ = fs::remove_dir_all(&root);
-    assert!(wiring.tests.is_empty(), "{:?}", wiring.tests);
-    assert!(wiring.manual.is_empty());
-    assert_eq!(support, "pub(super) async fn setup() {}\n");
-}
-
 #[test]
 fn an_edited_test_collector_keeps_its_modules_and_gains_the_database_probe() {
     let root = project_with(&[("src/tests/mod.rs", "mod browser;\nmod custom;\n")]);
@@ -958,5 +852,22 @@ fn an_edited_test_collector_keeps_its_modules_and_gains_the_database_probe() {
     assert_eq!(
         fs::read_to_string(root.join(TESTS_MOD)).unwrap(),
         "mod browser;\nmod custom;\nmod db_probe;\n"
+    );
+}
+
+/// The ending points at "Changes to act on" only when this run printed one.
+#[test]
+fn an_unfinished_upgrade_names_only_what_was_printed() {
+    let listed = unfinished(3, true);
+    assert!(listed.contains("3 problem(s)"), "{listed}");
+    assert!(
+        listed.contains("\"Changes to act on\" explains"),
+        "{listed}"
+    );
+    let unlisted = unfinished(3, false);
+    assert!(!unlisted.contains("Changes to act on"), "{unlisted}");
+    assert!(
+        unlisted.contains("`cargo rahti explain <CODE>`"),
+        "{unlisted}"
     );
 }

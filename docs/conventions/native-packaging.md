@@ -60,11 +60,14 @@ rules; nothing below is rebuilt, wrapped or configured per application.
 | Knowing the package itself works | `build --target android --debug --device emulator`, then `native/.rahti/build.json` | Nothing |
 | "Can't connect" for a hosted application | The bundled start page | Its words, if they should differ |
 
-One thing a package changes that a page has to know: **the origin is new on
-every launch**, because the embedded server's port is assigned by the operating
-system. `localStorage`, `sessionStorage` and IndexedDB therefore start empty
-each time. Keep what should survive a restart in a cookie, which ignores the
-port, or on the server.
+**The origin is kept from launch to launch, and is not promised.** The embedded
+server asks for the port it had before, so `localStorage` and IndexedDB are
+there at the next launch. When another program holds that port, or a second
+copy of the application does, the launch is on another one and finds them
+empty, with no error. They are there again once the port is free. A preference
+belongs in `localStorage`. Work the user would miss, such as an offline queue,
+does not: in a package the server is on the device and always reachable, so
+save to it.
 
 ### Rahti UI in a package
 
@@ -86,6 +89,12 @@ Packaging is a separate install, which is what makes it optional:
 ```text
 cargo install cargo-rahti-native
 ```
+
+It has to be of the release line of your `cargo-rahti`: `0.4.x` with `0.4.x`.
+`cargo rahti native` reads its version first, and refuses one of another line
+before it runs anything, with the command that installs the one that fits. The
+shell calls the framework, so a shell another line writes does not compile.
+Update both tools together.
 
 It delegates the packaging itself to Tauri's own CLI, which is another:
 
@@ -110,14 +119,7 @@ of a suitable JDK already on the machine, and the build prints which.
 The generated `native/build.rs` links the Android library for 16 KB memory
 pages, which Google Play requires of current apps.
 
-## A new application, and one from before 0.3.8
-
-This document describes native packaging as of Rahti 0.3.8. The way of working
-changed in that release: `dev` no longer rebuilds a package for an edit. It
-runs the application under the project's own development server and builds
-only a shell that opens it.
-
-**A new application:**
+## A new application
 
 ```text
 cargo install cargo-rahti-native
@@ -126,40 +128,6 @@ cargo rahti native init --identifier com.example.myapp --windows --android
 cargo rahti native doctor
 cargo rahti native dev --target android --detach     or --target windows
 ```
-
-**An application packaged with 0.3.7 or earlier** is brought over in this
-order, and nothing in its pages, RPCs or `rahti.native.json` has to change:
-
-```text
-cargo install cargo-rahti                            the 0.3.8 framework tool
-cargo install cargo-rahti-native                     the 0.3.8 packaging tool
-cargo rahti upgrade                                  the `rahti` pins, the docs, the agent rules
-cargo rahti native init                              the shell under native/
-cargo rahti native doctor
-cargo rahti native dev --target android --detach
-```
-
-`init` regenerates every file under `native/` that is still as it was
-generated, and lists the ones you edited and it left alone. The shell has to
-be the new one — `dev`, `open` and the capability file all changed — so for
-each listed file either move your edit into the regenerated file, or take the
-file back with `cargo rahti native init --force` and make the edit again.
-`dev` refuses an old shell and says so, rather than running it the old way.
-
-What is different for whoever knew the old flow:
-
-| Before 0.3.8 | From 0.3.8 |
-| --- | --- |
-| `dev --target android` rebuilt, reinstalled and restarted the package on every save | The device opens the development server; a save is applied in place. The shell is rebuilt only when `native/` or `rahti.native.json` changes. |
-| `dev --target windows` was `cargo tauri dev`: the window restarted for every Rust edit | The window opens the development server and stays open through an edit |
-| `dev` stayed running, so an agent could not use it | `--detach` ends once the device or window shows the application; the edit loop is `cargo rahti restart` and `cargo rahti status` |
-| A debug Android `dev` copied `development.env` values into the package and forwarded the database port | Under `dev` the application runs on this machine with its own `.env` and database. `development.env` still applies to a debug package from `build`. |
-| The application under the Windows `dev` wrote `native/.rahti/dev.log` | It writes the project's own `.rahti/dev.log`, read with `cargo rahti status` |
-| Nothing looked at the device | `screenshot`, `open`, `logs`; `status --json` has `dev.android` and `dev.windows` |
-| No device meant a bare failure | `dev`, `devices` and `doctor` say how to get one, and how to work in a browser meanwhile |
-
-`build` is unchanged: the package, its signing, and where the files go are as
-before, and a build remains the proof that the package works.
 
 ## The commands
 
@@ -212,7 +180,7 @@ scraping a terminal:
 
 | Question | Answer |
 | --- | --- |
-| Can this project build? | `doctor --json`: `ready`, and each finding's `name`, `state` and `advice`. Add `--release` for what a release needs. It exits non-zero when `ready` is false. |
+| Can this project build? | `doctor --json`: `ready`, and each finding's `name`, `state` and `advice`. Add `--release` for what a release needs. It exits non-zero when `ready` is false. A shell whose `native/Cargo.toml` asks for another `rahti-native` release line than the tool's is a finding too. |
 | Is a build running, and how far has it got? | `status --json`: `state` (`running`, `succeeded`, `failed`, `interrupted`), `pid`, `phase`, and `phases` with seconds each. The same file is `native/.rahti/build.json`, written when the build starts. |
 | Wait for it, then tell me | `status --wait` (or `--timeout <seconds>`). Exits zero only for a build that succeeded. |
 | What did the build produce, and what should be said about it? | `native/.rahti/build.json`: `target`, `profile`, `abi`, `device`, `installed`, `artifacts` (the files in `native/packages/`), `packages` (their directory), `warnings`, `seconds`, and `error` on failure. |
@@ -299,6 +267,9 @@ as the package would and a component that reads `platform` (Rahti UI's
 `NativeNavigation`) renders its bottom bar or icon rail. On any other route,
 `?rahti-native=android` or `?rahti-native=windows` turns the simulated bridge
 on for the tab across reloads and navigation; `?rahti-native=off` turns it off.
+
+In a debug package on a phone, which has no `.rahti/`, the same records are
+printed: read them with `cargo rahti native logs`.
 
 Each `invoke` is recorded in `.rahti/dev.log` as a `native` entry with the
 command and its payload, listed by `cargo rahti status` locally,
@@ -393,7 +364,7 @@ Where each kind of change is checked:
 | Pull to refresh | The emulator; a `rahti:refresh` handler can be dispatched in a browser | The gesture is the bridge's |
 | Push | A device or an emulator with Google Play, and `native/google-services.json` | It travels through Firebase |
 | Downloads, links to other sites | The emulator | Handed to the operating system |
-| Storage that has to survive a restart | The emulator | A package's origin is new on every launch; a browser keeps its storage |
+| Storage that has to survive a restart | The emulator | A package's origin is its own, and changes when its port is taken |
 | Popover-based components on an old device | The emulator, `native doctor` | The device's WebView decides |
 | A right-click, the browser keys, dragging a link | A Windows build | The bridge turns them off in a package only |
 | The Windows window: size, title, icon | `native dev --target windows` | The shell owns the window |
@@ -437,7 +408,7 @@ tab:
 | --- | --- |
 | A template's markup | Applied to the running server at once; the page refreshes. |
 | `public/*.css` | The stylesheet is swapped in place. |
-| Another file under `public/` | The page reloads. |
+| Another file under `public/` | The page reloads. One that Git ignores, such as a stored upload, reloads nothing. |
 | Rust: an RPC, state, a route, `Cargo.toml` | The server is rebuilt on this machine and replaced; the page reloads when it is up. A compile error is shown over the page, and the old server keeps answering. |
 | `native/`, `rahti.native.json` | Run `dev` again: the shell is rebuilt and reinstalled. |
 
@@ -489,8 +460,8 @@ building anything.
 
 It is the fast loop, not the package, and three things differ:
 
-- The origin is the same on every launch here and new on every launch of a
-  package, so `localStorage` survives here and not there.
+- The origin here is the development server's address and not the
+  installation's own, so the two share no `localStorage`.
 - The database is the development machine's, also for `sqlite-local`.
   `development.env` and a forwarded database port are not involved.
 - Nothing was compiled for Android. A dependency that does not build for it is
@@ -551,7 +522,7 @@ when it is not. A window somebody closed is `appRunning: false`, and `dev
 --target windows --detach` opens it again without building anything.
 
 What differs from the package is what differs on a device: the origin is the
-same on every launch, the data is the project's own rather than the
+development server's, the data is the project's own rather than the
 installation's, and the embedded server, the session key and the installer
 are not involved. `build --target windows` is the package.
 
@@ -845,8 +816,20 @@ parts and scratch files are **cache**, because the operating system may delete
 a cache directory when the device is short of space and a spilled part exists
 for one request.
 
-`RAHTI_PUBLIC_DIR` and `RAHTI_SPILL_DIR` are set to the resolved paths before
-the router is built.
+`RAHTI_PUBLIC_DIR`, `RAHTI_SPILL_DIR` and `RAHTI_NATIVE_DATA_DIR` are set to
+the resolved paths before the router is built. The last is for your own code: a
+package's working directory is nowhere it may write, so files the application
+keeps go under it. It is absent on a web server.
+
+```rust
+/// Where uploads are kept, in a package and on a web server.
+pub fn uploads_dir() -> std::path::PathBuf {
+    std::env::var_os("RAHTI_NATIVE_DATA_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_default()
+        .join("uploads")
+}
+```
 
 `rahti_native::AppPaths::resolve(identifier)`, which works the directories out
 from the environment rather than being handed them by Tauri, takes four
@@ -980,6 +963,16 @@ its entry back off when it is closed any other way. PulsePoint does not fetch
 the page again for an entry of the document already on screen, so the page
 stays mounted. The rahti-ui `Dialog`, `AlertDialog`, `Sheet` and `Drawer`
 work this way.
+
+The WebView passes over an entry that was added with no tap or key press on
+the page before it. A script that opens a sheet or changes the page by itself,
+a test over DevTools included, can therefore see Back leave the application
+where a person's tap would not: send `"userGesture": true` with
+`Runtime.evaluate`.
+
+A sign-in screen gives its place to the page after it, with
+`pp.redirect("/android", { replace: true })`. Otherwise Back on the first
+screen shows the sign-in form in place of leaving the application.
 
 ### Android and downloads
 
@@ -1124,7 +1117,10 @@ the machine**. A packaged Rahti application listening there is a signed-in
 session, an upload endpoint and a database, offered to all of them.
 
 - The listener binds `127.0.0.1` and there is no API to bind anything else.
-- The port is assigned by the operating system.
+- The port is the one of the last launch, kept in `ports` in the data
+  directory. The operating system assigns it at the first launch, and another
+  one when something holds it. The shell binds with
+  `EmbeddedServer::bind(&paths)`.
 - The pages are served from a host name that is the installation's own:
   `http://app-<random>.localhost:<port>`. The name is generated on the device
   at first launch and kept beside the session key, and a WebView resolves any
@@ -1556,7 +1552,9 @@ Android's lifecycle has nothing like it.
 On exit the shell fires Rahti's shutdown broadcast — which ends the dev event
 stream and every open socket, because a graceful shutdown would otherwise wait
 for connections that were never going to close — then stops accepting and waits
-a bounded five seconds for what is left. The host then calls
+a bounded five seconds for what is left. An rpc that changes something and
+whose page has gone, because the user moved on or closed the window, is
+finished within those seconds too. The host then calls
 `rahti::jobs::finish_shutdown()` through the application re-export to stop
 schedulers and drain background queues. Dropping the server handle without a
 shutdown also stops it, which is the Android case: the operating system can

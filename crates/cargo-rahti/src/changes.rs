@@ -9,9 +9,9 @@
 //! project's source. `upgrade` prints the entries a project crosses with the
 //! `file:line` of every use.
 //!
-//! What the documents teach at `0.1.0` keeps working to `1.0`, so an entry
-//! is an exception the maintainer approved, and the table is empty until
-//! one is. An entry describes Rahti as it is in this version.
+//! A release that replaces a form removes the one it replaces, so an entry
+//! is the only place a project hears of it. An entry describes Rahti as it is
+//! in this version.
 //! `docs/conventions/changelog.md`, which stays in this workspace and ships
 //! nowhere, is the same list as prose, release by release, and a test holds
 //! every entry here to it.
@@ -44,13 +44,6 @@ pub(crate) struct Change {
 /// A finder matches the construct the change is about, never the text
 /// around it: a place listed under "Used in" is one to open and edit, and a
 /// list that flags places needing no edit teaches its reader to skip it.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "`BREAKING` has no entry yet; the first one constructs these"
-    )
-)]
 pub(crate) enum Uses {
     /// The lines of one source file that hold the construct, counted from
     /// one.
@@ -63,23 +56,298 @@ pub(crate) enum Uses {
     Elsewhere(&'static str),
 }
 
+/// The lines that name `EnqueueError::Closed`: a `match` that needs the new
+/// arm, or the place a duplicate was read.
+fn names_closed(source: &str) -> Vec<usize> {
+    source
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| line.contains("EnqueueError::Closed"))
+        .map(|(at, _)| at + 1)
+        .collect()
+}
+
+/// The lines that take one required file which the source then asks whether
+/// it is empty: how a form with no file chosen was told from one with a file.
+fn tests_a_required_file(source: &str) -> Vec<usize> {
+    source
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| {
+            line.match_indices("RpcFile").any(|(at, _)| {
+                let taken = line[..at].trim_end_matches("rahti::").trim_end();
+                let name = taken.strip_suffix(':').map(|before| {
+                    before
+                        .rsplit(|letter: char| !letter.is_alphanumeric() && letter != '_')
+                        .next()
+                        .unwrap_or_default()
+                });
+                name.is_some_and(|name| {
+                    !name.is_empty() && source.contains(&format!("{name}.is_empty()"))
+                })
+            })
+        })
+        .map(|(at, _)| at + 1)
+        .collect()
+}
+
+/// The lines of a job store that find a held unique key by the insert that
+/// fails, which ends the caller's transaction on PostgreSQL.
+fn inserts_jobs_to_fail(source: &str) -> Vec<usize> {
+    if !source.contains("impl JobStore for") {
+        return Vec::new();
+    }
+    source
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| line.contains("Entity::insert(row).exec_without_returning(connection)"))
+        .map(|(at, _)| at + 1)
+        .collect()
+}
+
+/// The line of a native shell that binds its server without the
+/// installation's paths. The shell is outside `src/`.
+fn binds_without_paths(root: &Path) -> Vec<String> {
+    places(root, &["native/src"], "rs", |source| {
+        source
+            .lines()
+            .enumerate()
+            .filter(|(_, line)| line.contains("EmbeddedServer::bind()"))
+            .map(|(at, _)| at + 1)
+            .collect()
+    })
+}
+
+/// The lines that register a job handler by name, start workers without
+/// installing them, or enqueue a job by a name written as a string.
+fn names_a_job_by_a_string(source: &str) -> Vec<usize> {
+    let builds = source.contains("Jobs::new");
+    source
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| {
+            line.contains(".try_enqueue(")
+                || line.contains(".try_enqueue_unique(")
+                || line.contains(".enqueue(\"")
+                || (builds && (line.contains(".handler(") || line.contains(".start()")))
+        })
+        .map(|(at, _)| at + 1)
+        .collect()
+}
+
+/// The lines that write `name` as a whole type name, so that `RpcStream`
+/// finds no `TypedRpcStream`.
+fn names_the_type(source: &str, names: &[&str]) -> Vec<usize> {
+    source
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| {
+            names.iter().any(|name| {
+                line.match_indices(name).any(|(at, _)| {
+                    !line[..at].ends_with(|letter: char| letter.is_alphanumeric() || letter == '_')
+                        && !line[at + name.len()..]
+                            .starts_with(|letter: char| letter.is_alphanumeric() || letter == '_')
+                })
+            })
+        })
+        .map(|(at, _)| at + 1)
+        .collect()
+}
+
+/// The lines that take a socket's writer of any frame.
+fn takes_an_untyped_sender(source: &str) -> Vec<usize> {
+    let mut found = names_the_type(source, &["SocketSender"]);
+    if source.contains("Socket") {
+        found.extend(
+            source
+                .lines()
+                .enumerate()
+                .filter(|(_, line)| line.contains(".sender()"))
+                .map(|(at, _)| at + 1),
+        );
+    }
+    found.sort_unstable();
+    found.dedup();
+    found
+}
+
+/// The lines that name a stream or its sender with no event type.
+fn names_an_untyped_stream(source: &str) -> Vec<usize> {
+    names_the_type(source, &["RpcStream", "RpcSender"])
+}
+
 /// Every such change, newest first.
-pub(crate) const BREAKING: &[Change] = &[];
+pub(crate) const BREAKING: &[Change] = &[
+    Change {
+        version: "0.4.0",
+        title: "`cargo rahti native` refuses a `cargo-rahti-native` of another release line, and runs nothing",
+        now: "Update both tools together: `cargo install cargo-rahti cargo-rahti-native`.",
+        document: "native-packaging.md",
+        section: "Prerequisites",
+        uses: Uses::Elsewhere(
+            "`cargo rahti native`, which names the version it found and the command that installs the one that fits",
+        ),
+    },
+    Change {
+        version: "0.4.0",
+        title: "`status --visit <path>` fails when a named path answered with a 4xx",
+        now: "Name a page the visitor may open: a real URL, and `--sign-in` with a seeded test account for a private one. Test a refusal with a router test.",
+        document: "diagnostics.md",
+        section: "Visiting Pages",
+        uses: Uses::Elsewhere(
+            "a script or an instruction that runs `cargo rahti status --visit <path>` and reads its exit code",
+        ),
+    },
+    Change {
+        version: "0.4.0",
+        title: "A browser test's `errors()` and `expect_no_errors()` hold each request the server answered with 500 or more",
+        now: "Fix the failure the entry names: it is the server's. A test that causes a 500 on purpose asserts that `errors()` holds that one entry.",
+        document: "testing.md",
+        section: "Browser Tests",
+        uses: Uses::Elsewhere(
+            "`cargo test`, where a browser test fails with the request, its rpc and `answered 500`",
+        ),
+    },
+    Change {
+        version: "0.4.0",
+        title: "A handler reads its event as `event`, and `e`, `$event`, `target`, `currentTarget` and `el` are names nothing gives it (`RAHTI_UNKNOWN_NAME`)",
+        now: "Write `event`, `event.target` or `event.currentTarget`. A function written as the handler names its own parameter, `(e) => save(e.target.value)`.",
+        document: "pulsepoint.md",
+        section: "Events",
+        uses: Uses::Elsewhere(
+            "the compiler, which names each handler of a template that holds its `<script>`: run `cargo rahti check`. One in a helper's template or in a macro of yours compiles and fails in the browser: search `src/` for `target.` and `currentTarget`",
+        ),
+    },
+    Change {
+        version: "0.4.0",
+        title: "`pp.rpc` takes its options as an object, and `true` in their place is refused (`RAHTI_RPC_OPTIONS`)",
+        now: "Write `{ abortPrevious: true }` as the third argument.",
+        document: "rpc-and-uploads.md",
+        section: "Client Options",
+        uses: Uses::Elsewhere(
+            "the compiler, which names each call with the object to write: run `cargo rahti check`",
+        ),
+    },
+    Change {
+        version: "0.4.0",
+        title: "A job is a `#[job]` function enqueued through the functions it generates, and `Jobs::handler`, `Jobs::start`, `JobQueue::enqueue`, `try_enqueue` and `try_enqueue_unique` are removed",
+        now: "Write the handler as a `#[job]` in `src/jobs.rs`, call `crate::jobs::name::enqueue(args).await`, and start the workers with `Jobs::new().install()`. An enqueue that never waits is `rahti::jobs::queue()?.submit_now(job).await`.",
+        document: "background-jobs.md",
+        section: "Write a Job",
+        uses: Uses::Lines(names_a_job_by_a_string),
+    },
+    Change {
+        version: "0.4.0",
+        title: "A socket's detached writer is `socket.typed_sender::<T>()`, and `Socket::sender` and `SocketSender` are removed",
+        now: "Write `socket.typed_sender::<T>()` and keep a `TypedSocketSender<T>`. Frames of several kinds are one enum.",
+        document: "websockets.md",
+        section: "The Socket",
+        uses: Uses::Lines(takes_an_untyped_sender),
+    },
+    Change {
+        version: "0.4.0",
+        title: "A stream is a `TypedRpcStream<T>` whose sender takes `&value`, and `RpcStream` and `RpcSender` are removed",
+        now: "Return `TypedRpcStream<T>`, build it with `TypedRpcStream::channel`, `new` or `from_iter`, and send `&value`.",
+        document: "rpc-and-uploads.md",
+        section: "Server Streaming",
+        uses: Uses::Lines(names_an_untyped_stream),
+    },
+    Change {
+        version: "0.4.0",
+        title: "`upgrade` and `clean` take `--dry-run`, and `upgrade` takes `--force`, written in full: `-n`, `-f` and `generate help` are refused",
+        now: "Write `--dry-run`, `--force` and `generate --help`.",
+        document: "configuration-and-tooling.md",
+        section: "Every command",
+        uses: Uses::Elsewhere(
+            "a script or a CI step that runs `cargo rahti upgrade -n`, `upgrade -f`, `clean -n` or `generate help`",
+        ),
+    },
+    Change {
+        version: "0.4.0",
+        title: "Text in `html!` markup is one quoted string, and words written without quotes are refused (`RAHTI_UNQUOTED_TEXT`)",
+        now: "Write each text as one string, `<p>\"Hello \"<b>\"world\"</b></p>`. The refusal gives the string, with a space beside a tag inside it.",
+        document: "rendering-and-components.md",
+        section: "Templates",
+        uses: Uses::Elsewhere(
+            "the compiler, which names each place with the string to write: run `cargo rahti check`",
+        ),
+    },
+    Change {
+        version: "0.4.0",
+        title: "`JobQueue::submit` answers `EnqueueError::Duplicate` for a job whose unique key another job holds",
+        now: "Give a `match` on `EnqueueError` an arm for `Duplicate`, and read a duplicate from it where the code read `Closed`.",
+        document: "background-jobs.md",
+        section: "Run a Job Later",
+        uses: Uses::Lines(names_closed),
+    },
+    Change {
+        version: "0.4.0",
+        title: "A form's file input nobody chose a file in is no file",
+        now: "Take an `Option<RpcFile>` where the handler tested `is_empty()`, and answer a `None` with a field error. An `RpcFile` answers 400 for it.",
+        document: "rpc-and-uploads.md",
+        section: "Buffered/Spilled Files: `RpcFile`",
+        uses: Uses::Lines(tests_a_required_file),
+    },
+    Change {
+        version: "0.4.0",
+        title: "The arguments sent beside a file may be 1 MiB together, and more is refused with 413",
+        now: "Pass data that large as a `File` or `Blob` to an `RpcFile` parameter, or raise `RAHTI_MAX_JSON` in `.env`.",
+        document: "rpc-and-uploads.md",
+        section: "Limits and Environment",
+        uses: Uses::Elsewhere(
+            "a 413 that names `RAHTI_MAX_JSON`, from an rpc that takes a file and is sent more than 1 MiB of text beside it",
+        ),
+    },
+    Change {
+        version: "0.4.0",
+        title: "One upload may carry 1,000 files, and more is refused with 413",
+        now: "Send them in several calls of at most 1,000 files, or raise `RAHTI_MAX_FILE_COUNT` in `.env`.",
+        document: "rpc-and-uploads.md",
+        section: "Limits and Environment",
+        uses: Uses::Elsewhere(
+            "a 413 that names `RAHTI_MAX_FILE_COUNT`, from an rpc that is sent a whole folder",
+        ),
+    },
+    Change {
+        version: "0.4.0",
+        title: "A package keeps its port from launch to launch, and `EmbeddedServer::bind` takes the installation's paths",
+        now: "Write `EmbeddedServer::bind(&paths)` in `native/src/lib.rs`, or run `cargo rahti native init`, which rewrites a shell nobody edited.",
+        document: "native-packaging.md",
+        section: "The embedded server is a boundary",
+        uses: Uses::Project(binds_without_paths),
+    },
+    Change {
+        version: "0.4.0",
+        title: "A message a browser sends over a `#[socket]` may be 1 MiB, and a larger one is refused with close code 1009",
+        now: "Send data that large through an rpc as an `RpcFile`, or raise `RAHTI_MAX_SOCKET` in `.env`.",
+        document: "websockets.md",
+        section: "The Message Limit",
+        uses: Uses::Elsewhere(
+            "an `onError`, or a page error where the socket has none, that names the limit, in a page that sends more than 1 MiB in one `send`",
+        ),
+    },
+    Change {
+        version: "0.4.0",
+        title: "A job whose unique key is held leaves its transaction usable, which a job store written before does not do on PostgreSQL",
+        now: "In its `enqueue_in`, give the insert `.on_conflict(OnConflict::column(Column::UniqueKey).do_nothing().to_owned())` unless the backend is MySQL, and answer `Ok(0)` with `Inserted::Duplicate`. Until then a held key loses every write of the transaction on PostgreSQL.",
+        document: "background-jobs.md",
+        section: "In the Same Transaction",
+        uses: Uses::Lines(inserts_jobs_to_fail),
+    },
+];
 
 /// `1.4.2` as numbers that compare the way versions do. `None` for
-/// anything else, such as a project that records no version.
-fn parse(version: &str) -> Option<(u64, u64, u64)> {
+/// anything else.
+pub(crate) fn parse(version: &str) -> Option<(u64, u64, u64)> {
     let mut parts = version.split('.').map(|part| part.parse::<u64>().ok());
     let version = (parts.next()??, parts.next()??, parts.next()??);
     parts.next().is_none().then_some(version)
 }
 
 /// The changes a project moving from `from` to `to` crosses: later than
-/// `from`, and no later than `to`. A project that records no version
-/// crosses every one.
+/// `from`, and no later than `to`.
 fn crossed<'a>(table: &'a [Change], from: &str, to: &str) -> Vec<&'a Change> {
-    let from = parse(from).unwrap_or((0, 0, 0));
-    let Some(to) = parse(to) else {
+    let (Some(from), Some(to)) = (parse(from), parse(to)) else {
         return Vec::new();
     };
     table
@@ -154,18 +422,21 @@ pub(crate) fn report(root: &Path, from: &str, to: &str) -> String {
     report_of(BREAKING, root, from, to)
 }
 
+/// Documents only a project with the feature is given: a change one of them
+/// teaches is about nothing in a project without it.
+const OPTIONAL_DOCUMENTS: &[&str] = &["a2a.md", "database.md", "websockets.md"];
+
 /// `report` over `table`.
 fn report_of(table: &[Change], root: &Path, from: &str, to: &str) -> String {
-    let crossed = crossed(table, from, to);
+    let documents = root.join("docs/conventions");
+    let mut crossed = crossed(table, from, to);
+    crossed.retain(|change| {
+        !OPTIONAL_DOCUMENTS.contains(&change.document) || documents.join(change.document).exists()
+    });
     if crossed.is_empty() {
         return String::new();
     }
-    let since = if parse(from).is_some() {
-        format!("since cargo-rahti {from}")
-    } else {
-        format!("up to cargo-rahti {to}")
-    };
-    let mut out = format!("  Changes to act on {since}:\n\n");
+    let mut out = format!("  Changes to act on since cargo-rahti {from}:\n\n");
     for change in crossed {
         out.push_str(&format!("  {}  {}.\n", change.version, change.title));
         // Every entry says where the project meets it, so that a list with
@@ -190,9 +461,8 @@ fn report_of(table: &[Change], root: &Path, from: &str, to: &str) -> String {
         ));
     }
     out.push_str(
-        "  Each entry is a break approved as an exception to the beta rule: write\n  \
-         the form it names. What an application builds on is in\n  \
-         docs/conventions/stability.md.\n\n",
+        "  Each entry is a form a release replaced: write the form it names.\n  \
+         What an application builds on is in docs/conventions/stability.md.\n\n",
     );
     out
 }

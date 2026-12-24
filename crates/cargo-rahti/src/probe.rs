@@ -3,7 +3,7 @@
 mod server_memory;
 #[path = "trace.rs"]
 mod trace;
-use super::{Browser, Outcome, find_browser};
+use super::{Browser, Outcome, SignIn, find_browser};
 use serde_json::{Value, json};
 use std::{path::Path, time::Duration};
 use trace::Trace;
@@ -103,8 +103,12 @@ fn parse(command: &str, words: &[&str]) -> Result<Vec<Value>, String> {
     let mut seen = std::collections::BTreeSet::new();
     let mut flags = flags.iter();
     while let Some(&flag) = flags.next() {
-        if !seen.insert(flag) {
+        if !seen.insert(flag) && flag != "--sign-in" {
             return Err(format!("Duplicate {flag}"));
+        }
+        if flag == "--browser-session" && command == "profile" {
+            spec["browserSession"] = json!(true);
+            continue;
         }
         if flag == "--share" {
             spec["share"] = json!(true);
@@ -122,7 +126,24 @@ fn parse(command: &str, words: &[&str]) -> Result<Vec<Value>, String> {
             spec["trace"] = json!(true);
             continue;
         }
-        if flag == "--json" {
+        if flag == "--sign-in" && command == "profile" {
+            let (Some(path), Some(rpc), Some(args)) = (flags.next(), flags.next(), flags.next())
+            else {
+                return Err("--sign-in needs a path, an rpc and its JSON values".into());
+            };
+            // Never repeat the values: they are an account's.
+            let args: Value = serde_json::from_str(args)
+                .ok()
+                .filter(Value::is_object)
+                .ok_or("--sign-in takes the rpc's values as a JSON object")?;
+            if !valid_path(path) {
+                return Err("--sign-in needs a local /path".into());
+            }
+            let step = json!({"path":path,"rpc":rpc,"args":args});
+            match spec["signIn"].as_array_mut() {
+                Some(steps) => steps.push(step),
+                None => spec["signIn"] = json!([step]),
+            }
             continue;
         }
         let raw = flags
@@ -133,6 +154,9 @@ fn parse(command: &str, words: &[&str]) -> Result<Vec<Value>, String> {
         match flag {
             "--timeout-ms" => spec["timeout"] = json!(bounded(raw, flag, 60000)?),
             "--cycles" if command == "profile" => spec["cycles"] = json!(bounded(raw, flag, 50)?),
+            "--db-delay" if command == "profile" => {
+                spec["dbDelay"] = json!(bounded(raw, flag, 1000)?);
+            }
             "--steps" if command == "profile" => {
                 spec["steps"] = value()?;
                 steps(&spec["steps"])?;
@@ -155,6 +179,9 @@ fn parse(command: &str, words: &[&str]) -> Result<Vec<Value>, String> {
     }
     if !spec["path"].as_str().is_some_and(valid_path) {
         return Err("Give a local /path without query or fragment".into());
+    }
+    if spec["browserSession"] == true && spec["signIn"].is_array() {
+        return Err("Use either --browser-session or --sign-in, not both".into());
     }
     if !spec["args"].is_object() {
         return Err("--args must be a JSON object".into());
@@ -256,6 +283,69 @@ fn sample(browser: &mut Browser) -> Result<Value, String> {
     )
 }
 
+/// The development server with its database further away, put back however
+/// the exercise ends.
+struct Far(Option<rahti_build::dev_server::ServerInfo>);
+impl Far {
+    fn away(ms: u64) -> Result<Self, String> {
+        let info = rahti_build::dev_server::read_info(Path::new("."))
+            .ok_or("Run cargo rahti restart first.")?;
+        rahti_build::dev_server::simulate_delay(&info, ms)?;
+        Ok(Far(Some(info)))
+    }
+    fn back(mut self) -> Result<Value, String> {
+        match self.0.take() {
+            Some(info) => rahti_build::dev_server::simulate_delay(&info, 0),
+            None => Ok(Value::Null),
+        }
+    }
+}
+impl Drop for Far {
+    fn drop(&mut self) {
+        if let Some(info) = &self.0 {
+            let _ = rahti_build::dev_server::simulate_delay(info, 0);
+        }
+    }
+}
+
+/// What the distance cost each request, slowest first.
+fn distance(ran: &Value, delay: u64) -> Value {
+    let round = |ms: f64| (ms * 10.).round() / 10.;
+    let mut requests: Vec<Value> = ran["samples"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|item| {
+            let sample = &item["sample"];
+            let far = &sample["simulated"];
+            let elapsed = sample["elapsedMs"].as_f64().unwrap_or(0.);
+            let waited = far["waitedMs"].as_f64().unwrap_or(0.);
+            json!({"route":item["route"],"mode":item["mode"],"queries":sample["queries"],
+                "trips":far["trips"].as_u64().unwrap_or(0),"inARow":far["inARow"].as_u64().unwrap_or(0),
+                "elapsedMs":round(elapsed),"withoutDelayMs":round((elapsed - waited).max(0.))})
+        })
+        .collect();
+    requests.sort_by(|a, b| {
+        b["elapsedMs"]
+            .as_f64()
+            .unwrap_or(0.)
+            .total_cmp(&a["elapsedMs"].as_f64().unwrap_or(0.))
+    });
+    let sum = |key: &str| requests.iter().filter_map(|r| r[key].as_u64()).sum::<u64>();
+    let next = if ran["instrumented"] != true {
+        "src/db.rs does not report its queries: add the metric callback and the simulated trip from database.md, then restart."
+    } else if sum("queries") > 0 && sum("trips") == 0 {
+        "No query passed through the delay: add rahti::database_metrics::simulated_trip() to the pool in src/db.rs as database.md shows, then restart."
+    } else if sum("trips") == 0 {
+        "Nothing asked the database. A cache may have answered: wait for it to expire, or restart, and profile again."
+    } else if requests.iter().any(|r| r["inARow"].as_u64() > Some(2)) {
+        "Lower inARow: send reads that need nothing of each other with tokio::try_join!. cargo rahti context <path> names them."
+    } else {
+        "Few trips wait for each other. What is left is the work of each query and the page."
+    };
+    json!({"delayMs":delay,"requests":requests,"next":next})
+}
+
 fn exercise(base: &str, mut spec: Value, profile: bool, status: &Value) -> Result<Value, String> {
     let executable = find_browser().ok_or("Install Chrome or Edge or set RAHTI_BROWSER")?;
     let mut browser = Browser::launch(&executable)?;
@@ -265,6 +355,31 @@ fn exercise(base: &str, mut spec: Value, profile: bool, status: &Value) -> Resul
         None
     };
     let path = spec["path"].as_str().unwrap().to_owned();
+    let account = spec.as_object_mut().unwrap().remove("signIn");
+    for step in account.iter().filter_map(Value::as_array).flatten() {
+        let text = |key: &str| step[key].as_str().unwrap_or_default().to_string();
+        browser.sign_in(
+            base,
+            &SignIn {
+                path: text("path"),
+                rpc: text("rpc"),
+                args: step["args"].to_string(),
+            },
+        )?;
+    }
+    if spec["browserSession"] == true {
+        let info = rahti_build::dev_server::read_info(Path::new("."))
+            .ok_or("Run cargo rahti restart first.")?;
+        let redeem = crate::dev_server::obtain_browser_session(
+            &info,
+            std::slice::from_ref(&path),
+            60,
+            true,
+        )?;
+        browser.redeem_session(base, &redeem)?;
+    }
+    // From here, so the first load is measured before any cache is warm.
+    let far = spec["dbDelay"].as_u64().map(Far::away).transpose()?;
     if !matches!(browser.open(&format!("{base}{path}")), Outcome::Painted) {
         return Ok(
             json!({"path":path,"kind":if profile {"profile"} else {spec["kind"].as_str().unwrap()},
@@ -321,6 +436,9 @@ fn exercise(base: &str, mut spec: Value, profile: bool, status: &Value) -> Resul
     if profile {
         report["samples"] = json!(samples);
         report["renders"] = browser.evaluate("window.pp?.getPerfStats?.() ?? null", timeout)?;
+    }
+    if let Some(far) = far {
+        report["database"] = distance(&far.back()?, spec["dbDelay"].as_u64().unwrap_or(0));
     }
     if server {
         report["server"] = json!({"pid":status["pid"],"boot":status["boot"],"survivors":server_memory::survivors(&server_samples),"samples":server_samples});
@@ -585,7 +703,7 @@ pub(crate) fn run(command: &str, args: &[&str]) -> Result<(), String> {
         }
         if share {
             let mut workload = spec.clone();
-            for key in ["share", "repro", "minimize"] {
+            for key in ["share", "repro", "minimize", "signIn"] {
                 workload.as_object_mut().unwrap().remove(key);
             }
             result["caseId"] = json!(rahti_build::sha256::hex(

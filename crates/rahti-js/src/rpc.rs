@@ -61,6 +61,9 @@ pub enum Code {
 pub struct RpcCall {
     pub name: RpcName,
     pub payload: Payload,
+    /// A `true` or `false` written as the third argument, where the options
+    /// object goes.
+    pub flag: Option<Range<usize>>,
 }
 
 /// The first argument.
@@ -399,6 +402,13 @@ impl<'a> Collector<'_, 'a> {
         }
     }
 
+    fn flag(&self, call: &CallExpression<'_>) -> Option<Range<usize>> {
+        match call.arguments.get(2)? {
+            Argument::BooleanLiteral(literal) => Some(self.range(literal.span)),
+            _ => None,
+        }
+    }
+
     fn payload(&self, call: &'a CallExpression<'a>) -> Payload {
         let Some(argument) = call.arguments.get(1) else {
             return Payload::Missing;
@@ -487,6 +497,7 @@ impl<'a> Visit<'a> for Collector<'_, 'a> {
             self.calls.push(RpcCall {
                 name: self.name(call),
                 payload,
+                flag: self.flag(call),
             });
         }
         walk::walk_call_expression(self, call);

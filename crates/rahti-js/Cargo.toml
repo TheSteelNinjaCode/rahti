@@ -12,10 +12,10 @@ rust-version.workspace = true
 # The template grammar reads tokens and reports where a mistake was written.
 proc-macro2 = { version = "1", features = ["span-locations"] }
 quote = "1"
-oxc_allocator = "0.163"
-oxc_ast = "0.163"
-oxc_ast_visit = "0.163"
-oxc_parser = "0.163"
-oxc_semantic = "0.163"
-oxc_span = "0.163"
-oxc_syntax = "0.163"
+oxc_allocator = "0.164"
+oxc_ast = "0.164"
+oxc_ast_visit = "0.164"
+oxc_parser = "0.164"
+oxc_semantic = "0.164"
+oxc_span = "0.164"
+oxc_syntax = "0.164"

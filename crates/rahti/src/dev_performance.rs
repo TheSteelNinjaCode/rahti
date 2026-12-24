@@ -79,6 +79,9 @@ pub(super) fn report() -> Vec<Value> {
 }
 
 pub(crate) fn record<B>(path: &str, navigation: bool, elapsed: Duration, response: &Response<B>) {
+    if super::database::far() {
+        return;
+    }
     let document = response.extensions().get::<Document>().copied();
     let cache = match response
         .headers()
@@ -120,6 +123,9 @@ static APIS: Mutex<BTreeMap<(&'static str, &'static str), Calls>> = Mutex::new(B
 /// Count a request an API route answered. A browser never loads one, so
 /// this is the only evidence that it ran.
 pub(crate) fn record_api(method: &Method, path: &str, status: StatusCode, elapsed: Duration) {
+    if super::database::far() {
+        return;
+    }
     if let Some(endpoint) = super::written().api(method.as_str(), path)
         && let Ok(mut apis) = APIS.lock()
     {

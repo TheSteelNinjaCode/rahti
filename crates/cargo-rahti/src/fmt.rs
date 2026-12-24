@@ -96,18 +96,33 @@ pub(crate) fn rustfmt(paths: &[PathBuf], check: bool) -> Result<Vec<String>, Str
         if !check && Path::new("rahti.config.json").exists() {
             rahti_build::write_component_modules();
         }
-        // The route table names a deleted page the same way. Only a build
-        // rewrites it, so run the build script; whether the crate then
-        // compiles is not this command's question.
-        if !missing_routes(Path::new(".")).is_empty() {
-            eprintln!(
-                "[rahti] fmt: src/routes.rs names a file that is gone; rebuilding the route table"
-            );
+        // The route table names a deleted page the same way, and a project
+        // that was never built has none. Only a build writes it, so run the
+        // build script; whether the crate then compiles is not this
+        // command's question.
+        let unbuilt = no_route_table(Path::new("."));
+        if unbuilt || !missing_routes(Path::new(".")).is_empty() {
+            if unbuilt {
+                eprintln!(
+                    "[rahti] fmt: this project was never built, so src/routes.rs is not there yet; building it once"
+                );
+            } else {
+                eprintln!(
+                    "[rahti] fmt: src/routes.rs names a file that is gone; rebuilding the route table"
+                );
+            }
             let _ = std::process::Command::new(crate::dev_server::cargo_program())
                 .args(["check", "--quiet"])
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .status();
+            if no_route_table(Path::new(".")) {
+                return Err(
+                    "src/routes.rs is written by the build, and the build did not get that far. \
+                     Run `cargo check`, fix what it reports, and format again"
+                        .into(),
+                );
+            }
         }
         command = std::process::Command::new(crate::dev_server::cargo_program());
         command.arg("fmt");
@@ -152,6 +167,17 @@ pub(crate) fn rustfmt(paths: &[PathBuf], check: bool) -> Result<Vec<String>, Str
         "rustfmt failed: {}",
         String::from_utf8_lossy(&output.stderr).trim()
     ))
+}
+
+/// Whether the crate declares the generated route table and no build has
+/// written it, as in a project that was just created. rustfmt follows the
+/// declaration and stops at the missing file.
+pub(crate) fn no_route_table(root: &Path) -> bool {
+    let src = root.join("src");
+    !src.join("routes.rs").exists()
+        && root.join("rahti.config.json").exists()
+        && fs::read_to_string(src.join("lib.rs"))
+            .is_ok_and(|lib| lib.lines().any(|line| line.trim() == "pub mod routes;"))
 }
 
 /// The files the generated route table declares with `#[path = "…"]` that
@@ -353,8 +379,9 @@ fn find_blocks(
                         };
                         edits.push((range, format!("{open}{newline}{body}{indent}{close}")));
                     }
-                    // Bare text has source-sensitive whitespace. Leave the whole
-                    // block untouched rather than guessing its rendered spaces.
+                    // Text that is not one quoted string is refused by the
+                    // build, or is a `macro_rules!` variable. Either way the
+                    // block is left as authored.
                     Err(ParseError::BareText) => {}
                     Err(ParseError::Invalid(message)) => return Err(message),
                 }
@@ -517,8 +544,7 @@ impl Markup<'_> {
                     {
                         self.pos += 1;
                         if matches!(self.tokens.get(self.pos), Some(TokenTree::Literal(_))) {
-                            // Several adjacent literals are parsed as a bare
-                            // text run, whose spaces beside tags are significant.
+                            // Strings side by side are not one string.
                             return Err(ParseError::BareText);
                         }
                     }

@@ -75,7 +75,13 @@ fn a_file_from_a_crash_reads_as_not_running() {
     drop(free);
     fs::write(root.join(INFO_PATH), info_json(&address)).unwrap();
 
+    let asked = std::time::Instant::now();
     let report = status(&root);
+    assert!(
+        asked.elapsed() < std::time::Duration::from_millis(1500),
+        "a port nobody listens on costs every report {:?}",
+        asked.elapsed()
+    );
     assert_eq!(report["running"], false);
     assert!(
         report["next"]
@@ -83,6 +89,42 @@ fn a_file_from_a_crash_reads_as_not_running() {
             .unwrap()
             .contains("cargo rahti restart")
     );
+}
+
+/// A process that aborted says so in its log and nowhere else, and the next
+/// start overwrites that log.
+#[test]
+fn a_server_that_crashed_is_told_from_one_that_was_stopped() {
+    let root = project("aborted");
+    let free = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = free.local_addr().unwrap().to_string();
+    drop(free);
+    let log = root.join(SERVER_LOG_PATH);
+    fs::write(
+        &log,
+        "Ready\nthread 'main' panicked at src/x.rs:1:1:\n\nthread 'tokio-rt-worker' (7) has overflowed its stack\n",
+    )
+    .unwrap();
+    // Stopped: nothing announces a server.
+    assert_eq!(status(&root)["failures"][0]["code"], "not-running");
+
+    fs::write(root.join(INFO_PATH), info_json(&address)).unwrap();
+    let report = status(&root);
+    assert_eq!(report["failures"][0]["code"], "crashed", "{report}");
+    assert_eq!(
+        report["crash"],
+        "thread 'tokio-rt-worker' (7) has overflowed its stack"
+    );
+    assert_eq!(report["failures"].as_array().unwrap().len(), 1);
+
+    fs::write(&log, "Ready\nmemory allocation of 99 bytes failed\n").unwrap();
+    assert_eq!(
+        crash(&root).unwrap(),
+        "memory allocation of 99 bytes failed"
+    );
+    // A panic a handler was caught in ends no process.
+    fs::write(&log, "Ready\nthread 'main' panicked at src/x.rs:1:1:\n").unwrap();
+    assert_eq!(crash(&root), None);
 }
 
 #[test]
@@ -124,6 +166,31 @@ fn an_edit_to_the_test_suite_does_not_make_the_server_stale() {
     fs::create_dir_all(root.join("src/app/tests")).unwrap();
     fs::write(root.join("src/app/tests/page.rs"), "").unwrap();
     assert_eq!(changed_since(&root, 0), ["src/app/tests/page.rs"]);
+}
+
+/// A server is built from more than its own `src/`: the packages its start
+/// recorded make it stale too, and one outside the project is named whole.
+#[test]
+fn an_edit_to_another_package_of_the_server_makes_it_stale() {
+    let root = project("stale-packages");
+    let beside = project("stale-beside");
+    for (package, file) in [(&root.join("kit"), "src/lib.rs"), (&beside, "src/lib.rs")] {
+        fs::create_dir_all(package.join("src/tests")).unwrap();
+        fs::write(package.join(file), "").unwrap();
+        fs::write(package.join("src/tests/mod.rs"), "").unwrap();
+    }
+    assert!(changed_since(&root, 0).is_empty(), "nothing recorded them");
+
+    let packages = [root.join("kit"), beside.clone()];
+    let record = json!({ "boot": "boot-1", "packages": packages });
+    fs::write(root.join(COMPILED_PATH), record.to_string()).unwrap();
+    let mut changed = changed_since(&root, 0);
+    changed.sort();
+    let outside = beside.join("src/lib.rs");
+    let outside = outside.to_string_lossy().replace('\\', "/");
+    let mut expected = [outside, "kit/src/lib.rs".to_string()];
+    expected.sort();
+    assert_eq!(changed, expected);
 }
 
 #[test]
@@ -336,6 +403,138 @@ fn a_clean_server_is_ok_whatever_its_notes_say() {
         .filter_map(|note| note["code"].as_str())
         .collect();
     assert_eq!(codes, ["build-output", "no-frame"]);
+}
+
+/// A 5xx given with `Error::public` is a note, once per message; any other
+/// backend error beside it still fails.
+#[test]
+fn a_deliberate_answer_is_a_note_and_a_failure_beside_it_fails() {
+    let root = project("verdict-deliberate");
+    let address = answer_always(r#"{"boot":"boot-1","jobs":null}"#);
+    let info = info_json(&address).replace("\"startedAtMs\":1", "\"startedAtMs\":99999999999999");
+    fs::write(root.join(INFO_PATH), info).unwrap();
+    let answer = json!({"kind":"server","boot":"boot-1","level":"error","deliberate":true,
+        "message":"rahti: 503 Service Unavailable — the board is busy"});
+    let mut log = format!("{answer}\n{answer}\n");
+    fs::write(root.join(LOG_PATH), &log).unwrap();
+
+    let report = status(&root);
+    assert_eq!(report["ok"], true, "{report}");
+    assert_eq!(report["serverErrors"], json!([]));
+    let note = &report["serverNotes"][0];
+    assert_eq!(note["code"], "public-error");
+    let message = note["message"].as_str().unwrap();
+    assert!(
+        message.ends_with("503 Service Unavailable — the board is busy ×2"),
+        "{message}"
+    );
+    assert!(
+        report["notes"].as_array().unwrap().contains(note),
+        "{report}"
+    );
+
+    // Another boot's answer is not this one's.
+    log = log.replace("boot-1", "boot-0");
+    log += &json!({"kind":"server","boot":"boot-1","level":"error","message":"rahti: 500"})
+        .to_string();
+    fs::write(root.join(LOG_PATH), &log).unwrap();
+    let report = status(&root);
+    assert_eq!(report["ok"], false, "{report}");
+    assert_eq!(report["failures"][0]["code"], "server");
+    assert_eq!(report["serverNotes"], json!([]));
+}
+
+/// The note says where the value left the server; it fails nothing.
+#[test]
+fn an_integer_a_browser_rounds_is_a_note_with_its_type_and_field() {
+    let root = project("rounded-integer");
+    let address = answer_always(r#"{"boot":"boot-1","jobs":null}"#);
+    let info = info_json(&address).replace("\"startedAtMs\":1", "\"startedAtMs\":99999999999999");
+    fs::write(root.join(INFO_PATH), info).unwrap();
+    let place = |boot: &str, sent: &str, rust_type: &str, field: &str| {
+        json!({"kind":"rounded-integer","boot":boot,"sent":sent,"rustType":rust_type,
+            "field":field,"number":"9007199254740993"})
+        .to_string()
+            + "\n"
+    };
+    fs::write(
+        root.join(LOG_PATH),
+        place("boot-0", "an rpc answers", "u64", "")
+            + &place(
+                "boot-1",
+                "an rpc answers",
+                "alloc::vec::Vec<shop::orders::Order>",
+                "[].id",
+            )
+            + &place("boot-1", "a script reads", "i64", ""),
+    )
+    .unwrap();
+
+    let report = status(&root);
+    assert_eq!(report["ok"], true, "{report}");
+    let note = &report["serverNotes"][0];
+    assert_eq!(note["code"], "rounded-integer");
+    assert_eq!(note["places"].as_array().unwrap().len(), 2, "{note}");
+    let message = note["message"].as_str().unwrap();
+    assert!(
+        message.contains("an rpc answers `[].id` of `Vec<Order>`, 9007199254740993"),
+        "{message}"
+    );
+    assert!(message.contains("; a script reads `i64`, "), "{message}");
+    assert_eq!(
+        note["places"][0]["rustType"],
+        "alloc::vec::Vec<shop::orders::Order>"
+    );
+}
+
+#[test]
+fn a_page_production_would_refuse_is_a_note() {
+    let root = project("over-budget");
+    let address = answer_always(r#"{"boot":"boot-1","jobs":null}"#);
+    let info = info_json(&address).replace("\"startedAtMs\":1", "\"startedAtMs\":99999999999999");
+    fs::write(root.join(INFO_PATH), info).unwrap();
+    let page = |boot: &str, url: &str| {
+        json!({"kind":"over-budget","boot":boot,"url":url,"budget":200}).to_string() + "\n"
+    };
+    fs::write(
+        root.join(LOG_PATH),
+        page("boot-0", "/old") + &page("boot-1", "/tally"),
+    )
+    .unwrap();
+
+    let report = status(&root);
+    assert_eq!(report["ok"], true, "{report}");
+    let note = &report["serverNotes"][0];
+    assert_eq!(note["code"], "over-budget");
+    assert_eq!(note["routes"], json!(["/tally"]));
+    let message = note["message"].as_str().unwrap();
+    assert!(
+        message.contains("more than 200 times in a minute"),
+        "{message}"
+    );
+}
+
+#[test]
+fn streams_that_take_every_connection_are_a_note() {
+    let root = project("open-streams");
+    let address = answer_always(r#"{"boot":"boot-1","jobs":null}"#);
+    let info = info_json(&address).replace("\"startedAtMs\":1", "\"startedAtMs\":99999999999999");
+    fs::write(root.join(INFO_PATH), info).unwrap();
+    let page = |url: &str, held: u32| {
+        json!({"kind":"open-streams","boot":"boot-1","url":url,"held":held}).to_string() + "\n"
+    };
+    fs::write(root.join(LOG_PATH), page("/watch", 4) + &page("/chat", 1)).unwrap();
+
+    let report = status(&root);
+    assert_eq!(report["ok"], true, "{report}");
+    let note = &report["serverNotes"][0];
+    assert_eq!(note["code"], "open-streams");
+    assert_eq!(note["routes"], json!(["/watch", "/chat"]));
+    let message = note["message"].as_str().unwrap();
+    assert!(
+        message.ends_with("/watch holds 4; /chat holds 1"),
+        "{message}"
+    );
 }
 
 #[test]
@@ -591,7 +790,7 @@ fn the_pages_nothing_loaded_are_listed_as_untested() {
     let report = browser_report(&root, Some("b"));
     assert_eq!(
         report["coverage"],
-        json!({ "pages": 4, "loaded": 1, "redirected": [], "untested": ["/", "/todo", "/docs/{*slug}"] })
+        json!({ "pages": 4, "loaded": 1, "redirected": [], "answeredEarly": [], "untested": ["/", "/todo", "/docs/{*slug}"] })
     );
     let note = &report["notes"][0];
     assert_eq!(note["code"], "untested");
@@ -667,6 +866,7 @@ fn a_page_that_only_redirects_is_redirected_and_not_untested() {
                 { "route": "/", "to": "/en" },
                 { "route": "/board/{id}", "to": "/signin" },
             ],
+            "answeredEarly": [],
             "untested": ["/about"],
         })
     );
@@ -687,6 +887,54 @@ fn a_page_that_only_redirects_is_redirected_and_not_untested() {
     let mut verdict = json!({ "running": true, "browser": report });
     judge(&mut verdict);
     assert_eq!(verdict["ok"], true);
+}
+
+/// A page whose URL middleware answered was never sent, so it is neither
+/// `untested` nor loaded, until a load reaches it. An API's URL is no page's,
+/// though a page that takes the rest of a path fits it.
+#[test]
+fn a_page_middleware_answered_is_told_apart() {
+    let root = project("answered");
+    let routes = json!({ "routes": [
+        { "url": "/", "kind": "page" },
+        { "url": "/replay/{*moves}", "kind": "page" },
+        { "url": "/docs/{*rest}", "kind": "page" },
+        { "url": "/docs/feed", "kind": "api" },
+    ] });
+    fs::write(root.join(".rahti/manifest.json"), routes.to_string()).unwrap();
+    let answered = |url: &str| json!({"kind":"answered","boot":"b","url":url,"status":200});
+    write_log(
+        &root,
+        &[
+            answered("/"),
+            answered("/replay/1/2"),
+            answered("/docs/feed"),
+        ],
+    );
+    let report = browser_report(&root, Some("b"));
+    assert_eq!(report["coverage"]["loaded"], 0);
+    assert_eq!(report["coverage"]["untested"], json!(["/docs/{*rest}"]));
+    let notes = report["notes"].as_array().unwrap();
+    assert_eq!(notes[1]["code"], "answered-early");
+    assert_eq!(notes[1]["routes"], json!(["/", "/replay/{*moves}"]));
+    assert!(
+        notes[1]["message"]
+            .as_str()
+            .unwrap()
+            .ends_with("never loaded: / (HTTP 200), /replay/1/2 (HTTP 200)"),
+        "{}",
+        notes[1]
+    );
+    write_log(
+        &root,
+        &[
+            answered("/"),
+            json!({"kind":"browser","boot":"b","level":"load","url":"http://x/"}),
+        ],
+    );
+    let coverage = &browser_report(&root, Some("b"))["coverage"];
+    assert_eq!(coverage["loaded"], 1);
+    assert_eq!(coverage["answeredEarly"], json!([]));
 }
 
 /// An error the server carried across a restart is unresolved until its
@@ -1144,6 +1392,168 @@ fn collapsed_content_is_noted_until_the_route_loads_again() {
     write(&lines);
     let report = browser_report(&root, Some("b"));
     assert_eq!(report["notes"], json!([]));
+}
+
+/// Text nobody can read is a note with the scheme, the colours and the
+/// element that paints the one behind it. A layout's text is said once, a
+/// scheme measured twice is one finding, and the next load answers for it.
+#[test]
+fn unreadable_text_is_a_note_until_the_route_loads_again() {
+    let root = project("unreadable");
+    let load = |url: &str| json!({"kind":"browser","boot":"b","level":"load","url":url,"visibility":"visible"});
+    let frame = |url: &str| json!({"kind":"browser","boot":"b","level":"frame","url":url});
+    let text = |url: &str, element: &str, surface: &str, count: u64| {
+        json!({"kind":"browser","boot":"b","level":"unreadable","url":url,"message":"m",
+            "element":element,"surface":surface,"color":"#ededed","background":"#ffffff",
+            "ratio":1.17,"scheme":"dark","count":count,"viewport":"1280x800"})
+    };
+    let mut lines = vec![
+        load("http://x/a"),
+        frame("http://x/a"),
+        text("http://x/a", "a.brand", "header.bg-white", 1),
+        text("http://x/a", "a.brand", "header.bg-white", 1),
+        load("http://x/b"),
+        frame("http://x/b"),
+        text("http://x/b", "a.brand", "header.bg-white", 1),
+        text("http://x/b", "h3", "", 24),
+    ];
+    let write = |lines: &[Value]| {
+        let text: Vec<String> = lines.iter().map(Value::to_string).collect();
+        fs::write(root.join(LOG_PATH), text.join("\n")).unwrap();
+    };
+    write(&lines);
+
+    let report = browser_report(&root, Some("b"));
+    assert_eq!(report["errors"], 0);
+    assert_eq!(report["warnings"], 0);
+    let notes = report["notes"].as_array().unwrap();
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert_eq!(notes[0]["code"], "unreadable");
+    assert_eq!(notes[0]["routes"], json!(["/a", "/b"]));
+    assert_eq!(notes[0]["elements"].as_array().unwrap().len(), 3);
+    let message = notes[0]["message"].as_str().unwrap();
+    assert!(
+        message.ends_with(
+            "/a and 1 more route(s) in the dark scheme: `a.brand` is #ededed on the #ffffff of \
+             `header.bg-white`; /b in the dark scheme: `h3` ×24 is #ededed on the #ffffff of the \
+             page"
+        ),
+        "{message}"
+    );
+
+    for url in ["http://x/a", "http://x/b"] {
+        lines.push(load(url));
+        lines.push(frame(url));
+    }
+    write(&lines);
+    assert_eq!(browser_report(&root, Some("b"))["notes"], json!([]));
+}
+
+/// A component's tag laid out in place of its root is a note with the route,
+/// the effect, and the rule to write; it fails nothing, and the route's next
+/// load answers for it.
+#[test]
+fn a_component_tag_laid_out_in_place_of_its_root_is_a_note() {
+    let root = project("component-box");
+    let boxed = |tag: &str, rest: Value| {
+        let mut entry = json!({"kind":"browser","boot":"b","level":"component-box",
+            "url":"http://x/chat","message":"m","tag":tag,"count":1,"viewport":"1280x800"});
+        for (name, value) in rest.as_object().unwrap() {
+            entry[name] = value.clone();
+        }
+        entry
+    };
+    let load = json!({"kind":"browser","boot":"b","level":"load","url":"http://x/chat","visibility":"visible"});
+    let frame = json!({"kind":"browser","boot":"b","level":"frame","url":"http://x/chat"});
+    let mut lines = vec![
+        load.clone(),
+        frame.clone(),
+        boxed(
+            "x-sidebar",
+            json!({"container":"div.grid","element":"div.list","cause":"grew","height":7437,
+                "containerHeight":300}),
+        ),
+        boxed(
+            "pulse-route-1",
+            json!({"container":"body.flex","element":"main.flex-1","cause":"property",
+                "property":"flex-grow","count":2}),
+        ),
+    ];
+    let write = |lines: &[Value]| {
+        let text: Vec<String> = lines.iter().map(Value::to_string).collect();
+        fs::write(root.join(LOG_PATH), text.join("\n")).unwrap();
+    };
+    write(&lines);
+
+    let report = browser_report(&root, Some("b"));
+    assert_eq!(report["errors"], 0);
+    assert_eq!(report["warnings"], 0);
+    let notes = report["notes"].as_array().unwrap();
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert_eq!(notes[0]["code"], "component-box");
+    assert_eq!(notes[0]["routes"], json!(["/chat"]));
+    assert_eq!(notes[0]["elements"][0]["tag"], "x-sidebar");
+    let message = notes[0]["message"].as_str().unwrap();
+    assert!(
+        message.ends_with(
+            "/chat at 1280x800: `<x-sidebar>` in `div.grid`: `div.list` inside it grew to 7437px \
+             in a 300px container and never scrolls; /chat at 1280x800: `<pulse-route-1>` ×2 in \
+             `body.flex`: `flex-grow` on `main.flex-1` inside it does nothing"
+        ),
+        "{message}"
+    );
+    let next = notes[0]["next"].as_str().unwrap();
+    assert!(next.contains("x-sidebar { display: contents; }"), "{next}");
+    assert!(next.contains("[&>*]:contents"), "{next}");
+
+    // A layout's tag is one finding, however many routes stand below it.
+    for path in ["/a", "/b", "/c"] {
+        let mut entry = lines[3].clone();
+        entry["url"] = json!(format!("http://x{path}"));
+        lines.push(entry);
+    }
+    write(&lines);
+    let report = browser_report(&root, Some("b"));
+    let message = report["notes"][0]["message"].as_str().unwrap();
+    assert!(
+        message.contains("/a, /b, /c and 1 more route(s) at 1280x800: `<pulse-route-1>`"),
+        "{message}"
+    );
+    assert_eq!(message.matches("pulse-route-1").count(), 1, "{message}");
+    lines.truncate(4);
+
+    lines.extend([load, frame]);
+    write(&lines);
+    assert_eq!(browser_report(&root, Some("b"))["notes"], json!([]));
+}
+
+/// A backend error is named in the verdict: what recorded it and the first line
+/// of what it said.
+#[test]
+fn a_backend_error_is_named_in_the_verdict() {
+    let report = |errors: Value| {
+        let mut report = json!({"running":true,"stale":false,"serverErrors":errors,
+            "browser":{"errors":0},"scripts":{},"jobs":null});
+        judge(&mut report);
+        report["failures"][0]["message"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let first = json!({"target":"page","message":"rahti: 500 — first"});
+    let last = json!({"target":"rpc",
+        "message":"rahti: 503 Service Unavailable — no credential for the beacon agent\nat ask"});
+    assert_eq!(
+        report(json!([last])),
+        "1 backend error recorded under this boot: rpc: 503 Service Unavailable — no \
+         credential for the beacon agent"
+    );
+    assert!(
+        report(json!([first, last]))
+            .starts_with("2 backend error(s) recorded under this boot, the latest: rpc: 503")
+    );
+    let long = json!({"target":"","message":"é".repeat(400)});
+    assert_eq!(server_error_line(&long), format!("{}…", "é".repeat(300)));
 }
 
 /// Every endpoint the manifest declares is called or listed as uncalled. A

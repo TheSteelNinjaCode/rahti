@@ -69,6 +69,25 @@ fn the_configured_translation_catalogs_are_watched() {
     );
 }
 
+/// A project that names no directory keeps its catalogs in `lang`.
+#[test]
+fn the_default_translation_catalogs_are_watched() {
+    let root = project("default-catalogs");
+    fs::write(
+        root.join("rahti.config.json"),
+        r#"{"i18n": {"locales": ["en"], "default": "en"}}"#,
+    )
+    .unwrap();
+    fs::create_dir_all(root.join("lang/en")).unwrap();
+    let watched = Watched::of(&root, &[]);
+    let before = watched.snapshot();
+    fs::write(root.join("lang/en/main.ftl"), "hello = Hello").unwrap();
+    assert_eq!(
+        changed(&before, &watched.snapshot()),
+        [root.join("lang/en/main.ftl")]
+    );
+}
+
 /// A workspace builds the server from every member, so each is watched.
 #[test]
 fn another_package_of_the_workspace_is_watched() {

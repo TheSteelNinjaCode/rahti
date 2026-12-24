@@ -5,11 +5,12 @@ use std::path::PathBuf;
 use std::task::{Context, Poll};
 
 use axum::extract::Request;
-use axum::http::Method;
+use axum::http::{Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use futures_util::future::BoxFuture;
 use tower::{Service, ServiceExt};
 
+use crate::error::{problem_response, wants_problem};
 use crate::rate_limit::PublicPath;
 
 #[cfg(test)]
@@ -67,21 +68,37 @@ where
     }
 
     fn call(&mut self, request: Request) -> Self::Future {
+        // Nothing here answers a method but these two, so an API client is
+        // told so without asking the file server.
+        let problem = wants_problem(request.headers());
+        if problem && !matches!(request.method(), &Method::GET | &Method::HEAD) {
+            return Box::pin(async { Ok(no_route()) });
+        }
         let missing = matches!(request.method(), &Method::GET | &Method::HEAD)
             && request.extensions().get::<PublicPath>() == Some(&PublicPath::Missing);
         if missing {
             let service = self.missing.clone();
-            Box::pin(async move { Ok(answer(service.oneshot(request).await)) })
+            Box::pin(async move { Ok(answer(service.oneshot(request).await, problem)) })
         } else {
             let service = self.files.clone();
-            Box::pin(async move { Ok(answer(service.oneshot(request).await)) })
+            Box::pin(async move { Ok(answer(service.oneshot(request).await, problem)) })
         }
     }
 }
 
-fn answer<R: IntoResponse>(result: Result<R, Infallible>) -> Response {
-    match result {
+/// What the service answered, its 404 page replaced for a client that asked
+/// for JSON. Anything else it says, such as the auth guard's redirect, stands.
+fn answer<R: IntoResponse>(result: Result<R, Infallible>, problem: bool) -> Response {
+    let response = match result {
         Ok(response) => response.into_response(),
         Err(never) => match never {},
+    };
+    if problem && response.status() == StatusCode::NOT_FOUND {
+        return no_route();
     }
+    response
+}
+
+fn no_route() -> Response {
+    problem_response(StatusCode::NOT_FOUND, "No route answers this path.".into())
 }

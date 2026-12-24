@@ -25,7 +25,7 @@ Browser diagnostics are also mirrored in concise form to the server terminal.
 
 ## For Coding Agents
 
-An agent cannot see a tab or a terminal, so a dev server describes itself:
+To check a development server without access to its terminal or a browser tab, run
 
 ```bash
 cargo rahti status
@@ -43,8 +43,8 @@ starts that is not on `PATH`, and a `Build output:` line gives the size of
 cargo's build directories as the last restart or `cargo rahti clean` measured
 them; see "Build output" in `configuration-and-tooling.md`.
 
-A source file is one under `src/`, `Cargo.toml`, `rahti.config.json`, `.env`
-or `build.rs`. The test suite, `src/tests/` and `src/tests.rs`, is compiled
+A source file is one under `src/` or the translation catalogs' directory,
+`Cargo.toml`, `rahti.config.json`, `.env` or `build.rs`. The test suite, `src/tests/` and `src/tests.rs`, is compiled
 into no server, so an edit there leaves the server current.
 
 ### Database performance
@@ -52,7 +52,7 @@ into no server, so an edit there leaves the server current.
 Read the `database` section of route context for candidate source locations
 and observed samples (database.md "Database query evidence"). The latest
 sample can add advisory notes to status, check and
-`diagnose.performanceFindings`. None changes the exit code.
+`performanceFindings` in `cargo rahti diagnose --full`. None changes the exit code.
 
 | Note | Evidence and next check |
 | --- | --- |
@@ -67,6 +67,13 @@ Compare one operation at a time. An explicit refresh and the page load
 have separate samples. There is no cross-request duplicate inference.
 
 ### Performance budgets
+
+Use a budget when a measurement must pass a limit. For example,
+`cargo rahti budget /orders document queries=3 lastMs=200 --json`
+accepts three queries and 200 ms exactly. Four queries fail even if
+the page is fast. A missing metric also fails. In that case check the mode,
+instrumentation and sample freshness, exercise the operation again and
+rerun the budget. Choose limits for the application and fixture.
 
 After exercising an operation on the current development server, use
 `cargo rahti budget /orders rpc:list queries=2 duplicateReads=0 failures=0 --json`.
@@ -84,6 +91,25 @@ and sends no requests. Each metric uses its own latest matching sample.
 Control traffic and keep inputs, fixture sizes and cache state comparable.
 
 ### Route performance
+
+For a slow page, first separate server response time from transfer and
+rendering. Use the same synthetic account, filters and cache state for
+both runs. Record the timings before restarting.
+
+| Observation | Next check |
+| --- | --- |
+| No samples or only one mode | Check server freshness. Full-load the shown page, then navigate to it from another page. Check for redirects. |
+| High `lastMs` with low `lastAssemblyMs` | Open `cargo rahti context /orders/7 --full`. Follow `serverCalls` to the awaited helpers. Compare measured `database.samples` for that mode with source candidates. |
+| Large `lastBytes` or costly assembly | Check the initial list size, serialized fields and repeated markup. Check `lastPageCache` before comparing requests. |
+| Fast server but slow typing or painting | Use `cargo rahti docs slow input` and "Profile a cycle" in `testing.md`. Reproduce the interaction in a shown page. |
+
+For an instrumented database, save `cargo rahti db snapshot --json` before
+editing. Repeat the same operation after restarting and check
+`cargo rahti db compare --json` for a fresh matching sample. For suspected
+sequential waits run a separate `cargo rahti profile /orders/7 --db-delay 50`
+on safe test data. Compare `trips` and `inARow` ("A database that is further
+away" in `database.md`). Keep simulated runs separate from normal timings.
+Use "Performance budgets" to check the normal run against agreed limits.
 
 Run `cargo rahti context /orders/7` after a full load and after following a
 link in the application. Compare the two rows in `performance`. A `document`
@@ -112,11 +138,12 @@ Different users, filters and cache states can contribute to the same median.
   is at least twice as high and at least 100 ms higher. Otherwise a median
   of at least 300 ms gives `note[slow-route]`. `note[large-page]` starts
   at 512 KiB for the last document. These are prompts to investigate.
-  They appear in `status`, `check` and `diagnose.performanceFindings`.
+  They appear in `status`, `check` and the full `diagnose` report's
+  `performanceFindings`.
   They never fail the check. An empty sample list means no evidence.
 
 Repeat comparable requests with the same test account and inputs. If
-`lastMs` is high and assembly is cheap, inspect `serverCalls` in route
+`lastMs` is high and assembly is cheap, read the findings of route
 context and time those helpers. The difference includes middleware, page
 code, layouts and other work. It cannot establish database time or query
 count. Check for repeated reads and independent sequential waits. For a
@@ -135,12 +162,15 @@ is false, each with a `code` and a `message`:
 | `code` | What failed |
 | --- | --- |
 | `not-running` | No development server answers for this project. |
+| `crashed` | The server's process aborted. See "A Server That Crashed". |
 | `build` | The source does not compile. `build.output` is what the compiler said, as `cargo rahti restart` or `cargo rahti dev` last reported it to the running server. |
 | `stale` | A source file changed after the server booted, and the server does not run it as it reads now. A template edit `cargo rahti dev` applied without a build is not stale once it has compiled; `patchedFiles` lists those files. |
 | `scripts` | The script type-check found an error. |
 | `browser` | A page loaded under this boot reported an error: a `console.error`, an uncaught exception, a rejected promise, or a resource that failed to load. Every `[PP-ERROR]` the runtime logs is such a `console.error`: it logs one when the page shows something other than what was written (a ref that stayed `null`, a value it could not render, a dropped render). A `console.warn`, a `[PP-WARN]` included, is counted and fails nothing. |
 | `unresolved` | A route reported an error before the last restart and has not been loaded under this boot. |
+| `server` | The server recorded a backend error under this boot: a 5xx a page or an rpc answered, or a panic. The report lists each distinct one under `Backend:`, with what recorded it (`rpc`, `page`, `auth`) and how often, and `serverErrors` in `--json` holds the latest 20. An answer given with `Error::public` is not one: it is `note[public-error]`. |
 | `jobs` | The durable job store failed. |
+| `visit` | `status --visit` reached nothing it was sent to, a path named to it answered with a 4xx, or any page it visited answered with a 5xx. See "Visiting Pages". |
 
 A note never changes the code. `notes` lists each one with a `code`, a
 `message` and a `next` step, and the text report prints it as
@@ -151,10 +181,20 @@ note[untested] 14 of 17 page route(s) were not loaded under this boot, so nothin
     next: run `cargo rahti status --visit` to load them in a headless browser (a route with a parameter needs a path: `--visit /teams/7`), or load each route your change can reach and run `cargo rahti status` again
 note[redirected] 2 page route(s) answered with a redirect and were never loaded: / → /dashboard, /signin → /dashboard
     next: nothing to load for a route that always redirects; when one should have rendered (a private page asked for without a session), sign in and load it
+note[answered-early] 1 page route(s) were answered by application middleware and never loaded: /maintenance (HTTP 200)
+    next: nothing to load for a URL the middleware always answers; to see the page itself, make a request the middleware passes on to `next.run`
 note[no-frame] no animation frame has run since the last load of 1 route(s), …; each page said it was hidden: /dashboard/sales
     next: run `cargo rahti status --visit` to load them where they are painted, or show the page, reload it, and test again
 note[collapsed] content is on the page and cannot be seen, because the element around it has almost no height: /help at 1280x800: `section.border.overflow-hidden` ×5 is 0px tall over 212px of content, shrunk by its flex column
     next: keep a child of a flex column at its own height with `shrink-0`, …
+note[component-box] a component's tag is an element with its own box, and it is the flex or grid item instead of the component's root: /chat at 1280x800: `<x-side-bar>` in `div.grid`: `div.overflow-y-auto` inside it grew to 7437px in a 300px container and never scrolls
+    next: write `x-side-bar { display: contents; }` in the application's stylesheet, so the component's root is the item. …
+note[unreadable] text is almost the colour of what is behind it, so nobody can read it: /products in the dark scheme: `h3.font-semibold` ×24 is #ededed on the #ffffff of `article.bg-white`
+    next: give an element that sets its own background its own text colour too (`bg-white text-gray-900`), …
+note[public-error] the application answered with `Error::public` on purpose, which fails nothing: 503 Service Unavailable — the board is busy ×2
+    next: nothing to fix when the answer was meant; report a failure nobody planned with `Error::internal`, and `status` fails on it
+note[rounded-integer] the browser changes the last digits of an integer past 9007199254740991: an rpc answers `[].id` of `Vec<OrderRow>`, 9007199254740993
+    next: send it as text: make the field a `String` and fill it with `.to_string()`, and take a `String` where it comes back. …
 note[build-output] target/ is 11.8 GiB; 7.2 GiB is from replaced versions
     next: cargo rahti clean
 ```
@@ -163,6 +203,56 @@ Branch a script on the exit code or on `ok`, never on the words.
 
 While `cargo rahti dev` is compiling a template edit it has just applied,
 `status` waits for that to end, up to thirty seconds, before it answers.
+
+### The Report's Keys
+
+`cargo rahti status --json` prints one object. With no server it holds
+`running`, `crash`, `stale`, `changedFiles`, `scripts`, `buildOutput`,
+`notes`, the verdict and `next`; with one it holds every key below.
+
+| Key | Holds |
+| --- | --- |
+| `ok`, `failures`, `next` | the verdict, each reason it is false, and the step to take |
+| `running`, `url`, `pid`, `boot`, `startedAtMs` | the server that answered |
+| `stale`, `changedFiles`, `patchedFiles` | whether source is newer than the server, the latest 20 such files, and the template edits applied without a build |
+| `build` | the compiler's output while the source does not compile |
+| `browser` | what pages reported under this boot: `problems`, `unresolved`, `coverage`, and its `notes` |
+| `api` | `route.rs` endpoints: `endpoints`, `called`, `uncalled` |
+| `performance`, `performanceNotes` | each route's measurements by mode, and the notes read from them and from `database` |
+| `database` | the database trips the server sampled |
+| `pagePolicies` | each route pattern with `public` or `private`, where one policy covers the whole pattern |
+| `serverErrors`, `serverNotes` | backend errors recorded under this boot, and each `Error::public` message a 5xx sent with its count |
+| `jobs` | the queue's counters and its `storeError` |
+| `devSession` | the browser-session grant: `active`, and while it is, `expiresAtMs` and `paths` |
+| `scripts` | the script type errors |
+| `buildOutput` | the size of the build output |
+| `notes` | every `note[…]` of the report |
+| `mcpMissing` | the commands `.mcp.json` starts that are not installed on this machine |
+| `visit` | after `--visit` only: what the visit loaded; see "Visiting Pages" |
+
+### A Server That Crashed
+
+A panic in a page, an rpc, a socket or a job is caught, and the server
+answers the next request. Two failures are not panics, and end the process:
+
+```text
+Server: CRASHED: thread 'tokio-rt-worker' (73184) has overflowed its stack
+```
+
+- **`has overflowed its stack`**: a function called itself too many times. In
+  a request that is nearly always a recursive function that follows what the
+  browser sent: a parser of nested brackets, a tree or a graph walk, a chain
+  of `parent_id` rows that comes back to itself. Refuse the input by length or
+  depth before the function runs (validation.md "Input a Function Recurses
+  On"). A larger stack only moves the length that crashes it.
+- **`memory allocation of … bytes failed`**: a size the browser chose reached
+  `Vec::with_capacity`, `repeat` or a loop that collects. Check it first.
+
+Nothing is logged about the request itself. The last lines of
+`.rahti/dev.log` say what was being used, and the request that crashed the
+server crashes it again, so repeat it in a test. `cargo rahti restart` prints
+the crash once more before it starts the next server, whose log replaces the
+last one's.
 
 ### What the Verdict Covers
 
@@ -186,7 +276,12 @@ pages that loaded and about no other. The report says which those are:
   `{route, to}`. Such a route is not `untested`: no load of it can ever be
   recorded, so `note[redirected]` says where it went instead. A private page
   asked for without a session is listed the same way, which is why the note
-  names the destination: sign in and load it.
+  names the destination: sign in and load it;
+- `browser.coverage.answeredEarly` lists each page route whose URL application
+  middleware answered without running the page, as `{route, path, status}`.
+  What a browser shows there is the middleware's answer, so it is neither
+  loaded nor `untested`, and `note[answered-early]` names it. A load that
+  reaches the page takes it off the list.
 
 When no page was loaded at all the verdict says so in words,
 `Result: ok for the server; none of the 17 page route(s) was loaded under
@@ -379,6 +474,83 @@ fails nothing, and goes when the route loads without the element. It covers
 the state a page loads in, at the size it was loaded: load it with
 `--viewport 390x844` for a phone. Only a Chromium browser measures.
 
+### Component Tags in a Layout
+
+A client component's tag is an element with a box, so in a flex or grid
+container the tag is the item and the component's root is not. Nothing throws
+and the page paints; a pane does not scroll, or a card does not span.
+`note[component-box]` lists each tag where that shows on a painted page, and
+`elements` in `--json` gives each its `route`, `tag`, `container`, `element`,
+`cause`, `count` and `viewport`:
+
+- `cause: "grew"`: `element` is a scroller inside the tag that is taller than
+  the container (`height`, `containerHeight`), so it never scrolls. A list
+  that draws only the rows in view draws every row.
+- `cause: "property"`: `element` is the root, and its `property`
+  (`flex-grow`, `grid-column` or `grid-row`) does nothing. `flex-grow` is
+  listed only when the container has room left over.
+
+`next` is the rule to write. For a component it is
+`x-side-bar { display: contents; }` in the application's stylesheet. For a
+`pulse-route-…` tag, which holds a layout or a page, it is a change to the
+element around it. Both are explained in "A Component's Tag Has a Box" in
+`rendering-and-components.md`. The note fails nothing, and goes when the
+route loads without it.
+
+### Text That Cannot Be Read
+
+The scaffold's `globals.css` follows the reader's system: `--background` and
+`--foreground` change under `prefers-color-scheme: dark`, and `body` uses
+both. An element that sets a background of its own and no text colour keeps
+the inherited one, so `bg-white` holds near-white text for every reader whose
+system is dark. Nothing throws, and the page looks right in the other scheme.
+Write both colours together:
+
+```html
+<article class="bg-white text-gray-900">"…"</article>
+<article class="border bg-background text-foreground">"…"</article>
+<article class="bg-white text-gray-900 dark:bg-gray-900 dark:text-gray-50">"…"</article>
+```
+
+The first is the same in both schemes and the others follow the reader. An
+application with one look for everyone removes the
+`@media (prefers-color-scheme: dark)` block, and then writes no `dark:` class.
+When that look is dark, `:root` says `color-scheme: dark` outside any block.
+
+**`color-scheme: dark` in that block is for what the stylesheet does not
+colour.** The browser draws checkboxes, scrollbars, and in plain CSS links and
+form fields, for a light page until the line is there: a plain link is then dark
+blue on near-black, 2.1 to 1. Keep it beside the dark `--background`. A part of
+the page that stays light, such as the first `<article>` above, takes
+Tailwind's `scheme-light`, or `color-scheme: light` in plain CSS.
+
+**A colour class that changes nothing is beaten by a rule outside every
+layer.** Tailwind's classes are in one, and CSS gives any rule outside a layer
+the last word, however plain its selector. `body { background: … }` written
+bare in `globals.css` makes `<body class="bg-slate-950 text-slate-100">` a
+white page for a reader whose system is light, and every `text-white` on it
+disappears. The scaffold's `body` rule is in a layer, and a rule you add for an element goes there too:
+
+```css
+@layer base {
+  body { background: var(--background); color: var(--foreground); }
+  a { color: var(--accent); }
+}
+```
+
+A moment after the first frame of each load, the development client compares
+each text's colour with the one behind it. `note[unreadable]` lists text whose
+contrast is under 1.3 to 1, and `elements` in `--json` gives each its `route`,
+`element`, `surface` (the element that paints the colour behind it), `color`,
+`background`, `ratio`, `scheme`, `count` and `viewport`.
+`cargo rahti status --visit` shows each page in both schemes, and a page you
+open yourself is measured in the scheme your browser uses.
+
+It is not a contrast audit: accessible text needs 4.5 to 1. Text over an image,
+a gradient or another element is not measured, and neither is a disabled
+control or a state the page does not load in. The note fails nothing, and goes
+when the route loads without it. Only a page that was painted is measured.
+
 ### Visiting Pages
 
 `cargo rahti status --visit` loads pages in a headless Chrome, Chromium or
@@ -387,14 +559,17 @@ shown, so every load is painted. With no paths it opens every page route
 under `note[untested]` and every route under `note[no-frame]`. An untested
 route with a parameter, `/teams/{id}`, has no URL to open; the visit names
 it, and you open it by naming a real path: `cargo rahti status --visit /teams/7`.
+A root `{locale}` or `{lang}` segment needs none: such a page is opened in
+the configured default locale, `/{locale}/about` as `/en/about`.
 Given paths, it opens those and nothing else.
 
 ```text
-Visit: opened 4 page(s) in a headless browser
+Visit: opened 5 page(s) in a headless browser
   /: painted
   /reports: painted, and reported 1 error(s), listed below
   /admin: redirected to /signin?next=%2Fadmin, so this page was not loaded
   /editor: loaded, but no animation frame ran
+  /replay: answered HTTP 200 by application middleware, so this page was not loaded
   not opened, a URL is needed: /teams/{id}; name a real one, as `cargo rahti status --visit /teams/<id>`
 Server: running at http://127.0.0.1:3000 …
 ```
@@ -405,17 +580,24 @@ server. The pages record their loads, frames and errors in `.rahti/dev.log`
 as any browser's do, and the report printed after the visit is `status` read
 again. The visit adds one failure of its own, `visit`, when it reached nothing
 it was sent to: a path named on the command line that redirected or failed to
-load, or, without paths, every page it opened. A page never loaded verifies
-nothing, so such a visit ends `Result: FAILED` and exits `1`.
+load, or, without paths, every page it opened. It adds the same failure when
+a path named on the command line answered with a 4xx, and when any page it
+visited answered with a 5xx. A page never loaded, or an error page in its
+place, verifies nothing, so such a visit ends `Result: FAILED` and exits `1`.
+For a 401 or a 403, sign in with a seeded test account that may open the
+page. To test that a page refuses somebody, write a router test. Without paths, an
+entry page that redirects to a page that painted, as `/` does to `/en`, counts
+as reached; one that redirects to the sign-in page does not.
 A page is `painted` whether or not it then reported an error; the line says
 how many it reported, and the report below lists them. A page that sent the
 browser elsewhere is `redirected`, with the path it landed on, and one that
 answered with an error status, a 404 page or an error boundary, is
 `status` with that `status`: either way the page asked for was not
-rendered. `--json` carries the visit as `visit`: `pages`,
+rendered. One that application middleware answered itself is
+`answered-early`, with the `status` it gave. `--json` carries the visit as `visit`: `pages`,
 each with its `path`, an `outcome` of `painted`, `no-frame`, `redirected`
-with `to`, `status` with `status`, or `failed` with a `reason`, and its route's `errors` and
-`warnings`; `needsUrl`; and `signedIn`, each step's `path` and `rpc`.
+with `to` and, when the page it landed on painted, `landed`, `status` or
+`answered-early` with `status`, or `failed` with a `reason`, and its route's `errors` and `warnings`; `needsUrl`; and `signedIn`, each step's `path` and `rpc`.
 
 For a private page without a current frame, read `note[private-visit]`.
 Its `routes` are patterns. Choose a safe concrete URL. The note offers
@@ -448,7 +630,8 @@ development server:
 
    The values are a seeded test account's, never a real person's password: a
    command line is kept in shell history and in an agent's transcript. They are
-   sent only to a server on this machine, `127.0.0.1`, `localhost` or `[::1]`,
+   sent only to a server on this machine, `127.0.0.1`, `[::1]`, `localhost` or a
+   name under `.localhost`,
    and `--sign-in` is refused for any other; they are never printed, logged or
    written to the report, which records only the path and the rpc. The session
    lives in the visit's own browser profile and is removed with it. A sign-in
@@ -652,6 +835,13 @@ Fields:
   `collapsed` names an element closed over its own content, with `element`,
   `height`, `contentHeight`, `count`, `cause` and `viewport` (see "Content
   That Collapsed");
+  `component-box` names a component's or a route's tag laid out in place of
+  its root, with `tag`, `container`, `element`, `cause`, `property`,
+  `height`, `containerHeight`, `count` and `viewport` (see "Component Tags in
+  a Layout");
+  `unreadable` names text in almost the colour behind it, with `element`,
+  `surface`, `color`, `background`, `ratio`, `scheme`, `count` and `viewport`
+  (see "Text That Cannot Be Read");
   `native` is a call a page made through the simulated native bridge
   (`?rahti-native=android`, see `native-packaging.md`): its message is the
   command and its payload. `cargo rahti status` lists
@@ -832,6 +1022,16 @@ The bridge is diagnostic, not durable telemetry. A browser closing during a
 network failure can lose its final batch.
 
 ## AI Debugging Workflow
+
+| Start with | Open first | Verify |
+| --- | --- | --- |
+| A compiler refusal | `cargo rahti explain RAHTI_FOR_OFF_TEMPLATE` with the reported code | Compare the wrong and right forms, then run `cargo rahti check`. |
+| A browser error or warning | `cargo rahti docs PP-ERROR` or `cargo rahti docs PP-WARN` | Open the reported owner and line. Repeat the interaction under this boot. |
+| A status note | `cargo rahti docs no-frame` or the reported code | Check the affected route again. A clean exit alone does not prove it painted. |
+| Slow requests or repeated reads | `cargo rahti docs route-regression` or `cargo rahti docs db-n-plus-one` | Repeat comparable requests and check the measured samples. |
+| HTTP failure | `cargo rahti docs 403`, `cargo rahti docs 429` or the relevant status | Check the actual handler and response. Confirm the cause before changing policy. |
+
+For a browser failure, keep its source location before restarting.
 
 1. Apply the edit with `cargo rahti restart`.
 2. Reproduce the frontend behavior in a browser whose page is shown, then

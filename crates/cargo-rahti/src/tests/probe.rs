@@ -112,7 +112,7 @@ fn a_browser_exercise_checks_outcomes_without_returning_values() {
         &[
             "/",
             "--timeout-ms",
-            "150",
+            "1000",
             "--steps",
             r#"[{"waitPath":"/wrong"}]"#,
         ],
@@ -261,4 +261,45 @@ fn diagnoses_use_nearby_failed_requests_only() {
     assert_eq!(diagnose(&report)["category"], "assertion");
     report["runs"][0] = json!({"reason":"RPC failed","statuses":{"429":2}});
     assert_eq!(diagnose(&report)["category"], "rateLimit");
+}
+
+#[test]
+fn a_profile_takes_a_bounded_delay_and_an_account_it_never_repeats() {
+    let spec = parse("profile", &["/orders", "--db-delay", "50"]).unwrap();
+    assert_eq!(spec[0]["dbDelay"], 50);
+    assert!(parse("profile", &["/orders", "--db-delay", "5000"]).is_err());
+    assert!(parse("profile", &["/orders", "--db-delay", "0"]).is_err());
+    assert!(parse("stress", &["rpc", "save", "--db-delay", "50"]).is_err());
+
+    let account = r#"{"password":"synthetic"}"#;
+    let spec = parse(
+        "profile",
+        &["/orders", "--sign-in", "/login", "sign_in", account],
+    )
+    .unwrap();
+    assert_eq!(spec[0]["signIn"][0]["rpc"], "sign_in");
+    let refused = parse(
+        "profile",
+        &["/orders", "--sign-in", "/login", "sign_in", "synthetic"],
+    );
+    assert!(!refused.unwrap_err().contains("synthetic"));
+}
+
+#[test]
+fn a_distance_report_separates_the_trips_from_the_work() {
+    let ran = |far: Value, queries: u64| {
+        json!({"instrumented":true,"samples":[{"route":"/orders","mode":"document",
+            "sample":{"elapsedMs":212.04,"queries":queries,"simulated":far}}]})
+    };
+    let report = distance(&ran(json!({"trips":6,"inARow":4,"waitedMs":200.}), 6), 50);
+    assert_eq!(
+        report["requests"][0],
+        json!({"route":"/orders","mode":"document","queries":6,"trips":6,"inARow":4,
+            "elapsedMs":212.0,"withoutDelayMs":12.0})
+    );
+    assert!(report["next"].as_str().unwrap().contains("try_join!"));
+    let next = |ran: Value| distance(&ran, 50)["next"].as_str().unwrap().to_string();
+    assert!(next(ran(Value::Null, 3)).contains("No query passed through the delay"));
+    assert!(next(ran(Value::Null, 0)).contains("A cache may have answered"));
+    assert!(next(json!({"instrumented":false})).contains("metric callback"));
 }

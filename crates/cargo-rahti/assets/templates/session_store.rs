@@ -9,7 +9,7 @@
 //! The row holds no payload, only what revoking needs. The test that calls
 //! `rahti::auth::conformance` holds this file to the store contract.
 
-use rahti::auth::{SessionRecord, SessionStore, SessionStoreError, SessionStoreFuture};
+use crate::rahti::auth::{SessionRecord, SessionStore, SessionStoreError, SessionStoreFuture};
 use sea_orm::{
     ActiveValue::Set,
     ColumnTrait, DatabaseConnection, DbErr, EntityTrait, PaginatorTrait, QueryFilter,

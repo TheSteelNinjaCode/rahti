@@ -78,6 +78,23 @@ names them without depending on the crate itself:
 | `Date` | A calendar date. What `today()` returns. |
 | `DateTime` | A wall-clock date and time with no zone and no instant. |
 | `TimeZone` | An IANA zone. What `timezone()` returns. |
+| `Span` | A length of calendar or clock time: 7 days, 2 months, 90 minutes. |
+
+Add a `Span` to a date or a time. With `ToSpan` in scope a number makes one:
+
+```rust
+use crate::rahti::time::{ToSpan, today};
+
+let due = today().checked_add(30.days())?;
+let renewal = today().checked_add(1.year())?.checked_sub(1.day())?;
+```
+
+A `Span` has one sign: one negative unit makes all of it negative, so
+`Span::new().years(1).days(-1)` is a year and a day back. Take a day off a
+year in two steps, as `renewal` does.
+
+`checked_add` fails outside the supported range, where `+` panics. A month
+added to 31 January is the last day of February.
 
 A `Date` or `DateTime` has no instant until a zone interprets it.
 `TimeZone::get("Europe/Berlin")` resolves a zone by name and `iana_name()`
@@ -103,7 +120,7 @@ let shown = rahti::time::to_app_time(stored);
 that returns its own date type hands over the instant as Unix seconds:
 
 ```rust
-use rahti::time::Timestamp;
+use crate::rahti::time::Timestamp;
 
 let stored = Timestamp::from_second(unix_seconds)?;
 let shown = rahti::time::to_app_time(stored);
@@ -122,7 +139,7 @@ offset, stored as UTC. Keep the conversion in one application function and
 call it wherever a stored time is shown:
 
 ```rust
-use rahti::time::{Timestamp, ZonedDateTime};
+use crate::rahti::time::{Timestamp, ZonedDateTime};
 use sea_orm::prelude::DateTime;
 
 /// A stored UTC column value in the application timezone.
@@ -172,7 +189,7 @@ A report for one application calendar day needs UTC instants for its database
 predicate:
 
 ```rust
-use rahti::time::Date;
+use crate::rahti::time::Date;
 
 let day = Date::new(2026, 3, 8)?;
 let (start, end) = rahti::time::day_bounds_utc(day)?;

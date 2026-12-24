@@ -70,11 +70,13 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use axum::Router;
 use axum::extract::Query;
-use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade, close_code};
+use axum::extract::ws::{CloseFrame, Message, Utf8Bytes, WebSocket, WebSocketUpgrade, close_code};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::Response;
 use axum::routing::get;
@@ -82,10 +84,10 @@ use futures_util::{FutureExt, SinkExt};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
-use tokio::sync::mpsc;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 
 use super::error::Error;
-use super::rpc::json_error;
+use super::rpc::{json_error, unfit};
 
 #[cfg(test)]
 #[path = "tests/ws.rs"]
@@ -101,6 +103,10 @@ pub const WS_PATH: &str = "/__pulsepoint/ws";
 /// PulsePoint control frames have exactly one `__pp` key. Other objects,
 /// including application values that happen to contain `__pp`, pass through.
 fn control_frame(text: &str) -> Option<bool> {
+    // Most frames are the application's, and are parsed once, by `recv`.
+    if !text.contains("\"__pp\"") {
+        return None;
+    }
     let Value::Object(map) = serde_json::from_str::<Value>(text).ok()? else {
         return None;
     };
@@ -116,6 +122,81 @@ const ARGS_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How far either side may run ahead before the pump applies backpressure.
 const CHANNEL_CAPACITY: usize = 32;
+
+/// How large one message from the browser may be when nothing says otherwise.
+///
+/// What an rpc's JSON may be. A connection holds the messages its handler has
+/// not read yet, so the limit is also what bounds its memory.
+pub const DEFAULT_MAX_SOCKET: usize = 1024 * 1024;
+
+/// Read instead of [`DEFAULT_MAX_SOCKET`], in bytes.
+pub const MAX_SOCKET_ENV: &str = "RAHTI_MAX_SOCKET";
+
+/// The limit on one message from the browser, its arguments included. Read
+/// from the environment once.
+pub fn max_socket() -> usize {
+    static VALUE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *VALUE.get_or_init(|| {
+        super::upload::size_from_env(MAX_SOCKET_ENV)
+            .filter(|limit| *limit > 0)
+            .unwrap_or(DEFAULT_MAX_SOCKET)
+    })
+}
+
+/// What a connection reserves for reading, for as long as it is open.
+///
+/// The library's own choice is 128 KiB, which is most of what a quiet
+/// connection costs. A longer message still arrives whole, and one of a
+/// megabyte takes as long to read.
+const READ_BUFFER: usize = 8 * 1024;
+
+/// How often the pump asks whether the browser is still there.
+///
+/// A connection quiet for one whole period is pinged, and one that lets the
+/// next period pass without a word is dropped. Every WebSocket client answers
+/// a ping by itself, whatever its page is doing.
+const LISTEN_PERIOD: Duration = Duration::from_secs(super::stalled::PATIENCE.as_secs() / 2);
+
+fn listen_period(name: &str) -> Duration {
+    if cfg!(test) && name.starts_with("test_ws_quick") {
+        return Duration::from_millis(500);
+    }
+    LISTEN_PERIOD
+}
+
+/// The browser took nothing for as long as it may.
+struct Gone;
+
+/// Whether a frame had to wait for the browser to make room for it.
+struct Waited(bool);
+
+/// Write one frame, or find that nobody is reading.
+///
+/// A write waits when the network's buffers are full, and nothing is read
+/// meanwhile, so no ping can tell. A browser that stopped reading would hold
+/// its handler, and every room that sends to it, for as long as it stayed
+/// connected.
+async fn deliver(ws: &mut WebSocket, message: Message, period: Duration) -> Result<Waited, Gone> {
+    let size = match &message {
+        Message::Text(text) => text.len(),
+        _ => 0,
+    };
+    let limit = super::stalled::patience(period * 2, size);
+    let started = tokio::time::Instant::now();
+    match tokio::time::timeout(limit, ws.send(message)).await {
+        Ok(Ok(())) => Ok(Waited(started.elapsed() > Duration::from_millis(50))),
+        _ => Err(Gone),
+    }
+}
+
+/// How long a refused connection stays open after its close frame. The rest
+/// of an oversized message is still arriving, and closing on unread bytes
+/// resets the connection, which can take the refusal with it.
+const LINGER: Duration = Duration::from_secs(2);
+
+/// How long the pump waits to be told what a panic said. It is told as soon
+/// as the unwinding ends, unless the socket had gone to a task of its own.
+const CRASH_TOLD: Duration = Duration::from_secs(1);
 
 /// The shim `#[socket]` writes, type-erased so entries of different
 /// signatures sit in one collection — the socket counterpart of `RpcHandler`.
@@ -239,6 +320,10 @@ async fn upgrade(
     }
 
     let handler = entry.handler;
+    let ws = ws
+        .read_buffer_size(READ_BUFFER)
+        .max_message_size(max_socket())
+        .max_frame_size(max_socket());
     ws.on_upgrade(move |socket| {
         // The upgrade callback runs outside the request that carried the
         // cookie, so the session read above is scoped back in — which is what
@@ -255,7 +340,8 @@ async fn run(name: String, handler: SocketHandler, mut ws: WebSocket) {
         // Closed before saying anything — a refresh mid-handshake. Not an
         // error, and nobody left to tell.
         Ok(None) => return,
-        Err(message) => {
+        Err(FirstFrame::TooLarge) => return refuse_size(&name, &mut ws).await,
+        Err(FirstFrame::Unreadable(message)) => {
             super::dev::record_server("error", "socket", &message);
             let _ = ws.send(Message::Text(error_frame(&message).into())).await;
             let _ = ws.send(Message::Close(None)).await;
@@ -264,7 +350,8 @@ async fn run(name: String, handler: SocketHandler, mut ws: WebSocket) {
     };
 
     let socket_name = name.clone();
-    if let Err(panic_payload) = std::panic::AssertUnwindSafe(handler(args, Socket::drive(name, ws)))
+    let (socket, crash) = Socket::drive(name, ws);
+    if let Err(panic_payload) = std::panic::AssertUnwindSafe(handler(args, socket))
         .catch_unwind()
         .await
     {
@@ -278,7 +365,54 @@ async fn run(name: String, handler: SocketHandler, mut ws: WebSocket) {
             "socket",
             &format!("rahti: socket `{socket_name}` panicked: {reason}"),
         );
+        // What an rpc that panics answers, in the frame an `Err` answers with.
+        let error = Error::internal(reason);
+        let _ = crash.send(error.client_message(super::dev::enabled()).to_string());
     }
+}
+
+/// Whether reading failed because the browser sent more than [`max_socket`].
+///
+/// The WebSocket library's own type is not reachable through axum's error, so
+/// this reads its words; the tests hold them.
+fn too_large(error: &axum::Error) -> bool {
+    error.to_string().contains("Message too long")
+}
+
+/// Refuse a message over the limit: the error frame, then the close code that
+/// says so (1009), which no `pp.socket` reconnects after.
+async fn refuse_size(name: &str, ws: &mut WebSocket) {
+    let limit = max_socket();
+    let error = Error::new(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        format!(
+            "rahti: the socket `{name}` was sent a message over its limit of {limit} bytes.\n  \
+             Send data that large through an rpc, as an `RpcFile`, or raise \
+             `{MAX_SOCKET_ENV}`."
+        ),
+    );
+    error.record("socket");
+    let message = error_frame(error.client_message(super::dev::enabled()));
+    let refusal = async {
+        let _ = ws.send(Message::Text(message.into())).await;
+        let _ = ws
+            .send(Message::Close(Some(CloseFrame {
+                code: close_code::SIZE,
+                reason: "message too large".into(),
+            })))
+            .await;
+        tokio::time::sleep(LINGER).await;
+    };
+    tokio::select! {
+        _ = tokio::time::timeout(LINGER * 2, refusal) => {}
+        _ = super::shutdown::watch().fired() => {}
+    }
+}
+
+/// Why the first frame did not become arguments.
+enum FirstFrame {
+    TooLarge,
+    Unreadable(String),
 }
 
 /// The first text frame: the arguments, as one JSON object.
@@ -286,32 +420,35 @@ async fn run(name: String, handler: SocketHandler, mut ws: WebSocket) {
 /// `Ok(None)` is a connection that closed first. `Err` is a frame that was
 /// sent and could not be read — worth an error frame back, because someone
 /// wrote a client that almost speaks the wire.
-async fn first_frame(ws: &mut WebSocket) -> Result<Option<Map<String, Value>>, String> {
+async fn first_frame(ws: &mut WebSocket) -> Result<Option<Map<String, Value>>, FirstFrame> {
     let frame = tokio::time::timeout(ARGS_TIMEOUT, async {
         loop {
             match ws.recv().await {
-                Some(Ok(Message::Text(text))) => return Some(text),
+                Some(Ok(Message::Text(text))) => return Ok(Some(text)),
                 Some(Ok(Message::Close(_))) => {
                     // Reading the peer's close queues its acknowledgement.
                     let _ = ws.flush().await;
-                    return None;
+                    return Ok(None);
                 }
-                None => return None,
+                None => return Ok(None),
                 // Ping and pong are answered below this API; binary has no
                 // place in a JSON wire and is ignored the way stray frames
                 // are everywhere else in it.
                 Some(Ok(_)) => continue,
-                Some(Err(_)) => return None,
+                Some(Err(error)) if too_large(&error) => return Err(FirstFrame::TooLarge),
+                Some(Err(_)) => return Ok(None),
             }
         }
     })
     .await
     .map_err(|_| {
-        "rahti: a socket opened and sent no arguments.\n  \
-         The first frame is the payload — one JSON object, `{}` when the \
-         function takes nothing. `pp.socket` sends it on open."
-            .to_string()
-    })?;
+        FirstFrame::Unreadable(
+            "rahti: a socket opened and sent no arguments.\n  \
+             The first frame is the payload — one JSON object, `{}` when the \
+             function takes nothing. `pp.socket` sends it on open."
+                .to_string(),
+        )
+    })??;
 
     let Some(text) = frame else {
         return Ok(None);
@@ -319,12 +456,116 @@ async fn first_frame(ws: &mut WebSocket) -> Result<Option<Map<String, Value>>, S
 
     match serde_json::from_str::<Value>(&text) {
         Ok(Value::Object(map)) => Ok(Some(map)),
-        Ok(_) | Err(_) => Err(
+        Ok(_) | Err(_) => Err(FirstFrame::Unreadable(
             "rahti: the first frame of a socket is not a JSON object.\n  \
              Arguments are named, so they arrive as `{ \"room\": … }` — \
              `pp.socket(\"name\", { room })` is what sends them."
                 .to_string(),
-        ),
+        )),
+    }
+}
+
+/// What a socket sends: any value Serde writes, or an [`Encoded`] one.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` cannot be sent over a socket",
+    label = "add `#[derive(serde::Serialize)]` to `{Self}`",
+    note = "a frame is one JSON value, so its type implements `serde::Serialize`; one frame for many browsers is a `rahti::ws::Encoded<T>`"
+)]
+pub trait SocketFrame {
+    /// The frame as JSON, or `None` for a value that has none.
+    #[doc(hidden)]
+    fn json(&self) -> Option<Utf8Bytes>;
+}
+
+impl<T: Serialize> SocketFrame for T {
+    fn json(&self) -> Option<Utf8Bytes> {
+        match serde_json::to_string(self) {
+            Ok(json) => {
+                super::exact::notice::<T>("a socket sends", &json);
+                Some(json.into())
+            }
+            Err(e) => {
+                super::dev::record_server(
+                    "error",
+                    "socket",
+                    &format!("rahti: a socket frame cannot be written as JSON — {e}"),
+                );
+                None
+            }
+        }
+    }
+}
+
+impl<T> SocketFrame for Encoded<T> {
+    fn json(&self) -> Option<Utf8Bytes> {
+        self.0.json.clone()
+    }
+}
+
+/// One frame for many browsers: written as JSON once, when it is made, and
+/// shared by every socket that sends it.
+///
+/// A `tokio::sync::broadcast` channel carries it and each handler sends what
+/// it hears. The script receives a `T`, checked like any other frame, and the
+/// handler still reads the value: `post.author` is the `T`'s own field.
+///
+/// ```
+/// use rahti::ws::{Encoded, Socket};
+/// use tokio::sync::broadcast;
+///
+/// #[derive(serde::Serialize)]
+/// pub struct Post { pub author: String, pub text: String }
+///
+/// async fn listen(me: String, socket: Socket, mut posts: broadcast::Receiver<Encoded<Post>>) {
+///     while let Ok(post) = posts.recv().await {
+///         let post: Encoded<Post> = post;
+///         if post.author != me && !socket.send(&post).await {
+///             break;
+///         }
+///     }
+/// }
+/// ```
+pub struct Encoded<T>(Arc<EncodedFrame<T>>);
+
+struct EncodedFrame<T> {
+    value: T,
+    json: Option<Utf8Bytes>,
+}
+
+impl<T: Serialize> Encoded<T> {
+    /// Write the value as JSON. One that cannot be is logged as an error, and
+    /// sending it answers `false`, as with any other frame.
+    pub fn new(value: T) -> Self {
+        let json = value.json();
+        Self(Arc::new(EncodedFrame { value, json }))
+    }
+}
+
+impl<T> Encoded<T> {
+    /// How long the frame is, in bytes.
+    pub fn size(this: &Self) -> usize {
+        this.0.json.as_ref().map_or(0, |json| json.len())
+    }
+}
+
+/// Another handle to the same frame.
+impl<T> Clone for Encoded<T> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<T> std::ops::Deref for Encoded<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.0.value
+    }
+}
+
+impl<T: std::fmt::Debug> std::fmt::Debug for Encoded<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Encoded").field(&self.0.value).finish()
     }
 }
 
@@ -342,17 +583,19 @@ impl<T: DeserializeOwned> SocketArgument for T {}
 /// Read one argument out of the first frame, by the parameter's own name.
 ///
 /// The socket half of `RpcCall::arg`, minus the multipart fallback: the wire
-/// is JSON end to end, so a value either fits or the message says why not.
+/// is JSON end to end, so a value either fits or the message says where and
+/// why not. The value itself is never in it: the message is logged and shown.
 /// Called by the shim `#[socket]` writes; `func` is only here for the error.
 pub fn arg<T: SocketArgument>(
     args: &Map<String, Value>,
     func: &str,
     name: &str,
 ) -> Result<T, String> {
-    let value = args.get(name).cloned().unwrap_or(Value::Null);
-    serde_json::from_value::<T>(value).map_err(|e| {
+    let value = args.get(name);
+    T::deserialize(value.unwrap_or(&Value::Null)).map_err(|_| {
+        let problem = unfit::<T>(name, value).problem;
         format!(
-            "rahti: `{func}` could not read its `{name}` argument — {e}.\n  \
+            "rahti: `{func}` could not read its `{name}` argument: {problem}.\n  \
              The browser opens `pp.socket(\"{func}\", {{ {name}: … }})`, and \
              the value has to match the parameter's type."
         )
@@ -366,18 +609,33 @@ pub async fn refuse(socket: Socket, message: String) {
     socket.sender.error(&message).await;
 }
 
-/// A handler that returned `Err`: the same error frame, sent on the sender
-/// the shim kept, because the handler consumed the socket itself.
+/// A handler that returned `Err`: the same error frame, sent on the
+/// [`ErrorSender`] the shim kept, because the handler consumed the socket
+/// itself.
 ///
 /// Logged the way an rpc failure is: an expected 4xx refusal ("that worker is
 /// not running") as a warning, a 5xx as an error. The frame carries the
 /// client-safe message, so an unexpected production failure is redacted here
 /// exactly as it is in an rpc response.
-pub async fn failed(sender: &SocketSender, error: Error) {
+pub async fn failed(sender: &ErrorSender, error: Error) {
     error.record("socket");
     sender
+        .0
         .error(error.client_message(super::dev::enabled()))
         .await;
+}
+
+/// What the shim `#[socket]` writes keeps while its handler holds the
+/// socket: the way an `Err` reaches the browser, through [`failed`]. It
+/// carries the error frame and the close, and nothing else.
+#[doc(hidden)]
+pub struct ErrorSender(SocketSender);
+
+/// The [`ErrorSender`] of a connection. Called by the shim `#[socket]`
+/// writes, before the handler takes the socket.
+#[doc(hidden)]
+pub fn error_sender(socket: &Socket) -> ErrorSender {
+    ErrorSender(socket.sender.clone())
 }
 
 /// `{"error": "…"}` — the frame shape the client runtime hands to `onError`.
@@ -427,17 +685,26 @@ fn check_origin(headers: &HeaderMap) -> Result<(), Response> {
 
 // ------------------------------------------------------------------ socket
 
+/// The close a conversation ends with. It carries a code because one that
+/// carries none reads as a dropped connection in the browser.
+fn normal_close() -> Message {
+    Message::Close(Some(CloseFrame {
+        code: close_code::NORMAL,
+        reason: "".into(),
+    }))
+}
+
 /// What the pump is told to do, from however many senders exist.
 enum Outgoing {
-    Frame(String),
+    Frame(Utf8Bytes),
     Close,
 }
 
 /// One open connection, as the handler holds it.
 ///
 /// The last parameter of every `#[socket]` function. Receiving needs `&mut`;
-/// sending does not, and [`Socket::sender`] hands out a clone that another
-/// task may hold — which is how a chat room reaches the people in it.
+/// sending does not, and [`Socket::typed_sender`] hands out a clone that
+/// another task may hold.
 ///
 /// Dropping it closes the connection, so a handler that returns is a
 /// conversation that ends.
@@ -445,7 +712,19 @@ pub struct Socket {
     /// The function this connection is speaking to, for error messages.
     name: String,
     sender: SocketSender,
-    incoming: mpsc::Receiver<String>,
+    /// Each message with its share of the connection's memory, given back
+    /// when the handler takes it.
+    incoming: mpsc::Receiver<(String, OwnedSemaphorePermit)>,
+    /// Set when a panic is what let go of the socket.
+    crashed: Arc<AtomicBool>,
+}
+
+impl Drop for Socket {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.crashed.store(true, Ordering::Release);
+        }
+    }
 }
 
 impl Socket {
@@ -454,11 +733,31 @@ impl Socket {
     /// One task owns the `WebSocket` and both directions cross it, which is
     /// what lets [`SocketSender`] be a clonable mpsc handle rather than half
     /// a split — and gives shutdown one place to close every connection from.
-    fn drive(name: String, mut ws: WebSocket) -> Socket {
+    ///
+    /// The second value is for a handler that panics: what is sent on it is
+    /// the last frame the browser gets.
+    fn drive(name: String, mut ws: WebSocket) -> (Socket, oneshot::Sender<String>) {
         let (out_tx, mut out_rx) = mpsc::channel::<Outgoing>(CHANNEL_CAPACITY);
-        let (in_tx, in_rx) = mpsc::channel::<String>(CHANNEL_CAPACITY);
+        let (in_tx, in_rx) = mpsc::channel(CHANNEL_CAPACITY);
+        let (crash, mut crash_rx) = oneshot::channel::<String>();
+        let crashed = Arc::new(AtomicBool::new(false));
 
+        let pump_name = name.clone();
+        let pump_crashed = crashed.clone();
         tokio::spawn(async move {
+            let name = pump_name;
+            // Messages the handler has not read may weigh one message's limit
+            // together. The pump reads while a byte of that is free, so a
+            // connection holds less than twice the limit.
+            let room_size = max_socket().min(u32::MAX as usize);
+            let room = Arc::new(Semaphore::new(room_size));
+
+            let period = listen_period(&name);
+            let mut listen = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+            listen.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let (mut heard, mut pinged) = (true, false);
+            let (mut running, mut oversized) = (true, false);
+
             // Subscribed before the loop: a receiver only hears what is sent
             // after it subscribes.
             let shutdown = super::shutdown::watch();
@@ -470,8 +769,12 @@ impl Socket {
                 tokio::select! {
                     out = out_rx.recv() => match out {
                         Some(Outgoing::Frame(text)) => {
-                            if ws.send(Message::Text(text.into())).await.is_err() {
-                                break;
+                            match deliver(&mut ws, Message::Text(text), period).await {
+                                Err(Gone) => break,
+                                // Room was made for it, so somebody reads. An
+                                // answer to a ping may have waited meanwhile.
+                                Ok(Waited(true)) => heard = true,
+                                Ok(Waited(false)) => {}
                             }
                         }
                         // `None` is every sender dropped — the handler
@@ -480,34 +783,82 @@ impl Socket {
                         // reads as a dropped connection in the browser, which
                         // would reconnect and run the handler again.
                         Some(Outgoing::Close) | None => {
-                            let _ = ws
-                                .send(Message::Close(Some(CloseFrame {
-                                    code: close_code::NORMAL,
-                                    reason: "".into(),
-                                })))
-                                .await;
+                            // Unwinding lets go of the socket a moment before
+                            // the panic has been told as a message.
+                            if pump_crashed.load(Ordering::Acquire) {
+                                let mut message = super::error::UNEXPECTED_ERROR.to_string();
+                                if running {
+                                    let told = tokio::time::timeout(CRASH_TOLD, crash_rx).await;
+                                    if let Ok(Ok(told)) = told {
+                                        message = told;
+                                    }
+                                }
+                                let _ = deliver(&mut ws, Message::Text(error_frame(&message).into()), period).await;
+                            }
+                            let _ = deliver(&mut ws, normal_close(), period).await;
                             break;
                         }
                     },
+                    // A room may still hold a sender of a handler that is no
+                    // longer there, which keeps the queue above open.
+                    told = &mut crash_rx, if running => match told {
+                        Ok(message) => {
+                            while let Ok(Outgoing::Frame(text)) = out_rx.try_recv() {
+                                if deliver(&mut ws, Message::Text(text), period).await.is_err() {
+                                    break;
+                                }
+                            }
+                            let _ = deliver(&mut ws, Message::Text(error_frame(&message).into()), period).await;
+                            let _ = deliver(&mut ws, normal_close(), period).await;
+                            break;
+                        }
+                        Err(_) => running = false,
+                    },
+                    _ = listen.tick() => {
+                        // While the queue is full nothing is read, an answer
+                        // to a ping included, so silence says nothing then.
+                        let reading = in_tx.is_closed()
+                            || (in_tx.capacity() > 0 && room.available_permits() > 0);
+                        if heard || !reading {
+                            (heard, pinged) = (false, false);
+                        } else if pinged {
+                            // Gone without a close: a network lost, a device
+                            // asleep. Nobody is there to be told.
+                            break;
+                        } else {
+                            pinged = true;
+                            if deliver(&mut ws, Message::Ping(Default::default()), period).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
                     // Wait for input capacity inside the selectable read.
                     // The handler may need us to drain its replies before
                     // it can read again. A dropped receiver still allows
                     // the pump to flush a final error frame and close.
                     (permit, msg) = async {
                         let permit = in_tx.reserve().await.ok();
-                        (permit, ws.recv().await)
+                        drop(room.acquire().await);
+                        let msg = ws.recv().await;
+                        heard = true;
+                        (permit, msg)
                     } => match msg {
                         Some(Ok(Message::Text(text))) => {
                             if let Some(is_ping) = control_frame(&text) {
                                 if is_ping
-                                    && ws.send(Message::Text(r#"{"__pp":"pong"}"#.into())).await.is_err()
+                                    && deliver(&mut ws, Message::Text(r#"{"__pp":"pong"}"#.into()), period).await.is_err()
                                 {
                                     break;
                                 }
                                 continue;
                             }
                             if let Some(permit) = permit {
-                                permit.send(text.to_string());
+                                // Only this task takes from the room, so what
+                                // is free now cannot be less in a moment.
+                                let weight = text.len().min(room.available_permits()) as u32;
+                                if let Ok(weight) = room.clone().try_acquire_many_owned(weight) {
+                                    permit.send((text.to_string(), weight));
+                                }
                             }
                         }
                         Some(Ok(Message::Close(_))) => {
@@ -517,6 +868,10 @@ impl Socket {
                         }
                         None => break,
                         Some(Ok(_)) => {}
+                        Some(Err(error)) if too_large(&error) => {
+                            oversized = true;
+                            break;
+                        }
                         Some(Err(_)) => break,
                     },
                     // `axum::serve` waits for open connections on shutdown,
@@ -528,19 +883,27 @@ impl Socket {
                     }
                 }
             }
+            if oversized {
+                // The handler learns that the conversation is over now, not
+                // once the browser has been told.
+                drop((in_tx, out_rx));
+                refuse_size(&name, &mut ws).await;
+            }
         });
 
-        Socket {
+        let socket = Socket {
             name,
             sender: SocketSender { tx: out_tx },
             incoming: in_rx,
-        }
+            crashed,
+        };
+        (socket, crash)
     }
 
     /// Send one value. `false` means the browser is gone — navigated away, or
     /// closed the tab — and is the signal to stop, not an error to report.
-    /// The same contract as `RpcSender::send`.
-    pub async fn send<T: Serialize>(&self, value: &T) -> bool {
+    /// The same contract as `TypedRpcSender::send`.
+    pub async fn send<T: SocketFrame>(&self, value: &T) -> bool {
         self.sender.send(value).await
     }
 
@@ -551,43 +914,43 @@ impl Socket {
     /// `while let Some(v) = socket.recv().await?`. `Err` is a frame that
     /// arrived and does not fit `T`; returned rather than skipped because a
     /// frame the handler cannot read is a client bug worth surfacing, and
-    /// `?` in a fallible handler sends it back as the error frame.
+    /// `?` in a fallible handler sends it back as the error frame. The error
+    /// names the part that does not fit, as `frame.to`, and never the value.
     pub async fn recv<T: DeserializeOwned>(&mut self) -> crate::Result<Option<T>> {
-        let Some(text) = self.incoming.recv().await else {
+        let Some(text) = self.text().await else {
             return Ok(None);
         };
         match serde_json::from_str::<T>(&text) {
             Ok(value) => Ok(Some(value)),
-            Err(e) => Err(Error::new(
-                StatusCode::BAD_REQUEST,
-                format!(
-                    "rahti: `{}` could not read a frame — {e}.\n  \
-                     Each frame is one JSON value, and it has to match the \
-                     type `recv` asks for.",
-                    self.name
-                ),
-            )),
+            Err(_) => {
+                let problem = match serde_json::from_str::<Value>(&text) {
+                    Ok(value) => unfit::<T>("frame", Some(&value)).problem,
+                    Err(_) => "it is not JSON".to_string(),
+                };
+                Err(Error::new(
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "rahti: `{}` could not read a frame: {problem}.\n  \
+                         Each frame is one JSON value, and it has to match the \
+                         type `recv` asks for.",
+                        self.name
+                    ),
+                ))
+            }
         }
     }
 
     /// The next frame as it arrived, for a handler that would rather read it
     /// itself. `None` is the connection closing.
     pub async fn text(&mut self) -> Option<String> {
-        self.incoming.recv().await
+        self.incoming.recv().await.map(|(text, _)| text)
     }
 
-    /// A sending handle another task may hold.
+    /// A sending handle for one frame type, which another task may hold.
     ///
-    /// Cloneable, so a broadcast is a list of these: keep one per connection
-    /// in shared state, and a send that returns `false` is a connection to
-    /// forget.
-    pub fn sender(&self) -> SocketSender {
-        self.sender.clone()
-    }
-
-    /// Give a task a sending handle restricted to one serializable frame type.
-    pub fn typed_sender<T: Serialize>(&self) -> TypedSocketSender<T> {
-        TypedSocketSender(self.sender(), std::marker::PhantomData)
+    /// Cloneable, and a send that returns `false` is a connection to forget.
+    pub fn typed_sender<T: SocketFrame>(&self) -> TypedSocketSender<T> {
+        TypedSocketSender(self.sender.clone(), std::marker::PhantomData)
     }
 
     /// Whether the connection is still open, without sending anything.
@@ -617,7 +980,7 @@ impl<T> Clone for TypedSocketSender<T> {
     }
 }
 
-impl<T: Serialize> TypedSocketSender<T> {
+impl<T: SocketFrame> TypedSocketSender<T> {
     /// Send a frame, returning false when delivery is no longer possible.
     pub async fn send(&self, value: &T) -> bool {
         self.0.send(value).await
@@ -629,43 +992,33 @@ impl<T: Serialize> TypedSocketSender<T> {
     }
 }
 
-/// The sending half of a [`Socket`], detached from the conversation.
+/// The sending half of a [`Socket`]: the queue its pump writes from. A
+/// handler reaches it through [`Socket::send`] and a [`TypedSocketSender`].
 #[derive(Clone)]
-pub struct SocketSender {
+struct SocketSender {
     tx: mpsc::Sender<Outgoing>,
 }
 
 impl SocketSender {
     /// Send one value. `false` means nobody is listening any more.
-    pub async fn send<T: Serialize>(&self, value: &T) -> bool {
-        let json = match serde_json::to_string(value) {
-            Ok(json) => json,
-            Err(e) => {
-                super::dev::record_server(
-                    "error",
-                    "socket",
-                    &format!("rahti: a socket frame cannot be written as JSON — {e}"),
-                );
-                return false;
-            }
+    async fn send<T: SocketFrame>(&self, value: &T) -> bool {
+        let Some(json) = value.json() else {
+            return false;
         };
         self.tx.send(Outgoing::Frame(json)).await.is_ok()
     }
 
     /// Whether the connection is still open, without sending anything.
-    pub fn is_open(&self) -> bool {
+    fn is_open(&self) -> bool {
         !self.tx.is_closed()
     }
 
     /// The error frame, then the close. What [`refuse`] and [`failed`] send.
     async fn error(&self, message: &str) {
-        let _ = self.tx.send(Outgoing::Frame(error_frame(message))).await;
+        let _ = self
+            .tx
+            .send(Outgoing::Frame(error_frame(message).into()))
+            .await;
         let _ = self.tx.send(Outgoing::Close).await;
-    }
-}
-
-impl std::fmt::Debug for SocketSender {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("SocketSender")
     }
 }

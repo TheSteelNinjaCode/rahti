@@ -358,7 +358,9 @@ fn server_read(
     // With a report asked for, a read whose value has no shape is a warning
     // naming the constant, so the unchecked ones can be counted.
     if std::env::var_os("RAHTI_STATE_REPORT").is_some() && !out.is_empty() {
-        let note = format!("RAHTI_UNSHAPED `{name}`");
+        let note = format!(
+            "RAHTI_UNSHAPED `{name}`: its reads are not checked. run: cargo rahti explain RAHTI_UNSHAPED"
+        );
         out.extend(quote! {{
             trait __RahtiShaped {
                 fn measured(&self) {}

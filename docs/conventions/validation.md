@@ -11,6 +11,35 @@ Validation belongs at the handler boundary, before a database query, external
 call, cache write, or other side effect. Database constraints remain the final
 authority for invariants such as uniqueness when requests race.
 
+## Input a Function Recurses On
+
+A function that calls itself once per bracket, per level or per link of what
+the browser sent overflows the stack on a long enough value: a parser of `((((` in a
+development build, at about 1,000 brackets. That is no panic. It ends the whole server, for every visitor, and no
+`Result`, error boundary or `spawn_blocking` catches it. Bound the length
+before the function runs, in the function itself, so no caller can forget:
+
+```rust
+/// The longest formula, in bytes. The parser recurses once per bracket.
+const MAX_FORMULA: usize = 500;
+
+pub fn parse(source: &str) -> Result<Formula, String> {
+    if source.len() > MAX_FORMULA {
+        return Err(format!("A formula is at most {MAX_FORMULA} characters."));
+    }
+    // …
+}
+```
+
+Walk a tree or a graph that came from the browser or the database with a
+`Vec` of nodes still to visit and a set of those seen, not with a function
+that calls itself: a row whose parent is itself never ends. The JSON an rpc
+receives is already refused past 128 levels.
+
+Bound the work as well: a list of 10,000 items that each cost a millisecond
+holds a thread for ten seconds. Refuse the count with
+`validator.check("items", items.len() <= 200, "…")`.
+
 ## Collecting Field Errors
 
 ```rust

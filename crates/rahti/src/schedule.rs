@@ -776,8 +776,15 @@ mod tests {
 
         let first = started.notified();
         first.await;
-        sleep(Duration::from_millis(50)).await;
-        assert!(scheduler.metrics().skipped_overlap > 0);
+        // The first job holds the schedule until it is released, so the next
+        // due time is skipped, however busy the machine is.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while scheduler.metrics().skipped_overlap == 0 {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("an overlapping run is skipped");
         release.add_permits(1);
         scheduler.shutdown().await;
         queue.shutdown().await;

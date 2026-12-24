@@ -52,6 +52,76 @@ fn a_trait_error_takes_its_code_from_the_note() {
     assert_eq!(problem.next, "cargo rahti explain RAHTI_RENDER_JS");
 }
 
+/// A name in a script's `@{…}` is placed on its own line, not on the line the
+/// script's string starts.
+#[test]
+fn an_error_in_a_script_is_placed_where_the_name_is() {
+    let line = |name: &str| {
+        message(json!({
+            "level": "error",
+            "code": { "code": "E0425" },
+            "message": format!("cannot find value `{name}` in this scope"),
+            "spans": [{ "file_name": "src/app/page.rs", "line_start": 6, "line_end": 9,
+                "column_start": 21, "is_primary": true, "text": [
+                    { "text": "            <script>r##\"" },
+                    { "text": "                const total = 1;" },
+                    { "text": "                const all = @{totals.len()} + @{total};" },
+                    { "text": "            \"##</script>" },
+                ] }],
+            "children": [],
+        }))
+    };
+    let place = |name: &str| {
+        let problem = compiler_problem(&line(name), root()).expect("a problem");
+        (problem.line, problem.column)
+    };
+    assert_eq!(place("total"), (8, 49));
+    assert_eq!(place("totals"), (8, 31));
+    assert_eq!(place("elsewhere"), (6, 21));
+}
+
+/// The imports of a template that was refused are not reported as unused; a
+/// file whose templates expanded still is.
+#[test]
+fn a_refused_template_hides_its_unused_imports() {
+    let said = |level: &str, code: &str, text: &str, file: &str| {
+        let line = message(json!({
+            "level": level, "code": { "code": code }, "message": text, "children": [],
+            "spans": [{ "file_name": file, "line_start": 1, "column_start": 1, "is_primary": true }],
+        }));
+        compiler_problem(&line, root()).expect("a problem")
+    };
+    let import = "unused import: `crate::components::card::Card`";
+    let mut problems = vec![
+        said(
+            "error",
+            "",
+            "rahti[RAHTI_QUOTED_HANDLER]: no",
+            "src/app/page.rs",
+        ),
+        said("warning", "unused_imports", import, "src/app/page.rs"),
+        said("warning", "unused_imports", import, "src/app/about/page.rs"),
+    ];
+    drop_imports_of_refused_templates(&mut problems);
+    let files: Vec<&str> = problems.iter().map(|p| p.file.as_str()).collect();
+    assert_eq!(files, ["src/app/page.rs", "src/app/about/page.rs"]);
+}
+
+/// A crash of the compiler is not an error at a line of the source.
+#[test]
+fn a_compiler_crash_says_to_run_the_command_again() {
+    let line = message(json!({
+        "level": "error",
+        "code": null,
+        "message": "internal compiler error: encountered incremental compilation error with evaluate_obligation(9d)",
+        "spans": [],
+        "children": [{ "level": "help", "message": "to work around this issue, run `cargo clean -p app` or `cargo clean`" }],
+    }));
+    let problem = compiler_problem(&line, root()).expect("a problem");
+    assert_eq!(problem.code, "compiler-crash");
+    assert!(problem.next.contains("again"), "{}", problem.next);
+}
+
 /// A warning is a problem, and an unused item is told to go.
 #[test]
 fn a_warning_fails_the_check() {
@@ -95,6 +165,103 @@ fn a_rustc_error_keeps_its_code_and_help() {
     assert_eq!(
         problem.next,
         "a local variable with a similar name exists: `name` (rustc --explain E0425)"
+    );
+}
+
+/// A framework type looked for at the root of `rahti` is answered with the
+/// line to write. A name the framework does not have keeps rustc's words.
+#[test]
+fn an_import_from_the_wrong_place_says_the_line_to_write() {
+    let next = |text: &str| {
+        let line = message(json!({
+            "level": "error",
+            "code": { "code": "E0432" },
+            "message": text,
+            "spans": [{ "file_name": "src/components/leaf.rs", "line_start": 2, "column_start": 13, "is_primary": true }],
+            "children": [],
+        }));
+        compiler_problem(&line, root()).expect("a problem").next
+    };
+    assert_eq!(
+        next("unresolved imports `rahti::Prop`, `crate::rahti::Callback`"),
+        "write `use crate::rahti::client::{Callback, Prop};`"
+    );
+    assert_eq!(
+        next("unresolved imports `rahti::Socket`, `rahti::Prop`"),
+        "write `use crate::rahti::client::Prop;` and `use crate::rahti::ws::Socket;`"
+    );
+    for other in [
+        "unresolved import `rahti::Porp`",
+        "unresolved imports `rahti::Prop`, `crate::components::Leaf`",
+    ] {
+        assert_eq!(next(other), "rustc --explain E0432", "{other}");
+    }
+}
+
+/// Each type is public in the module the line names.
+#[test]
+fn the_framework_types_are_where_the_import_says() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../rahti/src");
+    for (module, names) in IN_A_MODULE {
+        let source = std::fs::read_to_string(src.join(format!("{module}.rs"))).unwrap();
+        for name in *names {
+            let declared = source.contains(&format!("pub struct {name}"));
+            let exported = source.split("pub use ").skip(1).any(|item| {
+                item.split(';')
+                    .next()
+                    .unwrap_or("")
+                    .split(|c: char| !c.is_alphanumeric() && c != '_')
+                    .any(|word| word == *name)
+            });
+            assert!(declared || exported, "rahti::{module} has no `{name}`");
+        }
+    }
+}
+
+/// A component prop with no `Default` is told what to declare, and any other
+/// missing `Default` keeps rustc's own words.
+#[test]
+fn a_prop_without_a_default_says_what_to_declare() {
+    let problem = |message_text: &str, child: &str| {
+        let line = message(json!({
+            "level": "error",
+            "code": { "code": "E0277" },
+            "message": message_text,
+            "spans": [{ "file_name": "src/app/page.rs", "line_start": 11, "column_start": 14, "is_primary": true }],
+            "children": [{ "level": "help", "message": child }],
+        }));
+        compiler_problem(&line, root()).expect("a problem")
+    };
+    let borrowed = problem(
+        "the trait bound `&Item: std::default::Default` is not satisfied",
+        "the trait `std::default::Default` is conditionally implemented for `StructProp<__RahtiP0>`",
+    );
+    assert_eq!(borrowed.code, "E0277");
+    assert!(
+        borrowed
+            .next
+            .contains("`Option<&Item>` and pass `@{Some(…)}`, or take the value owned"),
+        "{}",
+        borrowed.next
+    );
+    let owned = problem(
+        "the trait bound `Item: Default` is not satisfied",
+        "required by a bound in `a_tag_may_leave_out_this_prop_so_its_type_has_a_default`",
+    );
+    assert!(
+        owned
+            .next
+            .contains("`Option<Item>` and pass `@{Some(…)}`, or derive `Default` on the type"),
+        "{}",
+        owned.next
+    );
+    let other = problem(
+        "the trait bound `Item: Default` is not satisfied",
+        "consider annotating `Item` with `#[derive(Default)]`",
+    );
+    assert_eq!(
+        other.next,
+        "consider annotating `Item` with `#[derive(Default)]` (rustc --explain E0277)"
     );
 }
 
@@ -516,6 +683,117 @@ fn a_duplicated_function_is_a_problem_at_its_second_copy() {
     let mut report = Report::default();
     report.finish("reuse", "2 template script(s)".to_string(), problems);
     assert!(!report.ok());
+}
+
+/// A field that loses what is typed is a note at its binding, and a 5xx given
+/// on purpose is one under `server`: neither fails the check.
+#[test]
+fn a_field_that_loses_its_text_and_a_meant_5xx_are_notes() {
+    let root = std::env::temp_dir().join(format!("rahti-check-field-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("src/app")).unwrap();
+    std::fs::write(
+        root.join("src/app/page.rs"),
+        "pub fn page() -> Html {\n    html! {\n        <p>\n            <input value={name} />\n            <script>r##\"const [name] = pp.state(\\\"\\\");\"##</script>\n        </p>\n    }\n}\n",
+    )
+    .unwrap();
+    let mut notes = field_notes(&root);
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert_eq!(notes[0].severity, "note");
+    assert_eq!(notes[0].code, "RAHTI_UNHANDLED_FIELD");
+    assert_eq!(notes[0].place(), "src/app/page.rs:4:26");
+    assert!(
+        notes[0]
+            .next
+            .ends_with("cargo rahti explain RAHTI_UNHANDLED_FIELD"),
+        "{}",
+        notes[0].next
+    );
+    assert!(
+        notes[0].next.contains("or write `readonly`"),
+        "{}",
+        notes[0].next
+    );
+    assert_eq!(clean_build(&notes), "no errors, no warnings");
+
+    let status = json!({
+        "running": true, "stale": false, "changedFiles": [], "serverErrors": [],
+        "browser": { "problems": [] },
+        "serverNotes": [{ "code": "public-error", "message": "503", "next": "nothing" }],
+    });
+    let server = server_problems(&status);
+    assert_eq!(server.len(), 1);
+    assert_eq!(
+        (server[0].severity, server[0].code.as_str()),
+        ("note", "public-error")
+    );
+    notes.extend(server);
+    let mut report = Report::default();
+    report.finish("build", String::new(), notes);
+    assert!(report.ok(), "a note fails nothing");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// A place a socket leaves its frames untyped is a note at its line, one per
+/// place however many sockets share it, and nothing where there is none.
+#[test]
+fn a_socket_with_untyped_frames_is_a_note() {
+    let root = std::env::temp_dir().join(format!("rahti-check-socket-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join(".rahti")).unwrap();
+    assert!(socket_notes(&root).is_empty(), "no manifest, no note");
+    let open = json!([{ "line": 12, "side": "receives", "why": "`sender()` may send a frame of any type",
+        "next": "write `typed_sender::<T>()`" }]);
+    let manifest = json!({
+        "generatedBy": "rahti-build", "routes": [],
+        "sockets": [
+            { "name": "room", "file": "src/app/page.rs" },
+            { "name": "lobby", "file": "src/app/page.rs" },
+            { "name": "typed", "file": "src/app/page.rs" },
+        ],
+        "context": { "version": 1, "files": {}, "sockets": {
+            "room": { "send": "string", "receive": "any", "open": open },
+            "lobby": { "send": "string", "receive": "any", "open": open },
+            "typed": { "send": "string", "receive": "string", "open": [] },
+        } },
+    });
+    std::fs::write(root.join(".rahti/manifest.json"), manifest.to_string()).unwrap();
+    let notes = socket_notes(&root);
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    let note = &notes[0];
+    assert_eq!((note.step, note.severity), ("scripts", "note"));
+    assert_eq!(note.code, "socket-frames-open");
+    assert_eq!(note.place(), "src/app/page.rs:12:1");
+    assert_eq!(
+        note.message,
+        "the frames a script receives through `room` are not typed, so nothing it does with them \
+         is checked: `sender()` may send a frame of any type"
+    );
+    assert!(note.next.starts_with("write `typed_sender::<T>()`; see"));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// `cancelled` on an answer whose call cannot be cancelled is a type error
+/// whose fix is in the call, not at the place it is reported.
+#[test]
+fn a_guard_for_a_call_that_cannot_be_cancelled_says_what_makes_it_so() {
+    let next = |code: &str, message: &str| {
+        script_problems(&json!({ "status": "failed", "errors": [
+            { "file": "src/app/page.rs", "line": 4, "column": 9, "code": code, "message": message },
+        ] }))[0]
+            .next
+            .clone()
+    };
+    let cancelled = next(
+        "TS2339",
+        "Property 'cancelled' does not exist on type 'Row[]'.",
+    );
+    assert!(
+        cancelled.contains("`{ abortPrevious: true }`"),
+        "{cancelled}"
+    );
+    let other = next("TS2339", "Property 'nmae' does not exist on type 'Row'.");
+    assert!(other.starts_with("fix the script at that place"), "{other}");
 }
 
 /// Behaviour added to a native picker is something only a browser test that

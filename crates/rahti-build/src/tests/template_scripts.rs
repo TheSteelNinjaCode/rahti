@@ -69,7 +69,8 @@ fn a_script_is_written_as_the_function_the_runtime_runs() {
         script.text
     );
     assert!(script.text.starts_with(
-        "// @ts-check\n/** @param {PulsePoint.ComponentRuntime} pp @param {any[]} __s */ \
+        "// @ts-check\n/** @param {PulsePoint.ComponentRuntime<Record<string, any>, \
+         PulsePoint.RpcContracts, PulsePoint.SocketContracts, {}>} pp @param {any[]} __s */ \
          export function __script(pp, __s) {const [rows, setRows] = pp.state((__s[0]));\n"
     ));
     assert!(
@@ -104,7 +105,7 @@ fn the_runtime_is_typed_with_the_files_contracts_once_they_exist() {
     let script = &collect(&root)[0];
     assert!(script.text.contains(
         "{PulsePoint.ComponentRuntime<Record<string, any>, Rahti.RpcsOf<\"src/app/page.rs\">, \
-         Rahti.Sockets>} pp"
+         Rahti.Sockets, {}>} pp"
     ));
 }
 
@@ -219,6 +220,58 @@ fn a_position_outside_the_script_is_where_the_script_starts() {
     assert_eq!(script.source_position(1, 1), start);
     let last = script.text.lines().count() as u64;
     assert_eq!(script.source_position(last + 3, 1), start);
+}
+
+/// A type imported by a relative path is found from the file that imports it,
+/// at any depth. A path that leads nowhere from there is left as written.
+#[test]
+fn a_relative_type_import_is_read_from_the_file_it_is_written_in() {
+    let root = project("imports");
+    fs::create_dir_all(root.join("src/app/board/live")).unwrap();
+    fs::create_dir_all(root.join("public/js")).unwrap();
+    fs::write(root.join("public/js/engine.js"), "").unwrap();
+    fs::write(root.join("src/app/board/live/shapes.d.ts"), "").unwrap();
+    let source = r####"
+pub fn page() -> Html {
+    html! {
+        <main>
+            <script>r##"/** @type {import("../../../../public/js/engine.js").Engine} */ const engine = window.engine;
+                /** @type {import('./shapes').Shape} */ const shape = engine.shape;
+                /** @type {import("../../public/js/engine.js").Engine} */ const old = engine;
+                /** @type {import("./missing.js").Gone} */ const gone = engine;
+                const text = 'import("./shapes")'; const after = shape.nmae;
+            "##</script>
+        </main>
+    }
+}
+"####;
+    fs::write(root.join("src/app/board/live/page.rs"), source).unwrap();
+    let script = &collect(&root)[0];
+    let text = &script.text;
+    assert_eq!(
+        text.matches(r#"import("../../public/js/engine.js").Engine"#)
+            .count(),
+        2,
+        "{text}"
+    );
+    assert!(
+        text.contains("import('../../src/app/board/live/shapes').Shape"),
+        "{text}"
+    );
+    assert!(text.contains(r#"import("./missing.js").Gone"#), "{text}");
+    assert!(
+        text.contains(r#"const text = 'import("./shapes")'"#),
+        "{text}"
+    );
+    // What follows a rewritten path is still placed where it is written.
+    for needle in ["const engine =", "const shape =", "shape.nmae"] {
+        let (line, column) = find(text, needle);
+        let (source_line, source_column) = script.source_position(line, column);
+        assert!(
+            at(source, source_line, source_column).starts_with(needle),
+            "`{needle}` was placed at {source_line}:{source_column}"
+        );
+    }
 }
 
 #[test]
@@ -663,7 +716,7 @@ fn an_unchanged_script_is_not_written_again_and_a_removed_one_is_deleted() {
     assert!(!globals.exists());
 }
 
-const INFERRED_PAGE: &str = "pub fn page() -> Html {\n    html! {\n        <section>\n            <form onsubmit={add(event)}>\n                <input name=\"title\" oninput={track(e)} />\n                <select onchange={track(event)}></select>\n            </form>\n            <button onclick={typed(event)}>\"Go\"</button>\n            <script>r##\"\n                const [n, setN] = pp.state(@{count});\n                async function add(event) {\n                    try {\n                        await pp.rpc(\"add\", {});\n                    } catch (failure) { setN(failure.status); }\n                }\n                const track = (event) => setN(event.currentTarget.value.length);\n                /** @param {MouseEvent} event */\n                function typed(event) {}\n            \"##</script>\n        </section>\n    }\n}\n";
+const INFERRED_PAGE: &str = "pub fn page() -> Html {\n    html! {\n        <section>\n            <form onsubmit={add(event)}>\n                <input name=\"title\" oninput={track(event)} />\n                <select onchange={track(event)}></select>\n            </form>\n            <button onclick={typed(event)}>\"Go\"</button>\n            <script>r##\"\n                const [n, setN] = pp.state(@{count});\n                async function add(event) {\n                    try {\n                        await pp.rpc(\"add\", {});\n                    } catch (failure) { setN(failure.status); }\n                }\n                const track = (event) => setN(event.currentTarget.value.length);\n                /** @param {MouseEvent} event */\n                function typed(event) {}\n            \"##</script>\n        </section>\n    }\n}\n";
 
 /// A function a handler hands its event to takes that event's type, and the
 /// `catch` around a `pp.rpc` call the error it rejects with, without the

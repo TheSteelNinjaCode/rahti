@@ -42,7 +42,8 @@ impl StaticRoute {
         }
     }
 
-    /// A dynamic route with no `static_paths()` declaration.
+    /// A dynamic route with no `static_paths()` declaration: only a URL of
+    /// it that has no parameter is written.
     pub fn undeclared(patterns: &'static [&'static str]) -> Self {
         Self {
             patterns: patterns.to_vec(),
@@ -222,12 +223,21 @@ async fn export(
     let mut redirects: Vec<(PathBuf, StaticExportRedirect)> = Vec::new();
     for route in routes {
         let label = route.label();
-        let Some(paths) = route.paths else {
-            report.skipped.push(StaticExportSkip {
-                path: label,
-                reason: "dynamic route has no `static_paths()` declaration".to_string(),
-            });
-            continue;
+        let paths = match route.paths {
+            Some(paths) => paths,
+            // An optional catch-all is served at a URL with no parameter
+            // too, which needs no declaration.
+            None => {
+                let (dynamic, fixed): (Vec<&str>, Vec<&str>) = route
+                    .patterns
+                    .iter()
+                    .partition(|pattern| pattern.contains('{'));
+                report.skipped.push(StaticExportSkip {
+                    path: dynamic.join(" | "),
+                    reason: "dynamic route has no `static_paths()` declaration".to_string(),
+                });
+                fixed.into_iter().map(str::to_string).collect()
+            }
         };
 
         for path in paths {

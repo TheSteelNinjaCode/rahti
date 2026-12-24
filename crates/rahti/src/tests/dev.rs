@@ -87,6 +87,148 @@ fn only_stylesheets_can_be_hot_swapped() {
     );
 }
 
+/// A project directory of its own, with `files` in it.
+#[cfg(feature = "dev-watch")]
+fn project(name: &str, files: &[(&str, &str)]) -> PathBuf {
+    let root = std::env::temp_dir().join(format!("rahti-watch-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    for (path, contents) in files {
+        put(&root, path, contents);
+    }
+    // As the watcher reads it: a temporary directory may be a link.
+    root.canonicalize().unwrap()
+}
+
+#[cfg(feature = "dev-watch")]
+fn put(root: &Path, path: &str, contents: &str) {
+    let full = root.join(path);
+    std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+    std::fs::write(full, contents).unwrap();
+}
+
+/// The folder a new application has for the files it stores.
+#[cfg(feature = "dev-watch")]
+const UPLOADS: (&str, &str) = ("public/uploads/.gitignore", "*\n!.gitignore\n");
+
+/// What the application stores is data: Git ignores it, and so does the
+/// watcher. The rules are Git's own, the nearest file's first.
+#[cfg(feature = "dev-watch")]
+#[test]
+fn a_git_ignored_file_is_no_edit() {
+    let root = project(
+        "rules",
+        &[
+            (
+                ".gitignore",
+                "/public/media\n*.tmp\n!public/keep.tmp\n/public/js/dist\n/public/css/styles.css\n",
+            ),
+            UPLOADS,
+            ("public/js/main.js", ""),
+        ],
+    );
+    let mut ignored = Ignored::new(&root);
+    for path in [
+        "public/media/7/poster.jpg",
+        "public/media",
+        "public/uploads/a/b.png",
+        "public/uploads/report.html",
+        "public/half.tmp",
+    ] {
+        assert!(ignored.holds(&root.join(path)), "{path} is ignored");
+    }
+    for path in [
+        "public/logo.png",
+        "public/js/main.js",
+        "public/keep.tmp",
+        "public/uploads/.gitignore",
+        // A build tool writes these, and projects leave them out of Git.
+        "public/css/styles.css",
+        "public/js/dist/app.js",
+        "public/js/dist/app.mjs",
+    ] {
+        assert!(!ignored.holds(&root.join(path)), "{path} is an edit");
+    }
+
+    // The rules are read as they are now, not as they were at the start.
+    std::thread::sleep(Duration::from_millis(20));
+    put(
+        &root,
+        ".gitignore",
+        "/public/logo.png\n# longer than it was before this edit, by some way\n",
+    );
+    assert!(ignored.holds(&root.join("public/logo.png")));
+    assert!(!ignored.holds(&root.join("public/media/7/poster.jpg")));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// An application kept in a larger repository is under that one's rules too,
+/// and a directory above the repository has no say.
+#[cfg(feature = "dev-watch")]
+#[test]
+fn the_rules_reach_up_to_the_repository_and_no_further() {
+    let root = project(
+        "nested",
+        &[
+            (".gitignore", "*.png\n"),
+            ("repo/.git/HEAD", ""),
+            ("repo/.gitignore", "media/\n"),
+            ("repo/app/public/index.txt", ""),
+        ],
+    );
+    let app = root.join("repo/app");
+    let mut ignored = Ignored::new(&app);
+    assert!(ignored.holds(&app.join("public/media/a.jpg")));
+    assert!(!ignored.holds(&app.join("public/a.png")));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// The watcher itself: a stored file sends nothing, and an edit made right
+/// after it is still heard.
+#[cfg(feature = "dev-watch")]
+#[test]
+fn a_stored_file_reloads_no_page_and_hides_no_edit() {
+    let root = project("live", &[UPLOADS, ("public/js/main.js", "1")]);
+    let (tx, mut rx) = broadcast::channel::<Signal>(64);
+    watch_public(root.join("public"), root.clone(), tx);
+    let mut heard = |within: Duration| {
+        let end = Instant::now() + within;
+        loop {
+            match rx.try_recv() {
+                Ok(signal) => return Some(signal.name()),
+                Err(_) if Instant::now() > end => return None,
+                Err(_) => std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
+    };
+
+    // The thread is watching once it hears an edit.
+    let started = Instant::now();
+    while heard(Duration::from_millis(200)).is_none() {
+        assert!(started.elapsed() < Duration::from_secs(10), "never watched");
+        put(
+            &root,
+            "public/js/main.js",
+            &format!("{:?}", started.elapsed()),
+        );
+    }
+    while heard(DEBOUNCE + Duration::from_millis(400)).is_some() {}
+
+    for n in 0..3 {
+        put(&root, &format!("public/uploads/{n}/photo.png"), "bytes");
+        std::thread::sleep(DEBOUNCE + Duration::from_millis(20));
+    }
+    assert_eq!(
+        heard(Duration::from_millis(600)),
+        None,
+        "a stored file reloaded"
+    );
+
+    put(&root, "public/uploads/last.png", "bytes");
+    put(&root, "public/logo.svg", "<svg/>");
+    assert_eq!(heard(Duration::from_secs(5)), Some("reload"));
+    let _ = std::fs::remove_dir_all(root);
+}
+
 #[test]
 fn the_two_signals_are_named_for_the_client() {
     assert_eq!(Signal::Css.name(), "css");
@@ -128,6 +270,17 @@ async fn a_process_that_never_announced_does_not_write_the_log() {
 
     let log = std::fs::read_to_string(LOG_PATH).unwrap_or_default();
     assert!(!log.contains(&marker), "{log}");
+}
+
+/// A 5xx answered on purpose stays an error in the log, and says so.
+#[test]
+fn a_deliberate_server_error_is_marked_in_its_record() {
+    let failure = server_entry("error", "rpc", "rahti: 500", false);
+    assert_eq!(failure["level"], "error");
+    assert!(failure.get("deliberate").is_none(), "{failure}");
+    let answer = server_entry("error", "rpc", "rahti: 503", true);
+    assert_eq!(answer["level"], "error");
+    assert_eq!(answer["deliberate"], true);
 }
 
 #[test]
@@ -946,7 +1099,7 @@ fn a_long_compiler_output_is_cut() {
 fn the_client_asks_for_the_next_server_and_shows_builds() {
     let script = client_script();
     assert!(script.contains(BOOT_PATH), "it asks {BOOT_PATH}");
-    assert!(script.contains(r#"addEventListener("build""#));
+    assert!(script.contains("build: (data) =>"));
     // Trusted Types is enforced on every page: nothing is written as markup.
     assert!(!script.contains("innerHTML"));
 }
@@ -1309,7 +1462,7 @@ async fn dev_session_denial_clears_pending_and_records_decision() {
     assert_eq!(status_json["active"], false);
     assert!(status_json["pending"].is_null());
     assert_eq!(status_json["lastDecision"]["decision"], "denied");
-    assert!(client_script().contains(r#"addEventListener("session""#));
+    assert!(client_script().contains("session: (data) =>"));
 }
 
 #[test]
@@ -1375,6 +1528,23 @@ fn a_collapsed_element_keeps_its_measurements() {
     assert_eq!(entry["contentHeight"], 212);
     assert_eq!(entry["count"], 3);
     assert_eq!(entry["viewport"], "1280x800");
+    assert!(entry.get("text").is_none());
+}
+
+/// So does what it measured of a text: its colours, and never its words.
+#[test]
+fn an_unreadable_text_keeps_its_colours() {
+    let sent = json!({
+        "level":"unreadable","message":"h3 is #ededed on #ffffff","url":"http://x/docs",
+        "element":"h3.name","surface":"article.bg-white","color":"#ededed",
+        "background":"#ffffff","ratio":1.17,"scheme":"dark","count":2,"viewport":"1280x800"
+    });
+    let mut body = sent.clone();
+    body["text"] = json!("private words");
+    let entry = &browser_entries(json!([body]).to_string().as_bytes()).unwrap()[0];
+    for (field, value) in sent.as_object().unwrap() {
+        assert_eq!(&entry[field], value, "{field}");
+    }
     assert!(entry.get("text").is_none());
 }
 

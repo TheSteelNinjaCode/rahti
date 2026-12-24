@@ -587,6 +587,38 @@ fn a_prop_the_component_reads_and_no_parameter_declares_is_refused() {
     assert!(script.contains("`online_now: Prop<T>`"), "{script}");
 }
 
+/// Children are placed, not read: the refusal names `@{children}` and never
+/// offers a prop's types, whether or not the parameter is there.
+#[test]
+fn children_read_as_a_prop_are_told_where_they_go() {
+    let declared = refusal(
+        r###"fn Panel(title: &str, children: Html) -> Html {
+            html! { <section><h3>{pp.props.title}</h3>{pp.props.children}</section> }
+        }"###,
+    )
+    .expect("children are no prop");
+    assert!(
+        declared.contains("rahti[RAHTI_CHILDREN_AS_PROP]: `Panel` reads `pp.props.children`"),
+        "{declared}"
+    );
+    assert!(
+        declared.contains("Write `@{children}` where they go: its `children: Html` parameter"),
+        "{declared}"
+    );
+    assert!(!declared.contains("Prop<T>"), "{declared}");
+
+    let missing = refusal(
+        r###"fn Panel(title: &str) -> Html {
+            html! { <section title={pp.props.title}>{pp.props.children}</section> }
+        }"###,
+    )
+    .expect("children are no prop");
+    assert!(
+        missing.contains("declare a `children: Html` parameter"),
+        "{missing}"
+    );
+}
+
 #[test]
 fn every_kind_of_parameter_declares_the_prop_it_names() {
     for item in [

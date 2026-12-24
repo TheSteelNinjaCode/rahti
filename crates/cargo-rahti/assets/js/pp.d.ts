@@ -226,20 +226,20 @@ declare namespace PulsePoint {
    * describe.
    */
   type RpcPayload<Data, Payload> = Data extends FormData ? FormData : string extends keyof Data ? Data : Payload;
-  type AbortingRpcOptions = true | (RuntimeRpcOptions & {
+  type AbortingRpcOptions = (RuntimeRpcOptions & {
       abortPrevious: true;
   }) | (RuntimeRpcOptions & {
       signal: AbortSignal;
   });
-  type UntypedRpc = <T = any>(functionName: string, data?: Record<string, any> | FormData, optionsOrAbort?: boolean | RuntimeRpcOptions) => Promise<T | void>;
+  type UntypedRpc = <T = any>(functionName: string, data?: Record<string, any> | FormData, options?: RuntimeRpcOptions) => Promise<T | void>;
   type TypedRpc<Rpcs extends RpcContracts> = {
-      <Name extends keyof Rpcs & string, Data>(functionName: Name, data: RpcPayload<Data, Rpcs[Name]["payload"]>, optionsOrAbort: AbortingRpcOptions): Promise<RpcAnswer<Rpcs[Name]["response"]> | RpcCancelled>;
+      <Name extends keyof Rpcs & string, Data>(functionName: Name, data: RpcPayload<Data, Rpcs[Name]["payload"]>, options: AbortingRpcOptions): Promise<RpcAnswer<Rpcs[Name]["response"]> | RpcCancelled>;
       <Name extends keyof Rpcs & string, Data>(functionName: Name, ...rest: {} extends Rpcs[Name]["payload"] ? [
           data?: RpcPayload<Data, Rpcs[Name]["payload"]>,
-          optionsOrAbort?: false | RuntimeRpcOptions
+          options?: RuntimeRpcOptions
       ] : [
           data: RpcPayload<Data, Rpcs[Name]["payload"]>,
-          optionsOrAbort?: false | RuntimeRpcOptions
+          options?: RuntimeRpcOptions
       ]): Promise<Rpcs[Name]["response"]>;
   };
   /** `pp.rpc`: checked against `Rpcs` when the page has a map of contracts. */

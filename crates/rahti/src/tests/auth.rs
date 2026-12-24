@@ -295,6 +295,39 @@ fn a_private_route_covers_its_subtree() {
     assert!(!policy.is_private_route("/"));
 }
 
+/// A page under `[slug]` or `[...path]` is handed the decoded path, so the
+/// policy has to read the same one: an escape is not a way past it.
+#[test]
+fn an_escaped_path_is_the_route_it_decodes_to() {
+    let policy = AuthSettings {
+        private_routes: vec!["/docs/internal".to_string(), "/área".to_string()],
+        ..settings()
+    };
+    for path in [
+        "/docs/%69nternal",
+        "/%64ocs/internal/plan",
+        "/docs%2Finternal",
+        "/docs/internal%2Fplan",
+        "/%C3%A1rea",
+        "/área",
+    ] {
+        assert!(policy.is_private_route(path), "{path}");
+    }
+    for path in ["/docs/%69nternals", "/docs/%2569nternal", "/%FFdocs"] {
+        assert!(!policy.is_private_route(path), "{path}");
+    }
+
+    // The other way round an escape opens nothing: one segment that decodes
+    // to `pricing/x` is not under `/pricing`.
+    let policy = AuthSettings {
+        all_private: true,
+        public_routes: vec!["/pricing".to_string()],
+        ..settings()
+    };
+    assert!(!policy.is_private_route("/%70ricing"));
+    assert!(policy.is_private_route("/pricing%2Fx"));
+}
+
 #[test]
 fn all_private_protects_everything_but_the_exceptions() {
     let policy = AuthSettings {

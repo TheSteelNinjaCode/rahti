@@ -44,7 +44,7 @@ a2a-client = ["a2a", "dep:reqwest"]
 # and then not called. Turning it off changes nothing else: `dev_routes` still
 # serves the reload stream and the diagnostics endpoint, so a boot-id reload
 # still works.
-dev-watch = ["dep:notify"]
+dev-watch = ["dep:ignore", "dep:notify"]
 
 # Browser tests: `rahti::browser`, which launches the installed Chrome or Edge
 # headless and drives a page through the DevTools protocol — trusted clicks
@@ -83,6 +83,13 @@ getrandom = { version = "0.4", features = ["std", "sys_rng"] }
 futures-util = { version = "0.3", features = ["sink"] }
 fluent-bundle = "0.16"
 unic-langid = "0.9"
+# `NUMBER($count)` in a catalog: separators, grouping and digits per locale,
+# from the Unicode data these crates compile in. `sync` lets the formatters
+# be shared by the server's threads.
+icu_decimal = "2.4"
+icu_locale_core = "2.4"
+icu_provider = { version = "2.4", features = ["sync"] }
+fixed_decimal = "0.7"
 # The streaming half of the upload wire. `axum::extract::Multipart` hands out
 # a `Field` borrowed from it, which cannot be given to a handler; multer — the
 # crate axum's own multipart is built on, so this adds nothing to the tree —
@@ -95,6 +102,9 @@ memchr = "2.7"
 # a packaged native application has no source tree to watch; see the
 # `dev-watch` feature.
 notify = { version = "9", optional = true }
+# Which of the files under `public/` Git ignores, read as Git reads them: the
+# watcher takes those for data. Behind the same feature.
+ignore = { version = "0.4", optional = true }
 # Decode URL paths before deciding whether a request is for a real public file
 # and therefore exempt from the dynamic-route request budget.
 percent-encoding = "2"
@@ -103,6 +113,9 @@ percent-encoding = "2"
 # the one it was written from, and not one a last digit away.
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["float_roundtrip"] }
+# Where in an rpc argument the value that does not fit is: `items[1].cost`.
+# axum's `Json` already compiles it, so it adds no crate.
+serde_path_to_error = "0.1"
 subtle = { version = "2.6", optional = true }
 # The A2A client's transport: rustls with `aws-lc-rs`, the provider rustls
 # supports and reqwest installs. It compiles C, so this feature needs a C
@@ -139,6 +152,9 @@ tokio-tungstenite = { version = "0.30", optional = true }
 # `compression::streamed`); axum already builds it. The tests also drive a
 # finished `Router` with it: a request in, a response out, no socket between.
 http-body-util = "0.1"
+# A request body that says when it is complete — see src/serve.rs. Already in
+# every build, under axum.
+http-body = "1"
 
 [dev-dependencies]
 # A real WebSocket client for the `ws` tests: an upgrade cannot be faked
@@ -149,7 +165,7 @@ tokio-tungstenite = "0.30"
 # `derive` is for the test types an rpc reads; the crate itself needs only
 # the traits.
 serde = { version = "1", features = ["derive"] }
-tokio = { version = "1.53.1", features = ["macros", "rt-multi-thread", "time"] }
+tokio = { version = "1.53.1", features = ["macros", "rt-multi-thread", "test-util", "time"] }
 tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.7", features = ["catch-panic"] }
 

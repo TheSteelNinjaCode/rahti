@@ -114,6 +114,9 @@ pub mod jobs;
 #[path = "app/page.rs"]
 pub mod page;
 
+#[path = "app/layout.rs"]
+pub mod layout;
+
 #[component]
 pub fn ServerWrap(name: &str, children: Html) -> Html {
     html! { <span title=@{name}>@{children}</span> }
@@ -184,6 +187,21 @@ pub fn tags() -> Html {
 }
 "###;
 
+/// A layout reading props, which no tag gives it.
+const LAYOUT: &str = r###"use rahti::{Html, html};
+
+pub fn layout(children: Html) -> Html {
+    html! {
+        <div title={pp.props.brand}>
+            @{children}
+            <script>r##"
+                const rows = pp.props.items;
+            "##</script>
+        </div>
+    }
+}
+"###;
+
 const JOBS: &str = r#"use rahti::job;
 
 #[job]
@@ -224,6 +242,7 @@ fn compile() -> String {
     std::fs::write(src.join("jobs.rs"), JOBS).unwrap();
     std::fs::create_dir_all(src.join("app")).unwrap();
     std::fs::write(src.join("app/page.rs"), PAGE).unwrap();
+    std::fs::write(src.join("app/layout.rs"), LAYOUT).unwrap();
     std::fs::copy(workspace.join("Cargo.lock"), root.join("crate/Cargo.lock")).unwrap();
 
     let output = Command::new(env!("CARGO"))
@@ -285,10 +304,14 @@ fn a_value_of_the_wrong_type_is_told_what_to_write() {
 #[track_caller]
 fn lands_on(message: &str, line: &str, value: &str, width: usize) {
     let errors = errors();
-    let (file, source) = [("src/lib.rs", LIB), ("src/app/page.rs", PAGE)]
-        .into_iter()
-        .find(|(_, source)| source.contains(line))
-        .unwrap_or_else(|| panic!("the crate has no line `{line}`"));
+    let (file, source) = [
+        ("src/lib.rs", LIB),
+        ("src/app/page.rs", PAGE),
+        ("src/app/layout.rs", LAYOUT),
+    ]
+    .into_iter()
+    .find(|(_, source)| source.contains(line))
+    .unwrap_or_else(|| panic!("the crate has no line `{line}`"));
     let at = source
         .lines()
         .position(|written| written.contains(line))
@@ -438,6 +461,17 @@ fn a_component_tag_is_held_to_the_props_its_signature_declares() {
         errors.matches("`<Counted>` is not passed").count(),
         1,
         "{errors}"
+    );
+}
+
+/// A route file has no props: the read is refused on the prop it names.
+#[test]
+fn props_read_in_a_route_file_land_on_the_prop() {
+    lands_on(
+        "rahti[RAHTI_PROPS_IN_ROUTE_FILE]: `pp.props.brand` is read in a route file",
+        "<div title={pp.props.brand}>",
+        "brand}",
+        "brand".len(),
     );
 }
 

@@ -21,8 +21,9 @@ not a separate template renderer.
 Each page is written as the document the server serves: the root layout's
 `<head>` with its metadata, browser-safe server-rendered HTML in `<body>`,
 and the route's description, which the runtime mounts in the browser. An
-exported page therefore paints server-rendered HTML without JavaScript and
-activates client interactivity when scripts load; see "Crawlers and Social
+exported page therefore carries its content in the file, paints the
+server-rendered HTML of its layouts and page without JavaScript, and shows
+each client component once scripts load; see "Crawlers and Social
 Previews" in `metadata-and-seo.md`.
 
 The generated router includes every non-dynamic `page.rs`. API `route.rs`
@@ -75,7 +76,10 @@ The function is async so it may read application data after normal startup.
 That also means the static build needs every service the function and page
 need: environment variables, database access, migrations the application
 chooses to run, and external services. A dynamic page with no
-`static_paths()` is reported and skipped rather than guessed.
+`static_paths()` is reported and skipped rather than guessed. An optional
+catch-all, `[[...slug]]`, also has a URL with no parameter, and that one is
+written without a declaration. A `static_paths()` it does export lists every
+path, that one included.
 
 Do not declare `static_paths()` on a non-dynamic page, layout, API route, or
 other convention file. The build rejects that shape because only a dynamic
@@ -168,7 +172,7 @@ decides per request, is not in them. Write the form on the right instead:
 
 | Not exported | Write instead |
 | --- | --- |
-| Response headers a handler or middleware sets: `Link` (hreflang, preload), `Cache-Control`, `Content-Language`, `Set-Cookie` | Put it in the document: `<link rel="alternate" hreflang="es" href="…">` elements in the root layout's `<head>`, the canonical URL through the page's `Metadata` (see `metadata-and-seo.md`). A header that must be a header is configured on the static host. |
+| Response headers a handler or middleware sets: `Link` (hreflang, preload), `Cache-Control`, `Content-Language`, `Set-Cookie` | Put it in the document: the language alternates and the canonical URL through the page's `Metadata` (see `metadata-and-seo.md`). A header that must be a header is configured on the static host. |
 | A query-string variant, `/news?page=2`: one path writes one file, and `static_paths()` refuses a path with a query | A path segment: a `page/[n]/page.rs` route whose `static_paths()` lists `/news/page/2`, `/news/page/3`, … and whose links name those paths. |
 | A redirect from a URL no route's `static_paths()` lists, such as an old or non-canonical slug answered with a 308 | List the old path in `static_paths()` so the export requests it and writes its redirect document, or configure the redirect on the static host. |
 | A redirect to another origin, or one that depends on a header or cookie | Configure it on the static host, or link the target from a page. |

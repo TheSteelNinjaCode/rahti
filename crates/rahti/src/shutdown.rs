@@ -7,9 +7,10 @@
 //! page, so Ctrl+C would print its message and then hang until the terminal
 //! killed the process.
 //!
-//! So stopping is broadcast, not just awaited. [`signal`] resolves on Ctrl+C
-//! and tells the rest of the process; anything holding a response open ends
-//! it when its [`Shutdown`] fires.
+//! So stopping is broadcast, not just awaited. [`signal`] resolves on Ctrl+C,
+//! or on what a service manager sends in its place, and tells the rest of the
+//! process; anything holding a response open ends it when its [`Shutdown`]
+//! fires.
 
 use std::sync::OnceLock;
 
@@ -28,24 +29,53 @@ fn channel() -> &'static broadcast::Sender<()> {
 }
 
 /// Resolves once the process should stop, having told every subscriber:
-/// on Ctrl+C, or when something in the process calls [`begin`], which is how
-/// `cargo rahti stop` reaches a server with no terminal to press it in.
+/// on Ctrl+C; on `SIGTERM`, which is what `docker stop`, systemd and
+/// Kubernetes send; on Windows' Ctrl+Break, console close and system
+/// shutdown; or when something in the process calls [`begin`], which is how
+/// `cargo rahti stop` reaches a server with no terminal to press Ctrl+C in.
 ///
 /// Hand this to `axum::serve(..).with_graceful_shutdown(..)`.
 pub async fn signal() {
     let requested = watch();
     tokio::select! {
         result = tokio::signal::ctrl_c() => result.expect("failed to install Ctrl+C handler"),
+        _ = service_manager() => {}
         _ = requested.fired() => {}
     }
 
     begin();
 }
 
-/// Start shutting down, without waiting for Ctrl+C.
+/// Resolves when whatever runs this process asks it to end.
+#[cfg(unix)]
+async fn service_manager() {
+    use tokio::signal::unix::{SignalKind, signal};
+
+    signal(SignalKind::terminate())
+        .expect("failed to install the SIGTERM handler")
+        .recv()
+        .await;
+}
+
+/// Resolves when whatever runs this process asks it to end.
+#[cfg(windows)]
+async fn service_manager() {
+    use tokio::signal::windows::{ctrl_break, ctrl_close, ctrl_shutdown};
+
+    let mut broken = ctrl_break().expect("failed to install Ctrl+Break handler");
+    let mut closed = ctrl_close().expect("failed to install the console close handler");
+    let mut ending = ctrl_shutdown().expect("failed to install the system shutdown handler");
+    tokio::select! {
+        _ = broken.recv() => {}
+        _ = closed.recv() => {}
+        _ = ending.recv() => {}
+    }
+}
+
+/// Start shutting down, without waiting for a signal.
 ///
-/// [`signal`] is the terminal's answer to "when do we stop", and it is the
-/// only one a web deployment has. A packaged native application has a
+/// [`signal`] is the operating system's answer to "when do we stop", and it is
+/// the one a web deployment has. A packaged native application has a
 /// different one: the user closed the window, or Android is destroying the
 /// activity. Neither delivers `SIGINT`, and on Android nothing ever will — so
 /// the host says when instead of waiting to be told.

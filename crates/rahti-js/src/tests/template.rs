@@ -51,9 +51,13 @@ fn show(ops: &[Op]) -> String {
             Op::OpenTag(attrs) => {
                 for attr in attrs {
                     match attr {
-                        TagAttr::Literal { name, value } => {
+                        TagAttr::Literal {
+                            name,
+                            value,
+                            quoted,
+                        } => {
                             out.push(' ');
-                            write_literal_attribute(&mut out, name, value.as_deref());
+                            write_literal_attribute(&mut out, name, value.as_deref(), *quoted);
                         }
                         TagAttr::Value { name, expr, .. } => {
                             out.push_str(&format!(" {name}=\"@{{{expr}}}\""));
@@ -321,11 +325,11 @@ fn a_boolean_attribute_name_is_marked_as_one() {
 #[test]
 fn an_aria_attribute_is_not_boolean() {
     for src in [
-        "<span aria-hidden=@{flag}>x</span>",
-        "<span aria-expanded=@{flag}>x</span>",
-        "<div contenteditable=@{flag}>x</div>",
-        "<div draggable=@{flag}>x</div>",
-        "<div spellcheck=@{flag}>x</div>",
+        r#"<span aria-hidden=@{flag}>"x"</span>"#,
+        r#"<span aria-expanded=@{flag}>"x"</span>"#,
+        r#"<div contenteditable=@{flag}>"x"</div>"#,
+        r#"<div draggable=@{flag}>"x"</div>"#,
+        r#"<div spellcheck=@{flag}>"x"</div>"#,
         "<input autocomplete=@{flag} />",
     ] {
         let parsed = parse_ok(src);
@@ -798,13 +802,31 @@ fn an_attribute_binding_is_not_guarded() {
     assert!(!render(r#"<p title={price}>"$"</p>"#).contains("@dollar"));
 }
 
-/// A quoted attribute value is text, and every `&` in it is escaped: what
-/// the page shows is the reference as written.
+/// A character reference in a quoted attribute value is the character, as it
+/// is in quoted text and in HTML. A bare `&` is still escaped.
 #[test]
-fn a_brace_reference_in_an_attribute_is_escaped_once() {
+fn a_reference_in_a_quoted_attribute_is_kept() {
     assert_eq!(
-        render(r#"<p title="&#123;user&#125;">"x"</p>"#),
-        "<p title=\"&amp;#123;user&amp;#125;\">x</p>"
+        render(r#"<p title="&#123;user&#125; &amp; &#x2014; &lt;b&gt; &quot;q&quot;">"x"</p>"#),
+        "<p title=\"&#123;user&#125; &amp; &#x2014; &lt;b&gt; &quot;q&quot;\">x</p>"
+    );
+    assert_eq!(
+        render(r#"<a href="/find?a=1&b=2&copy=3">"x"</a>"#),
+        "<a href=\"/find?a=1&amp;b=2&amp;copy=3\">x</a>"
+    );
+    // The same beside a spread, where the tag is built at runtime.
+    assert_eq!(
+        render(r#"<p @{..attrs} title="a &amp; b">"x"</p>"#),
+        "<p @{..attrs} title=\"a &amp; b\">x</p>"
+    );
+}
+
+/// A binding is code, where `"&amp;"` is a string of five characters.
+#[test]
+fn a_reference_in_a_binding_is_escaped() {
+    assert_eq!(
+        render(r#"<p title={"a &amp; " + b}>"x"</p>"#),
+        "<p title=\"{&quot;a &amp;amp; &quot; + b}\">x</p>"
     );
 }
 
@@ -1959,6 +1981,25 @@ fn attribute_without_a_usable_value() {
     assert!(error(r#"<div class=>"x"</div>"#).contains("`class` needs a string literal"));
 }
 
+/// A literal value is a string. A number or a character written bare is
+/// refused with the quoted value, and a string in either Rust form is not.
+#[test]
+fn an_unquoted_literal_attribute_is_refused_with_the_quoted_one() {
+    for (written, quoted) in [
+        ("<rect width=100></rect>", "`width=\"100\"`"),
+        ("<input step=0.5 />", "`step=\"0.5\"`"),
+        ("<td align='c'></td>", "`align=\"'c'\"`"),
+    ] {
+        let msg = error(written);
+        assert!(msg.contains("has no quotes"), "{msg}");
+        assert!(msg.contains(&format!("Write {quoted}.")), "{msg}");
+    }
+    assert_eq!(
+        render(r##"<rect width="100" pattern=r"\d+" title=r#"a "b""#></rect>"##),
+        r#"<rect width="100" pattern="\d+" title="a &quot;b&quot;"></rect>"#
+    );
+}
+
 #[test]
 fn unclosed_script() {
     assert!(error(r###"<script>r##"const a = 1;"##"###).contains("never closed"));
@@ -2408,11 +2449,71 @@ fn a_binding_keeps_its_source_spelling() {
     assert!(out.contains("{items.length+1}"), "{out}");
 }
 
-/// Quoted text is verbatim, apostrophes included; bare words are read too.
+/// Quoted text is verbatim, apostrophes included.
 #[test]
-fn text_is_quoted_or_bare() {
+fn text_is_one_quoted_string() {
     assert_eq!(render(r#"<p>"It's here."</p>"#), "<p>It's here.</p>");
-    assert_eq!(render("<p>Hello world</p>"), "<p>Hello world</p>");
+    assert_eq!(
+        render(r#"<p>"Clicked "{count}" times"</p>"#),
+        "<p>Clicked {count} times</p>"
+    );
+}
+
+/// Words without quotes, a number, and strings side by side are refused with
+/// the one string to write, the space beside a tag inside it.
+#[test]
+fn unquoted_text_is_refused_with_the_string_to_write() {
+    for (src, write) in [
+        ("<p>Hello world</p>", r#"write `"Hello world"`"#),
+        ("<p>Hello, <b></b></p>", r#"write `"Hello, "`"#),
+        ("<p>123</p>", r#"write `"123"`"#),
+        (r#"<p>"Hello" "world"</p>"#, r#"write `"Hello world"`"#),
+        (r#"<p>"Hello" world</p>"#, r#"write `"Hello world"`"#),
+        ("<p><b></b> done</p>", r#"write `" done"`"#),
+    ] {
+        let said = refusal(src);
+        assert!(
+            said.starts_with("rahti[RAHTI_UNQUOTED_TEXT]: "),
+            "{src}: {said}"
+        );
+        assert!(said.contains(write), "{src}: {said}");
+        assert!(
+            said.ends_with("run: cargo rahti explain RAHTI_UNQUOTED_TEXT"),
+            "{said}"
+        );
+    }
+}
+
+/// One compile names every text of a template that needs quotes, and what
+/// else it refuses after them.
+#[test]
+fn every_unquoted_text_of_a_template_is_refused_at_once() {
+    let said = |src: &str| -> Vec<String> {
+        match parse_all(template(src).expect("tokens")) {
+            Ok(_) => panic!("{src} was accepted"),
+            Err(errors) => errors.into_iter().map(|error| error.msg).collect(),
+        }
+    };
+    let all = said(
+        r#"<div><h1>Old forms</h1><p>Hello <b>world</b>, late</p><p>"fine"</p><p>"a" "b"</p><Card>Inside</Card></div>"#,
+    );
+    let writes = [
+        r#"write `"Old forms"`"#,
+        r#"write `"Hello "`"#,
+        r#"write `"world"`"#,
+        r#"write `", late"`"#,
+        r#"write `"a b"`"#,
+        r#"write `"Inside"`"#,
+    ];
+    assert_eq!(all.len(), writes.len(), "{all:#?}");
+    for (one, write) in all.iter().zip(writes) {
+        assert!(one.contains(write), "{one}");
+    }
+
+    let mixed = said("<div><p>One</p></section>");
+    assert_eq!(mixed.len(), 2, "{mixed:#?}");
+    assert!(mixed[0].contains(r#"write `"One"`"#));
+    assert!(mixed[1].contains("section"), "{}", mixed[1]);
 }
 
 /// `r##"…"##` is the one spelling for a body: fewer `#`s is refused with that
@@ -2963,4 +3064,59 @@ fn a_value_read_twice_is_handed_to_each_tag_as_a_clone() {
             "(:: rahti :: client :: __share (& (item . child)))",
         ]
     );
+}
+
+/// `pp-for={…}` is refused by its own name, with the loop to write, and not
+/// as a binding whose names nothing gives. A quoted loop is untouched.
+#[test]
+fn a_loop_in_braces_is_refused_with_the_quoted_one() {
+    let body = "<li key={row.id}>{row.name}</li></template></ul>";
+    for (braced, written) in [
+        ("row in rows", "row in rows"),
+        ("row of rows", "row in rows"),
+        ("state.rows", "item in state.rows"),
+        ("(row, at) in rows", "item in items"),
+        ("rows.map(row => row)", "item in items"),
+    ] {
+        let msg = refusal(&format!("<ul><template pp-for={{{braced}}}>{body}"));
+        assert!(msg.starts_with("rahti[RAHTI_FOR_BRACED]"), "{msg}");
+        assert!(
+            msg.contains(&format!("`<template pp-for=\"{written}\">`")),
+            "{braced}: {msg}"
+        );
+    }
+    parse_ok(&format!(
+        "<ul><template pp-for=\"(row, at) in rows.filter(row => row.open)\">{body}"
+    ));
+}
+
+/// A quoted loop is a row's name, or a row and its index, `in`, and the
+/// list. Any other sentence is refused with the two forms, and each of the
+/// two is read.
+#[test]
+fn a_quoted_loop_in_another_form_is_refused_with_the_two_forms() {
+    let body = "<li key={row.id}>{row.name}</li></template></ul>";
+    for (directive, hint) in [
+        ("row of rows", "The word between them is `in`."),
+        ("{ id, name } in rows", "A row is one name"),
+        ("[id, name] in rows", "A row is one name"),
+        ("(row, at, all) in rows", "names a row and the list"),
+        ("rows", "names a row and the list"),
+        ("row in ", "names a row and the list"),
+    ] {
+        let msg = refusal(&format!("<ul><template pp-for=\"{directive}\">{body}"));
+        assert!(
+            msg.starts_with("rahti[RAHTI_FOR_FORM]"),
+            "{directive}: {msg}"
+        );
+        assert!(msg.contains(hint), "{directive}: {msg}");
+        assert!(msg.contains("`pp-for=\"row in rows\"`"), "{msg}");
+    }
+    for directive in [
+        "row in rows",
+        "(row, at) in rows",
+        "row in rows.filter((row) => row.open)",
+    ] {
+        parse_ok(&format!("<ul><template pp-for=\"{directive}\">{body}"));
+    }
 }
