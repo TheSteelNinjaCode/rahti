@@ -199,9 +199,9 @@ The server runtime exports:
   over the page when it fails;
 - behind the default `dev-watch` cargo feature: the `public/` filesystem
   watcher. A Windows native debug run serves the checkout and uses the same
-  fast asset reload as the web host. Android cannot read the host directory,
-  so `cargo-rahti-native` watches it on the development machine and rebuilds,
-  reinstalls and restarts with a new embedded tree. A release host forces
+  fast asset reload as the web host. Android cannot read the host directory
+  and stages the tree embedded in its package, which a content fingerprint
+  replaces when a new build carries different files. A release host forces
   development mode off, leaving the reload routes and watcher inert. A file
   a `.gitignore` leaves out of Git is stored data and reloads nothing, unless
   it is a stylesheet or a script;
@@ -557,11 +557,16 @@ workspace run:
   says what is missing, why, and which command supplies it.
 - `icon` draws the application's icon set from one logo, inside each
   platform's safe zone.
-- `dev` and `build` delegate to `cargo tauri`, having checked the
-  prerequisites first, and print the absolute path of every artifact. `dev`
-  adds the application outside `native/` to Tauri's watch set: Rust edits
-  rebuild and restart both targets, while Android asset edits also rebuild and
-  redeploy the content-fingerprinted embedded tree.
+- `build` checks the prerequisites, delegates to `cargo tauri build` or
+  `cargo tauri android build`, and prints the absolute path of every
+  artifact.
+- `dev` runs the application under the framework's development server
+  (`cargo rahti restart`, then `cargo rahti dev` unless `--detach`) and
+  builds only a debug shell that opens that server: on Android an installed
+  package reached through `adb reverse`, on Windows a window built with
+  `cargo build` in `native/`. An edit is applied by the development server,
+  as for a browser tab; the shell is rebuilt only when `native/` or
+  `rahti.native.json` changes.
 
 Neither crate is reachable from a web-only project: `native/` is excluded from
 the project workspace, and `cargo-rahti-native` is a separate install.

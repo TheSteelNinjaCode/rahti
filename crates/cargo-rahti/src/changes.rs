@@ -121,18 +121,72 @@ fn binds_without_paths(root: &Path) -> Vec<String> {
 /// The lines that register a job handler by name, start workers without
 /// installing them, or enqueue a job by a name written as a string.
 fn names_a_job_by_a_string(source: &str) -> Vec<usize> {
-    let builds = source.contains("Jobs::new");
-    source
+    let mut lines: Vec<usize> = source
         .lines()
         .enumerate()
         .filter(|(_, line)| {
             line.contains(".try_enqueue(")
                 || line.contains(".try_enqueue_unique(")
                 || line.contains(".enqueue(\"")
-                || (builds && (line.contains(".handler(") || line.contains(".start()")))
         })
         .map(|(at, _)| at + 1)
-        .collect()
+        .collect();
+    for (at, _) in source.match_indices("Jobs::new") {
+        let line = &source[source[..at].rfind('\n').map_or(0, |end| end + 1)..at];
+        if line.contains("//") {
+            continue;
+        }
+        let quoted = line.matches('"').count() % 2 == 1;
+        lines.extend(called_on_the_chain(
+            source,
+            at,
+            quoted,
+            &["handler(", "start()"],
+        ));
+    }
+    lines.sort_unstable();
+    lines.dedup();
+    lines
+}
+
+/// The lines on which the builder chain written from `from` calls one of
+/// `methods`. A chain ends at its `;`, where the brackets it is written in
+/// close, or, for one `quoted` in a string, where that string does. What an
+/// argument calls is its own, and so is a comment's text or a string's.
+fn called_on_the_chain(source: &str, from: usize, quoted: bool, methods: &[&str]) -> Vec<usize> {
+    let bytes = source.as_bytes();
+    let mut lines = Vec::new();
+    let mut depth = 0usize;
+    let mut at = from;
+    while at < bytes.len() {
+        match bytes[at] {
+            b'"' if quoted => break,
+            b'"' => {
+                at += 1;
+                while at < bytes.len() && bytes[at] != b'"' {
+                    at += if bytes[at] == b'\\' { 2 } else { 1 };
+                }
+            }
+            b'/' if bytes.get(at + 1) == Some(&b'/') => {
+                at = source[at..].find('\n').map_or(bytes.len(), |end| at + end);
+                continue;
+            }
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' if depth == 0 => break,
+            b')' | b']' | b'}' => depth -= 1,
+            b';' if depth == 0 => break,
+            b'.' if depth == 0
+                && methods
+                    .iter()
+                    .any(|method| source[at + 1..].starts_with(method)) =>
+            {
+                lines.push(source[..at].matches('\n').count() + 1);
+            }
+            _ => {}
+        }
+        at += 1;
+    }
+    lines
 }
 
 /// The lines that write `name` as a whole type name, so that `RpcStream`

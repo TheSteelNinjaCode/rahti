@@ -114,8 +114,11 @@ declare namespace PulsePoint {
       abortPrevious?: boolean;
       /** Stop the call; it then resolves `{ cancelled: true }`. */
       signal?: AbortSignal;
+      /** Where the call is posted. Default: the current path. */
       url?: string;
+      /** Where a token is asked for when the page holds none. Default: the call's URL. */
       csrfUrl?: string;
+      /** The request's credentials. Default: `"same-origin"` on the page's own origin. */
       credentials?: RequestCredentials;
       onStream?: (chunk: any) => void;
       onStreamError?: (error: any) => void;

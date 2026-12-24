@@ -308,9 +308,10 @@ boundaries exist only here. Full rules in `native-packaging.md`.
 
 - **An XSS reaches further.** In a browser it is a stolen session; in a native
   shell it is a stolen session and whatever the page can reach through the
-  native bridge. That is why the bridge is a five-entry allowlist, why nothing
-  on it runs a program or reads a path the page names, and why adding to it
-  means editing the Rust allowlist *and* the Tauri capability file.
+  native bridge. That is why the bridge is a short allowlist, listed in full
+  in `native-packaging.md`, why nothing on it runs a program or reads a path
+  the page names, and why adding to it means a command in the shell, an entry
+  in the Rust allowlist *and* a permission in the Tauri capability file.
 - **Loopback is not private.** `127.0.0.1` is unreachable from the network and
   reachable by every process on the machine. The embedded server binds only the
   loopback, on a port the operating system assigns, and — with

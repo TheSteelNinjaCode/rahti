@@ -21,6 +21,25 @@ project was last upgraded with and the tool's own, with the `file:line` of
 every place the project uses the construct; see "Scaffold CLI" in
 `configuration-and-tooling.md`.
 
+## 0.4.1
+
+### Fixed
+
+- `pp.rpc` reads its `csrfUrl` option. The bundle did not, so a page that held
+  no CSRF cookie always asked the call's own URL for one. See "Client
+  Options" in `rpc-and-uploads.md`.
+- `cargo rahti upgrade` reports the removed `Jobs::handler` and `Jobs::start`
+  only on the chain a `Jobs::new` begins. It reported a scheduler started
+  beside the workers as one.
+
+### Changed
+
+- `rpc-and-uploads.md` says what the `url`, `credentials` and `csrfUrl`
+  options of `pp.rpc` do and what each defaults to, and `pp.d.ts` describes
+  them. See "Client Options".
+- `security.md` points at the native bridge's allowlist in
+  `native-packaging.md` and names the three places a new command touches.
+
 ## 0.4.0
 
 ### Breaking

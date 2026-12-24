@@ -1022,6 +1022,22 @@ wire headers. An rpc returns data and never redirects: the script calls
 `pp.redirect(url)` with what it returned. Do not replace
 `pp.rpc(...)` with raw `fetch` unless implementing a distinct external API.
 
+`url`, `credentials` and `csrfUrl` change the request, never which function
+it may name: the name is still one of the calling file's own `#[rpc]`s, and
+another file's is refused at build (`RAHTI_RPC_OTHER_FILE`).
+
+| Option | Default | What it does |
+| --- | --- | --- |
+| `url` | The current path, without a trailing slash or the query | Where the POST goes: a path of this application. A page's rpc is answered only at that page's URL, so a script that rewrites the address with `history.pushState` passes its page's path. A URL whose page does not own the name answers 404. |
+| `credentials` | `"same-origin"` | The request's `credentials`, as `fetch` names them. `"include"` changes nothing for a call to the page's own origin. `"omit"` sends no cookie, so the call is refused with 403: the CSRF cookie never arrives. |
+| `csrfUrl` | The call's URL | Where the token is asked for when the page holds no CSRF cookie: a page of this application. |
+
+A page that holds no CSRF cookie when it calls sends one GET first, to
+`csrfUrl` or else to the call's URL, and then the POST. Only a page response
+sets the cookie: a `csrfUrl` that names a static file leaves the call without
+a token, and it is refused with 403. With a cookie already held, or with
+`credentials: "omit"`, that GET is not sent.
+
 On the wire a call is a POST to the page URL with `X-PP-Function: <name>`
 and `X-CSRF-Token`. The token must equal the CSRF cookie: `__Host-pp_csrf`
 outside development mode; in development mode `pp_csrf_<port>` when the

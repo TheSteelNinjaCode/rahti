@@ -309,6 +309,67 @@ fn a_job_named_by_a_string_is_named() {
                queue()?.submit_now(send::request(id)?).await;\n";
     assert!(names_a_job_by_a_string(now).is_empty());
     assert!(names_a_job_by_a_string("router.handler(index);\nserver.start();\n").is_empty());
+
+    // One line is reported once, and a handler written as a closure does not
+    // end the chain it is an argument of.
+    let one_line = "let queue = Jobs::new().handler(\"a\", a).handler(\"b\", b).start();\n";
+    assert_eq!(names_a_job_by_a_string(one_line), [1]);
+    let closure = "let queue = Jobs::new()\n\
+                   .handler(\"send\", |job| async move {\n\
+                   send(job).await;\n\
+                   Ok(())\n\
+                   })\n\
+                   .start();\n";
+    assert_eq!(names_a_job_by_a_string(closure), [2, 6]);
+}
+
+/// `handler` and `start` are the removed forms only on the chain a
+/// `Jobs::new` begins. A scheduler started in the file that installs the
+/// workers is not one, nor is a chain a comment or a line of text names.
+#[test]
+fn a_scheduler_started_beside_the_workers_is_not_a_removed_job_form() {
+    let installs_then_schedules = "rahti::jobs::Jobs::new()\n\
+                                   .store(crate::job_store::Store)\n\
+                                   .install();\n\
+                                   let scheduler = Scheduler::new(queue)\n\
+                                   .every(\"refresh\", every, refresh::NAME, payload)\n\
+                                   .expect(\"valid interval schedule\")\n\
+                                   .start();\n";
+    assert!(names_a_job_by_a_string(installs_then_schedules).is_empty());
+
+    let after_a_comment = "// Called after Jobs::new().install().\n\
+                           pub fn start_schedule() {\n\
+                           let scheduler = Scheduler::new(queue).start();\n\
+                           }\n";
+    assert!(names_a_job_by_a_string(after_a_comment).is_empty());
+
+    let above_the_statement = "fn start() {\n\
+                               // Jobs::new().install() ran first.\n\
+                               let scheduler = Scheduler::new(queue)\n\
+                               .start();\n\
+                               }\n";
+    assert!(names_a_job_by_a_string(above_the_statement).is_empty());
+
+    // What an argument starts is the argument's, and so is what the code
+    // around the installed queue starts.
+    let around = "let scheduler = Scheduler::new(Jobs::new().install()).start();\n\
+                  Jobs::new().poll_interval(spawn(|| timer.start())).install();\n";
+    assert!(names_a_job_by_a_string(around).is_empty());
+
+    // A page that writes both names as text.
+    let text = "<code>\"Jobs::new().store(…)\"</code>\n\
+                \" keeps its marks, and \"\n\
+                <code>\".start()\"</code>\n";
+    assert!(names_a_job_by_a_string(text).is_empty());
+
+    // The documents teach the forms that are left, so nothing in them is
+    // reported: the scheduling one starts a scheduler and names `Jobs::new`.
+    for document in [
+        include_str!("../../assets/docs/task-scheduling.md"),
+        include_str!("../../assets/docs/background-jobs.md"),
+    ] {
+        assert_eq!(names_a_job_by_a_string(document), [0usize; 0]);
+    }
 }
 
 /// The typed writer, and a `sender()` of something that is no socket, are
