@@ -55,7 +55,10 @@ pub(crate) struct PlainDocument;
 /// What a layout is called with for its `children`: the place its page
 /// goes.
 pub fn slot() -> Html {
-    Html::from_raw(SLOT.to_string())
+    // The same text on every request, so it is made once and each layout
+    // call is handed a reference to it.
+    static PLACED: std::sync::OnceLock<super::html::PreparedMarkup> = std::sync::OnceLock::new();
+    Html::__prepare(&PLACED, || Html::from_raw(SLOT.to_string()))
 }
 
 /// Feed a response body through one layout.

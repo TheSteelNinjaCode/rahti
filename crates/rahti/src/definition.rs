@@ -1016,7 +1016,11 @@ pub(crate) fn json_contents(text: &str, written: &mut Vec<u8>) {
         let mut mask = json_candidates(block);
         while mask != 0 {
             let index = at + mask.trailing_zeros() as usize;
-            escape_at(bytes, index, &mut from, written);
+            // Markup is mostly attributes, so most escapes are a quote a
+            // few bytes after the last one.
+            if !quote_after_short_run(bytes, index, &mut from, written) {
+                escape_at(bytes, index, &mut from, written);
+            }
             mask &= mask - 1;
         }
         at += 16;
@@ -1052,6 +1056,44 @@ fn json_candidates(block: &[u8; 19]) -> u32 {
         let open = _mm_and_si128(eq(b'<'), _mm_or_si128(comment, script));
         _mm_movemask_epi8(_mm_or_si128(quotes, _mm_or_si128(control, open))) as u32
     }
+}
+
+/// The longest run [`quote_after_short_run`] copies.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+const SHORT_RUN: usize = 32;
+
+/// Write `bytes[*from..at]` and the `\\` before the quote or backslash at
+/// `at`, when the run is short. `false`, with nothing written, for any other
+/// byte or a longer run, which [`escape_at`] writes.
+///
+/// A run between two attribute quotes is a few bytes, and a copy of a length
+/// known only as it is made costs more than the bytes do. This copies
+/// [`SHORT_RUN`] bytes whatever the run's length and keeps the run's share
+/// of them: the rest lie past the end that is set, and the next write
+/// starts over them.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[inline(always)]
+fn quote_after_short_run(bytes: &[u8], at: usize, from: &mut usize, written: &mut Vec<u8>) -> bool {
+    let run = at - *from;
+    if CLASS[bytes[at] as usize] != QUOTE || run > SHORT_RUN || bytes.len() - *from < SHORT_RUN {
+        return false;
+    }
+    written.reserve(SHORT_RUN + 1);
+    let len = written.len();
+    // SAFETY: `bytes` has `SHORT_RUN` bytes from `*from`, checked above, and
+    // `written` has room for `SHORT_RUN + 1` past its length, reserved above.
+    // The two are separate buffers, one borrowed shared and one uniquely. The
+    // new length covers `run` copied bytes and the backslash written at
+    // `run`, all of them initialized, and `run + 1 <= SHORT_RUN + 1`.
+    unsafe {
+        let source = bytes.as_ptr().add(*from);
+        let target = written.as_mut_ptr().add(len);
+        std::ptr::copy_nonoverlapping(source, target, SHORT_RUN);
+        target.add(run).write(b'\\');
+        written.set_len(len + run + 1);
+    }
+    *from = at;
+    true
 }
 
 #[inline]

@@ -1446,7 +1446,7 @@ impl Around for Csrf {
             // navigation that renders the page, which is when the client
             // needs to read it.
             let cookie = csrf_cookie_line(&name, &token, secure);
-            if let Ok(value) = HeaderValue::from_str(&cookie) {
+            if let Ok(value) = HeaderValue::try_from(cookie) {
                 res.headers_mut().append(header::SET_COOKIE, value);
             }
             Ok(res)
@@ -1457,9 +1457,18 @@ impl Around for Csrf {
 /// The token cookie. Readable by script on purpose, and `Secure` outside
 /// development under the same condition as the session cookie.
 fn csrf_cookie_line(name: &str, token: &str, secure: bool) -> String {
-    let mut line = format!("{name}={token}; Path=/; SameSite=Lax");
+    const ATTRIBUTES: &str = "; Path=/; SameSite=Lax";
+    const SECURE: &str = "; Secure";
+    // Exactly its size, which is what lets it become the header's value
+    // without being copied.
+    let secured = if secure { SECURE.len() } else { 0 };
+    let mut line = String::with_capacity(name.len() + 1 + token.len() + ATTRIBUTES.len() + secured);
+    line.push_str(name);
+    line.push('=');
+    line.push_str(token);
+    line.push_str(ATTRIBUTES);
     if secure {
-        line.push_str("; Secure");
+        line.push_str(SECURE);
     }
     line
 }

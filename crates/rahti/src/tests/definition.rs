@@ -499,3 +499,39 @@ fn description_escapes_match_the_scalar_writer_across_block_boundaries() {
         }
     }
 }
+
+#[test]
+fn quotes_after_short_runs_match_the_scalar_writer_at_every_length() {
+    // Attribute-dense markup, cut at every length: a quote in each position
+    // of a block, runs up to and past the short one, and an end that falls
+    // inside the last bytes a short run may be copied from.
+    let mut markup = String::new();
+    for run in 0..40 {
+        markup.push_str(&"a".repeat(run));
+        markup.push('"');
+        markup.push_str(&"b".repeat(run % 7));
+        markup.push('\\');
+    }
+    markup.push_str(r#"<li class="row"><span class="id">7</span></li>"#);
+    for start in [0, 1, 5, 17, 33] {
+        for end in start..=markup.len() {
+            let text = &markup[start..end];
+            let mut expected = Vec::new();
+            let mut from = 0;
+            for at in 0..text.len() {
+                escape_at(text.as_bytes(), at, &mut from, &mut expected);
+            }
+            expected.extend_from_slice(&text.as_bytes()[from..]);
+            // Written after other output and into a buffer with no room, the
+            // way a description is: the copy must not reach what is there.
+            let mut actual = b"before".to_vec();
+            actual.shrink_to_fit();
+            json_contents(text, &mut actual);
+            assert_eq!(&actual[..6], b"before");
+            assert_eq!(&actual[6..], expected, "{start}..{end}");
+            let parsed: String =
+                serde_json::from_slice(&[b"\"", &actual[6..], b"\""].concat()).unwrap();
+            assert_eq!(parsed, text);
+        }
+    }
+}

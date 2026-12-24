@@ -188,9 +188,9 @@ fn component_children_become_the_children_field() {
 fn a_template_of_one_component_tag_is_its_value() {
     let out = code("<Cell n=@{n} />", HELPER);
     assert!(out.contains("__rahti_call"), "{out}");
-    assert!(!out.contains("with_capacity"), "{out}");
+    assert!(!out.contains("Html :: __buffer"), "{out}");
     let out = code("<li><Cell n=@{n} /></li>", HELPER);
-    assert!(out.contains("with_capacity"), "{out}");
+    assert!(out.contains("Html :: __buffer"), "{out}");
 }
 
 /// A component's tag is a call, server or client alike: each `{…}` prop is
@@ -320,7 +320,7 @@ fn a_client_definition_is_one_static() {
     assert!(out.contains("& __RAHTI_DEFINITION"), "{out}");
     // Written once, not per request.
     assert!(!out.contains("hot :: fixed"), "{out}");
-    assert!(!out.contains("with_capacity"), "{out}");
+    assert!(!out.contains("Html :: __buffer"), "{out}");
 }
 
 #[test]

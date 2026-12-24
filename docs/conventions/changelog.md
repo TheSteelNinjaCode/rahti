@@ -509,6 +509,14 @@ every place the project uses the construct; see "Scaffold CLI" in
   What the disk or the handler had not come to yet gathered in memory.
 - An upload that is refused or cut off part way deletes the temporary file it
   was writing. The file stayed in the spill directory.
+- A page costs less to render. A list's rows are written into one buffer
+  that `Html::concat` hands from row to row, where each row asked the
+  allocator for its own; the quotes of a page's attributes are escaped for its
+  description in half the time; and a request makes three fewer allocations
+  on its way through the framework's layers. The benchmark's 100-row page
+  takes 14.8 microseconds through the router against 18.4 and 170 allocations
+  against 282, and two worker threads serve 8% more of them a second (4% more
+  with Brotli). The bytes sent are the same.
 
 ## 0.3.12
 

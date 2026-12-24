@@ -1,5 +1,6 @@
 //! The HTML value type and the escaping rules around it.
 
+use std::cell::Cell;
 use std::sync::OnceLock;
 
 use axum::http::{HeaderValue, header};
@@ -44,6 +45,15 @@ impl Default for Content {
 mod segments;
 pub(crate) use segments::Segments;
 pub use segments::{Nested, SegmentPlan};
+
+/// The largest buffer kept for the next template: a list row's, not a page's.
+const SPARE_ROOM: usize = 1024;
+
+thread_local! {
+    /// The buffer the last small template [`Html::concat`] copied gave up,
+    /// empty. See [`Html::__buffer`].
+    static SPARE: Cell<String> = const { Cell::new(String::new()) };
+}
 
 /// One immutable placement, shared by all requests for this build.
 #[doc(hidden)]
@@ -229,8 +239,46 @@ impl Html {
             if file.is_empty() {
                 file = part.file;
             }
+            // The row is copied, and the next one is about to ask for a
+            // buffer of the size this one is giving up.
+            part.spare();
         }
         Html::from_parts(text, uses, file)
+    }
+
+    /// The buffer a template of `room` bytes is written into.
+    ///
+    /// A list is rendered a row at a time, each row into a buffer of its
+    /// own that [`Html::concat`] copies and lets go. The buffer the last row
+    /// gave up is handed to the next one here, so a list of a hundred rows
+    /// asks the allocator for two buffers, not a hundred.
+    #[doc(hidden)]
+    #[inline]
+    pub fn __buffer(room: usize) -> String {
+        if room <= SPARE_ROOM
+            && let Ok(spare) = SPARE.try_with(Cell::take)
+        {
+            if spare.capacity() >= room {
+                return spare;
+            }
+            if spare.capacity() > 0 {
+                // Too small for this template; the next may be its size.
+                let _ = SPARE.try_with(|kept| kept.set(spare));
+            }
+        }
+        String::with_capacity(room)
+    }
+
+    /// Keep this markup's buffer for the next small template on this thread.
+    fn spare(self) {
+        if let Content::Owned(mut text, _) | Content::Mixed(mut text, _) = self.content
+            && (1..=SPARE_ROOM).contains(&text.capacity())
+        {
+            // Emptied before it is kept: nothing of one template is ever
+            // read through another.
+            text.clear();
+            let _ = SPARE.try_with(|spare| spare.set(text));
+        }
     }
 
     /// Escape a string and wrap the result, for markup built by hand.

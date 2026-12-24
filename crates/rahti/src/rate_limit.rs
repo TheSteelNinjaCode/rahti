@@ -20,7 +20,7 @@ use axum::response::{IntoResponse, Response};
 use percent_encoding::percent_decode_str;
 use tower::Service;
 
-use crate::middleware::{Answer, Around, AroundLayer, answered};
+use crate::middleware::{Answer, Around, AroundLayer, answered, passed};
 
 #[cfg(test)]
 #[path = "tests/rate_limit.rs"]
@@ -324,17 +324,17 @@ impl Around for RateLimitState {
         S::Future: Send + 'static,
     {
         if !LIMITING.load(Ordering::Relaxed) {
-            return Box::pin(inner.call(request));
+            return passed(inner.call(request));
         }
         let limiter = limiter();
         if limiter.policy.requests == 0 || exempt(&limiter.policy, self, &request) {
-            return Box::pin(inner.call(request));
+            return passed(inner.call(request));
         }
 
         let Some(client) = client_ip(&request, limiter.policy.trust_forwarded_headers) else {
             // In-process router tests and custom hosts may have no transport
             // peer. The scaffolded server always supplies ConnectInfo.
-            return Box::pin(inner.call(request));
+            return passed(inner.call(request));
         };
         let now = Instant::now();
         if cfg!(debug_assertions) && crate::dev::recording() {

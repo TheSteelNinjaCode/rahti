@@ -597,7 +597,10 @@ fn generated_request_id() -> RequestId {
             id[at * 2] = HEX[usize::from(byte >> 4)];
             id[at * 2 + 1] = HEX[usize::from(byte & 0x0f)];
         }
-        if let Ok(value) = HeaderValue::from_bytes(&id) {
+        // One allocation, shared by the request's header, its extension and
+        // the response's header. A value copied out of the array is
+        // allocated a second time when the first of them takes its share.
+        if let Ok(value) = HeaderValue::from_maybe_shared(axum::body::Bytes::from_owner(id)) {
             return RequestId(value);
         }
     }

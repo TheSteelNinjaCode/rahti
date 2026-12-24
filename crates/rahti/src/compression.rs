@@ -61,7 +61,7 @@ use tower::Service;
 use tower_http::compression::predicate::{DefaultPredicate, NotForContentType, Predicate};
 use tower_http::compression::{CompressionLayer, CompressionLevel};
 
-use crate::middleware::{Answer, Around, AroundLayer};
+use crate::middleware::{Answer, Around, AroundLayer, passed};
 
 #[cfg(test)]
 #[path = "tests/compression.rs"]
@@ -190,7 +190,7 @@ impl Around for Whole {
         S::Future: Send + 'static,
     {
         let Some(encoding) = Encoding::accepted(request.headers()) else {
-            return Box::pin(inner.call(request));
+            return passed(inner.call(request));
         };
         let get = request.method() == Method::GET;
         // A kept copy answers a `GET` for a file as it is now. A URI is a

@@ -1,5 +1,6 @@
 //! Typed document metadata, inherited from layouts into pages.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use axum::response::{IntoResponse, Response};
@@ -147,24 +148,29 @@ impl Metadata {
         self.extra.extend(child.extra);
     }
 
-    fn rendered_title(&self) -> Option<String> {
+    fn rendered_title(&self) -> Option<Cow<'_, str>> {
         let Some(title) = self.title.as_ref() else {
-            return self.default_title.clone();
+            return self.default_title.as_deref().map(Cow::Borrowed);
         };
         if self.absolute_title {
-            return Some(title.clone());
+            return Some(Cow::Borrowed(title));
         }
         match self.title_template.as_deref() {
             Some(template) if template.contains("{title}") => {
-                Some(template.replace("{title}", title))
+                Some(Cow::Owned(template.replace("{title}", title)))
             }
-            _ => Some(title.clone()),
+            _ => Some(Cow::Borrowed(title)),
         }
     }
 
     fn tags(&self) -> String {
-        let mut out = String::new();
-        if let Some(title) = self.rendered_title() {
+        let title = self.rendered_title();
+        // Room for a title and a description with their tags, which is what
+        // most pages have; a page with more grows it.
+        let text = |value: Option<&str>| value.map_or(0, |value| value.len() + 48);
+        let mut out =
+            String::with_capacity(text(title.as_deref()) + text(self.description.as_deref()));
+        if let Some(title) = title {
             out.push_str("<title>");
             escape_text(&title, &mut out);
             out.push_str("</title>");

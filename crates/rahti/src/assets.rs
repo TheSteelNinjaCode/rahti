@@ -127,7 +127,10 @@ fn versioned(prefix: Option<&str>, path: &str) -> String {
         // relative one already follows the document, and `//host/…` or a full
         // URL names another origin.
         Some(prefix) if path.starts_with('/') && !path.starts_with("//") => {
-            format!("{prefix}{path}")
+            let mut url = String::with_capacity(prefix.len() + path.len());
+            url.push_str(prefix);
+            url.push_str(path);
+            url
         }
         _ => path.to_string(),
     }

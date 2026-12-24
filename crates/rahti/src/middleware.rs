@@ -31,6 +31,28 @@ pub(crate) fn answered(response: Response) -> Answer {
     Box::pin(std::future::ready(Ok(response)))
 }
 
+/// `future` as an [`Answer`]: itself when it is one already.
+///
+/// A step that only hands its request on returns what the step inside it
+/// answered. That is an [`Answer`] whenever the step inside is one of these,
+/// and boxing it again is an allocation for a pointer to a pointer. `F` is
+/// known when this is compiled, so asking which it is costs a request
+/// nothing.
+pub(crate) fn passed<F>(future: F) -> Answer
+where
+    F: Future<Output = Result<Response, Infallible>> + Send + 'static,
+{
+    let mut held = Some(future);
+    let any: &mut dyn std::any::Any = &mut held;
+    if let Some(answer) = any.downcast_mut::<Option<Answer>>().and_then(Option::take) {
+        return answer;
+    }
+    match held {
+        Some(future) => Box::pin(future),
+        None => unreachable!("only an `Answer` is taken, and it was returned"),
+    }
+}
+
 /// What a route answers with, the error that cannot happen taken off.
 pub(crate) fn infallible(answer: Result<Response, Infallible>) -> Response {
     match answer {
@@ -95,3 +117,7 @@ where
         self.step.around(request, &mut self.inner)
     }
 }
+
+#[cfg(test)]
+#[path = "tests/middleware.rs"]
+mod tests;

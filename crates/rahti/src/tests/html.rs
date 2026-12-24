@@ -561,3 +561,51 @@ fn nested_plans_reuse_only_matching_children_and_rebase_unicode_offsets() {
         }
     }
 }
+
+#[test]
+fn a_row_concat_copied_lends_its_buffer_to_the_next_template() {
+    // On a thread of its own: the spare buffer is the thread's.
+    std::thread::spawn(|| {
+        let row = |text: &str| {
+            let mut buffer = Html::__buffer(64);
+            buffer.push_str(text);
+            Html::from_raw(buffer)
+        };
+        let joined = Html::concat([row("<li>a</li>"), row("<li>b</li>"), row("<li>c</li>")]);
+        assert_eq!(joined.as_str(), "<li>a</li><li>b</li><li>c</li>");
+
+        // The last row's buffer is kept, and handed out empty.
+        let lent = Html::__buffer(64);
+        assert!(lent.is_empty());
+        assert!(lent.capacity() >= 64);
+        let kept = lent.as_ptr();
+        Html::concat([Html::empty(), Html::from_raw(lent)]);
+        let again = Html::__buffer(48);
+        assert_eq!(again.as_ptr(), kept);
+        assert!(again.is_empty());
+
+        // Taken once: the next template has a buffer of its own.
+        let other = Html::__buffer(48);
+        assert_ne!(other.as_ptr(), kept);
+        Html::concat([Html::empty(), Html::from_raw(again)]);
+
+        // A template the spare is too small for leaves it where it is.
+        assert!(Html::__buffer(512).capacity() >= 512);
+        let small = Html::__buffer(64);
+        assert_eq!(small.as_ptr(), kept);
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
+fn a_page_sized_buffer_is_not_kept() {
+    std::thread::spawn(|| {
+        let mut large = Html::__buffer(SPARE_ROOM + 1);
+        large.push_str("<main></main>");
+        Html::concat([Html::empty(), Html::from_raw(large)]);
+        assert!(Html::__buffer(16).capacity() <= SPARE_ROOM);
+    })
+    .join()
+    .unwrap();
+}

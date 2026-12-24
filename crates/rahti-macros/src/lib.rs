@@ -738,7 +738,7 @@ fn emit_segments(ops: Vec<Op>, condition: TokenStream) -> TokenStream {
         } else {
             None
         };
-        let mut __rahti = ::std::string::String::with_capacity(
+        let mut __rahti = ::rahti::Html::__buffer(
             __rahti_plan.map_or(#hint, |plan| plan.capacity())
         );
         let mut __rahti_uses = ::rahti::client::Uses::new();
@@ -995,14 +995,14 @@ impl Emitter {
         let body = self.body;
         if self.uses {
             quote! {{
-                let mut __rahti = ::std::string::String::with_capacity(#hint);
+                let mut __rahti = ::rahti::Html::__buffer(#hint);
                 let mut __rahti_uses = ::rahti::client::Uses::new();
                 #body
                 ::rahti::Html::__using(__rahti, __rahti_uses)
             }}
         } else {
             quote! {{
-                let mut __rahti = ::std::string::String::with_capacity(#hint);
+                let mut __rahti = ::rahti::Html::__buffer(#hint);
                 #body
                 ::rahti::Html::from_raw(__rahti)
             }}
