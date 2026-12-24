@@ -261,6 +261,14 @@ fn a_required_file_that_is_tested_for_bytes_is_named() {
     assert_eq!(tests_a_required_file(source), [1, 4]);
 }
 
+/// The old name delays nothing and says nothing, so each use is named.
+#[test]
+fn a_wrapper_with_the_old_hydrate_name_is_named() {
+    let old = "html! {\n<section data-rahti-hydrate=\"visible\">\n<Later />\n</section>\n}";
+    assert_eq!(delays_by_the_old_name(old), [2]);
+    assert!(delays_by_the_old_name(&old.replace("rahti", "pp")).is_empty());
+}
+
 /// The shell is beside `src/`, where a search of the source does not look.
 #[test]
 fn a_shell_that_binds_without_its_paths_is_named() {

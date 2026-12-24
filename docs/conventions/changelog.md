@@ -21,6 +21,15 @@ project was last upgraded with and the tool's own, with the `file:line` of
 every place the project uses the construct; see "Scaffold CLI" in
 `configuration-and-tooling.md`.
 
+## 0.5.0
+
+### Breaking
+
+- A wrapper that delays its client components is `data-pp-hydrate="visible"`,
+  and `data-rahti-hydrate` does nothing. The components under the old name
+  mount at once, with nothing to say so. See "Visibility-based hydration" in
+  `pulsepoint.md`.
+
 ## 0.4.2
 
 ### Changed

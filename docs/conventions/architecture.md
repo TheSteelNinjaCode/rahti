@@ -658,7 +658,7 @@ The current implementation covers:
   supplies UTF-16 lengths and a 128-bit prefix of a SHA-256 digest of the
   asset prefix and length-delimited runs. Matching navigation sends the
   template values only. Explicit page caches retain complete templates.
-- opt-in `data-rahti-hydrate="visible"` wrappers around projected client
+- opt-in `data-pp-hydrate="visible"` wrappers around projected client
   leaves. An intersection or early interaction activates each instance.
 - direct assembly of the server projection and route JSON in the response
   buffer. The JSON writer uses SSE2 on x86-64 to locate possible escapes

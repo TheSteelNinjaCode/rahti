@@ -23,13 +23,13 @@ RPC calls run once JavaScript mounts.
 
 ### Visibility-based hydration
 
-Use `data-rahti-hydrate="visible"` on a native wrapper around a client
+Use `data-pp-hydrate="visible"` on a native wrapper around a client
 component whose script can wait. For example, given an eligible
 `DetailsCounter` with a projected button, write
 
 ```rust
 html! {
-    <section data-rahti-hydrate="visible">
+    <section data-pp-hydrate="visible">
         <DetailsCounter />
     </section>
 }

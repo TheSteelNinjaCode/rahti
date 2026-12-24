@@ -69,7 +69,7 @@ fn Profile(name: String) -> Html {
             <Greeting name=@{name} />
             <p>"This profile has a fixed introduction shared by all visitors and a personalized greeting."</p>
             <a href="/other">"Another profile"</a>
-            <section data-rahti-hydrate="visible" style="margin-top: 9000px">
+            <section data-pp-hydrate="visible" style="margin-top: 9000px">
                 <Later />
             </section>
         </article>

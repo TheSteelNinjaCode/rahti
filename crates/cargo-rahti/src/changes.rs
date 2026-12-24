@@ -230,8 +230,26 @@ fn names_an_untyped_stream(source: &str) -> Vec<usize> {
     names_the_type(source, &["RpcStream", "RpcSender"])
 }
 
+/// The lines that delay client components by the attribute's old name.
+fn delays_by_the_old_name(source: &str) -> Vec<usize> {
+    source
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| line.contains("data-rahti-hydrate"))
+        .map(|(at, _)| at + 1)
+        .collect()
+}
+
 /// Every such change, newest first.
 pub(crate) const BREAKING: &[Change] = &[
+    Change {
+        version: "0.5.0",
+        title: "A wrapper that delays its client components is `data-pp-hydrate=\"visible\"`, and `data-rahti-hydrate` does nothing",
+        now: "Write `data-pp-hydrate=\"visible\"` on the wrapper.",
+        document: "pulsepoint.md",
+        section: "Visibility-based hydration",
+        uses: Uses::Lines(delays_by_the_old_name),
+    },
     Change {
         version: "0.4.0",
         title: "`cargo rahti native` refuses a `cargo-rahti-native` of another release line, and runs nothing",
