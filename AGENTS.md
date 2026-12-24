@@ -301,10 +301,13 @@ Small fixed lists can load in full. See `docs/conventions/application-design.md`
     its release.
     → stability.md "One Rahti", "The Surface"; workspace-testing.md "Scaffold or upgrade change"
 
-63. Before copying a UI block, look for an existing component. If cards,
-    rows or sections share structure and purpose, extract one component.
-    Pass differences as props or children. Review the page for copies.
-    → rendering-and-components.md "Reuse repeated UI"
+63. Before copying UI, look for an existing component. Extract one for cards,
+    rows or sections sharing structure and purpose; pass differences as props
+    or children. Plan a page's sections first: each is a component from the
+    start, private in `page.rs` until another page needs it in
+    `src/components/`. In large existing pages, split only the section you
+    change. Split where state splits. Keep small elements inline.
+    → rendering-and-components.md "Reuse repeated UI", "Split a Growing Page"
 
 ## Repository Map
 

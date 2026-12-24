@@ -21,6 +21,17 @@ project was last upgraded with and the tool's own, with the `file:line` of
 every place the project uses the construct; see "Scaffold CLI" in
 `configuration-and-tooling.md`.
 
+## 0.4.2
+
+### Changed
+
+- The guides ask for a page to be planned as sections: each one with its own
+  purpose is a component from the start, private in its `page.rs` until a
+  second page needs it. A large page that already exists is split one section
+  at a time, as the work reaches each. The `AGENTS.md` and rules file of a new
+  application say the same. See "Split a Growing Page" in
+  `rendering-and-components.md`.
+
 ## 0.4.1
 
 ### Fixed

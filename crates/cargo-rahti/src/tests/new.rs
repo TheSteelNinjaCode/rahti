@@ -1571,6 +1571,25 @@ fn both_agent_guides_cover_repeated_ui_without_requiring_client_code() {
     }
 }
 
+#[test]
+fn both_agent_guides_plan_sections_first_and_split_existing_pages_gradually() {
+    for guide in [
+        t::agents_md("example", false, false, false),
+        t::rules_md("example", false, false, false),
+    ] {
+        let guide = guide.split_whitespace().collect::<Vec<_>>().join(" ");
+        for term in [
+            "Plan a page's sections first",
+            "component from the start",
+            "`page.rs`",
+            "second page needs it",
+            "In a large existing page, split only the section you change",
+        ] {
+            assert!(guide.contains(term), "missing {term} in {guide}");
+        }
+    }
+}
+
 /// The page the guide shows is one an agent copies, so it is written the way
 /// both formatters leave it and with no cast.
 #[test]

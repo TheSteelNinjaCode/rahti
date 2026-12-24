@@ -273,6 +273,9 @@ fn the_workspace_documents_answer_a_question_in_its_own_words() {
         ("format money", "Shared Client Helpers"),
         ("duplicate function", "Write It Once"),
         ("repeated cards", "Reuse repeated UI"),
+        ("split a growing page", "Split a Growing Page"),
+        ("page too large components", "Split a Growing Page"),
+        ("large existing page", "A large page that already exists"),
     ] {
         let answer = search(query);
         let named: Vec<&str> = std::iter::once(&answer["heading"])

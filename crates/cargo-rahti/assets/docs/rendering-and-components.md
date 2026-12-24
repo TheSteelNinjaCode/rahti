@@ -1013,9 +1013,9 @@ so, reuse the existing component or extract the shared structure into one
 or icons still count as the same pattern.
 
 Keep page data and section order in the page. Give each component one job.
-A growing section with its own purpose can move into a named component
-even when used once. Leave a simple, unique element inline. If a component
-needs many flags to switch between unrelated layouts, share just the frame.
+If a component needs many flags to switch between unrelated layouts, share
+just the frame. A section used once has its own reason to become a
+component; see "Split a Growing Page" below.
 
 For a grid of statistics, keep the grid in the page. The card owns spacing,
 typography and the mapping from a meaningful variant to its color.
@@ -1054,6 +1054,90 @@ html! {
 - Before handing off, compare the rendered variants and exercise their
   controls. Check that a shared layout change has one place to edit.
   Review visual repetition even when `cargo rahti check` passes.
+
+## Split a Growing Page
+
+Before writing a page, name its sections. Write each one with its own purpose
+as a component from the start, even one used once, and let `page()` place
+them in order. `page()` then reads as the page's data and the order of its
+sections, and an edit to one section needs only that section read. A section
+added later is a component too. Judge by purpose, never by a line count:
+
+```rust
+use crate::rahti::{Html, component, html};
+
+#[component]
+fn OrderHeader(number: u32, customer: &str) -> Html {
+    html! {
+        <header>
+            <h1>"Order "@{number}</h1>
+            <p>@{customer}</p>
+        </header>
+    }
+}
+
+#[component]
+fn OrderNote() -> Html {
+    html! {
+        <section>
+            <label for="order-note">"Note"</label>
+            <textarea id="order-note" value={note} oninput={setNote(event.currentTarget.value)}>
+            </textarea>
+            <p>{note.length}" characters"</p>
+            <script>r##"
+                const [note, setNote] = pp.state("");
+            "##</script>
+        </section>
+    }
+}
+
+pub async fn page() -> Html {
+    let customer = "Ada";
+    html! {
+        <main>
+            <OrderHeader number={1042} customer=@{customer} />
+            <OrderNote />
+        </main>
+    }
+}
+```
+
+Written in one template, typing a note would re-render the header too.
+
+- **Where it lives.** A component one page uses is a private `#[component]`
+  in that `page.rs`. When a second page needs it, move it to
+  `src/components/` as a `pub fn`, with any `#[rpc]` its script calls, and
+  use it from both.
+- **Split where the state splits.** A section with no client code is a server
+  component. A section with state of its own is a client component with its
+  own `<script>`. A section that needs a value or two of the page's state is a
+  client component given them as props, with a callback for each change. A
+  section that needs most of the page's state stays in the page.
+- **Leave small, unique elements inline.** A heading, a link or a lone
+  wrapper is no section, and a component for each is harder to follow than
+  the markup.
+
+This is judgment, so `cargo rahti check` does not report it. For state that
+several sections share, and what re-renders when it changes, see "Splitting a
+Large Page" in `pulsepoint-performance.md`.
+
+### A large page that already exists
+
+Split it one section at a time, as the work reaches each section:
+
+- **Changing a section's structure or behavior** moves that section into a
+  component in the same change. The other sections stay as they are; suggest
+  splitting them to the user.
+- **A small edit**, such as a text, a color or a fixed typo, moves nothing.
+- **The whole page** is split when the user asks for it.
+
+Before moving a section, list the names its `{…}` bindings and handlers read
+from the page's `<script>`. State only that section uses moves with it. A
+value it shares stays in the page and arrives as a prop, with a callback for
+each change. The component is in the same `page.rs`, so its script calls the
+page's `#[rpc]` functions as before. Afterward run `cargo rahti check`, load
+the page and exercise the section's controls: it renders and behaves as it
+did before the move.
 
 ## Write It Once
 

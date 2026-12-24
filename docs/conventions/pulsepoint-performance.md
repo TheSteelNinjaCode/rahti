@@ -105,7 +105,8 @@ derivation goes in `pp.memo` keyed on its inputs.
 
 A page that keeps everything in one script — a game HUD, a dashboard —
 re-renders all of its markup whenever any of it changes. Split it the way the
-state splits:
+state splits (for splitting by purpose and where each piece lives, see "Split
+a Growing Page" in `rendering-and-components.md`):
 
 - **Presentational pieces** with no state of their own are server
   components, or markup between component tags; a `{…}` binding there reads

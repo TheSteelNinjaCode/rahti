@@ -2087,7 +2087,7 @@ pub fn agents_md(name: &str, db: bool, ws: bool, a2a: bool) -> String {
          Start new work from a generator: `cargo rahti generate page <route> [--rpc <name>]`,\n\
          `cargo rahti generate component <Name> [--field]`, `cargo rahti generate job <name>`.\n\n\
          ## One page, one file\n\n\
-         Markup, client script, server data and the rpc it calls live together. This example type-checks without casts.\n\n\
+         Markup, client script, server data and the rpc it calls live together. One file is not one block: on a page with several sections, each is a private `#[component]` in that file. This example type-checks without casts.\n\n\
          ```rust\n",
     );
     out.push_str(GUIDE_PAGE);
@@ -2107,6 +2107,7 @@ pub fn agents_md(name: &str, db: bool, ws: bool, a2a: bool) -> String {
          \x20  `<script>r##\"…\"##</script>`. Client code reads only names its own\n\
          \x20  script declares, a `pp-for` row, `pp`, `event`, or `window.name`.\n\
          5. Reuse repeated UI. Find or extract one `#[component]` for similar cards or rows. Vary props and children.\n\
+         \x20  Plan a page's sections first: each is a component from the start, private in its `page.rs` until a second page needs it. In a large existing page, split only the section you change.\n\
          \x20  A `<script>` or `pp.props` makes a client component. It can place server icons and badges directly.\n\
          \x20  Share repeated handlers in components and non-UI helpers in `public/js/` (`RAHTI_DUPLICATE_CLIENT_CODE`).\n\
          6. An `#[rpc]` lives in the file whose script calls it. Parameters are\n\
@@ -2118,9 +2119,8 @@ pub fn agents_md(name: &str, db: bool, ws: bool, a2a: bool) -> String {
          8. The `pp` API is closed: use what `pulsepoint.md` lists, invent nothing.\n\
          \x20  Do not wire UI with ids, `querySelector`, `addEventListener` or\n\
          \x20  `innerHTML`, and write no `pp-*` or `data-pp-*` attribute it does not name.\n\
-         9. Never edit a generated file: `src/routes.rs`, any `mod.rs` under\n\
-         \x20  `src/components/`, `src/models/` or `src/migrations/`, `.rahti/`,\n\
-         \x20  the built CSS, or `public/js/pp-reactive-v2.min.js`.\n\
+         9. Never edit a generated file: `src/routes.rs`, any `mod.rs` under `src/components/`, `src/models/`\n\
+         \x20  or `src/migrations/`, `.rahti/`, the built CSS, or `public/js/pp-reactive-v2.min.js`.\n\
          10. A private page needs both: its route in `private_routes` and\n\
          \x20   `#[rpc(auth)]` on every rpc that touches something private, which then\n\
          \x20   authorizes before it reads or writes. Hiding a button protects nothing.\n\
@@ -2667,10 +2667,19 @@ pub fn rules_md(name: &str, db: bool, ws: bool, a2a: bool) -> String {
         "Reuse repeated UI. Before copying a card, row or section, look for\n\
          an existing component. If structure and purpose match, extract one\n\
          `#[component]` and replace both copies. Pass labels, values and color\n\
-         variants as typed props and varying markup as `children: Html`. Keep\n\
-         the page focused on data and section order. Review for near copies\n\
-         even when checks pass. See \"Reuse repeated UI\" in\n\
+         variants as typed props and varying markup as `children: Html`. Review\n\
+         for near copies even when checks pass. See \"Reuse repeated UI\" in\n\
          `docs/conventions/rendering-and-components.md`.\n\
+         Plan a page's sections first. Before writing a page, name its\n\
+         sections and write each one with its own purpose as a component from\n\
+         the start, even one used once, so `page()` reads as data and section\n\
+         order. Keep it a private `#[component]` in that `page.rs`, and move\n\
+         it to `src/components/` when a second page needs it. In a large\n\
+         existing page, split only the section you change, suggest splitting\n\
+         the rest, and move nothing for a small edit. Split where the state\n\
+         splits: a section that needs most of the page's state stays in the\n\
+         page. Leave small, unique elements inline. See \"Split a Growing\n\
+         Page\" in the same document.\n\
          Client code is written once. When the same element with the same\n\
          handlers, or the same script function, is about to appear in a\n\
          second place, it becomes a `#[component]`\n\
