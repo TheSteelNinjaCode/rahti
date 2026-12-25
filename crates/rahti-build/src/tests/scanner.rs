@@ -1175,6 +1175,44 @@ fn native_trees_mount_under_reserved_prefix_without_colliding_with_app_routes() 
     let _ = fs::remove_dir_all(&base);
 }
 
+/// A native tree's top layout is a root with or without the marker. The
+/// router names the constant only where there is one, so the first has no
+/// unused constant and the second still compiles.
+#[test]
+fn a_native_root_layout_is_named_only_when_it_declares_itself() {
+    let base =
+        std::env::temp_dir().join(format!("rahti-build-native-marker-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let app = base.join("src/app");
+    let native = base.join("src/native");
+    fs::create_dir_all(&app).unwrap();
+    let layout =
+        "pub fn layout(children: Html) -> Html { html! { <html><body>@{children}</body></html> } }";
+    for (target, marker) in [("android", ROOT_MARKER), ("desktop", "")] {
+        let tree = native.join(target);
+        fs::create_dir_all(&tree).unwrap();
+        fs::write(tree.join("layout.rs"), format!("{marker}\n{layout}")).unwrap();
+        fs::write(
+            tree.join("page.rs"),
+            "pub async fn page() -> Html { todo!() }",
+        )
+        .unwrap();
+    }
+
+    let entries = scan(&app).entries;
+    let _ = fs::remove_dir_all(&base);
+    let declares = |target: &str| {
+        let layout = entries
+            .iter()
+            .find(|e| e.file.ends_with(&format!("{target}/layout.rs")))
+            .expect("the layout");
+        assert!(layout.root, "{target}");
+        layout.declares_root
+    };
+    assert!(declares("android"));
+    assert!(!declares("desktop"));
+}
+
 #[test]
 #[should_panic(expected = "Put native screens under a target folder")]
 fn a_convention_file_directly_under_native_is_refused() {

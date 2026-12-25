@@ -145,6 +145,7 @@ fn entries(files: &[(Kind, &str, &[&str])]) -> Vec<Entry> {
                 // because nothing sits above it. A layout that declares
                 // itself one is built with `as_root`.
                 root: *kind == Kind::Layout && dirs.is_empty(),
+                declares_root: false,
                 native: None,
                 dirs,
                 urls,
@@ -160,6 +161,7 @@ fn as_root(mut entries: Vec<Entry>, file: &str) -> Vec<Entry> {
         .find(|e| e.file == file)
         .unwrap_or_else(|| panic!("no entry for {file}"));
     entry.root = true;
+    entry.declares_root = true;
     entries
 }
 

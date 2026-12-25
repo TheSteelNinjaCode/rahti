@@ -204,6 +204,10 @@ pub fn to_urls(dirs: &[String]) -> Vec<String> {
 }
 
 /// A unique, valid Rust identifier for the module that will point at `dirs`.
+///
+/// It is snake case as rustc's lint reads it, with no capital and no doubled
+/// underscore, whatever the directories are called (`_native`, `[userId]`):
+/// the application cannot rename a module of a file it does not write.
 pub fn module_name(kind: Kind, dirs: &[String], used: &mut Vec<String>) -> String {
     let prefix = match kind {
         Kind::Page => "p",
@@ -220,9 +224,13 @@ pub fn module_name(kind: Kind, dirs: &[String], used: &mut Vec<String>) -> Strin
             .chars()
             .filter(|c| c.is_alphanumeric() || *c == '_')
             .collect();
-        if !cleaned.is_empty() {
-            parts.push(cleaned);
-        }
+        parts.extend(
+            cleaned
+                .to_lowercase()
+                .split('_')
+                .filter(|word| !word.is_empty())
+                .map(str::to_string),
+        );
     }
     if parts.is_empty() {
         parts.push("root".to_string());

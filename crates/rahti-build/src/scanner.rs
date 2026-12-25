@@ -73,6 +73,9 @@ pub struct Entry {
     /// implicit for `app/layout.rs` and `native/<target>/layout.rs`. Always
     /// `false` for every other kind.
     pub root: bool,
+    /// For `layout.rs`: the file carries [`ROOT_MARKER`]. A layout can be a
+    /// [`Self::root`] without it, and then has no constant to name.
+    pub declares_root: bool,
     /// When this entry comes from `src/native/<target>/`, the target name
     /// (for example `"android"` or `"desktop"`). `None` for website routes
     /// under `src/app/`.
@@ -209,8 +212,9 @@ pub fn scan(app_dir: &Path) -> Scan {
         let module = route::module_name(kind, &dirs, &mut used_modules);
         // `app/layout.rs` and `native/<target>/layout.rs` have nothing above
         // them, so each is a document root whether or not it says so.
+        let declares_root = kind == Kind::Layout && declares_root(&file);
         let root = kind == Kind::Layout
-            && (dirs.is_empty() || (native.is_some() && dirs.len() == 2) || declares_root(&file));
+            && (dirs.is_empty() || (native.is_some() && dirs.len() == 2) || declares_root);
         if root {
             refusals.extend(root_children_refusal(&file));
         }
@@ -230,6 +234,7 @@ pub fn scan(app_dir: &Path) -> Scan {
             static_paths,
             page_cache,
             root,
+            declares_root,
             native,
         });
     }

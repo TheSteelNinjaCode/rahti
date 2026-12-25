@@ -224,6 +224,27 @@ fn a_module_name_is_a_rust_identifier() {
     }
 }
 
+/// rustc's `non_snake_case` lint reports a capital and a doubled underscore,
+/// and the generated router is not the application's to rename in.
+#[test]
+fn a_module_name_is_snake_case_as_rustc_reads_it() {
+    let mut used = Vec::new();
+    for (dirs, expected) in [
+        (vec!["_native", "android"], "p_native_android"),
+        (vec!["users", "[userId]"], "p_users_userid"),
+        (vec!["a__b", "c_"], "p_a_b_c"),
+        (vec!["user_list"], "p_user_list"),
+        // The website's own folder of the same name is another module.
+        (vec!["native", "android"], "p_native_android_2"),
+    ] {
+        assert_eq!(
+            module_name(Kind::Page, &chain(&dirs), &mut used),
+            expected,
+            "{dirs:?}"
+        );
+    }
+}
+
 // ----------------------------------------------------------- component ids
 
 #[test]

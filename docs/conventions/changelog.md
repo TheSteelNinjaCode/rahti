@@ -21,6 +21,17 @@ project was last upgraded with and the tool's own, with the `file:line` of
 every place the project uses the construct; see "Scaffold CLI" in
 `configuration-and-tooling.md`.
 
+## 0.5.1
+
+### Fixed
+
+- A project with native routes checks with no warnings. The generated router
+  gives every page and layout a snake case module name, also under `_native`
+  and for a folder with a capital such as `[userId]`, and it names
+  `ROOT_LAYOUT` for a native tree's own layout. `cargo rahti check` failed on
+  both. A line an application wrote to name such a module itself, such as
+  `const _: bool = super::l__native_android::ROOT_LAYOUT;`, is deleted.
+
 ## 0.5.0
 
 ### Breaking

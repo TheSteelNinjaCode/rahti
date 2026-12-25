@@ -517,16 +517,9 @@ pub fn routes_rs(
 
     // `ROOT_LAYOUT` is read from the file's text by the scanner, and nothing
     // in Rust would otherwise name it. Naming it here keeps the dead-code lint
-    // on for the whole application without a layout having to silence it.
-    let declared_roots: Vec<&&Entry> = wired
-        .iter()
-        .filter(|e| {
-            e.kind == Kind::Layout
-                && e.root
-                && !e.dirs.is_empty()
-                && !(e.native.is_some() && e.dirs.len() == 2)
-        })
-        .collect();
+    // on for the whole application without a layout having to silence it. A
+    // layout that is a root without declaring it has no constant to name.
+    let declared_roots: Vec<&&Entry> = wired.iter().filter(|e| e.declares_root).collect();
     for layout in &declared_roots {
         out.push_str(&format!(
             "const _: bool = {}::ROOT_LAYOUT;\n",
